@@ -1,0 +1,381 @@
+use crate::models::{ExtractKind, FieldRule};
+use regex::Regex;
+use scraper::node::Node;
+use scraper::{ElementRef, Html, Selector};
+use serde_json::Value;
+
+fn normalize_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            last_ws = true;
+        } else {
+            out.push(ch);
+            last_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn apply_regex(value: &str, rule: &FieldRule) -> String {
+    let Some(pattern) = rule.regex.as_ref() else {
+        return value.to_string();
+    };
+    if pattern.is_empty() {
+        return value.to_string();
+    }
+    let Ok(re) = Regex::new(pattern) else {
+        return value.to_string();
+    };
+    let replacement = rule.replacement.clone().unwrap_or_default();
+    if replacement.is_empty() {
+        re.replace_all(value, "").to_string()
+    } else {
+        re.replace_all(value, replacement.as_str()).to_string()
+    }
+}
+
+fn parse_contains(selector: &str) -> (String, Option<String>) {
+    if let Some(pos) = selector.find(":contains(") {
+        if let Some(rest) = selector[pos + 10..].strip_suffix(')') {
+            let mut needle = rest.trim().to_string();
+            if (needle.starts_with('"') && needle.ends_with('"'))
+                || (needle.starts_with('\'') && needle.ends_with('\''))
+            {
+                needle = needle[1..needle.len() - 1].to_string();
+            }
+            let base = selector[..pos].to_string();
+            return (if base.trim().is_empty() { "*".into() } else { base }, Some(needle));
+        }
+    }
+    (selector.to_string(), None)
+}
+
+fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
+    let (base, needle) = parse_contains(selector);
+    let Ok(sel) = Selector::parse(&base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for el in root.select(&sel) {
+        if let Some(needle) = &needle {
+            let text: String = el.text().collect::<Vec<_>>().join(" ");
+            if !text.contains(needle.as_str()) {
+                continue;
+            }
+        }
+        out.push(el);
+    }
+    out
+}
+
+fn select_doc_elements<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
+    let (base, needle) = parse_contains(selector);
+    let Ok(sel) = Selector::parse(&base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for el in doc.select(&sel) {
+        if let Some(needle) = &needle {
+            let text: String = el.text().collect::<Vec<_>>().join(" ");
+            if !text.contains(needle.as_str()) {
+                continue;
+            }
+        }
+        out.push(el);
+    }
+    out
+}
+
+fn own_text(el: &ElementRef) -> String {
+    let mut out = String::new();
+    for child in el.children() {
+        if let Some(text) = child.value().as_text() {
+            out.push_str(text.text.as_ref());
+        }
+    }
+    normalize_ws(&out)
+}
+
+fn extract_attr(el: &ElementRef, attr: &str) -> String {
+    let attr = attr.strip_prefix("abs:").unwrap_or(attr);
+    match attr {
+        "text" => normalize_ws(&el.text().collect::<Vec<_>>().join(" ")),
+        "ownText" | "own_text" => own_text(el),
+        "html" => el.html(),
+        "outerHtml" => el.html(),
+        _ => el
+            .value()
+            .attr(attr)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// 从某个列表项元素中提取字段。
+pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>, base_url: &str) -> String {
+    if !matches!(rule.kind, ExtractKind::Css | ExtractKind::Const | ExtractKind::Regex) {
+        return String::new();
+    }
+    let raw = match rule.kind {
+        ExtractKind::Const => rule.expr.clone(),
+        ExtractKind::Regex => {
+            let hay = el
+                .as_ref()
+                .map(|e| e.text().collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|| doc.root_element().text().collect::<Vec<_>>().join(" "));
+            return apply_regex(&hay, rule).trim().to_string();
+        }
+        ExtractKind::Css => {
+            if rule.expr.is_empty() {
+                if let Some(el) = el {
+                    extract_attr(&el, rule.attr.as_deref().unwrap_or("text"))
+                } else {
+                    String::new()
+                }
+            } else {
+                let elements = match el {
+                    Some(e) => select_elements(e, &rule.expr),
+                    None => select_doc_elements(doc, &rule.expr),
+                };
+                match elements.first() {
+                    Some(first) => extract_attr(first, rule.attr.as_deref().unwrap_or("text")),
+                    None => String::new(),
+                }
+            }
+        }
+        ExtractKind::Json => String::new(),
+    };
+    let mut value = apply_regex(&raw, rule);
+    if value.starts_with("//") {
+        value = format!("https:{}", value);
+    }
+    let _ = base_url;
+    value.trim().to_string()
+}
+
+/// 从整个文档中提取字段。
+pub fn extract_from_doc(rule: &FieldRule, doc: &Html, base_url: &str) -> String {
+    extract_from_element(rule, doc, None, base_url)
+}
+
+/// 从 JSON 中按点路径提取字段。
+pub fn extract_from_json(rule: &FieldRule, json: &Value) -> String {
+    let raw = match rule.kind {
+        ExtractKind::Json => json_path_get(json, &rule.expr)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default(),
+        ExtractKind::Const => rule.expr.clone(),
+        _ => String::new(),
+    };
+    apply_regex(&raw, rule).trim().to_string()
+}
+
+fn json_path_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = root;
+    let trimmed = path.trim().trim_start_matches("$.").trim_start_matches('$');
+    if trimmed.is_empty() {
+        return Some(cur);
+    }
+    for seg in trimmed.split('.') {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut name = seg;
+        let mut indices: Vec<usize> = Vec::new();
+        if let Some(bracket) = seg.find('[') {
+            name = &seg[..bracket];
+            let rest = &seg[bracket..];
+            for part in rest.split('[').skip(1) {
+                if let Some(num) = part.strip_suffix(']') {
+                    if let Ok(idx) = num.parse::<usize>() {
+                        indices.push(idx);
+                    }
+                }
+            }
+        }
+        if !name.is_empty() {
+            cur = cur.get(name)?;
+        }
+        for idx in indices {
+            cur = cur.get(idx)?;
+        }
+    }
+    Some(cur)
+}
+
+/// 选择列表元素。返回 Vec<ElementRef>；如果选择器无法解析返回空。
+pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
+    select_doc_elements(doc, selector)
+}
+
+/// 把相对 URL 解析为绝对 URL。
+pub fn resolve_url(base_url: &str, raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return raw.to_string();
+    }
+    if raw.starts_with("//") {
+        return format!("https:{}", raw);
+    }
+    match url::Url::parse(base_url) {
+        Ok(base) => base
+            .join(raw)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| raw.to_string()),
+        Err(_) => raw.to_string(),
+    }
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section"
+            | "article" | "blockquote" | "tr" | "pre" | "table"
+    )
+}
+
+fn walk_node(node: &ego_tree::NodeRef<'_, Node>, out: &mut String) {
+    match node.value() {
+        Node::Text(t) => {
+            out.push_str(t.text.as_ref());
+        }
+        Node::Element(el) => {
+            let tag = el.name();
+            if tag == "br" {
+                out.push('\n');
+                return;
+            }
+            if tag == "script" || tag == "style" {
+                return;
+            }
+            for child in node.children() {
+                walk_node(&child, out);
+            }
+            if is_block_tag(tag) {
+                out.push('\n');
+            }
+        }
+        _ => {
+            for child in node.children() {
+                walk_node(&child, out);
+            }
+        }
+    }
+}
+
+/// HTML 片段转段落数组（自动处理 br / p / div 等块级换行）。
+pub fn html_to_paragraphs(html: &str) -> Vec<String> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+    let fragment = Html::parse_fragment(html);
+    let mut out = String::new();
+    walk_node(&fragment.tree.root(), &mut out);
+    let mut paragraphs = Vec::new();
+    for line in out.split('\n') {
+        let cleaned = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            paragraphs.push(cleaned);
+        }
+    }
+    paragraphs
+}
+
+pub fn paragraphs_to_text(paragraphs: &[String]) -> String {
+    paragraphs.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_relative_urls() {
+        assert_eq!(
+            resolve_url("https://book.washai.net/book/bookclass.html?k=a", "/book/123.html"),
+            "https://book.washai.net/book/123.html"
+        );
+    }
+
+    #[test]
+    fn extracts_css_and_regex() {
+        let doc = Html::parse_document(
+            r#"<div id="bookList"><article class="classBookCard"><h3 class="classBookTitle"><a href="/book/123.html">灵植</a></h3><p class="classBookAuthor"><a>作者甲</a></p></article></div>"#,
+        );
+        let list = select_list(&doc, "#bookList > article");
+        assert_eq!(list.len(), 1);
+        let rule = FieldRule {
+            kind: ExtractKind::Css,
+            expr: "h3.classBookTitle > a".into(),
+            attr: Some("href".into()),
+            regex: Some("^/(.*)$".into()),
+            replacement: Some("https://book.washai.net/$1".into()),
+        };
+        assert_eq!(
+            extract_from_element(&rule, &doc, list.first().copied(), "https://book.washai.net"),
+            "https://book.washai.net/book/123.html"
+        );
+        let name_rule = FieldRule {
+            kind: ExtractKind::Css,
+            expr: "h3.classBookTitle > a".into(),
+            attr: Some("text".into()),
+            regex: None,
+            replacement: None,
+        };
+        assert_eq!(
+            extract_from_element(&name_rule, &doc, list.first().copied(), ""),
+            "灵植"
+        );
+    }
+
+    #[test]
+    fn supports_contains_selector() {
+        let doc = Html::parse_document(
+            r#"<div id="indexPager"><a class="pgBtn" href="/prev">上一页</a><a class="pgBtn" href="/next">下一页</a></div>"#,
+        );
+        let rule = FieldRule {
+            kind: ExtractKind::Css,
+            expr: "#indexPager a.pgBtn:contains(下一页)".into(),
+            attr: Some("href".into()),
+            regex: None,
+            replacement: None,
+        };
+        assert_eq!(extract_from_doc(&rule, &doc, ""), "/next");
+    }
+
+    #[test]
+    fn html_to_paragraphs_handles_blocks_and_br() {
+        let p = html_to_paragraphs("<p>第一段</p><p>第二段<br/>换行</p>");
+        assert_eq!(p, vec!["第一段", "第二段", "换行"]);
+    }
+
+    #[test]
+    fn extracts_json_path() {
+        let json: Value = serde_json::from_str(
+            r#"{"code":200,"data":{"bookIndex":{"indexName":"第1章"},"contentHtml":"<p>正文</p>"}}"#,
+        )
+        .unwrap();
+        let rule = FieldRule {
+            kind: ExtractKind::Json,
+            expr: "data.contentHtml".into(),
+            attr: None,
+            regex: None,
+            replacement: None,
+        };
+        assert_eq!(extract_from_json(&rule, &json), "<p>正文</p>");
+    }
+}

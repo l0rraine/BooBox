@@ -1,0 +1,763 @@
+use crate::models::{BookSource, FrontGuardConfig};
+use crate::rules::captcha::{build_payload, solve_slide};
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use reqwest::cookie::{CookieStore, Jar};
+use reqwest::{Client, Url};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+
+#[derive(Clone)]
+pub struct FrontGuardSession {
+    pub base_url: String,
+    pub signing_key: SigningKey,
+    pub secret: Vec<u8>,
+    pub token: String,
+    pub registered: bool,
+    pub verified: bool,
+    pub offset_secs: f64,
+    pub config: FrontGuardConfig,
+}
+
+impl FrontGuardSession {
+    fn new(config: &FrontGuardConfig) -> Self {
+        let signing_key = SigningKey::random(&mut OsRng);
+        let mut secret = vec![0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        Self {
+            base_url: config.base_url.trim_end_matches('/').to_string(),
+            signing_key,
+            secret,
+            token: String::new(),
+            registered: false,
+            verified: false,
+            offset_secs: 0.0,
+            config: config.clone(),
+        }
+    }
+}
+
+pub struct GuardState {
+    pub session: Mutex<Option<FrontGuardSession>>,
+    pub jar: Arc<Jar>,
+}
+
+impl GuardState {
+    pub fn new(jar: Arc<Jar>) -> Self {
+        Self {
+            session: Mutex::new(None),
+            jar,
+        }
+    }
+}
+
+pub fn b64url(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn decode_b64url(text: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text.trim().trim_end_matches('='))
+        .map_err(|e| format!("base64url 解码失败: {}", e))
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    OsRng.fill_bytes(&mut buf);
+    buf
+}
+
+fn cookie_value(jar: &Jar, base_url: &str, name: &str) -> String {
+    let Ok(base) = Url::parse(&format!("{}/", base_url.trim_end_matches('/'))) else {
+        return String::new();
+    };
+    let Some(header) = jar.cookies(&base) else {
+        return String::new();
+    };
+    let Ok(raw) = header.to_str() else {
+        return String::new();
+    };
+    for part in raw.split(';') {
+        let kv = part.trim();
+        if let Some((k, v)) = kv.split_once('=') {
+            if k.trim() == name {
+                return v.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn user_agent(source: &BookSource) -> String {
+    source
+        .header
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| DEFAULT_UA.to_string())
+}
+
+fn timeout_for(source: &BookSource) -> Duration {
+    Duration::from_millis(source.timeout_ms.unwrap_or(15000).clamp(3000, 60000))
+}
+
+fn apply_source_headers(
+    mut builder: reqwest::RequestBuilder,
+    source: &BookSource,
+    config: &FrontGuardConfig,
+    token: &str,
+    referer: &str,
+) -> reqwest::RequestBuilder {
+    let ua = user_agent(source);
+    builder = builder.header("User-Agent", ua.clone());
+    for (k, v) in &source.header {
+        if !k.eq_ignore_ascii_case("user-agent") {
+            builder = builder.header(k, v);
+        }
+    }
+    builder = builder
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .header("Referer", referer)
+        .header("Origin", config.base_url.trim_end_matches('/'))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Accept", "application/json")
+        .header("X-Browser-Token", token);
+    builder
+}
+
+async fn renew_token(
+    client: &Client,
+    jar: &Jar,
+    source: &BookSource,
+    session: &mut FrontGuardSession,
+    referer: &str,
+) -> Result<String, String> {
+    let url = format!("{}{}", session.base_url, session.config.renew_path);
+    let builder = client
+        .post(&url)
+        .timeout(timeout_for(source))
+        .header("User-Agent", user_agent(source))
+        .header("Accept", "*/*")
+        .header("Referer", referer)
+        .header("Origin", session.base_url.clone())
+        .header("X-Requested-With", "XMLHttpRequest");
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match builder
+            .try_clone()
+            .ok_or_else(|| "请求体无法克隆".to_string())?
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let _ = resp.bytes().await;
+                let mut token = cookie_value(jar, &session.base_url, "novel_browser_token");
+                if token.is_empty() {
+                    token = cookie_value(jar, &session.base_url, "novel_browser_token");
+                }
+                if !token.is_empty() {
+                    if session.token != token {
+                        session.registered = false;
+                        session.verified = false;
+                    }
+                    session.token = token.clone();
+                    return Ok(token);
+                }
+                last_err = format!("续期成功但未获得 novel_browser_token（HTTP {}）", status);
+            }
+            Err(e) => {
+                last_err = format!("续期请求失败: {}", e);
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    Err(last_err)
+}
+
+async fn register_key(
+    client: &Client,
+    source: &BookSource,
+    session: &mut FrontGuardSession,
+    referer: &str,
+) -> Result<(), String> {
+    if session.token.is_empty() {
+        return Err("缺少 X-Browser-Token，无法注册浏览器证明".into());
+    }
+    let vk = session.signing_key.verifying_key();
+    let point = vk.to_encoded_point(false);
+    let bytes = point.as_bytes();
+    if bytes.len() != 65 {
+        return Err("生成 P-256 公钥失败".into());
+    }
+    let public_jwk = json!({
+        "kty": "EC",
+        "crv": "P-256",
+        "x": b64url(&bytes[1..33]),
+        "y": b64url(&bytes[33..65]),
+    });
+    let body = json!({
+        "publicKey": public_jwk,
+        "requestSecret": b64url(&session.secret),
+    });
+    let url = format!("{}{}", session.base_url, session.config.register_path);
+    let token = session.token.clone();
+    let builder = apply_source_headers(client.post(&url), source, &session.config, &token, referer)
+        .timeout(timeout_for(source))
+        .header("Content-Type", "application/json")
+        .json(&body);
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match builder
+            .try_clone()
+            .ok_or_else(|| "请求体无法克隆".to_string())?
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let parsed: Option<Value> = serde_json::from_str(&text).ok();
+                let code_ok = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(|c| c.as_i64())
+                    .map(|c| c == 200)
+                    .unwrap_or(false);
+                if status.is_success() && code_ok {
+                    session.registered = true;
+                    return Ok(());
+                }
+                last_err = format!("注册浏览器证明失败 HTTP {}：{}", status, snippet(&text));
+            }
+            Err(e) => last_err = format!("注册浏览器证明请求失败: {}", e),
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let _ = decode_b64url;
+    Err(last_err)
+}
+
+fn snippet(text: &str) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    compact.chars().take(220).collect()
+}
+
+fn build_environment(source: &BookSource) -> Value {
+    let ua = user_agent(source);
+    let (platform, mobile) = if cfg!(target_os = "android") {
+        ("Linux armv8l", true)
+    } else if cfg!(target_os = "windows") {
+        ("Win32", false)
+    } else if cfg!(target_os = "macos") {
+        ("MacIntel", false)
+    } else {
+        ("Linux x86_64", false)
+    };
+    let (sw, sh, ratio): (i32, i32, f64) = if mobile { (412, 915, 2.625) } else { (1920, 1080, 1.0) };
+    json!({
+        "userAgent": ua,
+        "platform": platform,
+        "languages": ["zh-CN", "zh"],
+        "hardwareConcurrency": 8,
+        "deviceMemory": 8,
+        "maxTouchPoints": if mobile { 5 } else { 0 },
+        "webdriver": false,
+        "timezone": "Asia/Shanghai",
+        "tzOffset": -480,
+        "screen": {
+            "width": sw,
+            "height": sh,
+            "availWidth": sw,
+            "availHeight": sh - 80,
+            "outerWidth": if mobile { sw } else { 1280 },
+            "outerHeight": if mobile { sh } else { 900 },
+            "colorDepth": 24,
+            "pixelRatio": ratio,
+        },
+        "webgl": {
+            "vendor": "Google Inc. (AMD)",
+            "renderer": if mobile { "Adreno (TM) 740" } else { "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+        },
+        "canvas": "4f1e2c3d9a8b7c6",
+        "plugins": 5,
+        "chrome": true,
+        "uaData": {
+            "mobile": mobile,
+            "platform": if mobile { "Android" } else { "Windows" },
+            "brands": [
+                { "brand": "Chromium", "version": "143" },
+                { "brand": "Google Chrome", "version": "143" }
+            ]
+        },
+        "media": { "h264": true, "aac": true, "webm": true },
+        "css": { "grid": true, "backdropFilter": true, "aspectRatio": true }
+    })
+}
+
+async fn prove(
+    client: &Client,
+    source: &BookSource,
+    session: &mut FrontGuardSession,
+    referer: &str,
+) -> Result<(), String> {
+    let token = session.token.clone();
+    let env_value = build_environment(source);
+    let env_b64 = b64url(env_value.to_string().as_bytes());
+    let mut last_err = String::new();
+    for attempt in 0..6 {
+        if session.token != token {
+            return Err("浏览器凭证在验证过程中发生变化".into());
+        }
+        let challenge_url = format!("{}{}", session.base_url, session.config.challenge_path);
+        let challenge_resp = apply_source_headers(
+            client.get(&challenge_url),
+            source,
+            &session.config,
+            &token,
+            referer,
+        )
+        .timeout(Duration::from_millis(source.timeout_ms.unwrap_or(15000).min(12000)))
+        .send()
+        .await;
+        let response = match challenge_resp {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("获取 proof challenge 失败: {}", e);
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                continue;
+            }
+        };
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            last_err = format!("proof challenge HTTP {}：{}", status, snippet(&text));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            continue;
+        }
+        let body: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                last_err = format!("proof challenge 返回非 JSON：{}", snippet(&text));
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                continue;
+            }
+        };
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        let Some(challenge) = data.get("challenge").and_then(|v| v.as_str()) else {
+            last_err = format!("proof challenge 缺少 challenge：{}", snippet(&text));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            continue;
+        };
+        if let Some(server_time) = data.get("serverTime").and_then(|v| v.as_f64()) {
+            let offset = server_time - now_secs();
+            if offset.is_finite() && offset.abs() < 86400.0 {
+                session.offset_secs = offset;
+            }
+        }
+        let input = format!("{}.{}", challenge, env_b64);
+        let signature: Signature = session.signing_key.sign(input.as_bytes());
+        let sig_bytes = signature.to_bytes();
+        let payload = json!({
+            "challenge": challenge,
+            "environment": env_b64,
+            "signature": b64url(sig_bytes.as_ref()),
+        });
+        let verify_url = format!("{}{}", session.base_url, session.config.verify_path);
+        let vr = apply_source_headers(
+            client.post(&verify_url),
+            source,
+            &session.config,
+            &token,
+            referer,
+        )
+        .timeout(Duration::from_millis(source.timeout_ms.unwrap_or(15000).min(12000)))
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await;
+        match vr {
+            Ok(resp) => {
+                let vstatus = resp.status();
+                let vtext = resp.text().await.unwrap_or_default();
+                let vjson: Option<Value> = serde_json::from_str(&vtext).ok();
+                let code = vjson
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(|c| c.as_i64());
+                if vstatus.is_success() && code == Some(200) {
+                    session.verified = true;
+                    return Ok(());
+                }
+                last_err = format!("proof verify HTTP {}：{}", vstatus, snippet(&vtext));
+            }
+            Err(e) => last_err = format!("proof verify 请求失败: {}", e),
+        }
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    Err(last_err)
+}
+
+async fn solve_captcha(
+    client: &Client,
+    source: &BookSource,
+    session: &mut FrontGuardSession,
+    referer: &str,
+) -> Result<(), String> {
+    let token = session.token.clone();
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let slide_url = format!("{}{}", session.base_url, session.config.captcha_challenge_path);
+        let resp = apply_source_headers(
+            client.get(&slide_url),
+            source,
+            &session.config,
+            &token,
+            referer,
+        )
+        .timeout(timeout_for(source))
+        .send()
+        .await
+        .map_err(|e| format!("获取滑块验证码失败: {}", e))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            last_err = format!("滑块验证码 HTTP {}：{}", status, snippet(&text));
+            continue;
+        }
+        let body: Value = serde_json::from_str(&text)
+            .map_err(|_| format!("滑块验证码返回非 JSON：{}", snippet(&text)))?;
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let master = data.get("masterImage").and_then(|v| v.as_str()).unwrap_or("");
+        let tile = data.get("tileImage").and_then(|v| v.as_str()).unwrap_or("");
+        let tile_y = data.get("tileY").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if id.is_empty() || master.is_empty() || tile.is_empty() {
+            last_err = format!("滑块验证码数据不完整：{}", snippet(&text));
+            continue;
+        }
+        let target_x = match solve_slide(master, tile, tile_y) {
+            Ok(x) => x,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
+        let payload = build_payload(id, target_x, tile_y);
+        let verify_url = format!("{}{}", session.base_url, session.config.captcha_verify_path);
+        let vr = apply_source_headers(
+            client.post(&verify_url),
+            source,
+            &session.config,
+            &token,
+            referer,
+        )
+        .timeout(timeout_for(source))
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await;
+        match vr {
+            Ok(resp) => {
+                let vstatus = resp.status();
+                let vtext = resp.text().await.unwrap_or_default();
+                let vjson: Option<Value> = serde_json::from_str(&vtext).ok();
+                let code = vjson
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(|c| c.as_i64());
+                if vstatus.is_success() && code == Some(200) {
+                    return Ok(());
+                }
+                last_err = format!("滑块验证失败 HTTP {}：{}", vstatus, snippet(&vtext));
+            }
+            Err(e) => last_err = format!("滑块验证请求失败: {}", e),
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    Err(last_err)
+}
+
+pub struct FrontGuardContent {
+    pub title: String,
+    pub content_html: String,
+    pub book_id: String,
+    pub index_id: String,
+}
+
+fn parse_bootstrap(html: &str) -> Option<(String, String)> {
+    let re = regex::Regex::new(r#"(?s)id="readPageBootstrap">(.*?)</script>"#).ok()?;
+    let caps = re.captures(html)?;
+    let value: Value = serde_json::from_str(caps.get(1)?.as_str()).ok()?;
+    let book_id = value
+        .pointer("/book/id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let index_id = value
+        .pointer("/bookIndex/id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if book_id.is_empty() || index_id.is_empty() {
+        None
+    } else {
+        Some((book_id, index_id))
+    }
+}
+
+fn parse_ids_from_url(chapter_url: &str) -> Option<(String, String)> {
+    let parsed = Url::parse(chapter_url).ok()?;
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    for i in 0..segs.len() {
+        if segs[i] == "book" && i + 2 < segs.len() {
+            let book_id = segs[i + 1].to_string();
+            let index_id = segs[i + 2].trim_end_matches(".html").to_string();
+            if !book_id.is_empty() && !index_id.is_empty() {
+                return Some((book_id, index_id));
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_chapter_page(
+    client: &Client,
+    source: &BookSource,
+    url: &str,
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    let retries = source.max_retries.unwrap_or(2).min(4);
+    for attempt in 0..=retries {
+        let mut req = client
+            .get(url)
+            .timeout(timeout_for(source))
+            .header("User-Agent", user_agent(source))
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "zh-CN,zh;q=0.9");
+        for (k, v) in &source.header {
+            if !k.eq_ignore_ascii_case("user-agent") {
+                req = req.header(k, v);
+            }
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() && text.len() > 200 {
+                    return Ok(text);
+                }
+                last_err = format!("章节页 HTTP {}（{} 字节）", status, text.len());
+            }
+            Err(e) => last_err = format!("章节页请求失败: {}", e),
+        }
+        if attempt < retries {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+    }
+    Err(last_err)
+}
+
+/// 原生抓取书海阁（FrontGuard）章节正文。
+pub async fn fetch_content(
+    client: &Client,
+    guard: &GuardState,
+    source: &BookSource,
+    chapter_url: &str,
+) -> Result<FrontGuardContent, String> {
+    let config = source
+        .front_guard
+        .clone()
+        .ok_or_else(|| "书源未配置 FrontGuard 适配".to_string())?;
+
+    // 1. 打开章节页，获取 session 与 bootstrap id
+    let page_html = fetch_chapter_page(client, source, chapter_url).await?;
+    let (book_id, index_id) = parse_bootstrap(&page_html)
+        .or_else(|| parse_ids_from_url(chapter_url))
+        .ok_or_else(|| "无法从章节页解析 bookId / bookIndexId".to_string())?;
+
+    let mut guard_lock = guard.session.lock().await;
+    if guard_lock
+        .as_ref()
+        .map(|s| s.base_url != config.base_url.trim_end_matches('/'))
+        .unwrap_or(true)
+    {
+        *guard_lock = Some(FrontGuardSession::new(&config));
+    }
+    let session = guard_lock.as_mut().unwrap();
+
+    // 2. 续期 token + 注册 proof key
+    let mut token = cookie_value(&guard.jar, &session.base_url, "novel_browser_token");
+    if token.is_empty() {
+        token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+    } else if session.token != token {
+        session.token = token.clone();
+        session.registered = false;
+        session.verified = false;
+    }
+    if session.token.is_empty() {
+        session.token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+        token = session.token.clone();
+    }
+    if !session.registered {
+        register_key(client, source, session, chapter_url).await?;
+    }
+    if !session.verified {
+        prove(client, source, session, chapter_url).await?;
+    }
+
+    let api_path = format!(
+        "{}?bookId={}&bookIndexId={}&contentFormat=html",
+        config.chapter_api_path, book_id, index_id
+    );
+    let mut retry_header: Option<&'static str> = None;
+    let mut last_err = String::new();
+
+    for attempt in 0..6 {
+        token = cookie_value(&guard.jar, &session.base_url, "novel_browser_token");
+        if token.is_empty() {
+            token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+        }
+        if session.token != token {
+            session.token = token.clone();
+            session.registered = false;
+            session.verified = false;
+            register_key(client, source, session, chapter_url).await?;
+            prove(client, source, session, chapter_url).await?;
+        }
+        let ts = ((now_secs() + session.offset_secs).floor() as i64).to_string();
+        let nonce = b64url(&random_bytes(18));
+        let mut mac = HmacSha256::new_from_slice(&session.secret)
+            .map_err(|_| "初始化 HMAC 失败".to_string())?;
+        mac.update(format!("GET\n{}\n{}\n{}", api_path, ts, nonce).as_bytes());
+        let signature = b64url(&mac.finalize().into_bytes());
+        let url = format!("{}{}", session.base_url, api_path);
+        let mut builder = apply_source_headers(
+            client.get(&url),
+            source,
+            &session.config,
+            &session.token,
+            chapter_url,
+        )
+        .timeout(timeout_for(source))
+        .header("X-Browser-Proof-Time", &ts)
+        .header("X-Browser-Proof-Nonce", &nonce)
+        .header("X-Browser-Proof-Signature", signature)
+        .header("Accept", "application/json, text/plain, */*");
+        if let Some(kind) = retry_header {
+            builder = builder.header("X-Front-Retry", kind);
+        }
+        match builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let renew_header = resp
+                    .headers()
+                    .get("x-browser-renew")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let text = resp.text().await.unwrap_or_default();
+                let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if status.is_success() && body.get("code").and_then(|v| v.as_i64()) == Some(200) {
+                    let data = body.get("data").cloned().unwrap_or(Value::Null);
+                    let content_html = data
+                        .get("contentHtml")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = data
+                        .pointer("/bookIndex/indexName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if content_html.trim().is_empty() {
+                        last_err = "接口返回成功但 contentHtml 为空".into();
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    return Ok(FrontGuardContent {
+                        title,
+                        content_html,
+                        book_id,
+                        index_id,
+                    });
+                }
+                let flag_captcha = body
+                    .get("captchaRequired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let flag_proof = body
+                    .get("browserProofRequired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let msg = body.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+                if status.as_u16() == 403 && flag_captcha {
+                    solve_captcha(client, source, session, chapter_url).await?;
+                    retry_header = Some("slider");
+                    continue;
+                }
+                if status.as_u16() == 403 && flag_proof {
+                    session.verified = false;
+                    prove(client, source, session, chapter_url).await?;
+                    retry_header = Some("proof");
+                    continue;
+                }
+                if renew_header == "1" || msg.contains("过期") || msg.contains("凭证") {
+                    session.token.clear();
+                    session.registered = false;
+                    session.verified = false;
+                    renew_token(client, &guard.jar, source, session, chapter_url).await?;
+                    register_key(client, source, session, chapter_url).await?;
+                    prove(client, source, session, chapter_url).await?;
+                    retry_header = Some("renew");
+                    continue;
+                }
+                if status.as_u16() == 403 {
+                    // 请求无效：尝试续期并重新证明
+                    session.token.clear();
+                    session.registered = false;
+                    session.verified = false;
+                    renew_token(client, &guard.jar, source, session, chapter_url).await?;
+                    register_key(client, source, session, chapter_url).await?;
+                    prove(client, source, session, chapter_url).await?;
+                    retry_header = Some("renew");
+                    continue;
+                }
+                last_err = format!("正文接口 HTTP {}：{}", status, snippet(&text));
+            }
+            Err(e) => {
+                last_err = format!("正文接口请求失败: {}", e);
+            }
+        }
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+    }
+    Err(format!("章节正文抓取失败：{}", last_err))
+}

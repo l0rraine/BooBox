@@ -1,0 +1,19 @@
+node_modules
+dist
+dist-ssr
+*.local
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen/android/.gradle
+src-tauri/gen/android/build
+src-tauri/gen/android/app/build
+src-tauri/gen/android/local.properties
+*.keystore
+*.jks
+*.log
+*.tsbuildinfo
+src-tauri/gen/android/app/src/main/jniLibs

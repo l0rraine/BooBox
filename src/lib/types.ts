@@ -1,0 +1,231 @@
+export type ExtractKind = "css" | "json" | "const" | "regex";
+
+export interface FieldRule {
+  kind: ExtractKind;
+  expr: string;
+  attr?: string;
+  regex?: string;
+  replacement?: string;
+}
+
+export interface SearchRule {
+  url: string;
+  list: string;
+  name: FieldRule;
+  bookUrl: FieldRule;
+  author?: FieldRule;
+  kind?: FieldRule;
+  wordCount?: FieldRule;
+  lastChapter?: FieldRule;
+  intro?: FieldRule;
+  coverUrl?: FieldRule;
+}
+
+export interface BookInfoRule {
+  name?: FieldRule;
+  author?: FieldRule;
+  kind?: FieldRule;
+  wordCount?: FieldRule;
+  lastChapter?: FieldRule;
+  intro?: FieldRule;
+  coverUrl?: FieldRule;
+  tocUrl?: FieldRule;
+}
+
+export interface TocRule {
+  list: string;
+  name: FieldRule;
+  url?: FieldRule;
+  nextUrl?: FieldRule;
+}
+
+export interface ContentRule {
+  title?: FieldRule;
+  content: FieldRule;
+}
+
+export interface FrontGuardConfig {
+  baseUrl: string;
+  renewPath: string;
+  registerPath: string;
+  challengePath: string;
+  verifyPath: string;
+  chapterApiPath: string;
+  captchaChallengePath: string;
+  captchaVerifyPath: string;
+}
+
+export interface BookSource {
+  format: string;
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  header: Record<string, string>;
+  timeoutMs?: number;
+  maxRetries?: number;
+  search: SearchRule;
+  bookInfo: BookInfoRule;
+  toc: TocRule;
+  content: ContentRule;
+  frontGuard?: FrontGuardConfig;
+}
+
+export interface FieldMapping {
+  field: string;
+  original: string;
+  converted: string;
+  status: "converted" | "adapted" | "ignored" | "unsupported" | string;
+  note: string;
+}
+
+export interface ConversionReport {
+  sourceName: string;
+  engine: string;
+  summary: string[];
+  warnings: string[];
+  fieldMappings: FieldMapping[];
+}
+
+export interface SourceRecord {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  rule: BookSource;
+  report: ConversionReport;
+  raw: unknown;
+  testOk: boolean | null;
+  testMsg: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ImportResult {
+  imported: SourceRecord[];
+  skipped: string[];
+  errors: string[];
+}
+
+export interface SearchItem {
+  sourceId: string;
+  sourceName: string;
+  bookUrl: string;
+  name: string;
+  author: string;
+  cover: string;
+  kind: string;
+  wordCount: string;
+  lastChapter: string;
+  intro: string;
+}
+
+export interface SourceTiming {
+  sourceId: string;
+  sourceName: string;
+  ms: number;
+  count: number;
+  error: string | null;
+}
+
+export interface SearchResponse {
+  items: SearchItem[];
+  timings: SourceTiming[];
+}
+
+export interface Book {
+  id: string;
+  sourceId: string;
+  sourceName: string;
+  url: string;
+  name: string;
+  author: string;
+  cover: string;
+  intro: string;
+  kind: string;
+  wordCount: string;
+  lastChapter: string;
+  tocUrl: string;
+  totalChapters: number;
+  currentChapterIdx: number;
+  currentChapterTitle: string;
+  unread: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AddBookInput {
+  sourceId: string;
+  bookUrl: string;
+  name?: string;
+  author?: string;
+  cover?: string;
+  intro?: string;
+  kind?: string;
+  wordCount?: string;
+  lastChapter?: string;
+}
+
+export interface Chapter {
+  idx: number;
+  title: string;
+  url: string;
+}
+
+export interface FetchTocResult {
+  book: Book;
+  pages: number;
+  total: number;
+  chapters: Chapter[];
+  ms: number;
+}
+
+export interface ChapterContent {
+  bookId: string;
+  idx: number;
+  title: string;
+  content: string;
+  paragraphs: string[];
+  cached: boolean;
+  ms: number;
+}
+
+export interface TestStep {
+  key: string;
+  label: string;
+  ok: boolean;
+  ms: number;
+  message: string;
+  details: string[];
+}
+
+export interface SourceTestResult {
+  ok: boolean;
+  keyword: string;
+  totalMs: number;
+  steps: TestStep[];
+  summary: string;
+  sampleCover: string | null;
+  sampleAuthor: string | null;
+  sampleIntro: string | null;
+  chapterSample: string | null;
+}
+
+export interface AppSettings {
+  theme: "dark" | "light" | "system";
+  readerTheme: "paper" | "sepia" | "green" | "night";
+  fontFamily: "serif" | "sans" | "kai";
+  fontSize: number;
+  lineHeight: number;
+  pageWidth: number;
+  paragraphGap: number;
+  timeoutMs: number;
+  maxRetries: number;
+}
+
+export interface AppOverview {
+  books: number;
+  sources: number;
+  chapters: number;
+  cachedChapters: number;
+}

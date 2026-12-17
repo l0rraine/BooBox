@@ -1,0 +1,448 @@
+@import "tailwindcss";
+
+:root {
+  --ux-page: #07080D;
+  --ux-surface: #13141C;
+  --ux-surface-2: #1A1B25;
+  --ux-surface-3: #252632;
+  --ux-ink: #F4F0E8;
+  --ux-ink-2: rgba(244, 240, 232, 0.68);
+  --ux-ink-3: rgba(244, 240, 232, 0.42);
+  --ux-line: rgba(255, 255, 255, 0.08);
+  --ux-line-2: rgba(255, 255, 255, 0.16);
+  --ux-accent: #B7A4FF;
+  --ux-accent-2: #7DB4FF;
+  --ux-accent-soft: rgba(183, 164, 255, 0.14);
+  --ux-mint: #7EE8C0;
+  --ux-warn: #FFB26B;
+  --ux-danger: #FF7D8C;
+  --ux-grad: linear-gradient(120deg, #B7A4FF, #7DB4FF 55%, #A5F2D3);
+  --ux-on-accent: #0B0B14;
+  --ux-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ux-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --font-reading-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --font-reading-sans: "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --font-reading-kai: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif;
+}
+
+html[data-theme="light"] {
+  --ux-page: #F4F2EE;
+  --ux-surface: #FFFFFF;
+  --ux-surface-2: #F5F3EF;
+  --ux-surface-3: #EAE7E1;
+  --ux-ink: #16151B;
+  --ux-ink-2: #57535F;
+  --ux-ink-3: #8E8A97;
+  --ux-line: rgba(22, 21, 27, 0.09);
+  --ux-line-2: rgba(22, 21, 27, 0.17);
+  --ux-accent: #6A57F2;
+  --ux-accent-2: #2F8FE0;
+  --ux-accent-soft: rgba(106, 87, 242, 0.12);
+  --ux-mint: #119C72;
+  --ux-warn: #D6731E;
+  --ux-danger: #D93A55;
+  --ux-grad: linear-gradient(120deg, #7B61FF, #3D8BFF 55%, #1FB89A);
+  --ux-on-accent: #FFFFFF;
+}
+
+* {
+  border-color: var(--ux-line);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--ux-page);
+  color: var(--ux-ink);
+  font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--ux-accent) 35%, transparent);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ---------- 玻璃与微光 ---------- */
+.glass {
+  background: color-mix(in srgb, var(--ux-surface) 72%, transparent);
+  backdrop-filter: blur(22px) saturate(1.25);
+  -webkit-backdrop-filter: blur(22px) saturate(1.25);
+  border: 1px solid var(--ux-line);
+}
+
+.glass-strong {
+  background: color-mix(in srgb, var(--ux-surface) 88%, transparent);
+  backdrop-filter: blur(28px) saturate(1.3);
+  -webkit-backdrop-filter: blur(28px) saturate(1.3);
+  border: 1px solid var(--ux-line);
+}
+
+.glass-subtle {
+  background: color-mix(in srgb, var(--ux-surface) 48%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--ux-line);
+}
+
+.grad-text {
+  background: var(--ux-grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.grad-bg {
+  background: var(--ux-grad);
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid var(--ux-accent);
+  outline-offset: 2px;
+}
+
+/* ---------- 环境光斑 ---------- */
+.ambient {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ambient::before,
+.ambient::after {
+  content: "";
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(110px);
+  opacity: 0.5;
+  animation: blobFloat 18s var(--ux-ease) infinite alternate;
+}
+
+.ambient::before {
+  width: 520px;
+  height: 520px;
+  top: -180px;
+  right: -120px;
+  background: radial-gradient(circle at 30% 30%, color-mix(in srgb, var(--ux-accent) 55%, transparent), transparent 68%);
+}
+
+.ambient::after {
+  width: 480px;
+  height: 480px;
+  bottom: -200px;
+  left: -140px;
+  background: radial-gradient(circle at 60% 40%, color-mix(in srgb, var(--ux-accent-2) 45%, transparent), transparent 70%);
+  animation-delay: -8s;
+}
+
+html[data-theme="light"] .ambient::before,
+html[data-theme="light"] .ambient::after {
+  opacity: 0.32;
+}
+
+@keyframes blobFloat {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(-40px, 50px, 0) scale(1.12);
+  }
+}
+
+/* ---------- 阅读器主题 ---------- */
+.reader-paper {
+  --rd-bg: #F7F3EA;
+  --rd-bg-2: #EFE9DB;
+  --rd-ink: #2A2620;
+  --rd-muted: #7A7163;
+  --rd-surface: rgba(255, 252, 245, 0.86);
+  --rd-line: rgba(42, 38, 32, 0.1);
+  --rd-accent: #7A5C36;
+}
+
+.reader-sepia {
+  --rd-bg: #EDE2CB;
+  --rd-bg-2: #E3D5B8;
+  --rd-ink: #3A2E1E;
+  --rd-muted: #7E6A4D;
+  --rd-surface: rgba(248, 241, 226, 0.88);
+  --rd-line: rgba(58, 46, 30, 0.12);
+  --rd-accent: #8B5E2A;
+}
+
+.reader-green {
+  --rd-bg: #DCE8DC;
+  --rd-bg-2: #CEDDCE;
+  --rd-ink: #1F3225;
+  --rd-muted: #5C7563;
+  --rd-surface: rgba(240, 247, 240, 0.86);
+  --rd-line: rgba(31, 50, 37, 0.12);
+  --rd-accent: #2E6E4C;
+}
+
+.reader-night {
+  --rd-bg: #111218;
+  --rd-bg-2: #171923;
+  --rd-ink: #D8D4CA;
+  --rd-muted: #86868F;
+  --rd-surface: rgba(24, 26, 36, 0.88);
+  --rd-line: rgba(255, 255, 255, 0.09);
+  --rd-accent: #B7A4FF;
+}
+
+.reader-shell {
+  background:
+    radial-gradient(1200px 680px at 50% -12%, color-mix(in srgb, var(--rd-accent) 10%, transparent), transparent 68%),
+    linear-gradient(180deg, var(--rd-bg), var(--rd-bg-2));
+  color: var(--rd-ink);
+  transition: background 0.45s var(--ux-ease), color 0.3s var(--ux-ease);
+}
+
+.reader-article p {
+  text-indent: 2em;
+  margin: 0;
+  letter-spacing: 0.01em;
+  overflow-wrap: anywhere;
+}
+
+.reader-article p + p {
+  margin-top: calc(var(--reader-line-height, 1.85) * 1em * var(--reader-paragraph-gap, 0.95));
+}
+
+.font-reading-serif {
+  font-family: var(--font-reading-serif);
+}
+
+.font-reading-sans {
+  font-family: var(--font-reading-sans);
+}
+
+.font-reading-kai {
+  font-family: var(--font-reading-kai);
+}
+
+/* ---------- 滚动条 ---------- */
+.scroll-area {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ux-ink-3) 45%, transparent) transparent;
+}
+
+.scroll-area::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.scroll-area::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ux-ink-3) 40%, transparent);
+  border-radius: 999px;
+}
+
+.scroll-area::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* ---------- 动画 ---------- */
+.page-enter {
+  animation: pageEnter 0.42s var(--ux-ease) both;
+}
+
+@keyframes pageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.shimmer {
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--ux-surface-3) 70%, transparent);
+}
+
+.shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--ux-ink) 8%, transparent),
+    transparent
+  );
+  animation: shimmer 1.5s infinite;
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(4, 5, 10, 0.58);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  animation: overlayIn 0.22s var(--ux-ease) both;
+}
+
+.dialog-content {
+  position: fixed;
+  z-index: 61;
+  left: 50%;
+  top: 50%;
+  width: min(92vw, 560px);
+  max-height: 86vh;
+  transform: translate(-50%, -50%);
+  border-radius: 24px;
+  animation: dialogIn 0.3s var(--ux-spring) both;
+  outline: none;
+}
+
+.dialog-content.drawer-left {
+  left: 0;
+  top: 0;
+  height: 100%;
+  max-height: none;
+  width: min(88vw, 400px);
+  transform: none;
+  border-radius: 0 24px 24px 0;
+  border-left: none;
+  animation: drawerLeftIn 0.34s var(--ux-ease) both;
+}
+
+.dialog-content.drawer-right {
+  left: auto;
+  right: 0;
+  top: 0;
+  height: 100%;
+  max-height: none;
+  width: min(90vw, 380px);
+  transform: none;
+  border-radius: 24px 0 0 24px;
+  border-right: none;
+  animation: drawerRightIn 0.34s var(--ux-ease) both;
+}
+
+@keyframes overlayIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dialogIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -46%) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+@keyframes drawerLeftIn {
+  from {
+    transform: translateX(-100%);
+    opacity: 0.5;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes drawerRightIn {
+  from {
+    transform: translateX(100%);
+    opacity: 0.5;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+/* 书封 fallback */
+.book-cover-fallback {
+  background:
+    radial-gradient(120% 90% at 20% 0%, rgba(183, 164, 255, 0.55), transparent 55%),
+    radial-gradient(120% 100% at 90% 100%, rgba(47, 143, 224, 0.45), transparent 55%),
+    linear-gradient(150deg, #23243A, #12131D);
+}
+
+.reader-shell .book-cover-fallback {
+  background:
+    radial-gradient(120% 90% at 20% 0%, color-mix(in srgb, var(--rd-accent) 45%, transparent), transparent 55%),
+    linear-gradient(150deg, var(--rd-bg-2), var(--rd-bg));
+}
+
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.line-clamp-3 {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

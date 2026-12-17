@@ -1,0 +1,108 @@
+# book-box
+
+一款从第一天就支持 Windows 与 Android 的本地阅读器。拥有自己的书源规则格式 `book-box/v1`，支持把 Legado 书源导入并转换为 book-box 规则。
+
+## 功能
+
+- **书架**：卡片只保留封面与书名（最多两行），右上角显示未读章节角标（>99 显示 `99+`，读完隐藏）；支持网格 / 列表视图切换。
+- **搜索**：按关键词并发搜索已启用书源，展示每个书源的耗时与条数；支持预览详情、加入书架并自动同步完整目录。
+- **书籍详情**：封面、作者、分类、字数、最新章节、可展开简介、阅读进度条与剩余未读章节数；支持刷新目录、章节预览、继续阅读与移出书架。
+- **阅读器**：独立全屏阅读界面，支持 4 套阅读主题（日间 / 羊皮纸 / 护眼 / 夜间）、宋体 / 黑体 / 楷体、字号、行间距、段间距、版心宽度；目录抽屉支持章节搜索与任意跳转；上一章 / 下一章、键盘方向键、移动端左右滑动翻章；静默预取下一章，命中缓存约 0.1 秒打开。
+- **书源工作台**：导入 Legado JSON 书源并转换为自有规则，保留转换报告（字段映射、适配、警告）；支持分步试跑（搜索 → 详情 → 目录 → 正文）与规则 / 原始 Legado 查看。
+- **设置**：深色 / 浅色 / 跟随系统外观、默认阅读偏好、请求超时与失败重试次数（默认 0 次，即解析到超时直接返回错误）、正文缓存管理。
+- **双端**：桌面侧栏 / 移动底部导航；Tauri 2 同时支持 Windows 与 Android。
+
+## 技术栈
+
+- 前端：React 19 + TypeScript + Vite 7 + Tailwind CSS 4 + shadcn/Radix 风格组件 + motion + Zustand + React Router
+- 后端：Tauri 2 + Rust + SQLite（rusqlite bundled）+ reqwest（rustls）+ scraper + p256 / hmac / sha2
+- 规则格式：`book-box/v1`，字段提取支持 CSS / JSON / 正则 / 常量四类；运行时不依赖 Legado 运行时
+- 书海阁适配：`book.washai.net` 的 FrontGuard 浏览器证明（ECDSA P-256 + HMAC-SHA256）与滑块验证码求解均在 Rust 端纯 HTTP 完成，不使用隐藏 WebView
+
+## 开发与构建
+
+前置要求：Node.js 20+、Rust 1.80+、Tauri CLI（已加入 devDependencies，`npm run tauri` 可用）。
+
+```bash
+npm install
+npm run tauri dev          # 开发模式（Windows）
+npm run build              # 仅构建前端（tsc + vite build）
+npm run tauri build        # 构建 Windows 安装包（MSI / NSIS）
+cargo tauri build --debug --no-bundle   # 快速生成调试 exe（src-tauri/target/debug/book-box.exe）
+```
+
+> Windows 上如果全局 Cargo 配置把 `CC/CXX` 指向 MinGW gcc，链接 MSVC 目标前需要：
+> `$env:CC='cl.exe'; $env:CXX='cl.exe'`。
+
+### Android
+
+环境要求：`ANDROID_HOME`、`JAVA_HOME`（JDK 17）、NDK（如 26.1.10909125），以及 `rustup target add aarch64-linux-android`。
+
+```bash
+cargo tauri android init
+cargo tauri android build --debug --apk --target aarch64 --ci
+cargo tauri android build --apk --target aarch64 --ci        # release APK
+```
+
+APK 输出位置：`src-tauri/gen/android/app/build/outputs/apk/`。
+
+Windows 构建产物：
+- 免安装 exe：`src-tauri/target/release/book-box.exe`
+- NSIS 安装包：`src-tauri/target/release/bundle/nsis/book-box_0.1.0_x64-setup.exe`
+
+> Windows 无符号链接权限时，Tauri 同步 `.so` 到 `jniLibs` 会报 `os error 6`。此时手动把
+> `src-tauri/target/<target>/debug/libbook_box_lib.so` 复制到
+> `src-tauri/gen/android/app/src/main/jniLibs/<abi>/`（例如 `arm64-v8a` 或 `x86_64`），
+> 再在 `src-tauri/gen/android` 目录执行 Gradle 并跳过 Rust 任务：
+> `gradlew :app:assembleArm64Debug -x rustBuildArm64Debug`（x86_64 为 `assembleX86_64Debug -x rustBuildX86_64Debug`）。
+> 生成的 debug APK 自带前端资源（已嵌入 `.so`），可直接安装到对应架构设备或模拟器。
+
+## 书源导入与转换
+
+在「书源」页点击「导入 Legado 书源」，选择 Legado 导出的 JSON 文件（数组或单个对象），或直接粘贴 JSON：
+
+1. Rust 端解析 Legado 规则并转换为 `book-box/v1` 结构；
+2. 书海阁（`book.washai.net`）会自动启用内置 FrontGuard 原生适配，正文改为请求 `/book/queryReadPage` 接口；
+3. 转换结果写入 SQLite，并在书源详情页提供「规则详情 / 转换报告 / 原始 Legado」三个页签；
+4. 转换报告逐项记录每个字段的原始规则、转换后规则、状态（已转换 / 已适配 / 已忽略 / 不支持）与说明。
+
+暂不支持发现页（`exploreUrl` / `ruleExplore`），相关字段会保留在原始书源中并在转换报告中提示。
+
+## 书海阁书源
+
+本机验证用书源文件位于 `D:\work\legado-bs-maker\sources\book.washai.net.json`。首次导入后书源详情会显示：
+
+- 搜索：`https://book.washai.net/book/bookclass.html?k={{key}}`
+- 详情 / 目录 / 正文：由 `book-box/v1` 规则与 FrontGuard 适配共同处理
+- 目录分页：`#indexPager a.pgBtn:contains(下一页)@href`，实测 5 页 456 章
+
+## 测试
+
+```bash
+cd src-tauri
+cargo test --lib                                                   # 单元测试
+cargo test --lib integration_tests::live_washai_full_chain -- --ignored --nocapture   # 书海阁实时全链路测试
+```
+
+## 数据存储
+
+- 数据库：`%APPDATA%\com.bookbox.reader\bookbox.db`（Windows）；Android 位于应用私有目录。
+- 表：`sources`（书源与转换报告）、`books`、`chapters`、`chapter_cache`、`settings`。
+- 未读章节数 = `total_chapters - (current_chapter_idx + 1)`；从未打开过的书未读数等于全部章节，读完为 0。
+
+## 目录结构
+
+```
+src/                       前端（页面、组件、状态、API）
+  pages/                   Bookshelf / Search / BookDetail / Reader / Sources / SourceDetail / Settings
+src-tauri/
+  src/lib.rs               Tauri 命令与应用初始化
+  src/db.rs                SQLite 持久化
+  src/models.rs            数据模型与 AppSettings
+  src/rules/legado.rs      Legado → book-box/v1 转换
+  src/rules/extract.rs     CSS / JSON / 正则 / 常量提取
+  src/rules/engine.rs      搜索、详情、目录、正文引擎与系统代理探测
+  src/rules/front_guard.rs 书海阁 FrontGuard 证明与正文接口
+  src/rules/captcha.rs     滑块验证码求解
+  gen/android/             Tauri 生成的 Android 工程
+```

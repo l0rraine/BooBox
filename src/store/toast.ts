@@ -1,0 +1,48 @@
+import { create } from "zustand";
+import type { AppSettings } from "@/lib/types";
+
+interface ToastItem {
+  id: number;
+  kind: "success" | "error" | "info";
+  title: string;
+  description?: string;
+}
+
+interface ToastState {
+  toasts: ToastItem[];
+  push: (kind: ToastItem["kind"], title: string, description?: string) => void;
+  dismiss: (id: number) => void;
+}
+
+export const useToastStore = create<ToastState>((set) => ({
+  toasts: [],
+  push: (kind, title, description) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, title, description }] }));
+    window.setTimeout(() => {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    }, 3600);
+  },
+  dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+}));
+
+export const toast = {
+  success: (title: string, description?: string) =>
+    useToastStore.getState().push("success", title, description),
+  error: (title: string, description?: string) =>
+    useToastStore.getState().push("error", title, description),
+  info: (title: string, description?: string) =>
+    useToastStore.getState().push("info", title, description),
+};
+
+export const defaultSettings: AppSettings = {
+  theme: "dark",
+  readerTheme: "paper",
+  fontFamily: "serif",
+  fontSize: 19,
+  lineHeight: 1.85,
+  pageWidth: 760,
+  paragraphGap: 0.95,
+  timeoutMs: 15000,
+  maxRetries: 0,
+};

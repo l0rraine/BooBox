@@ -1,0 +1,379 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractKind {
+    Css,
+    Json,
+    Const,
+    Regex,
+}
+
+impl Default for ExtractKind {
+    fn default() -> Self {
+        ExtractKind::Css
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldRule {
+    #[serde(default)]
+    pub kind: ExtractKind,
+    #[serde(default)]
+    pub expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRule {
+    pub url: String,
+    pub list: String,
+    pub name: FieldRule,
+    pub book_url: FieldRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chapter: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<FieldRule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BookInfoRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_count: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_chapter: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toc_url: Option<FieldRule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TocRule {
+    pub list: String,
+    pub name: FieldRule,
+    #[serde(default)]
+    pub url: Option<FieldRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_url: Option<FieldRule>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentRule {
+    #[serde(default)]
+    pub title: Option<FieldRule>,
+    pub content: FieldRule,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontGuardConfig {
+    pub base_url: String,
+    #[serde(default = "default_renew")]
+    pub renew_path: String,
+    #[serde(default = "default_register")]
+    pub register_path: String,
+    #[serde(default = "default_challenge")]
+    pub challenge_path: String,
+    #[serde(default = "default_verify")]
+    pub verify_path: String,
+    #[serde(default = "default_chapter_api")]
+    pub chapter_api_path: String,
+    #[serde(default = "default_captcha_challenge")]
+    pub captcha_challenge_path: String,
+    #[serde(default = "default_captcha_verify")]
+    pub captcha_verify_path: String,
+}
+
+impl Default for FrontGuardConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            renew_path: default_renew(),
+            register_path: default_register(),
+            challenge_path: default_challenge(),
+            verify_path: default_verify(),
+            chapter_api_path: default_chapter_api(),
+            captcha_challenge_path: default_captcha_challenge(),
+            captcha_verify_path: default_captcha_verify(),
+        }
+    }
+}
+fn default_renew() -> String { "/browser/renew".into() }
+fn default_register() -> String { "/browser/proof/register".into() }
+fn default_challenge() -> String { "/browser/proof/challenge".into() }
+fn default_verify() -> String { "/browser/proof/verify".into() }
+fn default_chapter_api() -> String { "/book/queryReadPage".into() }
+fn default_captcha_challenge() -> String { "/browser/captcha/slide".into() }
+fn default_captcha_verify() -> String { "/browser/captcha/slide/verify".into() }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookSource {
+    #[serde(default = "default_format")]
+    pub format: String,
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub header: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    pub search: SearchRule,
+    pub book_info: BookInfoRule,
+    pub toc: TocRule,
+    pub content: ContentRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_guard: Option<FrontGuardConfig>,
+}
+fn default_format() -> String { "book-box/v1".into() }
+fn default_true() -> bool { true }
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversionReport {
+    pub source_name: String,
+    pub engine: String,
+    pub summary: Vec<String>,
+    pub warnings: Vec<String>,
+    pub field_mappings: Vec<FieldMapping>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldMapping {
+    pub field: String,
+    pub original: String,
+    pub converted: String,
+    /// converted | adapted | ignored | unsupported
+    pub status: String,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRecord {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub rule: BookSource,
+    pub report: ConversionReport,
+    pub raw: serde_json::Value,
+    pub test_ok: Option<bool>,
+    pub test_msg: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    pub imported: Vec<SourceRecord>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchItem {
+    pub source_id: String,
+    pub source_name: String,
+    pub book_url: String,
+    pub name: String,
+    pub author: String,
+    pub cover: String,
+    pub kind: String,
+    pub word_count: String,
+    pub last_chapter: String,
+    pub intro: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTiming {
+    pub source_id: String,
+    pub source_name: String,
+    pub ms: u64,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub items: Vec<SearchItem>,
+    pub timings: Vec<SourceTiming>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Book {
+    pub id: String,
+    pub source_id: String,
+    pub source_name: String,
+    pub url: String,
+    pub name: String,
+    pub author: String,
+    pub cover: String,
+    pub intro: String,
+    pub kind: String,
+    pub word_count: String,
+    pub last_chapter: String,
+    pub toc_url: String,
+    pub total_chapters: i64,
+    pub current_chapter_idx: i64,
+    pub current_chapter_title: String,
+    pub unread: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddBookInput {
+    pub source_id: String,
+    pub book_url: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub intro: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub word_count: String,
+    #[serde(default)]
+    pub last_chapter: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chapter {
+    pub idx: i64,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchTocResult {
+    pub book: Book,
+    pub pages: usize,
+    pub total: usize,
+    pub chapters: Vec<Chapter>,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterContent {
+    pub book_id: String,
+    pub idx: i64,
+    pub title: String,
+    pub content: String,
+    pub paragraphs: Vec<String>,
+    pub cached: bool,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestStep {
+    pub key: String,
+    pub label: String,
+    pub ok: bool,
+    pub ms: u64,
+    pub message: String,
+    pub details: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceTestResult {
+    pub ok: bool,
+    pub keyword: String,
+    pub total_ms: u64,
+    pub steps: Vec<TestStep>,
+    pub summary: String,
+    pub sample_cover: Option<String>,
+    pub sample_author: Option<String>,
+    pub sample_intro: Option<String>,
+    pub chapter_sample: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    /// dark | light | system
+    pub theme: String,
+    /// paper | sepia | green | night
+    pub reader_theme: String,
+    /// serif | sans | kai
+    pub font_family: String,
+    pub font_size: f64,
+    pub line_height: f64,
+    pub page_width: i64,
+    pub paragraph_gap: f64,
+    pub timeout_ms: u64,
+    pub max_retries: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            reader_theme: "paper".into(),
+            font_family: "serif".into(),
+            font_size: 19.0,
+            line_height: 1.85,
+            page_width: 760,
+            paragraph_gap: 0.95,
+            timeout_ms: 15000,
+            max_retries: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppOverview {
+    pub books: i64,
+    pub sources: i64,
+    pub chapters: i64,
+    pub cached_chapters: i64,
+}
