@@ -95,6 +95,9 @@ export function ReaderPage() {
   const prefetchTimerRef = useRef<number | null>(null);
   const persistTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchMovedRef = useRef(false);
+  // 滑动结束后浏览器若仍补发一次 click，用它把这次点击挡掉，避免「滑一页又翻一页」
+  const suppressTapRef = useRef(0);
   const contentTopTimerRef = useRef<number | null>(null);
 
   // ---------- 分页 / 工具栏 ----------
@@ -445,6 +448,40 @@ export function ReaderPage() {
     [contentLoading, paged, pageIdx, pageCount, hasPrev, hasNext, goRelative],
   );
 
+  // 滚动模式下「翻一页」= 平滑滚动一屏；已到本章底部/顶部则接上一章/下一章
+  const scrollPage = useCallback(
+    (dir: number) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const step = Math.max(160, Math.round(el.clientHeight * 0.86));
+      if (dir > 0) {
+        const max = el.scrollHeight - el.clientHeight;
+        const remain = max - el.scrollTop;
+        if (remain <= 12) {
+          if (hasNext) goRelative(1);
+          return;
+        }
+        el.scrollBy({ top: Math.min(step, remain), behavior: "smooth" });
+      } else {
+        if (el.scrollTop <= 12) {
+          if (hasPrev) goRelative(-1);
+          return;
+        }
+        el.scrollBy({ top: -Math.min(step, el.scrollTop), behavior: "smooth" });
+      }
+    },
+    [hasNext, hasPrev, goRelative],
+  );
+
+  // 统一的「前进/后退一页」入口：分页模式翻页，滚动模式滚动一屏
+  const advancePage = useCallback(
+    (dir: number) => {
+      if (paged) turnPage(dir);
+      else scrollPage(dir);
+    },
+    [paged, turnPage, scrollPage],
+  );
+
   const chapterPct = paged
     ? pageCount > 1
       ? Math.round((pageIdx / (pageCount - 1)) * 100)
@@ -491,10 +528,12 @@ export function ReaderPage() {
     el.scrollTop = (clamped / 100) * Math.max(0, max);
   };
 
-  // 九宫格：只有正中格切换工具栏
+  // 九宫格：正中格切换工具栏，其余八格点击向后翻一页
   const handleTap = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest("button, a, input, textarea, select, [role='slider']")) return;
+    // 刚结束一次滑动手势，忽略浏览器可能补发的 click
+    if (Date.now() - suppressTapRef.current < 400) return;
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -503,7 +542,10 @@ export function ReaderPage() {
     const row = Math.floor(((e.clientY - rect.top) / rect.height) * 3);
     if (col === 1 && row === 1) {
       setBarsVisible((v) => !v);
+      return;
     }
+    if (contentLoading || contentError) return;
+    advancePage(1);
   };
 
   useEffect(() => {
@@ -521,17 +563,15 @@ export function ReaderPage() {
       if (tocOpen || settingsOpen) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        if (paged) turnPage(-1);
-        else goRelative(-1);
+        advancePage(-1);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        if (paged) turnPage(1);
-        else goRelative(1);
+        advancePage(1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paged, turnPage, goRelative, tocOpen, settingsOpen]);
+  }, [advancePage, tocOpen, settingsOpen]);
 
   const readerThemeClass =
     settings.readerTheme === "paper"
@@ -638,25 +678,44 @@ export function ReaderPage() {
       <div
         ref={viewportRef}
         className="absolute inset-0 select-none"
+        style={{ touchAction: paged ? "none" : "pan-y" }}
         onClick={handleTap}
         onTouchStart={(e) => {
           const t = e.touches[0];
-          if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
+          if (t) {
+            touchStartRef.current = { x: t.clientX, y: t.clientY };
+            touchMovedRef.current = false;
+          }
+        }}
+        onTouchMove={(e) => {
+          const start = touchStartRef.current;
+          const t = e.touches[0];
+          if (!start || !t || touchMovedRef.current) return;
+          if (Math.abs(t.clientX - start.x) > 10 || Math.abs(t.clientY - start.y) > 10) {
+            touchMovedRef.current = true;
+          }
+        }}
+        onTouchCancel={() => {
+          touchStartRef.current = null;
+          touchMovedRef.current = false;
         }}
         onTouchEnd={(e) => {
           const start = touchStartRef.current;
+          const moved = touchMovedRef.current;
           touchStartRef.current = null;
-          if (!start || contentLoading) return;
+          touchMovedRef.current = false;
+          if (!start) return;
+          if (!moved) return; // 纯点击交给 onClick 处理
           const t = e.changedTouches[0];
           if (!t) return;
           const dx = t.clientX - start.x;
           const dy = t.clientY - start.y;
-          if (Math.abs(dx) > Math.abs(dy) * 1.6 && Math.abs(dx) > 44) {
-            if (paged) {
-              turnPage(dx < 0 ? 1 : -1);
-            } else if (Math.abs(dx) > 76) {
-              goRelative(dx < 0 ? 1 : -1);
-            }
+          // 无论是否判定成翻页手势，只要手指移动过就挡掉随后可能补发的 click
+          suppressTapRef.current = Date.now();
+          if (contentLoading) return;
+          // 向左滑（dx < 0）向前翻一页，向右滑（dx > 0）向后翻一页
+          if (Math.abs(dx) > Math.abs(dy) * 1.5 && Math.abs(dx) > 44) {
+            advancePage(dx < 0 ? 1 : -1);
           }
         }}
       >
@@ -870,7 +929,7 @@ export function ReaderPage() {
                     </button>
                   </div>
                   <p className="mt-4 text-center text-[0.7em] text-[var(--rd-muted)]">
-                    {hasNext ? "点屏幕正中间显示工具栏 · 左右滑动或方向键翻章" : "已是最后一章"}
+                    {hasNext ? "点屏幕正中显示工具栏 · 点其他位置或左滑翻下一页" : "已是最后一章"}
                   </p>
                 </footer>
               )}
@@ -1473,7 +1532,7 @@ function SettingsDrawer({
             })}
           </div>
           <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            滑动 / 仿真 / 无动画为分页模式，左右滑动或方向键翻页；滚动为连续纵向阅读。
+            滑动 / 仿真 / 无动画为分页模式，滚动为连续纵向阅读。点击屏幕正中切换工具栏，点击其余八格向后翻一页；左滑翻下一页，右滑翻上一页（滚动模式下为滚动一屏）；键盘 ← / → 同理。
           </p>
         </section>
 
