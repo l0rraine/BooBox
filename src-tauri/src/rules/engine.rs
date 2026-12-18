@@ -289,14 +289,32 @@ pub async fn request_html_with_priority(
                                 }
                             }
                             if siteguard::is_cloudflare_challenge(b.status, &bheaders, &b.text) {
+                                let lower = b.text.to_ascii_lowercase();
+                                // 仅当响应确实是可交互的挑战页时才交给桌面验证窗口；
+                                // Cloudflare 边缘直接返回的短 403（page not found / access denied）没有可验证内容，
+                                // 开窗口只会白等到 120 秒超时，这里直接给出可读错误。
+                                let interactive_challenge = lower.contains("just a moment")
+                                    || lower.contains("checking your browser")
+                                    || lower.contains("cf-chl")
+                                    || lower.contains("challenge-platform")
+                                    || lower.contains("cf-turnstile")
+                                    || lower.contains("__cf_chl")
+                                    || b.text.len() > 128;
                                 #[cfg(desktop)]
                                 {
-                                    return Err(siteguard::cf_error(&nav_url));
+                                    if interactive_challenge {
+                                        return Err(siteguard::cf_error(&nav_url));
+                                    }
+                                    return Err(format!(
+                                        "请求失败（{}）：站点返回 HTTP {}，已被站点人机验证/风控暂时拦截，请稍后重试",
+                                        url, b.status
+                                    ));
                                 }
                                 #[cfg(not(desktop))]
                                 {
                                     // Android 的浏览器通道已由原生隐藏 WebView 处理过站点验证；
                                     // 这里不再回退到“主 WebView 导航验证页”，避免销毁应用前端上下文。
+                                    let _ = interactive_challenge;
                                     return Err(format!(
                                         "请求失败（{}）：站点返回 HTTP {}，可能触发了站点人机验证或风控限制，请稍后重试",
                                         url, b.status
