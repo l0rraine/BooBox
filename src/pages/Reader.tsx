@@ -92,7 +92,6 @@ export function ReaderPage() {
   currentIdxRef.current = currentIdx;
   const loadingRef = useRef(false);
   loadingRef.current = contentLoading;
-  const prefetchTimerRef = useRef<number | null>(null);
   const persistTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const touchMovedRef = useRef(false);
@@ -111,13 +110,6 @@ export function ReaderPage() {
   const animRef = useRef<Animation | null>(null);
   const prevXRef = useRef<number | null>(null);
 
-  const clearPrefetch = () => {
-    if (prefetchTimerRef.current) {
-      window.clearTimeout(prefetchTimerRef.current);
-      prefetchTimerRef.current = null;
-    }
-  };
-
   // ---------- 正文加载 ----------
   const loadChapter = useCallback(
     async (target: number, force = false) => {
@@ -125,7 +117,6 @@ export function ReaderPage() {
       const list = chaptersRef.current;
       if (target < 0 || target >= list.length) return;
       const token = ++requestTokenRef.current;
-      clearPrefetch();
       setCurrentIdx(target);
       setContent(null);
       setContentError(null);
@@ -158,11 +149,10 @@ export function ReaderPage() {
             void refreshOverview();
           })
           .catch(() => {});
-        // 静默预取下一章
-        if (target + 1 < list.length) {
-          prefetchTimerRef.current = window.setTimeout(() => {
-            void api.getChapterContent(bookId, target + 1, false).catch(() => {});
-          }, 1200);
+        // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
+        const prefetchCount = useAppStore.getState().settings.prefetchChapters ?? 3;
+        if (prefetchCount > 0 && target + 1 < list.length) {
+          void api.prefetchChapters(bookId, target + 1, prefetchCount).catch(() => {});
         }
       } catch (e) {
         if (token !== requestTokenRef.current) return;
@@ -215,7 +205,6 @@ export function ReaderPage() {
     return () => {
       cancelled = true;
       requestTokenRef.current++;
-      clearPrefetch();
       if (contentTopTimerRef.current) window.clearTimeout(contentTopTimerRef.current);
     };
   }, [bookId, chapterParam, openTocParam, loadChapter]);

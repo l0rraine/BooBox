@@ -4,11 +4,14 @@ import type {
   AppOverview,
   AppSettings,
   Book,
+  CacheJob,
   Chapter,
   ChapterContent,
   FetchTocResult,
   ImportResult,
+  SchedulerStatus,
   SearchResponse,
+  ShelfRefreshResult,
   SourceRecord,
   SourceTestResult,
 } from "./types";
@@ -64,4 +67,23 @@ export const api = {
   getOverview: () => call<AppOverview>("get_overview"),
   clearCache: () => call<AppOverview>("clear_cache"),
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
+  /** 书架下拉刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
+  refreshShelf: (force = false) => call<ShelfRefreshResult>("refresh_shelf", { force }),
+  /** 阅读时自动预取后 N 章（P1 低优先级） */
+  prefetchChapters: (bookId: string, fromIdx: number, count?: number | null) =>
+    call<void>("prefetch_chapters", { bookId, fromIdx, count: count ?? null }),
+  startBulkCache: (bookId: string, fromIdx?: number | null, toIdx?: number | null) =>
+    call<CacheJob>("start_bulk_cache", {
+      bookId,
+      fromIdx: fromIdx ?? null,
+      toIdx: toIdx ?? null,
+    }),
+  pauseBulkCache: (bookId: string) => call<CacheJob>("pause_bulk_cache", { bookId }),
+  resumeBulkCache: (bookId: string) => call<CacheJob>("resume_bulk_cache", { bookId }),
+  cancelBulkCache: (bookId: string) => call<CacheJob>("cancel_bulk_cache", { bookId }),
+  getCacheStatus: (bookId: string) => call<CacheJob | null>("get_cache_status", { bookId }),
+  listCacheJobs: () => call<CacheJob[]>("list_cache_jobs"),
+  getSchedulerStatus: () => call<SchedulerStatus>("get_scheduler_status"),
+  resetSchedulerCooldown: (host?: string | null) =>
+    call<void>("reset_scheduler_cooldown", { host: host ?? null }),
 };

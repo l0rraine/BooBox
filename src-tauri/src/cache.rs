@@ -1,0 +1,724 @@
+//! 整本批量缓存任务 + 阅读时后 N 章预取。
+//!
+//! 批量缓存以 P3（最低优先级）走 HostScheduler：单站串行、约 1.3–1.7 秒一章、
+//! 每 50 章额外休息 10–30 秒、站点冷却时等待、用户阅读时自动暂停；
+//! 任务进度持久化到 SQLite，支持暂停 / 继续 / 取消与重启后继续。
+
+use crate::db::{now_ms, Db};
+use crate::models::CacheJob;
+use crate::rules::engine::{self, EngineContext};
+use crate::rules::scheduler::{batch_rest_duration, bucket_host, Priority};
+use crate::rules::siteguard;
+use crate::AppState;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Clone)]
+pub struct CacheManager {
+    inner: Arc<CacheInner>,
+}
+
+struct CacheInner {
+    controls: Mutex<HashMap<String, Arc<JobControl>>>,
+    reading_until: Mutex<Option<Instant>>,
+    prefetch_inflight: Mutex<HashSet<(String, i64)>>,
+}
+
+pub struct JobControl {
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl CacheManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CacheInner {
+                controls: Mutex::new(HashMap::new()),
+                reading_until: Mutex::new(None),
+                prefetch_inflight: Mutex::new(HashSet::new()),
+            }),
+        }
+    }
+
+    /// 标记用户正在阅读：批量缓存（P3）会因此暂停让路，预取（P1）不受影响。
+    pub fn note_reading(&self) {
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut guard = lock(&self.inner.reading_until);
+        if guard.map(|t| t < until).unwrap_or(true) {
+            *guard = Some(until);
+        }
+    }
+
+    pub fn is_user_reading(&self) -> bool {
+        let guard = lock(&self.inner.reading_until);
+        guard.map(|t| t > Instant::now()).unwrap_or(false)
+    }
+
+    /// 用户明确发起批量缓存时清除“正在阅读”让路标记；之后若继续阅读最新章节会自动重新置位。
+    pub fn clear_reading(&self) {
+        let mut guard = lock(&self.inner.reading_until);
+        *guard = None;
+    }
+
+    pub fn cancel_all(&self) {
+        let controls = lock(&self.inner.controls);
+        for ctrl in controls.values() {
+            ctrl.cancelled.store(true, Ordering::SeqCst);
+            ctrl.paused.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn controls(&self) -> MutexGuard<'_, HashMap<String, Arc<JobControl>>> {
+        lock(&self.inner.controls)
+    }
+}
+
+impl Default for CacheManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn emit_job(app: &AppHandle, job: &CacheJob) {
+    let _ = app.emit("cache-progress", job.clone());
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn emit_progress_if_changed(
+    app: &AppHandle,
+    state: &AppState,
+    job: &mut CacheJob,
+    wait_reason: Option<&str>,
+) -> Result<(), String> {
+    let next = wait_reason.map(|s| s.to_string());
+    if job.wait_reason != next {
+        job.wait_reason = next;
+        job.updated_at = now_ms();
+        state.db.save_cache_job(job)?;
+        emit_job(app, job);
+    }
+    Ok(())
+}
+
+/// 开始整本 / 区间批量缓存。from_idx/to_idx 为空时默认缓存“未读部分”（当前进度之后到最后一章）。
+pub fn start_job(
+    app: AppHandle,
+    state: AppState,
+    book_id: String,
+    from_idx: Option<i64>,
+    to_idx: Option<i64>,
+) -> Result<CacheJob, String> {
+    let book = state
+        .db
+        .get_book(&book_id)?
+        .ok_or_else(|| "书籍不存在".to_string())?;
+    let chapters = state.db.get_chapters(&book_id)?;
+    if chapters.is_empty() {
+        return Err("目录为空，请先刷新目录".into());
+    }
+    let max_idx = chapters.len() as i64 - 1;
+    let default_from = if book.current_chapter_idx >= 0 {
+        (book.current_chapter_idx + 1).max(0)
+    } else {
+        0
+    };
+    let from = from_idx.unwrap_or(default_from).clamp(0, max_idx);
+    let to = to_idx.unwrap_or(max_idx).clamp(0, max_idx);
+    if from > to {
+        return Err("没有需要缓存的章节（未读部分为空）".into());
+    }
+    // 用户此刻明确点击了开始缓存：不再因为刚翻过一章而等待 60 秒让路窗口
+    state.cache.clear_reading();
+
+    let mut controls = state.cache.controls();
+    if let Some(ctrl) = controls.get(&book_id) {
+        if ctrl.cancelled.load(Ordering::SeqCst) {
+            return Err("缓存任务正在取消，请稍后再试".into());
+        }
+        if ctrl.paused.load(Ordering::SeqCst) {
+            return Err("已有暂停的缓存任务，请点击“继续”或先取消".into());
+        }
+        return Err("这本书正在缓存中".into());
+    }
+    let now = now_ms();
+    let job = CacheJob {
+        book_id: book_id.clone(),
+        status: "running".into(),
+        from_idx: from,
+        to_idx: to,
+        cursor_idx: from,
+        total: to - from + 1,
+        done: 0,
+        failed: 0,
+        wait_reason: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state.db.save_cache_job(&job)?;
+    controls.insert(
+        book_id.clone(),
+        Arc::new(JobControl {
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }),
+    );
+    drop(controls);
+
+    emit_job(&app, &job);
+    let app2 = app.clone();
+    let state2 = state.clone();
+    let bid = book_id.clone();
+    tauri::async_runtime::spawn(async move {
+        run_job(app2, state2, bid).await;
+    });
+    Ok(job)
+}
+
+pub fn pause_job(app: &AppHandle, state: &AppState, book_id: &str) -> Result<CacheJob, String> {
+    let controls = state.cache.controls();
+    let Some(ctrl) = controls.get(book_id).cloned() else {
+        return state
+            .db
+            .get_cache_job(book_id)?
+            .ok_or_else(|| "没有缓存任务".to_string());
+    };
+    if ctrl.cancelled.load(Ordering::SeqCst) {
+        return Err("任务正在取消".into());
+    }
+    ctrl.paused.store(true, Ordering::SeqCst);
+    let mut job = state
+        .db
+        .get_cache_job(book_id)?
+        .ok_or_else(|| "没有缓存任务".to_string())?;
+    if job.status == "running" {
+        job.status = "paused".into();
+        job.wait_reason = None;
+        job.updated_at = now_ms();
+        state.db.save_cache_job(&job)?;
+    }
+    drop(controls);
+    emit_job(app, &job);
+    Ok(job)
+}
+
+pub fn resume_job(app: &AppHandle, state: &AppState, book_id: &str) -> Result<CacheJob, String> {
+    let mut controls = state.cache.controls();
+    if let Some(ctrl) = controls.get(book_id).cloned() {
+        if ctrl.cancelled.load(Ordering::SeqCst) {
+            return Err("任务正在取消，请稍后再试".into());
+        }
+        ctrl.paused.store(false, Ordering::SeqCst);
+        let mut job = state
+            .db
+            .get_cache_job(book_id)?
+            .ok_or_else(|| "没有缓存任务".to_string())?;
+        job.status = "running".into();
+        job.wait_reason = None;
+        job.updated_at = now_ms();
+        state.db.save_cache_job(&job)?;
+        drop(controls);
+        emit_job(app, &job);
+        return Ok(job);
+    }
+
+    let mut job = state
+        .db
+        .get_cache_job(book_id)?
+        .ok_or_else(|| "没有缓存任务".to_string())?;
+    // 用户手动点击“继续”也视为明确请求，不再等待此前的阅读让路窗口
+    state.cache.clear_reading();
+    match job.status.as_str() {
+        "done" => return Err("这本书的缓存任务已完成".into()),
+        "cancelled" => return Err("任务已取消，请重新开始缓存".into()),
+        _ => {}
+    }
+    if job.cursor_idx > job.to_idx {
+        job.status = "done".into();
+        job.wait_reason = None;
+        job.updated_at = now_ms();
+        state.db.save_cache_job(&job)?;
+        return Ok(job);
+    }
+    job.status = "running".into();
+    job.wait_reason = None;
+    job.updated_at = now_ms();
+    state.db.save_cache_job(&job)?;
+    controls.insert(
+        book_id.to_string(),
+        Arc::new(JobControl {
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        }),
+    );
+    drop(controls);
+
+    emit_job(app, &job);
+    let app2 = app.clone();
+    let state2 = state.clone();
+    let bid = book_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        run_job(app2, state2, bid).await;
+    });
+    Ok(job)
+}
+
+pub fn cancel_job(app: &AppHandle, state: &AppState, book_id: &str) -> Result<CacheJob, String> {
+    let controls = state.cache.controls();
+    if let Some(ctrl) = controls.get(book_id) {
+        ctrl.cancelled.store(true, Ordering::SeqCst);
+        ctrl.paused.store(false, Ordering::SeqCst);
+    }
+    let mut job = state
+        .db
+        .get_cache_job(book_id)?
+        .ok_or_else(|| "没有缓存任务".to_string())?;
+    if matches!(job.status.as_str(), "running" | "paused" | "error") {
+        job.status = "cancelled".into();
+        job.wait_reason = None;
+        job.updated_at = now_ms();
+        state.db.save_cache_job(&job)?;
+    }
+    drop(controls);
+    emit_job(app, &job);
+    Ok(job)
+}
+
+/// 目录重排 / 删除书籍 / 清空缓存时调用：取消运行中的任务，避免旧内容写回错位章节。
+pub fn invalidate_job(state: &AppState, book_id: &str, reason: &str) {
+    {
+        let controls = state.cache.controls();
+        if let Some(ctrl) = controls.get(book_id) {
+            ctrl.cancelled.store(true, Ordering::SeqCst);
+            ctrl.paused.store(false, Ordering::SeqCst);
+        }
+    }
+    if let Ok(Some(mut job)) = state.db.get_cache_job(book_id) {
+        if matches!(job.status.as_str(), "running" | "paused" | "error") {
+            job.status = "cancelled".into();
+            job.wait_reason = None;
+            job.last_error = Some(reason.to_string());
+            job.updated_at = now_ms();
+            let _ = state.db.save_cache_job(&job);
+        }
+    }
+}
+
+pub fn invalidate_all(state: &AppState, reason: &str) {
+    let ids: Vec<String> = {
+        let controls = state.cache.controls();
+        controls
+            .iter()
+            .map(|(book_id, ctrl)| {
+                ctrl.cancelled.store(true, Ordering::SeqCst);
+                ctrl.paused.store(false, Ordering::SeqCst);
+                book_id.clone()
+            })
+            .collect()
+    };
+    for book_id in ids {
+        invalidate_job(state, &book_id, reason);
+    }
+}
+
+enum RunEnd {
+    Done,
+    Paused,
+    Cancelled,
+    Error(String),
+}
+
+async fn sleep_interruptible(ms: u64, ctrl: &JobControl) -> bool {
+    let mut remaining = ms;
+    while remaining > 0 {
+        if ctrl.cancelled.load(Ordering::SeqCst) || ctrl.paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        let chunk = remaining.min(100);
+        tokio::time::sleep(Duration::from_millis(chunk)).await;
+        remaining -= chunk;
+    }
+    !(ctrl.cancelled.load(Ordering::SeqCst) || ctrl.paused.load(Ordering::SeqCst))
+}
+
+async fn run_job(app: AppHandle, state: AppState, book_id: String) {
+    let ctrl = {
+        let controls = state.cache.controls();
+        controls.get(&book_id).cloned()
+    };
+    let Some(ctrl) = ctrl else { return };
+
+    loop {
+        let end = match run_job_inner(&app, &state, &book_id, &ctrl).await {
+            Ok(e) => e,
+            Err(e) => RunEnd::Error(e),
+        };
+        match end {
+            RunEnd::Paused => {
+                let mut controls = state.cache.controls();
+                let ours = controls
+                    .get(&book_id)
+                    .map(|c| Arc::ptr_eq(c, &ctrl))
+                    .unwrap_or(false);
+                if !ours {
+                    return;
+                }
+                let cancelled = ctrl.cancelled.load(Ordering::SeqCst);
+                let paused = ctrl.paused.load(Ordering::SeqCst);
+                if !cancelled && !paused {
+                    // 暂停期间用户点击了“继续”，同一任务直接接着跑
+                    drop(controls);
+                    continue;
+                }
+                let target = if cancelled { "cancelled" } else { "paused" };
+                if let Ok(Some(mut job)) = state.db.get_cache_job(&book_id) {
+                    if job.status != target || job.wait_reason.is_some() {
+                        job.status = target.to_string();
+                        job.wait_reason = None;
+                        job.updated_at = now_ms();
+                        let _ = state.db.save_cache_job(&job);
+                    }
+                    controls.remove(&book_id);
+                    drop(controls);
+                    emit_job(&app, &job);
+                } else {
+                    controls.remove(&book_id);
+                }
+                return;
+            }
+            RunEnd::Done => {
+                finish_job(&app, &state, &book_id, &ctrl, "done", None);
+                return;
+            }
+            RunEnd::Cancelled => {
+                finish_job(&app, &state, &book_id, &ctrl, "cancelled", None);
+                return;
+            }
+            RunEnd::Error(msg) => {
+                finish_job(&app, &state, &book_id, &ctrl, "paused", Some(msg));
+                return;
+            }
+        }
+    }
+}
+
+fn finish_job(
+    app: &AppHandle,
+    state: &AppState,
+    book_id: &str,
+    ctrl: &Arc<JobControl>,
+    status: &str,
+    error: Option<String>,
+) {
+    let mut controls = state.cache.controls();
+    let ours = controls
+        .get(book_id)
+        .map(|c| Arc::ptr_eq(c, ctrl))
+        .unwrap_or(false);
+    if !ours {
+        return;
+    }
+    controls.remove(book_id);
+    if let Ok(Some(mut job)) = state.db.get_cache_job(book_id) {
+        let mut changed = false;
+        if job.status != status {
+            job.status = status.to_string();
+            changed = true;
+        }
+        if job.wait_reason.is_some() {
+            job.wait_reason = None;
+            changed = true;
+        }
+        if let Some(e) = error {
+            job.last_error = Some(e);
+            changed = true;
+        }
+        if changed {
+            job.updated_at = now_ms();
+            let _ = state.db.save_cache_job(&job);
+        }
+        drop(controls);
+        emit_job(app, &job);
+    }
+}
+
+async fn run_job_inner(
+    app: &AppHandle,
+    state: &AppState,
+    book_id: &str,
+    ctrl: &JobControl,
+) -> Result<RunEnd, String> {
+    let mut job = match state.db.get_cache_job(book_id)? {
+        Some(j) => j,
+        None => return Ok(RunEnd::Cancelled),
+    };
+    let cfg = state.scheduler.config();
+    let mut consecutive_fail: u32 = 0;
+    let mut cooldown_retry_idx: i64 = -1;
+    let mut cooldown_retry_count: u32 = 0;
+    let mut batch_rest_for: i64 = -1;
+
+    loop {
+        if ctrl.cancelled.load(Ordering::SeqCst) {
+            return Ok(RunEnd::Cancelled);
+        }
+        if ctrl.paused.load(Ordering::SeqCst) {
+            return Ok(RunEnd::Paused);
+        }
+        if job.cursor_idx > job.to_idx {
+            job.status = "done".into();
+            job.wait_reason = None;
+            job.updated_at = now_ms();
+            state.db.save_cache_job(&job)?;
+            emit_job(app, &job);
+            return Ok(RunEnd::Done);
+        }
+        let idx = job.cursor_idx;
+
+        // 已缓存：直接计入进度，不发请求
+        if state.db.get_cached_content(book_id, idx)?.is_some() {
+            job.cursor_idx = idx + 1;
+            job.done += 1;
+            job.wait_reason = None;
+            job.updated_at = now_ms();
+            state.db.save_cache_job(&job)?;
+            emit_job(app, &job);
+            continue;
+        }
+
+        // 用户正在阅读：P3 让路（阅读后 60 秒自动恢复）
+        if state.cache.is_user_reading() {
+            emit_progress_if_changed(app, state, &mut job, Some("reading"))?;
+            if !sleep_interruptible(400, ctrl).await {
+                continue;
+            }
+            continue;
+        }
+
+        let Some(book) = state.db.get_book(book_id)? else {
+            return Ok(RunEnd::Error("书籍已被移除".into()));
+        };
+        let Some(source) = state.db.get_source(&book.source_id)? else {
+            return Ok(RunEnd::Error("该书对应的书源已被删除".into()));
+        };
+        let Some(chapter) = state.db.get_chapter(book_id, idx)? else {
+            return Ok(RunEnd::Error("章节不存在，目录可能已变化".into()));
+        };
+        let host = bucket_host(&chapter.url);
+
+        // 站点冷却中：等待冷却结束（不计入失败）
+        if let Some(rem) = state.scheduler.cooldown_remaining(&host) {
+            if rem > Duration::from_millis(200) {
+                emit_progress_if_changed(app, state, &mut job, Some("cooldown"))?;
+                if !sleep_interruptible(rem.as_millis().min(1000) as u64, ctrl).await {
+                    continue;
+                }
+                continue;
+            }
+        }
+
+        // 每 50 章额外休息 10–30 秒，降低长任务特征
+        if cfg.batch_size > 0
+            && job.done > 0
+            && job.done % cfg.batch_size == 0
+            && batch_rest_for != job.done
+        {
+            batch_rest_for = job.done;
+            let rest = batch_rest_duration(&cfg);
+            emit_progress_if_changed(app, state, &mut job, Some("batch"))?;
+            if !sleep_interruptible(rest.as_millis() as u64, ctrl).await {
+                continue;
+            }
+            continue;
+        }
+
+        let settings = state.settings();
+        let ctx = EngineContext {
+            client: &state.client,
+            guard: &state.guard,
+            settings: &settings,
+            scheduler: &state.scheduler,
+        };
+        let res = engine::fetch_content_with_priority(
+            &ctx,
+            &source.rule,
+            &chapter.url,
+            &chapter.title,
+            Priority::Bulk,
+        )
+        .await;
+        // 抓取返回后先检查取消：目录可能已刷新，旧正文不能写回新序号
+        if ctrl.cancelled.load(Ordering::SeqCst) {
+            return Ok(RunEnd::Cancelled);
+        }
+        match res {
+            Ok(f) => {
+                // 写入前再次确认目录里该序号的章节没有变化（避免刷新目录后旧正文写错位）
+                match state.db.get_chapter(book_id, idx)? {
+                    Some(current) if current.url == chapter.url => {}
+                    _ => return Ok(RunEnd::Cancelled),
+                }
+                state
+                    .db
+                    .save_cached_content(book_id, idx, &f.title, &f.content)?;
+                job.cursor_idx = idx + 1;
+                job.done += 1;
+                job.wait_reason = None;
+                job.last_error = None;
+                job.updated_at = now_ms();
+                consecutive_fail = 0;
+                if cooldown_retry_idx != idx {
+                    cooldown_retry_idx = -1;
+                    cooldown_retry_count = 0;
+                }
+                state.db.save_cache_job(&job)?;
+                emit_job(app, &job);
+            }
+            Err(e) => {
+                if ctrl.paused.load(Ordering::SeqCst) {
+                    return Ok(RunEnd::Paused);
+                }
+                // 站点进入冷却：等待后重试当前章（同一章最多 3 次，之后按失败跳过）
+                if let Some(rem) = state.scheduler.cooldown_remaining(&host) {
+                    if rem > Duration::from_millis(100) {
+                        if cooldown_retry_idx == idx {
+                            cooldown_retry_count += 1;
+                        } else {
+                            cooldown_retry_idx = idx;
+                            cooldown_retry_count = 1;
+                        }
+                        if cooldown_retry_count <= 3 {
+                            emit_progress_if_changed(app, state, &mut job, Some("cooldown"))?;
+                            if !sleep_interruptible(rem.as_millis().min(1000) as u64, ctrl).await {
+                                continue;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if siteguard::parse_cf_error(&e).is_some() {
+                    return Ok(RunEnd::Error(
+                        "站点需要 Cloudflare 人机验证，请先到详情页刷新目录或完成验证后再继续".into(),
+                    ));
+                }
+                // 失败章跳过，不拖死整本任务
+                job.cursor_idx = idx + 1;
+                job.failed += 1;
+                job.wait_reason = None;
+                job.last_error = Some(truncate(&e, 180));
+                job.updated_at = now_ms();
+                consecutive_fail += 1;
+                state.db.save_cache_job(&job)?;
+                emit_job(app, &job);
+                if consecutive_fail >= 5 {
+                    return Ok(RunEnd::Error(format!(
+                        "连续 5 章失败，已暂停：{}",
+                        truncate(&e, 160)
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// 阅读时预取后 N 章（P1）。静默执行，失败不影响阅读。
+pub fn spawn_prefetch(state: AppState, book_id: String, from_idx: i64, count: usize) {
+    if count == 0 || from_idx < 0 {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let Ok(chapters) = state.db.get_chapters(&book_id) else {
+            return;
+        };
+        let start = from_idx as usize;
+        if start >= chapters.len() {
+            return;
+        }
+        let end = (start + count).min(chapters.len());
+        for chapter in &chapters[start..end] {
+            let idx = chapter.idx;
+            let key = (book_id.clone(), idx);
+            {
+                let mut inflight = lock(&state.cache.inner.prefetch_inflight);
+                if !inflight.insert(key.clone()) {
+                    continue;
+                }
+            }
+            let result: Result<(), String> = async {
+                if state.db.get_cached_content(&book_id, idx)?.is_some() {
+                    return Ok(());
+                }
+                let Some(book) = state.db.get_book(&book_id)? else {
+                    return Err("书籍不存在".into());
+                };
+                let Some(source) = state.db.get_source(&book.source_id)? else {
+                    return Err("书源不存在".into());
+                };
+                if let Some(rem) = state.scheduler.cooldown_remaining(&chapter.url) {
+                    if rem > Duration::from_millis(200) {
+                        return Err("站点冷却中，跳过预取".into());
+                    }
+                }
+                let settings = state.settings();
+                let ctx = EngineContext {
+                    client: &state.client,
+                    guard: &state.guard,
+                    settings: &settings,
+                    scheduler: &state.scheduler,
+                };
+                let f = engine::fetch_content_with_priority(
+                    &ctx,
+                    &source.rule,
+                    &chapter.url,
+                    &chapter.title,
+                    Priority::Prefetch,
+                )
+                .await?;
+                match state.db.get_chapter(&book_id, idx)? {
+                    Some(current) if current.url == chapter.url => {}
+                    _ => return Err("目录已变化，放弃预取".into()),
+                }
+                state
+                    .db
+                    .save_cached_content(&book_id, idx, &f.title, &f.content)?;
+                Ok(())
+            }
+            .await;
+            lock(&state.cache.inner.prefetch_inflight).remove(&key);
+            if result.is_err() {
+                // 预取失败时停止本轮后续预取，避免继续打扰站点；用户翻到那一章时按当前章请求
+                break;
+            }
+        }
+    });
+}
+
+/// 供命令层查询（避免 cache 模块直接暴露底层字段）
+pub fn get_job(state: &AppState, book_id: &str) -> Result<Option<CacheJob>, String> {
+    state.db.get_cache_job(book_id)
+}
+
+pub fn list_jobs(state: &AppState) -> Result<Vec<CacheJob>, String> {
+    state.db.list_cache_jobs()
+}
+
+/// 测试辅助：直接读取 db 句柄类型（仅用于单元测试模块编译时的类型推导）
+#[allow(dead_code)]
+fn _db_type_hint(_db: &Db) {}

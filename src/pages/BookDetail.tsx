@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { motion } from "motion/react";
+import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
   ArrowLeft,
@@ -8,13 +9,17 @@ import {
   BookPlus,
   CheckCircle2,
   ChevronRight,
+  Download,
   Hash,
   Layers,
   Library,
   Loader2,
+  Pause,
+  Play,
   RefreshCw,
   Trash2,
   User,
+  X,
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -22,10 +27,10 @@ import { EmptyState } from "@/components/PageHeader";
 import { Badge, Skeleton } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-import { cleanError, formatMs, formatRelativeTime } from "@/lib/utils";
+import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { Book, Chapter, SearchItem } from "@/lib/types";
+import type { Book, CacheJob, Chapter, SearchItem } from "@/lib/types";
 
 export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   if (preview) return <PreviewDetail />;
@@ -199,6 +204,33 @@ function ShelfDetail() {
   const [removeOpen, setRemoveOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [expandedIntro, setExpandedIntro] = useState(false);
+  const [cacheJob, setCacheJob] = useState<CacheJob | null>(null);
+  const [cacheActionBusy, setCacheActionBusy] = useState(false);
+
+  useEffect(() => {
+    if (!id) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .getCacheStatus(id)
+      .then((job) => {
+        if (!disposed) setCacheJob(job);
+      })
+      .catch(() => {});
+    void listen<CacheJob>("cache-progress", (event) => {
+      const p = event.payload;
+      if (p && p.bookId === id) setCacheJob(p);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [id]);
 
   const doRefresh = useCallback(
     async (bookId: string, silent = false) => {
@@ -209,6 +241,10 @@ function ShelfDetail() {
         setBook(res.book);
         setChapters(res.chapters);
         setRefreshError(null);
+        void api
+          .getCacheStatus(bookId)
+          .then((job) => setCacheJob(job))
+          .catch(() => {});
         await Promise.all([refreshBookshelf(), refreshOverview()]);
         if (!silent) {
           toast.success("目录已刷新", `共 ${res.total} 章，分 ${res.pages} 页 · ${formatMs(res.ms)}`);
@@ -338,6 +374,80 @@ function ShelfDetail() {
   const intro = book.intro.trim();
   const longIntro = intro.length > 150;
 
+  const cacheAction = async (action: () => Promise<CacheJob>, message: string) => {
+    setCacheActionBusy(true);
+    try {
+      const job = await action();
+      setCacheJob(job);
+      toast.success(message);
+    } catch (e) {
+      toast.error("缓存操作失败", cleanError(e));
+    } finally {
+      setCacheActionBusy(false);
+    }
+  };
+
+  const startCache = async (mode: "unread" | "all") => {
+    setCacheActionBusy(true);
+    try {
+      const job = await api.startBulkCache(book.id, mode === "all" ? 0 : null, null);
+      setCacheJob(job);
+      toast.info(
+        mode === "all" ? "已开始缓存全书" : "已开始缓存未读章节",
+        `共 ${job.total} 章，低优先级后台缓存；阅读时自动暂停，遇到站点限流会自动放慢 / 冷却`,
+      );
+    } catch (e) {
+      toast.error("无法开始缓存", cleanError(e));
+    } finally {
+      setCacheActionBusy(false);
+    }
+  };
+
+  const cacheStatus = cacheJob?.status ?? "";
+  const cacheRunning = cacheStatus === "running";
+  const cachePaused = cacheStatus === "paused" || cacheStatus === "error";
+  const cacheDone = cacheStatus === "done";
+  const cacheCancelled = cacheStatus === "cancelled";
+  const cacheFinishedCount = cacheJob
+    ? Math.min(cacheJob.total, cacheJob.done + cacheJob.failed)
+    : 0;
+  const cachePercent =
+    cacheJob && cacheJob.total > 0
+      ? Math.min(100, Math.round((cacheFinishedCount / cacheJob.total) * 100))
+      : 0;
+  const cacheBadge = !cacheJob
+    ? null
+    : cacheDone
+      ? { label: "已完成", tone: "mint" as const }
+      : cacheRunning
+        ? { label: "缓存中", tone: "accent" as const }
+        : cachePaused
+          ? { label: "已暂停", tone: "warn" as const }
+          : cacheCancelled
+            ? { label: "已取消", tone: "neutral" as const }
+            : null;
+  const cacheDetail = !cacheJob
+    ? ""
+    : cacheRunning
+      ? cacheJob.waitReason === "reading"
+        ? "等待中：正在阅读，批量缓存自动让路"
+        : cacheJob.waitReason === "cooldown"
+          ? "站点冷却中，冷却结束后继续"
+          : cacheJob.waitReason === "batch"
+            ? "分批休息中（每 50 章休息 10–30 秒）"
+            : `正在缓存第 ${Math.min(cacheJob.cursorIdx + 1, cacheJob.toIdx + 1)} 章`
+      : cachePaused
+        ? cacheJob.lastError
+          ? `已暂停：${cacheJob.lastError}`
+          : "已暂停，可随时继续"
+        : cacheDone
+          ? cacheJob.failed > 0
+            ? `缓存结束，有 ${cacheJob.failed} 章失败并已跳过`
+            : "全部章节已缓存，离线也能阅读"
+          : cacheCancelled
+            ? cacheJob.lastError || "任务已取消"
+            : "准备中";
+
   return (
     <div className="page-enter">
       <div className="mb-4 flex items-center justify-between">
@@ -350,7 +460,7 @@ function ShelfDetail() {
           返回书架
         </button>
         <span className="text-[11px] text-[var(--ux-ink-3)]">
-          最近同步：{formatRelativeTime(book.updatedAt)}
+          最近同步：{formatRelativeTime(book.tocSyncedAt || book.updatedAt)}
         </span>
       </div>
 
@@ -529,6 +639,152 @@ function ShelfDetail() {
               </p>
             )}
           </div>
+        </div>
+
+        {/* 离线批量缓存 */}
+        <div className="mt-8 border-t border-[var(--ux-line)] pt-6">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+                <Download className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ux-ink)]">离线批量缓存</h2>
+                <p className="mt-1 max-w-3xl text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+                  低优先级后台缓存：同一站点串行请求，约 1.3–1.7 秒一章，每 50 章额外休息 10–30
+                  秒；阅读时自动暂停让路，遇到站点限流会自动放慢并进入冷却。支持断点续传。
+                </p>
+              </div>
+            </div>
+            {cacheBadge && (
+              <Badge tone={cacheBadge.tone}>{cacheBadge.label}</Badge>
+            )}
+          </div>
+
+          {cacheJob &&
+            (cacheRunning ||
+              cachePaused ||
+              cacheDone ||
+              (cacheCancelled && cacheFinishedCount > 0)) && (
+              <div className="mt-4 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[var(--ux-ink)]">{cacheDetail}</span>
+                  <span className="shrink-0 tabular-nums text-[var(--ux-ink-2)]">
+                    {cacheFinishedCount} / {cacheJob.total} 章 · {cachePercent}%
+                  </span>
+                </div>
+                <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--ux-surface-3)]">
+                  <motion.div
+                    initial={{ width: 0 }}
+                    animate={{ width: `${cachePercent}%` }}
+                    transition={{ duration: 0.3, ease: [0.2, 0.8, 0.2, 1] }}
+                    className={cn(
+                      "h-full rounded-full",
+                      cachePaused
+                        ? "bg-[var(--ux-warn)]"
+                        : cacheCancelled
+                          ? "bg-[var(--ux-ink-3)]"
+                          : "grad-bg",
+                    )}
+                  />
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-[var(--ux-ink-3)]">
+                  <span>
+                    范围：第 {cacheJob.fromIdx + 1}–{cacheJob.toIdx + 1} 章
+                    {cacheJob.failed > 0 ? ` · 失败 ${cacheJob.failed} 章（已跳过）` : ""}
+                  </span>
+                  {cacheJob.lastError && !cachePaused && (
+                    <span className="break-words text-[var(--ux-warn)]">
+                      最近错误：{cacheJob.lastError}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+          {hasChapters ? (
+            <div className="mt-4 flex flex-wrap items-center gap-2.5">
+              {!cacheRunning && !cachePaused && (
+                <>
+                  {unread > 0 ? (
+                    <Button
+                      size="sm"
+                      onClick={() => void startCache("unread")}
+                      disabled={cacheActionBusy}
+                    >
+                      {cacheActionBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      缓存未读章节（{unread} 章）
+                    </Button>
+                  ) : (
+                    <Badge tone="mint">已读到最新章，没有未读章节</Badge>
+                  )}
+                  <Button
+                    variant="glass"
+                    size="sm"
+                    onClick={() => void startCache("all")}
+                    disabled={cacheActionBusy}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    缓存全书（{book.totalChapters} 章）
+                  </Button>
+                </>
+              )}
+              {cacheRunning && (
+                <>
+                  <Button
+                    variant="glass"
+                    size="sm"
+                    onClick={() => void cacheAction(() => api.pauseBulkCache(book.id), "已暂停缓存")}
+                    disabled={cacheActionBusy}
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    暂停
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void cacheAction(() => api.cancelBulkCache(book.id), "已取消缓存任务")}
+                    disabled={cacheActionBusy}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    取消任务
+                  </Button>
+                </>
+              )}
+              {cachePaused && (
+                <>
+                  <Button
+                    size="sm"
+                    onClick={() => void cacheAction(() => api.resumeBulkCache(book.id), "继续缓存")}
+                    disabled={cacheActionBusy}
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    继续缓存
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void cacheAction(() => api.cancelBulkCache(book.id), "已取消缓存任务")}
+                    disabled={cacheActionBusy}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    取消任务
+                  </Button>
+                </>
+              )}
+              {cacheDone && cacheJob && cacheJob.failed === 0 && (
+                <span className="text-xs text-[var(--ux-mint)]">
+                  本轮缓存已完成，阅读这些章节不再联网。
+                </span>
+              )}
+            </div>
+          ) : (
+            <p className="mt-4 text-xs text-[var(--ux-ink-3)]">目录同步完成后即可开始离线缓存。</p>
+          )}
         </div>
 
         {hasChapters && (

@@ -15,6 +15,21 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// host_states 表的一行（调度器冷却/间隔持久化）
+#[derive(Clone, Debug)]
+pub struct HostStateRow {
+    pub host: String,
+    pub interval_ms: i64,
+    pub cooldown_until: i64,
+    pub consecutive_blocks: i64,
+    pub total_requests: i64,
+    pub total_blocks: i64,
+    pub last_status: Option<i64>,
+    pub last_latency_ms: i64,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -72,6 +87,7 @@ impl Db {
                 total_chapters INTEGER NOT NULL DEFAULT 0,
                 current_chapter_idx INTEGER NOT NULL DEFAULT -1,
                 current_chapter_title TEXT NOT NULL DEFAULT '',
+                toc_synced_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 UNIQUE(source_id, url)
@@ -95,9 +111,58 @@ impl Db {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cache_jobs (
+                book_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                from_idx INTEGER NOT NULL,
+                to_idx INTEGER NOT NULL,
+                cursor_idx INTEGER NOT NULL,
+                total INTEGER NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                failed INTEGER NOT NULL DEFAULT 0,
+                wait_reason TEXT,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS host_states (
+                host TEXT PRIMARY KEY,
+                interval_ms INTEGER NOT NULL,
+                cooldown_until INTEGER NOT NULL DEFAULT 0,
+                consecutive_blocks INTEGER NOT NULL DEFAULT 0,
+                total_requests INTEGER NOT NULL DEFAULT 0,
+                total_blocks INTEGER NOT NULL DEFAULT 0,
+                last_status INTEGER,
+                last_latency_ms INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
+        // 旧库迁移：补充 toc_synced_at 列
+        let has_toc_synced = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(books)")
+                .map_err(|e| format!("检查数据库结构失败: {}", e))?;
+            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+            let mut found = false;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let name: String = row.get(1).map_err(|e| e.to_string())?;
+                if name == "toc_synced_at" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_toc_synced {
+            conn.execute(
+                "ALTER TABLE books ADD COLUMN toc_synced_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("升级数据库结构失败: {}", e))?;
+        }
         Ok(())
     }
 
@@ -242,6 +307,7 @@ impl Db {
                    CASE WHEN b.current_chapter_idx < 0 THEN b.total_chapters
                         ELSE MAX(b.total_chapters - (b.current_chapter_idx + 1), 0) END
                ELSE 0 END AS unread,
+               b.toc_synced_at,
                b.created_at, b.updated_at
         FROM books b LEFT JOIN sources s ON s.id = b.source_id
     "#;
@@ -264,8 +330,9 @@ impl Db {
             current_chapter_idx: row.get(13)?,
             current_chapter_title: row.get(14)?,
             unread: row.get(15)?,
-            created_at: row.get(16)?,
-            updated_at: row.get(17)?,
+            toc_synced_at: row.get(16)?,
+            created_at: row.get(17)?,
+            updated_at: row.get(18)?,
         })
     }
 
@@ -360,14 +427,70 @@ impl Db {
         Ok(())
     }
 
-    pub fn save_chapters(&self, book_id: &str, toc_url: &str, chapters: &[Chapter]) -> Result<(), String> {
+    /// 判断新目录是否会改变既有章节序号→URL 的映射（仅末尾追加视为不变）。
+    pub fn chapters_mapping_changed(&self, book_id: &str, chapters: &[Chapter]) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT idx, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![book_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut old_pairs = Vec::new();
+        for r in rows {
+            old_pairs.push(r.map_err(|e| e.to_string())?);
+        }
+        let new_pairs: Vec<(i64, String)> = chapters.iter().map(|c| (c.idx, c.url.clone())).collect();
+        Ok(!(new_pairs.len() >= old_pairs.len()
+            && old_pairs
+                .iter()
+                .zip(new_pairs.iter())
+                .all(|(o, n)| o.0 == n.0 && o.1 == n.1)))
+    }
+
+    /// 保存目录。只有章节序号与 URL 的对应关系发生变化时才清空正文缓存，
+    /// 仅在末尾追加新章节时保留已缓存正文（批量缓存依赖这一点）。
+    /// 返回 true 表示目录映射发生变化、旧缓存已清空。
+    pub fn save_chapters(&self, book_id: &str, toc_url: &str, chapters: &[Chapter]) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old_pairs: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT idx, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![book_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        let new_pairs: Vec<(i64, String)> = chapters
+            .iter()
+            .map(|c| (c.idx, c.url.clone()))
+            .collect();
+        // 旧目录是新目录的前缀（例如只追加了新章节）则保留缓存；否则视为目录重排
+        let mapping_changed = !(new_pairs.len() >= old_pairs.len()
+            && old_pairs
+                .iter()
+                .zip(new_pairs.iter())
+                .all(|(o, n)| o.0 == n.0 && o.1 == n.1));
         tx.execute("DELETE FROM chapters WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
-        // 目录可能发生重排，清空该书正文缓存，避免章节序号与缓存错位
-        tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
+        if mapping_changed {
+            // 目录可能发生重排，清空该书正文缓存，避免章节序号与缓存错位
+            tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE cache_jobs SET status = 'cancelled', wait_reason = NULL,
+                     last_error = COALESCE(last_error, '目录已更新，缓存任务已取消'), updated_at = ?2
+                 WHERE book_id = ?1 AND status IN ('running', 'paused', 'error')",
+                params![book_id, now_ms()],
+            )
             .map_err(|e| e.to_string())?;
+        }
         {
             let mut stmt = tx
                 .prepare("INSERT INTO chapters (book_id, idx, title, url) VALUES (?1, ?2, ?3, ?4)")
@@ -377,13 +500,14 @@ impl Db {
                     .map_err(|e| format!("保存章节失败: {}", e))?;
             }
         }
+        let now = now_ms();
         tx.execute(
-            "UPDATE books SET toc_url = CASE WHEN ?2 <> '' THEN ?2 ELSE toc_url END, total_chapters = ?3, updated_at = ?4 WHERE id = ?1",
-            params![book_id, toc_url, chapters.len() as i64, now_ms()],
+            "UPDATE books SET toc_url = CASE WHEN ?2 <> '' THEN ?2 ELSE toc_url END, total_chapters = ?3, toc_synced_at = ?4, updated_at = ?4 WHERE id = ?1",
+            params![book_id, toc_url, chapters.len() as i64, now],
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(mapping_changed)
     }
 
     pub fn get_chapters(&self, book_id: &str) -> Result<Vec<Chapter>, String> {
@@ -462,8 +586,180 @@ impl Db {
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM cache_jobs WHERE book_id = ?1", params![book_id])
+            .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM books WHERE id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- 批量缓存任务 ----------
+    fn row_to_cache_job(row: &Row<'_>) -> rusqlite::Result<CacheJob> {
+        Ok(CacheJob {
+            book_id: row.get(0)?,
+            status: row.get(1)?,
+            from_idx: row.get(2)?,
+            to_idx: row.get(3)?,
+            cursor_idx: row.get(4)?,
+            total: row.get(5)?,
+            done: row.get(6)?,
+            failed: row.get(7)?,
+            wait_reason: row.get(8)?,
+            last_error: row.get(9)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+
+    const CACHE_JOB_COLS: &'static str =
+        "book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at";
+
+    pub fn save_cache_job(&self, job: &CacheJob) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            r#"INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+               ON CONFLICT(book_id) DO UPDATE SET
+                 status=excluded.status, from_idx=excluded.from_idx, to_idx=excluded.to_idx,
+                 cursor_idx=excluded.cursor_idx, total=excluded.total, done=excluded.done,
+                 failed=excluded.failed, wait_reason=excluded.wait_reason, last_error=excluded.last_error,
+                 updated_at=excluded.updated_at"#,
+            params![
+                job.book_id,
+                job.status,
+                job.from_idx,
+                job.to_idx,
+                job.cursor_idx,
+                job.total,
+                job.done,
+                job.failed,
+                job.wait_reason,
+                job.last_error,
+                job.created_at,
+                job.updated_at
+            ],
+        )
+        .map_err(|e| format!("保存缓存任务失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn get_cache_job(&self, book_id: &str) -> Result<Option<CacheJob>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let sql = format!("SELECT {} FROM cache_jobs WHERE book_id = ?1", Self::CACHE_JOB_COLS);
+        conn.query_row(&sql, params![book_id], Self::row_to_cache_job)
+            .optional()
+            .map_err(|e| format!("读取缓存任务失败: {}", e))
+    }
+
+    pub fn list_cache_jobs(&self) -> Result<Vec<CacheJob>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let sql = format!(
+            "SELECT {} FROM cache_jobs ORDER BY updated_at DESC",
+            Self::CACHE_JOB_COLS
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_cache_job)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// 应用启动时，把上次未结束的任务标记为暂停（可手动继续），避免假“进行中”。
+    pub fn recover_cache_jobs(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            "UPDATE cache_jobs SET status = 'paused', wait_reason = NULL,
+                 last_error = COALESCE(last_error, '上次缓存被中断，可继续'),
+                 updated_at = ?1
+             WHERE status = 'running'",
+            params![now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- 站点调度状态持久化 ----------
+    pub fn load_host_states(&self) -> Result<Vec<HostStateRow>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT host, interval_ms, cooldown_until, consecutive_blocks, total_requests, total_blocks,
+                        last_status, last_latency_ms, last_error, updated_at FROM host_states",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(HostStateRow {
+                    host: row.get(0)?,
+                    interval_ms: row.get(1)?,
+                    cooldown_until: row.get(2)?,
+                    consecutive_blocks: row.get(3)?,
+                    total_requests: row.get(4)?,
+                    total_blocks: row.get(5)?,
+                    last_status: row.get(6)?,
+                    last_latency_ms: row.get(7)?,
+                    last_error: row.get(8)?,
+                    updated_at: row.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_host_state(&self, row: &HostStateRow) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            r#"INSERT INTO host_states (host, interval_ms, cooldown_until, consecutive_blocks, total_requests, total_blocks, last_status, last_latency_ms, last_error, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+               ON CONFLICT(host) DO UPDATE SET
+                 interval_ms=excluded.interval_ms, cooldown_until=excluded.cooldown_until,
+                 consecutive_blocks=excluded.consecutive_blocks, total_requests=excluded.total_requests,
+                 total_blocks=excluded.total_blocks, last_status=excluded.last_status,
+                 last_latency_ms=excluded.last_latency_ms, last_error=excluded.last_error,
+                 updated_at=excluded.updated_at"#,
+            params![
+                row.host,
+                row.interval_ms,
+                row.cooldown_until,
+                row.consecutive_blocks,
+                row.total_requests,
+                row.total_blocks,
+                row.last_status,
+                row.last_latency_ms,
+                row.last_error,
+                row.updated_at
+            ],
+        )
+        .map_err(|e| format!("保存站点调度状态失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn clear_host_cooldowns(&self, host: Option<&str>, base_interval_ms: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        match host {
+            Some(h) => {
+                conn.execute(
+                    "UPDATE host_states SET cooldown_until = 0, consecutive_blocks = 0, interval_ms = ?2, updated_at = ?3 WHERE host = ?1",
+                    params![h, base_interval_ms, now_ms()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE host_states SET cooldown_until = 0, consecutive_blocks = 0, interval_ms = ?1, updated_at = ?2",
+                    params![base_interval_ms, now_ms()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -496,6 +792,12 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute("DELETE FROM chapter_cache", [])
             .map_err(|e| format!("清理缓存失败: {}", e))?;
+        conn.execute(
+            "UPDATE cache_jobs SET status = 'cancelled', wait_reason = NULL, last_error = '缓存已清空', updated_at = ?1
+             WHERE status IN ('running', 'paused', 'error')",
+            params![now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -562,5 +864,75 @@ mod tests {
         db.update_progress(&book.id, 999, "第1000章").unwrap();
         let book = db.get_book(&book.id).unwrap().unwrap();
         assert_eq!(book.unread, 0);
+    }
+
+    #[test]
+    fn save_chapters_keeps_cache_on_append_and_clears_on_reorder() {
+        let db = Db::open_memory().unwrap();
+        let src = BookSource {
+            format: "book-box/v1".into(),
+            id: "src_test".into(),
+            name: "测试源".into(),
+            url: "https://example.com".into(),
+            enabled: true,
+            header: Default::default(),
+            timeout_ms: None,
+            max_retries: None,
+            search: Default::default(),
+            book_info: Default::default(),
+            toc: Default::default(),
+            content: Default::default(),
+            front_guard: None,
+            login_url: None,
+            cookies: Vec::new(),
+        };
+        db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
+        let input = AddBookInput {
+            source_id: "src_test".into(),
+            book_url: "https://example.com/book/1".into(),
+            name: "书一".into(),
+            author: String::new(),
+            cover: String::new(),
+            intro: String::new(),
+            kind: String::new(),
+            word_count: String::new(),
+            last_chapter: String::new(),
+        };
+        let book = db.add_book(&input).unwrap();
+        let mk = |n: usize| -> Vec<Chapter> {
+            (0..n as i64)
+                .map(|i| Chapter { idx: i, title: format!("第{}章", i + 1), url: format!("https://example.com/c/{}", i) })
+                .collect()
+        };
+        assert!(!db.save_chapters(&book.id, "https://example.com/toc", &mk(3)).unwrap());
+        db.save_cached_content(&book.id, 1, "第2章", "正文2").unwrap();
+        let now = now_ms();
+        let job = CacheJob {
+            book_id: book.id.clone(),
+            status: "running".into(),
+            from_idx: 0,
+            to_idx: 2,
+            cursor_idx: 1,
+            total: 3,
+            done: 1,
+            failed: 0,
+            wait_reason: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.save_cache_job(&job).unwrap();
+
+        // 末尾追加新章节：保留缓存与缓存任务
+        assert!(!db.save_chapters(&book.id, "https://example.com/toc", &mk(5)).unwrap());
+        assert!(db.get_cached_content(&book.id, 1).unwrap().is_some());
+        assert_eq!(db.get_cache_job(&book.id).unwrap().unwrap().status, "running");
+
+        // 目录重排（第 1 章 URL 变化）：清空缓存并取消任务
+        let mut reordered = mk(5);
+        reordered[0].url = "https://example.com/c/new-0".into();
+        assert!(db.save_chapters(&book.id, "https://example.com/toc", &reordered).unwrap());
+        assert!(db.get_cached_content(&book.id, 1).unwrap().is_none());
+        assert_eq!(db.get_cache_job(&book.id).unwrap().unwrap().status, "cancelled");
     }
 }

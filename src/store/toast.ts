@@ -47,4 +47,5 @@ export const defaultSettings: AppSettings = {
   customFonts: [],
   timeoutMs: 15000,
   maxRetries: 0,
+  prefetchChapters: 3,
 };

@@ -4,6 +4,7 @@ use crate::rules::extract::{
     select_list,
 };
 use crate::rules::front_guard::{self, GuardState, DEFAULT_UA};
+use crate::rules::scheduler::{bucket_host, HostScheduler, Priority, RequestOutcome};
 use crate::rules::siteguard;
 use reqwest::cookie::Jar;
 use reqwest::Client;
@@ -17,6 +18,7 @@ pub struct EngineContext<'a> {
     pub client: &'a Client,
     pub guard: &'a GuardState,
     pub settings: &'a AppSettings,
+    pub scheduler: &'a HostScheduler,
 }
 
 pub struct FetchedPage {
@@ -137,6 +139,15 @@ pub async fn get_html(
     request_html(ctx, source, "GET", url, None).await
 }
 
+pub async fn get_html_with_priority(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+    priority: Priority,
+) -> Result<FetchedPage, String> {
+    request_html_with_priority(ctx, source, "GET", url, None, priority).await
+}
+
 /// 发起一次页面请求（GET / POST），返回解码后的 HTML。
 pub async fn request_html(
     ctx: &EngineContext<'_>,
@@ -145,14 +156,45 @@ pub async fn request_html(
     url: &str,
     body: Option<&str>,
 ) -> Result<FetchedPage, String> {
+    request_html_with_priority(ctx, source, method, url, body, Priority::Interactive).await
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1000))
+}
+
+/// 所有页面请求都会先经过按站礼貌调度器（HostScheduler）：单站串行、间隔+抖动、
+/// 优先级排队、自适应降速与站点冷却。priority 决定它在站内队列中的先后。
+pub async fn request_html_with_priority(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    priority: Priority,
+) -> Result<FetchedPage, String> {
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 120000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
+    let host = bucket_host(url);
     let mut last_err = String::new();
     let started = Instant::now();
     let mut attempts = 0u32;
     for attempt in 0..=retries {
         attempts = attempt + 1;
+        let permit = match ctx.scheduler.acquire(&host, priority).await {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = e;
+                break;
+            }
+        };
         // 合并书源 header 里的 Cookie、内存 Jar 会话 Cookie 与持久化的登录 / Cloudflare Cookie
         let cookie = url::Url::parse(url)
             .ok()
@@ -194,19 +236,52 @@ pub async fn request_html(
                 let status = resp.status();
                 let final_url = resp.url().to_string();
                 let headers = resp.headers().clone();
-                let bytes = resp.bytes().await.unwrap_or_default();
+                let retry_after_ms = parse_retry_after_ms(&headers);
+                let bytes = match resp.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let latency_ms = permit.elapsed_ms();
+                        permit.finish(RequestOutcome::NetworkError {
+                            timeout: e.is_timeout(),
+                            latency_ms,
+                        });
+                        last_err = format!("读取响应失败: {}", e);
+                        if attempt < retries {
+                            tokio::time::sleep(Duration::from_millis(550 * (attempt as u64 + 1))).await;
+                        }
+                        continue;
+                    }
+                };
                 let text = decode_body(&headers, &bytes);
                 // Cloudflare 人机验证：交给站点守卫（验证窗口）处理后重试
                 if siteguard::is_cloudflare_challenge(status.as_u16(), &headers, &text) {
+                    permit.finish(RequestOutcome::Challenge);
                     return Err(siteguard::cf_error(url));
                 }
+                let latency_ms = permit.elapsed_ms();
                 if status.is_success() && !text.trim().is_empty() {
+                    permit.finish(RequestOutcome::Success {
+                        status: status.as_u16(),
+                        latency_ms,
+                    });
                     return Ok(FetchedPage {
                         final_url,
                         text,
                         status: status.as_u16(),
                         attempts,
                         ms: started.elapsed().as_millis() as u64,
+                    });
+                }
+                if status.is_success() {
+                    permit.finish(RequestOutcome::Success {
+                        status: status.as_u16(),
+                        latency_ms,
+                    });
+                } else {
+                    permit.finish(RequestOutcome::HttpError {
+                        status: status.as_u16(),
+                        retry_after_ms,
+                        latency_ms,
                     });
                 }
                 last_err = format!("HTTP {}（{} 字节）", status.as_u16(), text.len());
@@ -216,6 +291,9 @@ pub async fn request_html(
                 }
             }
             Err(e) => {
+                let timeout = e.is_timeout();
+                let latency_ms = permit.elapsed_ms();
+                permit.finish(RequestOutcome::NetworkError { timeout, latency_ms });
                 last_err = format!("网络请求失败: {}", e);
             }
         }
@@ -291,7 +369,16 @@ pub async fn fetch_detail(
     source: &BookSource,
     book_url: &str,
 ) -> Result<BookInfoData, String> {
-    let page = get_html(ctx, source, book_url).await?;
+    fetch_detail_with_priority(ctx, source, book_url, Priority::Interactive).await
+}
+
+pub async fn fetch_detail_with_priority(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    book_url: &str,
+    priority: Priority,
+) -> Result<BookInfoData, String> {
+    let page = get_html_with_priority(ctx, source, book_url, priority).await?;
     let doc = Html::parse_document(&page.text);
     let f = |rule: &Option<FieldRule>| -> String {
         rule.as_ref()
@@ -329,6 +416,15 @@ pub async fn fetch_toc(
     source: &BookSource,
     toc_url: &str,
 ) -> Result<TocData, String> {
+    fetch_toc_with_priority(ctx, source, toc_url, Priority::Interactive).await
+}
+
+pub async fn fetch_toc_with_priority(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    toc_url: &str,
+    priority: Priority,
+) -> Result<TocData, String> {
     let started = Instant::now();
     let mut current = toc_url.to_string();
     let mut visited: HashSet<String> = HashSet::new();
@@ -340,7 +436,7 @@ pub async fn fetch_toc(
         if current.is_empty() || !visited.insert(current.clone()) {
             break;
         }
-        let page = get_html(ctx, source, &current).await?;
+        let page = get_html_with_priority(ctx, source, &current, priority).await?;
         pages += 1;
         let doc = Html::parse_document(&page.text);
         let list = select_list(&doc, &source.toc.list);
@@ -429,8 +525,78 @@ pub async fn fetch_content(
     chapter_url: &str,
     title_hint: &str,
 ) -> Result<FetchedContent, String> {
+    fetch_content_with_priority(ctx, source, chapter_url, title_hint, Priority::Interactive).await
+}
+
+fn classify_fetch_error(msg: &str, latency_ms: u64) -> RequestOutcome {
+    let lower = msg.to_ascii_lowercase();
+    if siteguard::parse_cf_error(msg).is_some()
+        || lower.contains("cloudflare")
+        || msg.contains("验证码")
+        || lower.contains("captcha")
+    {
+        return RequestOutcome::Challenge;
+    }
+    if msg.contains("429") || lower.contains("too many requests") {
+        return RequestOutcome::HttpError {
+            status: 429,
+            retry_after_ms: None,
+            latency_ms,
+        };
+    }
+    if msg.contains("503") || lower.contains("service unavailable") {
+        return RequestOutcome::HttpError {
+            status: 503,
+            retry_after_ms: None,
+            latency_ms,
+        };
+    }
+    if lower.contains("timeout") || msg.contains("超时") || lower.contains("timed out") {
+        return RequestOutcome::NetworkError {
+            timeout: true,
+            latency_ms,
+        };
+    }
+    if msg.contains("请求失败")
+        || lower.contains("error sending request")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || msg.contains("网络请求失败")
+        || msg.contains("请求异常")
+    {
+        return RequestOutcome::NetworkError {
+            timeout: false,
+            latency_ms,
+        };
+    }
+    // 解析/内容层面的错误说明 HTTP 请求本身已完成
+    RequestOutcome::Success {
+        status: 200,
+        latency_ms,
+    }
+}
+
+pub async fn fetch_content_with_priority(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    chapter_url: &str,
+    title_hint: &str,
+    priority: Priority,
+) -> Result<FetchedContent, String> {
     if let Some(_cfg) = &source.front_guard {
-        let c = front_guard::fetch_content(ctx.client, ctx.guard, source, chapter_url).await?;
+        // FrontGuard 流程内部会连续发多个请求：整段持有该站点许可，保证同站不并发、章节间仍有间隔
+        let permit = ctx.scheduler.acquire(chapter_url, priority).await?;
+        let started = Instant::now();
+        let res = front_guard::fetch_content(ctx.client, ctx.guard, source, chapter_url).await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(_) => permit.finish(RequestOutcome::Success {
+                status: 200,
+                latency_ms,
+            }),
+            Err(e) => permit.finish(classify_fetch_error(e, latency_ms)),
+        }
+        let c = res?;
         let paragraphs = html_fragment_to_paragraphs(&c.content_html);
         let title = if c.title.trim().is_empty() {
             title_hint.to_string()
@@ -447,7 +613,7 @@ pub async fn fetch_content(
         });
     }
 
-    let page = get_html(ctx, source, chapter_url).await?;
+    let page = get_html_with_priority(ctx, source, chapter_url, priority).await?;
     let doc = Html::parse_document(&page.text);
 
     // 正文规则若是 JSON 规则，则尝试把页面作为 JSON 解析

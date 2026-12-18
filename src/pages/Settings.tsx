@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   BookOpen,
   Check,
   Database,
@@ -23,10 +24,10 @@ import { Slider } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
-import { cleanError } from "@/lib/utils";
+import { cleanError, formatMs } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { AppSettings } from "@/lib/types";
+import type { AppSettings, SchedulerStatus } from "@/lib/types";
 
 const readerThemes: { value: AppSettings["readerTheme"]; label: string; bg: string; ink: string }[] = [
   { value: "paper", label: "日间", bg: "#F7F3EA", ink: "#2A2620" },
@@ -51,8 +52,39 @@ export function SettingsPage() {
   const [clearOpen, setClearOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
+  const [schedulerLoading, setSchedulerLoading] = useState(false);
+  const [resettingHost, setResettingHost] = useState<string | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const debounceRef = useRef<number | null>(null);
+
+  const loadSchedulerStatus = async () => {
+    setSchedulerLoading(true);
+    try {
+      setScheduler(await api.getSchedulerStatus());
+    } catch {
+      // 非 Tauri 环境忽略
+    } finally {
+      setSchedulerLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSchedulerStatus();
+  }, []);
+
+  const resetCooldown = async (host?: string) => {
+    setResettingHost(host ?? "*");
+    try {
+      await api.resetSchedulerCooldown(host ?? null);
+      await loadSchedulerStatus();
+      toast.success(host ? `已重置 ${host} 的冷却` : "已重置全部站点冷却");
+    } catch (e) {
+      toast.error("重置失败", cleanError(e));
+    } finally {
+      setResettingHost(null);
+    }
+  };
 
   useEffect(() => {
     setTimeoutDraft(String(settings.timeoutMs));
@@ -328,6 +360,133 @@ export function SettingsPage() {
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
             正文解析采用 Rust 原生 HTTP 引擎（支持 FrontGuard 浏览器证明与滑块验证），不依赖隐藏 WebView，因此比 WebView 方案更快、更稳定。
           </div>
+        </SectionCard>
+
+        {/* 礼貌抓取与自动预取 */}
+        <SectionCard className="p-5 md:p-6 lg:col-span-2">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="grid h-9 w-9 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+                <Activity className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ux-ink)]">礼貌抓取与自动预取</h2>
+                <p className="text-xs text-[var(--ux-ink-2)]">
+                  所有书源请求统一按站点限速排队，避免触发反爬 / 封禁
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void loadSchedulerStatus()}
+              disabled={schedulerLoading}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${schedulerLoading ? "animate-spin" : ""}`} />
+              刷新状态
+            </Button>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-medium text-[var(--ux-ink-2)]">阅读时预取后 N 章</span>
+                <span className="text-xs font-semibold tabular-nums text-[var(--ux-ink)]">
+                  {settings.prefetchChapters === 0 ? "关闭" : `${settings.prefetchChapters} 章`}
+                </span>
+              </div>
+              <Slider
+                min={0}
+                max={5}
+                step={1}
+                value={[settings.prefetchChapters]}
+                onValueChange={(v) =>
+                  v[0] !== undefined && scheduleSave({ prefetchChapters: v[0] }, 200)
+                }
+              />
+              <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                打开一章后，后台按 P1 低优先级依次缓存后 {settings.prefetchChapters || 0}{" "}
+                章（默认 3 章，0 为关闭）。当前章请求始终优先，预取失败静默不影响阅读。
+              </p>
+            </div>
+            <div className="rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+              <p className="mb-1 text-xs font-medium text-[var(--ux-ink)]">调度策略</p>
+              <p>
+                同一站点同一时刻只发 1 个请求（全局最多{" "}
+                {scheduler?.maxGlobalConcurrency ?? 3} 个），基线间隔{" "}
+                {((scheduler?.baseIntervalMs ?? 1300) / 1000).toFixed(1)} 秒并叠加 ±30% 随机抖动。
+              </p>
+              <p className="mt-1">
+                优先级：P0 当前章 &gt; P1 预取 &gt; P2 刷新目录 &gt; P3 整本批量缓存。遇到 403 / 429 /
+                503 / 超时会拉长间隔并进入整站冷却（{Math.round((scheduler?.cooldownBaseMs ?? 30000) / 1000)}
+                秒起指数递增，尊重 Retry-After），连续 3 次触发熔断提示；成功后逐步恢复基线。
+              </p>
+              <p className="mt-1 text-[var(--ux-ink-3)]">
+                冷却状态、任务进度均持久化到本地，重启后仍然有效。
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-[var(--ux-ink-2)]">站点限速状态</p>
+            {scheduler && scheduler.hosts.length > 0 && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => void resetCooldown()}
+                disabled={resettingHost !== null}
+              >
+                全部重置冷却
+              </Button>
+            )}
+          </div>
+          {scheduler && scheduler.hosts.length > 0 ? (
+            <div className="mt-2 space-y-2">
+              {scheduler.hosts.map((h) => (
+                <div
+                  key={h.host}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3.5 py-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-[var(--ux-ink)]">{h.host}</span>
+                      {h.circuitOpen && <Badge tone="danger">熔断中</Badge>}
+                      {h.cooldownRemainingMs > 0 && !h.circuitOpen && (
+                        <Badge tone="warn">
+                          冷却 {Math.ceil(h.cooldownRemainingMs / 1000)} 秒
+                        </Badge>
+                      )}
+                      <span className="text-[11px] text-[var(--ux-ink-3)]">
+                        间隔 {(h.intervalMs / 1000).toFixed(1)} 秒
+                        {h.intervalMs > h.baseIntervalMs
+                          ? `（基线 ${(h.baseIntervalMs / 1000).toFixed(1)} 秒）`
+                          : ""}
+                      </span>
+                    </div>
+                    <p className="mt-1 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+                      请求 {h.totalRequests} 次 · 触发限流/失败 {h.totalBlocks} 次
+                      {h.lastStatus ? ` · 最近状态 HTTP ${h.lastStatus}` : ""}
+                      {h.lastLatencyMs > 0 ? ` · 耗时 ${formatMs(h.lastLatencyMs)}` : ""}
+                      {h.lastError ? ` · ${h.lastError}` : ""}
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => void resetCooldown(h.host)}
+                    disabled={resettingHost !== null}
+                  >
+                    {resettingHost === h.host && <Loader2 className="h-3 w-3 animate-spin" />}
+                    重置冷却
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-2 rounded-2xl border border-dashed border-[var(--ux-line)] px-3.5 py-4 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+              暂无已记录的站点请求。完成搜索、刷新目录或阅读后，这里会显示各站点的当前间隔、冷却倒计时与触发次数。
+            </div>
+          )}
         </SectionCard>
 
         {/* 数据管理 */}

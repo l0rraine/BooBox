@@ -175,6 +175,8 @@ export interface Book {
   currentChapterIdx: number;
   currentChapterTitle: string;
   unread: number;
+  /** 最近一次成功同步目录的时间（毫秒时间戳） */
+  tocSyncedAt: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -260,6 +262,77 @@ export interface AppSettings {
   customFonts: CustomFont[];
   timeoutMs: number;
   maxRetries: number;
+  /** 阅读时自动预取后 N 章（0–5，默认 3） */
+  prefetchChapters: number;
+}
+
+/** 整本批量缓存任务 */
+export interface CacheJob {
+  bookId: string;
+  /** running | paused | cancelled | done | error */
+  status: "running" | "paused" | "cancelled" | "done" | "error" | string;
+  fromIdx: number;
+  toIdx: number;
+  cursorIdx: number;
+  total: number;
+  /** 已处理（缓存命中 + 新抓取成功）的章节数 */
+  done: number;
+  failed: number;
+  /** reading | cooldown | batch */
+  waitReason: string | null;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ShelfRefreshFailure {
+  bookId: string;
+  name: string;
+  error: string;
+}
+
+export interface ShelfRefreshResult {
+  total: number;
+  refreshed: number;
+  skipped: number;
+  failed: ShelfRefreshFailure[];
+  ms: number;
+}
+
+export interface ShelfRefreshEvent {
+  phase: "start" | "progress" | "done" | string;
+  total: number;
+  done: number;
+  refreshed: number;
+  skipped: number;
+  failed: number;
+  bookId: string | null;
+  bookName: string | null;
+  ok: boolean | null;
+  error: string | null;
+  host: string | null;
+}
+
+export interface SchedulerHostStatus {
+  host: string;
+  intervalMs: number;
+  baseIntervalMs: number;
+  cooldownRemainingMs: number;
+  circuitOpen: boolean;
+  consecutiveBlocks: number;
+  totalRequests: number;
+  totalBlocks: number;
+  lastStatus: number | null;
+  lastLatencyMs: number;
+  lastError: string | null;
+}
+
+export interface SchedulerStatus {
+  hosts: SchedulerHostStatus[];
+  baseIntervalMs: number;
+  maxGlobalConcurrency: number;
+  maxIntervalMs: number;
+  cooldownBaseMs: number;
 }
 
 export interface AppOverview {

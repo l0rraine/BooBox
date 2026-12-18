@@ -1,28 +1,35 @@
+mod cache;
 mod db;
 mod models;
 mod rules;
 
+use cache::CacheManager;
 use db::Db;
 use models::*;
 use reqwest::cookie::Jar;
 use rules::engine::{self, EngineContext};
 use rules::front_guard::GuardState;
 use rules::legado;
+use rules::scheduler::{self, HostScheduler, Priority};
 use rules::siteguard::{self, GuardKind};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
+#[derive(Clone)]
 pub struct AppState {
-    db: Db,
-    client: reqwest::Client,
-    guard: Arc<GuardState>,
-    settings: Mutex<AppSettings>,
-    siteguard: siteguard::GuardRuntime,
+    pub(crate) db: Db,
+    pub(crate) client: reqwest::Client,
+    pub(crate) guard: Arc<GuardState>,
+    pub(crate) settings: Arc<Mutex<AppSettings>>,
+    pub(crate) siteguard: Arc<siteguard::GuardRuntime>,
+    pub(crate) scheduler: HostScheduler,
+    pub(crate) cache: CacheManager,
 }
 
 impl AppState {
-    fn settings(&self) -> AppSettings {
+    pub(crate) fn settings(&self) -> AppSettings {
         self.settings
             .lock()
             .map(|g| g.clone())
@@ -162,6 +169,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
     s.max_retries = s.max_retries.min(5);
+    s.prefetch_chapters = s.prefetch_chapters.clamp(0, 5);
     s
 }
 
@@ -282,6 +290,7 @@ async fn test_source(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
+            scheduler: &state.scheduler,
         };
         engine::run_source_test(&ctx, &record.rule, &keyword).await
     };
@@ -299,6 +308,7 @@ async fn test_source(
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
+                    scheduler: &state.scheduler,
                 };
                 result = engine::run_source_test(&ctx, &record.rule, &keyword).await;
             }
@@ -349,10 +359,12 @@ async fn search_books(
     let settings = state.settings();
     let client = state.client.clone();
     let guard = state.guard.clone();
+    let scheduler = state.scheduler.clone();
     let mut futs = Vec::new();
     for source in sources {
         let client = client.clone();
         let guard = guard.clone();
+        let scheduler = scheduler.clone();
         let settings = settings.clone();
         let keyword = keyword.clone();
         futs.push(async move {
@@ -361,6 +373,7 @@ async fn search_books(
                 client: &client,
                 guard: &guard,
                 settings: &settings,
+                scheduler: &scheduler,
             };
             let result = engine::search_source(&ctx, &source.rule, &keyword).await;
             let ms = started.elapsed().as_millis() as u64;
@@ -384,6 +397,7 @@ async fn search_books(
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
+                    scheduler: &state.scheduler,
                 };
                 let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
                 results[i].0 = updated;
@@ -467,6 +481,7 @@ async fn refresh_book(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
+            scheduler: &state.scheduler,
         };
         match engine::fetch_detail(&ctx, &source.rule, &book.url).await {
             Ok(d) => break d,
@@ -506,6 +521,7 @@ async fn refresh_book(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
+            scheduler: &state.scheduler,
         };
         match engine::fetch_toc(&ctx, &source.rule, &toc_url).await {
             Ok(t) => break t,
@@ -526,6 +542,9 @@ async fn refresh_book(
             }
         }
     };
+    if state.db.chapters_mapping_changed(&book_id, &toc.chapters)? {
+        cache::invalidate_job(&state, &book_id, "目录已更新，缓存任务已取消");
+    }
     state.db.save_chapters(&book_id, &toc_url, &toc.chapters)?;
     let updated = state
         .db
@@ -554,6 +573,8 @@ async fn get_chapter_content(
     force_refresh: Option<bool>,
 ) -> Result<ChapterContent, String> {
     let started = Instant::now();
+    // 阅读活动会通知批量缓存（P3）让路
+    state.cache.note_reading();
     let book = state
         .db
         .get_book(&book_id)?
@@ -592,6 +613,7 @@ async fn get_chapter_content(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
+            scheduler: &state.scheduler,
         };
         match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
             Ok(f) => break f,
@@ -633,6 +655,7 @@ fn update_reading_progress(
     idx: i64,
     title: String,
 ) -> Result<Book, String> {
+    // 仅保存进度不代表正在阅读；阅读让路由 get_chapter_content 触发
     state.db.update_progress(&book_id, idx, &title)?;
     state
         .db
@@ -642,6 +665,7 @@ fn update_reading_progress(
 
 #[tauri::command]
 fn remove_book(state: State<'_, AppState>, book_id: String) -> Result<(), String> {
+    cache::invalidate_job(&state, &book_id, "书籍已移出书架");
     state.db.delete_book(&book_id)
 }
 
@@ -663,6 +687,358 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<Ap
 #[tauri::command]
 fn get_overview(state: State<'_, AppState>) -> Result<AppOverview, String> {
     state.db.overview()
+}
+
+/// 书架下拉刷新：按域名分组、同站顺序、单本只刷目录页（1 个请求）。
+/// 10 分钟内已经同步过且目录非空的书籍默认跳过（force 可强制）。
+async fn refresh_single_book(
+    app: &AppHandle,
+    state: &AppState,
+    book: &Book,
+    force: bool,
+) -> Result<bool, String> {
+    let now = db::now_ms();
+    if !force
+        && book.total_chapters > 0
+        && book.toc_synced_at > 0
+        && now.saturating_sub(book.toc_synced_at) < 10 * 60 * 1000
+    {
+        return Ok(false);
+    }
+    let settings = state.settings();
+    let mut source = state
+        .db
+        .get_source(&book.source_id)?
+        .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
+    let mut toc_url = book.toc_url.clone();
+    if toc_url.trim().is_empty() {
+        // 还没同步过详情页：先取详情拿到目录地址
+        let mut detail_retry = true;
+        let detail = loop {
+            let ctx = EngineContext {
+                client: &state.client,
+                guard: &state.guard,
+                settings: &settings,
+                scheduler: &state.scheduler,
+            };
+            match engine::fetch_detail_with_priority(&ctx, &source.rule, &book.url, Priority::Refresh)
+                .await
+            {
+                Ok(d) => break d,
+                Err(e) => {
+                    if detail_retry {
+                        if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                            detail_retry = false;
+                            match verify_cloudflare(app, state, &source, &url).await {
+                                Ok(updated) => {
+                                    source = updated;
+                                    continue;
+                                }
+                                Err(ve) => return Err(humanize_site_error(&e, Some(&ve))),
+                            }
+                        }
+                    }
+                    return Err(humanize_site_error(&e, None));
+                }
+            }
+        };
+        let detail_for_db = engine::BookInfoData {
+            name: if detail.name.trim().is_empty() { book.name.clone() } else { detail.name.clone() },
+            author: if detail.author.trim().is_empty() { book.author.clone() } else { detail.author.clone() },
+            cover: if detail.cover.trim().is_empty() { book.cover.clone() } else { detail.cover.clone() },
+            intro: if detail.intro.trim().is_empty() { book.intro.clone() } else { detail.intro.clone() },
+            kind: if detail.kind.trim().is_empty() { book.kind.clone() } else { detail.kind.clone() },
+            word_count: if detail.word_count.trim().is_empty() { book.word_count.clone() } else { detail.word_count.clone() },
+            last_chapter: if detail.last_chapter.trim().is_empty() { book.last_chapter.clone() } else { detail.last_chapter.clone() },
+            toc_url: detail.toc_url.clone(),
+        };
+        state.db.update_book_detail(&book.id, &detail_for_db)?;
+        toc_url = if detail.toc_url.trim().is_empty() {
+            book.url.clone()
+        } else {
+            detail.toc_url.clone()
+        };
+    }
+    let mut toc_retry = true;
+    let toc = loop {
+        let ctx = EngineContext {
+            client: &state.client,
+            guard: &state.guard,
+            settings: &settings,
+            scheduler: &state.scheduler,
+        };
+        match engine::fetch_toc_with_priority(&ctx, &source.rule, &toc_url, Priority::Refresh).await {
+            Ok(t) => break t,
+            Err(e) => {
+                if toc_retry {
+                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                        toc_retry = false;
+                        match verify_cloudflare(app, state, &source, &url).await {
+                            Ok(updated) => {
+                                source = updated;
+                                continue;
+                            }
+                            Err(ve) => return Err(humanize_site_error(&e, Some(&ve))),
+                        }
+                    }
+                }
+                return Err(humanize_site_error(&e, None));
+            }
+        }
+    };
+    if state.db.chapters_mapping_changed(&book.id, &toc.chapters)? {
+        cache::invalidate_job(state, &book.id, "目录已更新，缓存任务已取消");
+    }
+    state.db.save_chapters(&book.id, &toc_url, &toc.chapters)?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn refresh_shelf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<ShelfRefreshResult, String> {
+    let state = state.inner().clone();
+    let force = force.unwrap_or(false);
+    let books = state.db.list_books()?;
+    let total = books.len();
+    let started = Instant::now();
+    if total == 0 {
+        let _ = app.emit(
+            "shelf-refresh",
+            ShelfRefreshEvent {
+                phase: "done".into(),
+                total: 0,
+                done: 0,
+                refreshed: 0,
+                skipped: 0,
+                failed: 0,
+                book_id: None,
+                book_name: None,
+                ok: None,
+                error: None,
+                host: None,
+            },
+        );
+        return Ok(ShelfRefreshResult {
+            total: 0,
+            refreshed: 0,
+            skipped: 0,
+            failed: Vec::new(),
+            ms: 0,
+        });
+    }
+
+    // 按站点分桶，保持书架顺序（在读优先、最近更新优先）
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Vec<Book>> = HashMap::new();
+    for b in books {
+        let key_url = if b.toc_url.is_empty() { &b.url } else { &b.toc_url };
+        let host = scheduler::bucket_host(key_url);
+        if !groups.contains_key(&host) {
+            order.push(host.clone());
+        }
+        groups.entry(host).or_default().push(b);
+    }
+
+    let _ = app.emit(
+        "shelf-refresh",
+        ShelfRefreshEvent {
+            phase: "start".into(),
+            total,
+            done: 0,
+            refreshed: 0,
+            skipped: 0,
+            failed: 0,
+            book_id: None,
+            book_name: None,
+            ok: None,
+            error: None,
+            host: None,
+        },
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Result<bool, String>,
+    )>();
+    let mut handles = Vec::new();
+    for host in order {
+        let group = groups.remove(&host).unwrap_or_default();
+        let tx = tx.clone();
+        let app2 = app.clone();
+        let state2 = state.clone();
+        let host2 = host.clone();
+        handles.push(tauri::async_runtime::spawn(async move {
+            let mut cooldown_err: Option<String> = None;
+            for book in group {
+                let outcome = if let Some(err) = &cooldown_err {
+                    Err(err.clone())
+                } else {
+                    let r = refresh_single_book(&app2, &state2, &book, force).await;
+                    if let Err(e) = &r {
+                        if e.contains("冷却中") {
+                            cooldown_err = Some(e.clone());
+                        }
+                    }
+                    r
+                };
+                let _ = tx.send((
+                    Some(host2.clone()),
+                    Some(book.id.clone()),
+                    Some(book.name.clone()),
+                    outcome,
+                ));
+            }
+        }));
+    }
+    drop(tx);
+
+    let mut result = ShelfRefreshResult {
+        total,
+        refreshed: 0,
+        skipped: 0,
+        failed: Vec::new(),
+        ms: 0,
+    };
+    let mut done = 0usize;
+    while let Some((host, book_id, book_name, outcome)) = rx.recv().await {
+        done += 1;
+        let (ok_flag, error) = match outcome {
+            Ok(true) => {
+                result.refreshed += 1;
+                (Some(true), None)
+            }
+            Ok(false) => {
+                result.skipped += 1;
+                (Some(true), None)
+            }
+            Err(e) => {
+                result.failed.push(ShelfRefreshFailure {
+                    book_id: book_id.clone().unwrap_or_default(),
+                    name: book_name.clone().unwrap_or_default(),
+                    error: e.clone(),
+                });
+                (Some(false), Some(e))
+            }
+        };
+        let _ = app.emit(
+            "shelf-refresh",
+            ShelfRefreshEvent {
+                phase: "progress".into(),
+                total,
+                done,
+                refreshed: result.refreshed,
+                skipped: result.skipped,
+                failed: result.failed.len(),
+                book_id,
+                book_name,
+                ok: ok_flag,
+                error,
+                host,
+            },
+        );
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    result.ms = started.elapsed().as_millis() as u64;
+    let _ = app.emit(
+        "shelf-refresh",
+        ShelfRefreshEvent {
+            phase: "done".into(),
+            total,
+            done,
+            refreshed: result.refreshed,
+            skipped: result.skipped,
+            failed: result.failed.len(),
+            book_id: None,
+            book_name: None,
+            ok: None,
+            error: None,
+            host: None,
+        },
+    );
+    Ok(result)
+}
+
+/// 阅读时预取后 N 章（P1 低优先级，不阻塞当前章请求）。
+#[tauri::command]
+fn prefetch_chapters(
+    state: State<'_, AppState>,
+    book_id: String,
+    from_idx: i64,
+    count: Option<i64>,
+) -> Result<(), String> {
+    let n = count
+        .unwrap_or_else(|| state.settings().prefetch_chapters)
+        .clamp(0, 5) as usize;
+    if n == 0 {
+        return Ok(());
+    }
+    cache::spawn_prefetch(state.inner().clone(), book_id, from_idx, n);
+    Ok(())
+}
+
+#[tauri::command]
+fn start_bulk_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+    from_idx: Option<i64>,
+    to_idx: Option<i64>,
+) -> Result<CacheJob, String> {
+    cache::start_job(app, state.inner().clone(), book_id, from_idx, to_idx)
+}
+
+#[tauri::command]
+fn pause_bulk_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<CacheJob, String> {
+    cache::pause_job(&app, &state, &book_id)
+}
+
+#[tauri::command]
+fn resume_bulk_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<CacheJob, String> {
+    cache::resume_job(&app, &state, &book_id)
+}
+
+#[tauri::command]
+fn cancel_bulk_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<CacheJob, String> {
+    cache::cancel_job(&app, &state, &book_id)
+}
+
+#[tauri::command]
+fn get_cache_status(state: State<'_, AppState>, book_id: String) -> Result<Option<CacheJob>, String> {
+    cache::get_job(&state, &book_id)
+}
+
+#[tauri::command]
+fn list_cache_jobs(state: State<'_, AppState>) -> Result<Vec<CacheJob>, String> {
+    cache::list_jobs(&state)
+}
+
+#[tauri::command]
+fn get_scheduler_status(state: State<'_, AppState>) -> SchedulerStatus {
+    state.scheduler.status()
+}
+
+#[tauri::command]
+fn reset_scheduler_cooldown(state: State<'_, AppState>, host: Option<String>) -> Result<(), String> {
+    state.scheduler.reset(host.as_deref())
 }
 
 fn font_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -773,6 +1149,8 @@ fn delete_custom_font(app: tauri::AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn clear_cache(state: State<'_, AppState>) -> Result<AppOverview, String> {
+    state.cache.cancel_all();
+    cache::invalidate_all(&state, "缓存已清空");
     state.db.clear_cache()?;
     state.db.overview()
 }
@@ -985,12 +1363,16 @@ pub fn run() {
             let client = engine::make_http_client(jar.clone())
                 .map_err(|e| format!("无法初始化 HTTP 客户端: {}", e))?;
             let guard = Arc::new(GuardState::new(jar));
+            let scheduler = HostScheduler::new(Some(db.clone()));
+            let _ = db.recover_cache_jobs();
             app.manage(AppState {
                 db,
                 client,
                 guard,
-                settings: Mutex::new(settings),
-                siteguard: siteguard::GuardRuntime::new(),
+                settings: Arc::new(Mutex::new(settings)),
+                siteguard: Arc::new(siteguard::GuardRuntime::new()),
+                scheduler,
+                cache: CacheManager::new(),
             });
             Ok(())
         })
@@ -1020,8 +1402,18 @@ pub fn run() {
             read_custom_font,
             delete_custom_font,
             guard_probe,
-                            start_source_login,
-            clear_source_cookies
+            start_source_login,
+            clear_source_cookies,
+            refresh_shelf,
+            prefetch_chapters,
+            start_bulk_cache,
+            pause_bulk_cache,
+            resume_bulk_cache,
+            cancel_bulk_cache,
+            get_cache_status,
+            list_cache_jobs,
+            get_scheduler_status,
+            reset_scheduler_cooldown
         ])
         .run(tauri::generate_context!())
         .expect("error while running book-box");
@@ -1047,10 +1439,12 @@ mod integration_tests {
         let client = engine::make_http_client(jar.clone()).unwrap();
         let guard = GuardState::new(jar);
         let settings = AppSettings::default();
+        let sched = HostScheduler::new(None);
         let ctx = EngineContext {
             client: &client,
             guard: &guard,
             settings: &settings,
+            scheduler: &sched,
         };
         let result = run_source_test(&ctx, &source, "灵植").await;
         println!("{}", serde_json::to_string_pretty(&result).unwrap());

@@ -287,6 +287,8 @@ pub struct Book {
     pub current_chapter_idx: i64,
     pub current_chapter_title: String,
     pub unread: i64,
+    /// 最近一次成功同步目录的时间（毫秒时间戳）
+    pub toc_synced_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -399,10 +401,17 @@ pub struct AppSettings {
     pub custom_fonts: Vec<CustomFont>,
     pub timeout_ms: u64,
     pub max_retries: u32,
+    /// 阅读时自动预取后 N 章（0–5，默认 3）
+    #[serde(default = "default_prefetch_chapters")]
+    pub prefetch_chapters: i64,
 }
 
 fn default_page_turn() -> String {
     "slide".to_string()
+}
+
+fn default_prefetch_chapters() -> i64 {
+    3
 }
 
 impl Default for AppSettings {
@@ -419,8 +428,95 @@ impl Default for AppSettings {
             custom_fonts: Vec::new(),
             timeout_ms: 15000,
             max_retries: 0,
+            prefetch_chapters: 3,
         }
     }
+}
+
+/// 整本批量缓存任务（持久化到 SQLite，可在重启后继续）
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheJob {
+    pub book_id: String,
+    /// running | paused | cancelled | done | error
+    pub status: String,
+    pub from_idx: i64,
+    pub to_idx: i64,
+    /// 下一个待处理的章节序号
+    pub cursor_idx: i64,
+    pub total: i64,
+    /// 已处理（缓存命中 + 新抓取成功）的章节数
+    pub done: i64,
+    pub failed: i64,
+    /// 当前等待原因：reading | cooldown | batch
+    pub wait_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 书架下拉刷新（全部书籍目录）的进度事件与结果
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfRefreshFailure {
+    pub book_id: String,
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfRefreshResult {
+    pub total: usize,
+    pub refreshed: usize,
+    pub skipped: usize,
+    pub failed: Vec<ShelfRefreshFailure>,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShelfRefreshEvent {
+    /// start | progress | done
+    pub phase: String,
+    pub total: usize,
+    pub done: usize,
+    pub refreshed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub book_id: Option<String>,
+    pub book_name: Option<String>,
+    pub ok: Option<bool>,
+    pub error: Option<String>,
+    pub host: Option<String>,
+}
+
+/// 单个站点的礼貌抓取状态（设置页展示用）
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerHostStatus {
+    pub host: String,
+    /// 当前自适应后的请求间隔（未含随机抖动）
+    pub interval_ms: u64,
+    pub base_interval_ms: u64,
+    pub cooldown_remaining_ms: u64,
+    pub circuit_open: bool,
+    pub consecutive_blocks: u32,
+    pub total_requests: u64,
+    pub total_blocks: u64,
+    pub last_status: Option<u16>,
+    pub last_latency_ms: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerStatus {
+    pub hosts: Vec<SchedulerHostStatus>,
+    pub base_interval_ms: u64,
+    pub max_global_concurrency: usize,
+    pub max_interval_ms: u64,
+    pub cooldown_base_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
