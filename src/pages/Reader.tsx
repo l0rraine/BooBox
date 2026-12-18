@@ -865,6 +865,19 @@ export function ReaderPage() {
                   }
             }
           >
+            <div
+              className={paged ? "absolute z-10 overflow-hidden" : "contents"}
+              style={
+                paged
+                  ? {
+                      left: `${offsetLeft}px`,
+                      top: `${padYTop}px`,
+                      width: `${contentW}px`,
+                      height: `${pageH}px`,
+                    }
+                  : undefined
+              }
+            >
             <article
               ref={pagerRef as React.RefObject<HTMLElement>}
               className={
@@ -875,8 +888,8 @@ export function ReaderPage() {
               style={
                 paged
                   ? {
-                      left: `${offsetLeft}px`,
-                      top: `${padYTop}px`,
+                      left: "0px",
+                      top: "0px",
                       width: `${contentW}px`,
                       height: `${pageH}px`,
                       columnWidth: `${singleW}px`,
@@ -1056,6 +1069,7 @@ export function ReaderPage() {
             </motion.div>
           )}
         </article>
+            </div>
           </main>
         </div>
       </div>
