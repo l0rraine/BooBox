@@ -24,6 +24,8 @@ import { api } from "@/lib/api";
 import { cleanError, formatMs } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
+import { FontPickerDialog } from "@/components/FontPickerDialog";
+import { cssFamilyOf, isCustomFamily, loadAllCustomFonts, customFontIdOf } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
 
 const serifStack = "var(--font-reading-serif)";
@@ -79,6 +81,8 @@ export function ReaderPage() {
 
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // 自定义字体加载完成后 +1，触发一次重新分页（字体度量变了，页数要重算）
+  const [fontEpoch, setFontEpoch] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestTokenRef = useRef(0);
@@ -347,6 +351,17 @@ export function ReaderPage() {
     return () => ro.disconnect();
   }, [booted]);
 
+  // 自定义字体：启动时把落盘的字体注册进 document.fonts
+  useEffect(() => {
+    let alive = true;
+    void loadAllCustomFonts(settings.customFonts).then(() => {
+      if (alive) setFontEpoch((n) => n + 1);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [settings.customFonts]);
+
   // 重新计算本章页数
   useEffect(() => {
     if (!paged) {
@@ -370,7 +385,7 @@ export function ReaderPage() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [paged, content, paragraphs, settings.fontSize, settings.lineHeight, settings.paragraphGap, contentW, pageH, stride, pageGap]);
+  }, [paged, content, paragraphs, settings.fontSize, settings.lineHeight, settings.paragraphGap, settings.fontFamily, fontEpoch, contentW, pageH, stride, pageGap]);
 
   // 翻页位移（只改 transform，交给 GPU 合成）
   useEffect(() => {
@@ -527,12 +542,8 @@ export function ReaderPage() {
           ? "reader-green"
           : "reader-night";
 
-  const fontClass =
-    settings.fontFamily === "serif"
-      ? "font-reading-serif"
-      : settings.fontFamily === "sans"
-        ? "font-reading-sans"
-        : "font-reading-kai";
+  // 正文实际使用的 font-family：内置字体走 CSS 变量，自定义字体走 FontFace 注册的家族名
+  const fontFamilyCss = cssFamilyOf(settings.fontFamily, settings.customFonts);
 
   if (!booted) {
     return (
@@ -675,8 +686,8 @@ export function ReaderPage() {
               ref={pagerRef as React.RefObject<HTMLElement>}
               className={
                 paged
-                  ? `${fontClass} absolute overflow-visible`
-                  : `${fontClass} mx-auto w-full px-5 py-8 md:px-8 md:py-12`
+                  ? "absolute overflow-visible"
+                  : "mx-auto w-full px-5 py-8 md:px-8 md:py-12"
               }
               style={
                 paged
@@ -688,6 +699,7 @@ export function ReaderPage() {
                       columnWidth: `${contentW}px`,
                       columnGap: `${pageGap}px`,
                       columnFill: "auto" as const,
+                      fontFamily: fontFamilyCss,
                       fontSize: `${settings.fontSize}px`,
                       lineHeight: settings.lineHeight,
                       willChange: "transform",
@@ -697,6 +709,7 @@ export function ReaderPage() {
                     }
                   : {
                       maxWidth: `${settings.pageWidth}px`,
+                      fontFamily: fontFamilyCss,
                       fontSize: `${settings.fontSize}px`,
                       lineHeight: settings.lineHeight,
                       ["--reader-line-height" as string]: String(settings.lineHeight),
@@ -905,6 +918,7 @@ export function ReaderPage() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
+        themeClass={readerThemeClass}
         onPatch={patchSettings}
         onReload={() => reloadChapter(true)}
       />
@@ -1242,16 +1256,20 @@ function SettingsDrawer({
   open,
   onClose,
   settings,
+  themeClass,
   onPatch,
   onReload,
 }: {
   open: boolean;
   onClose: () => void;
   settings: AppSettings;
+  themeClass: string;
   onPatch: (patch: Partial<AppSettings>) => void;
   onReload: () => void;
 }) {
+  const [fontOpen, setFontOpen] = useState(false);
   return (
+    <>
     <ReaderDrawer
       open={open}
       onClose={onClose}
@@ -1320,6 +1338,43 @@ function SettingsDrawer({
               );
             })}
           </div>
+          {(() => {
+            const customActive = isCustomFamily(settings.fontFamily);
+            const currentId = customFontIdOf(settings.fontFamily);
+            const currentName =
+              settings.customFonts?.find((f) => f.id === currentId)?.name ?? "未选择";
+            return (
+              <button
+                type="button"
+                onClick={() => setFontOpen(true)}
+                className={`mt-2 flex w-full items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
+                  customActive
+                    ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                    : "border-dashed border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                }`}
+              >
+                <span
+                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-lg leading-none"
+                  style={{
+                    fontFamily: customActive
+                      ? cssFamilyOf(settings.fontFamily, settings.customFonts)
+                      : undefined,
+                  }}
+                >
+                  书
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[13px] font-medium">自定义字体</span>
+                  <span className="block truncate text-[11px] text-[var(--rd-muted)]">
+                    {customActive ? `当前：${currentName}` : "从本地导入 ttf / otf 字体文件"}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[11px] font-medium text-[var(--rd-accent)]">
+                  {customActive ? "更换" : "选择"}
+                </span>
+              </button>
+            );
+          })()}
         </section>
 
         {/* 字号 */}
@@ -1469,5 +1524,16 @@ function SettingsDrawer({
         </section>
       </div>
     </ReaderDrawer>
+    <FontPickerDialog
+      open={fontOpen && open}
+      settings={settings}
+      themeClass={themeClass}
+      onClose={() => setFontOpen(false)}
+      onApply={(fontFamily) => onPatch({ fontFamily })}
+      onFontsChange={(fonts) => {
+        onPatch({ customFonts: fonts });
+      }}
+    />
+    </>
   );
 }

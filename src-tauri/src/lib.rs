@@ -35,7 +35,15 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["paper", "sepia", "green", "night"].contains(&s.reader_theme.as_str()) {
         s.reader_theme = "paper".into();
     }
-    if !["serif", "sans", "kai"].contains(&s.font_family.as_str()) {
+    // 只保留文件仍存在的自定义字体，避免设置里残留幽灵字体
+    s.custom_fonts
+        .retain(|f| !f.id.is_empty() && std::path::Path::new(&f.path).exists());
+    let custom_ok = s
+        .font_family
+        .strip_prefix("custom:")
+        .map(|id| s.custom_fonts.iter().any(|f| f.id == id))
+        .unwrap_or(false);
+    if !["serif", "sans", "kai"].contains(&s.font_family.as_str()) && !custom_ok {
         s.font_family = "serif".into();
     }
     s.font_size = s.font_size.clamp(12.0, 34.0);
@@ -416,6 +424,112 @@ fn get_overview(state: State<'_, AppState>) -> Result<AppOverview, String> {
     state.db.overview()
 }
 
+fn font_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法定位数据目录: {}", e))?
+        .join("fonts");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建字体目录失败: {}", e))?;
+    Ok(dir)
+}
+
+fn safe_font_id(id: &str) -> Result<&str, String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("字体标识非法".into());
+    }
+    Ok(id)
+}
+
+/// 把前端读到的字体字节落盘到应用数据目录，返回字体记录（id 取内容哈希前 16 位，重复导入自动复用）。
+#[tauri::command]
+fn save_custom_font(
+    app: tauri::AppHandle,
+    name: String,
+    ext: String,
+    data_base64: String,
+) -> Result<CustomFont, String> {
+    use base64::Engine;
+
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !["ttf", "otf", "ttc", "woff", "woff2"].contains(&ext.as_str()) {
+        return Err("只支持 ttf / otf / ttc / woff / woff2 字体文件".into());
+    }
+    let payload = data_base64.trim();
+    let payload = payload
+        .split_once(',')
+        .filter(|(head, _)| head.contains("base64"))
+        .map(|(_, tail)| tail)
+        .unwrap_or(payload);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload.as_bytes())
+        .map_err(|e| format!("字体数据解析失败: {}", e))?;
+    if bytes.len() < 512 {
+        return Err("字体文件为空或已损坏".into());
+    }
+    if bytes.len() > 60 * 1024 * 1024 {
+        return Err("字体文件过大（上限 60MB）".into());
+    }
+    let id = sha256_hex(&bytes)[..16].to_string();
+    let dir = font_dir(&app)?;
+    let path = dir.join(format!("{}.{}", id, ext));
+    if !path.exists() {
+        std::fs::write(&path, &bytes).map_err(|e| format!("保存字体失败: {}", e))?;
+    }
+    let trimmed = name.trim();
+    let name = if trimmed.is_empty() {
+        "自定义字体".to_string()
+    } else {
+        trimmed.chars().take(40).collect()
+    };
+    Ok(CustomFont {
+        id,
+        name,
+        path: path.to_string_lossy().to_string(),
+    })
+}
+
+/// 读回字体字节（base64），前端用 FontFace 注册到 document.fonts。
+#[tauri::command]
+fn read_custom_font(app: tauri::AppHandle, id: String) -> Result<String, String> {
+    use base64::Engine;
+
+    let id = safe_font_id(&id)?;
+    let dir = font_dir(&app)?;
+    let mut found: Option<std::path::PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if stem == id {
+                found = Some(path);
+                break;
+            }
+        }
+    }
+    let path = found.ok_or_else(|| "字体文件不存在，请重新导入".to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取字体失败: {}", e))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[tauri::command]
+fn delete_custom_font(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let id = safe_font_id(&id)?;
+    let dir = font_dir(&app)?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if stem == id {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn clear_cache(state: State<'_, AppState>) -> Result<AppOverview, String> {
     state.db.clear_cache()?;
@@ -568,7 +682,10 @@ pub fn run() {
             get_overview,
             clear_cache,
             read_text_file,
-            cache_cover
+            cache_cover,
+            save_custom_font,
+            read_custom_font,
+            delete_custom_font
         ])
         .run(tauri::generate_context!())
         .expect("error while running book-box");

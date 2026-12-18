@@ -338,12 +338,23 @@ pub struct SourceTestResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CustomFont {
+    /// 字体文件内容 sha256 前 16 位，同时也是文件名
+    pub id: String,
+    /// 显示名（默认取文件名）
+    pub name: String,
+    /// 落盘绝对路径
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     /// dark | light | system
     pub theme: String,
     /// paper | sepia | green | night
     pub reader_theme: String,
-    /// serif | sans | kai
+    /// serif | sans | kai | custom:<id>
     pub font_family: String,
     pub font_size: f64,
     pub line_height: f64,
@@ -352,6 +363,9 @@ pub struct AppSettings {
     /// slide | curl | scroll | none
     #[serde(default = "default_page_turn")]
     pub page_turn: String,
+    /// 用户导入的自定义字体
+    #[serde(default)]
+    pub custom_fonts: Vec<CustomFont>,
     pub timeout_ms: u64,
     pub max_retries: u32,
 }
@@ -371,6 +385,7 @@ impl Default for AppSettings {
             page_width: 760,
             paragraph_gap: 0.95,
             page_turn: "slide".into(),
+            custom_fonts: Vec::new(),
             timeout_ms: 15000,
             max_retries: 0,
         }

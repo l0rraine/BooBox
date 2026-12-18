@@ -44,6 +44,7 @@ export const defaultSettings: AppSettings = {
   pageWidth: 760,
   paragraphGap: 0.95,
   pageTurn: "slide",
+  customFonts: [],
   timeoutMs: 15000,
   maxRetries: 0,
 };

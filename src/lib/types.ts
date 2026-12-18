@@ -211,16 +211,28 @@ export interface SourceTestResult {
   chapterSample: string | null;
 }
 
+export interface CustomFont {
+  /** 字体内容 sha256 前 16 位，同时是文件名 */
+  id: string;
+  /** 显示名，默认取文件名 */
+  name: string;
+  /** 落盘绝对路径 */
+  path: string;
+}
+
 export interface AppSettings {
   theme: "dark" | "light" | "system";
   readerTheme: "paper" | "sepia" | "green" | "night";
-  fontFamily: "serif" | "sans" | "kai";
+  /** serif | sans | kai | custom:<字体 id> */
+  fontFamily: "serif" | "sans" | "kai" | `custom:${string}`;
   fontSize: number;
   lineHeight: number;
   pageWidth: number;
   paragraphGap: number;
   /** 翻页动画：slide 滑动 | curl 仿真 | scroll 滚动 | none 无动画 */
   pageTurn: "slide" | "curl" | "scroll" | "none";
+  /** 导入的自定义字体 */
+  customFonts: CustomFont[];
   timeoutMs: number;
   maxRetries: number;
 }
