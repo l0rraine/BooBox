@@ -56,6 +56,11 @@ Windows 构建产物：
 > 再在 `src-tauri/gen/android` 目录执行 Gradle 并跳过 Rust 任务：
 > `gradlew :app:assembleArm64Debug -x rustBuildArm64Debug`（x86_64 为 `assembleX86_64Debug -x rustBuildX86_64Debug`）。
 > 生成的 debug APK 自带前端资源（已嵌入 `.so`），可直接安装到对应架构设备或模拟器。
+> `jniLibs` 下只保留要打包的 ABI，多个 ABI 目录混放会让增量构建把两份 `.so` 都塞进 APK（体积翻倍）；
+> 换 ABI 时先删掉另一份，或先 `gradlew :app:clean`。
+
+Android 端固定竖屏：`src-tauri/gen/android/app/src/main/AndroidManifest.xml` 中 `MainActivity` 的
+`android:screenOrientation="portrait"`。想放开旋转改成 `fullSensor` 或直接删掉该属性即可，改完重新打包 APK。
 
 ## 书源导入与转换
 
