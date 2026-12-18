@@ -404,6 +404,27 @@ pub struct AppSettings {
     /// 阅读时自动预取后 N 章（0–5，默认 3）
     #[serde(default = "default_prefetch_chapters")]
     pub prefetch_chapters: i64,
+    /// 正文字重（400 / 500 / 600）
+    #[serde(default = "default_font_weight")]
+    pub font_weight: i64,
+    /// 字间距（em）
+    #[serde(default = "default_letter_spacing")]
+    pub letter_spacing: f64,
+    /// 段首缩进 2em
+    #[serde(default = "default_paragraph_indent")]
+    pub paragraph_indent: bool,
+    /// justify | left
+    #[serde(default = "default_text_align")]
+    pub text_align: String,
+    /// 双页排版：auto（横屏 / 宽屏自动）| single | spread
+    #[serde(default = "default_dual_page")]
+    pub dual_page: String,
+    /// 书边页叠效果
+    #[serde(default = "default_book_edges")]
+    pub book_edges: bool,
+    /// 纸张质感：none | subtle | paper | linen
+    #[serde(default = "default_paper_texture")]
+    pub paper_texture: String,
 }
 
 fn default_page_turn() -> String {
@@ -412,6 +433,34 @@ fn default_page_turn() -> String {
 
 fn default_prefetch_chapters() -> i64 {
     3
+}
+
+fn default_font_weight() -> i64 {
+    400
+}
+
+fn default_letter_spacing() -> f64 {
+    0.01
+}
+
+fn default_paragraph_indent() -> bool {
+    true
+}
+
+fn default_text_align() -> String {
+    "justify".to_string()
+}
+
+fn default_dual_page() -> String {
+    "auto".to_string()
+}
+
+fn default_book_edges() -> bool {
+    true
+}
+
+fn default_paper_texture() -> String {
+    "paper".to_string()
 }
 
 impl Default for AppSettings {
@@ -429,6 +478,13 @@ impl Default for AppSettings {
             timeout_ms: 15000,
             max_retries: 0,
             prefetch_chapters: 3,
+            font_weight: 400,
+            letter_spacing: 0.01,
+            paragraph_indent: true,
+            text_align: "justify".into(),
+            dual_page: "auto".into(),
+            book_edges: true,
+            paper_texture: "paper".into(),
         }
     }
 }

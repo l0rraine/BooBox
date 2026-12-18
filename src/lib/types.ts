@@ -264,6 +264,20 @@ export interface AppSettings {
   maxRetries: number;
   /** 阅读时自动预取后 N 章（0–5，默认 3） */
   prefetchChapters: number;
+  /** 正文字重 400 / 500 / 600 */
+  fontWeight: number;
+  /** 字间距（em） */
+  letterSpacing: number;
+  /** 段首缩进 2em */
+  paragraphIndent: boolean;
+  /** 段落对齐：justify 两端对齐 | left 左对齐 */
+  textAlign: "justify" | "left";
+  /** 双页排版：auto 横屏/宽屏自动 | single 单页 | spread 双页 */
+  dualPage: "auto" | "single" | "spread";
+  /** 书边页叠效果 */
+  bookEdges: boolean;
+  /** 纸张质感：none | subtle | paper | linen */
+  paperTexture: "none" | "subtle" | "paper" | "linen";
 }
 
 /** 整本批量缓存任务 */

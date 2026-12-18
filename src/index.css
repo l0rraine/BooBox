@@ -216,6 +216,9 @@ html[data-theme="light"] .ambient::after {
   --rd-ink-rgb: 42 38 32;
   --rd-bg-rgb: 247 243 234;
   --rd-bg-2-rgb: 239 233 219;
+  --rd-paper: #FCF9F2;
+  --rd-desk: #E8E0CF;
+  --rd-desk-2: #D9CEB9;
 }
 
 .reader-sepia {
@@ -230,6 +233,9 @@ html[data-theme="light"] .ambient::after {
   --rd-ink-rgb: 58 46 30;
   --rd-bg-rgb: 237 226 203;
   --rd-bg-2-rgb: 227 213 184;
+  --rd-paper: #F3E7CE;
+  --rd-desk: #DDCDAA;
+  --rd-desk-2: #CAB68F;
 }
 
 .reader-green {
@@ -244,6 +250,9 @@ html[data-theme="light"] .ambient::after {
   --rd-ink-rgb: 31 50 37;
   --rd-bg-rgb: 220 232 220;
   --rd-bg-2-rgb: 206 221 206;
+  --rd-paper: #E8F1E7;
+  --rd-desk: #C9D9C9;
+  --rd-desk-2: #B7CCB8;
 }
 
 .reader-night {
@@ -258,25 +267,247 @@ html[data-theme="light"] .ambient::after {
   --rd-ink-rgb: 216 212 202;
   --rd-bg-rgb: 17 18 24;
   --rd-bg-2-rgb: 23 25 35;
+  --rd-paper: #171922;
+  --rd-desk: #07080D;
+  --rd-desk-2: #0D0F17;
 }
 
 .reader-shell {
+  --paper-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.82' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='table' tableValues='0 .32'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   background:
     radial-gradient(1200px 680px at 50% -12%, rgb(var(--rd-accent-rgb) / 0.10), transparent 68%),
-    linear-gradient(180deg, var(--rd-bg), var(--rd-bg-2));
+    linear-gradient(180deg, var(--rd-desk), var(--rd-desk-2));
   color: var(--rd-ink);
   transition: background 0.45s var(--ux-ease), color 0.3s var(--ux-ease);
 }
 
 .reader-article p {
-  text-indent: 2em;
+  text-indent: var(--reader-indent, 2em);
   margin: 0;
-  letter-spacing: 0.01em;
+  letter-spacing: inherit;
+  line-break: strict;
+  word-break: normal;
   overflow-wrap: anywhere;
+  orphans: 2;
+  widows: 2;
+  text-align: inherit;
+  text-justify: inter-ideograph;
+  text-spacing-trim: space-first;
+  hanging-punctuation: allow-end;
+}
+
+.reader-article {
+  text-align: var(--reader-text-align, justify);
+  text-justify: inter-ideograph;
+  line-break: strict;
+  font-kerning: normal;
+  font-feature-settings: "kern" 1;
+  text-rendering: optimizeLegibility;
 }
 
 .reader-article p + p {
   margin-top: calc(var(--reader-line-height, 1.85) * 1em * var(--reader-paragraph-gap, 0.95));
+}
+
+/* ---------- 纸张、书边与书脊 ---------- */
+.reader-paper-surface {
+  position: absolute;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: 3px;
+  background-color: var(--rd-paper);
+  box-shadow:
+    0 22px 46px -24px rgba(0, 0, 0, 0.5),
+    0 3px 7px rgba(0, 0, 0, 0.16),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  isolation: isolate;
+}
+
+.reader-paper-sheet {
+  position: relative;
+  border-radius: 3px;
+  background-color: var(--rd-paper);
+  box-shadow:
+    0 18px 40px -26px rgba(0, 0, 0, 0.45),
+    0 2px 6px rgba(0, 0, 0, 0.1),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  isolation: isolate;
+}
+
+.reader-paper-texture {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.reader-paper-sheet > :not(.reader-paper-texture) {
+  position: relative;
+  z-index: 1;
+}
+
+.paper-tex-subtle > .reader-paper-texture {
+  opacity: 0.32;
+  background-image: var(--paper-grain);
+  background-size: 160px 160px;
+  mix-blend-mode: multiply;
+}
+
+.paper-tex-paper > .reader-paper-texture {
+  opacity: 0.55;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(92, 72, 42, 0.035) 0px,
+      rgba(92, 72, 42, 0.035) 1px,
+      transparent 1px,
+      transparent 4px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.05) 0px,
+      rgba(255, 255, 255, 0.05) 1px,
+      transparent 1px,
+      transparent 7px
+    ),
+    var(--paper-grain);
+  background-size: auto, auto, 180px 180px;
+  mix-blend-mode: multiply;
+}
+
+.paper-tex-linen > .reader-paper-texture {
+  opacity: 0.66;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(70, 54, 32, 0.07) 0px,
+      rgba(70, 54, 32, 0.07) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(70, 54, 32, 0.055) 0px,
+      rgba(70, 54, 32, 0.055) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    var(--paper-grain);
+  background-size: auto, auto, 140px 140px;
+  mix-blend-mode: multiply;
+}
+
+.reader-night .paper-tex-subtle > .reader-paper-texture,
+.reader-night .paper-tex-paper > .reader-paper-texture,
+.reader-night .paper-tex-linen > .reader-paper-texture {
+  mix-blend-mode: screen;
+  filter: invert(1);
+}
+
+.reader-night .paper-tex-subtle > .reader-paper-texture {
+  opacity: 0.16;
+}
+
+.reader-night .paper-tex-paper > .reader-paper-texture {
+  opacity: 0.24;
+}
+
+.reader-night .paper-tex-linen > .reader-paper-texture {
+  opacity: 0.26;
+}
+
+.reader-book-edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.reader-book-edge.left {
+  left: 0;
+}
+
+.reader-book-edge.right {
+  right: 0;
+}
+
+.reader-edge-layer {
+  position: absolute;
+  width: 2px;
+  background-color: var(--rd-paper);
+  box-shadow:
+    inset 1px 0 0 rgba(255, 255, 255, 0.3),
+    inset -1px 0 0 rgba(0, 0, 0, 0.32),
+    0 0 1px rgba(0, 0, 0, 0.16);
+}
+
+.edge-layer-0 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.06), rgba(0, 0, 0, 0.06));
+}
+
+.edge-layer-1 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.1), rgba(0, 0, 0, 0.1));
+}
+
+.edge-layer-2 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.14));
+}
+
+.edge-layer-3 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0.18));
+}
+
+.edge-layer-4 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0.22));
+}
+
+.edge-layer-5 {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.26), rgba(0, 0, 0, 0.26));
+}
+
+.reader-spine {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(0, 0, 0, 0.035) 32%,
+      rgba(0, 0, 0, 0.16) 49%,
+      rgba(255, 255, 255, 0.22) 51%,
+      rgba(0, 0, 0, 0.1) 60%,
+      transparent 100%
+    );
+}
+
+.reader-night .reader-spine {
+  background:
+    linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(0, 0, 0, 0.28) 36%,
+      rgba(0, 0, 0, 0.55) 50%,
+      rgba(255, 255, 255, 0.08) 52%,
+      rgba(0, 0, 0, 0.3) 66%,
+      transparent 100%
+    );
+}
+
+.reader-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    120% 95% at 50% 45%,
+    transparent 58%,
+    rgba(0, 0, 0, 0.08) 100%
+  );
 }
 
 .font-reading-serif {

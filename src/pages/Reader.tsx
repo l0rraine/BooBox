@@ -56,6 +56,40 @@ const pageTurnOptions: {
   { value: "none", label: "无动画", hint: "瞬间切换，最省电" },
 ];
 
+const fontWeightOptions: { value: number; label: string; sample: string }[] = [
+  { value: 400, label: "常规", sample: "Aa" },
+  { value: 500, label: "中等", sample: "Aa" },
+  { value: 600, label: "偏粗", sample: "Aa" },
+];
+
+const textAlignOptions: { value: AppSettings["textAlign"]; label: string; hint: string }[] = [
+  { value: "justify", label: "两端对齐", hint: "左右边缘齐整，长段更接近纸书" },
+  { value: "left", label: "左对齐", hint: "右侧自然参差，字距更均匀" },
+];
+
+const dualPageOptions: { value: AppSettings["dualPage"]; label: string; hint: string }[] = [
+  { value: "auto", label: "自动", hint: "横屏或宽屏自动双页，其余单页" },
+  { value: "single", label: "单页", hint: "始终单栏阅读" },
+  { value: "spread", label: "双页", hint: "始终并排两页（滚动模式除外）" },
+];
+
+const paperTextureOptions: {
+  value: AppSettings["paperTexture"];
+  label: string;
+  hint: string;
+}[] = [
+  { value: "none", label: "无", hint: "纯色纸面" },
+  { value: "subtle", label: "细纸", hint: "细腻纸浆颗粒" },
+  { value: "paper", label: "纸纹", hint: "细颗粒与横向纸纤维" },
+  { value: "linen", label: "亚麻", hint: "交织纹理，质感最明显" },
+];
+
+const BOOK_EDGE_WIDTH = 12;
+const BOOK_EDGE_LAYERS = 6;
+const BOOK_EDGE_INSET = 1.2;
+const BOOK_EDGE_SPREAD_GUTTER = 60;
+const BOOK_EDGE_SPREAD_MIN_WIDTH = 960;
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>();
   const [searchParams] = useSearchParams();
@@ -318,20 +352,57 @@ export function ReaderPage() {
   const hasNext = currentIdx >= 0 && currentIdx < chapters.length - 1;
 
   // ---------- 分页排版 ----------
+  // 正文实际使用的 font-family：内置字体走 CSS 变量，自定义字体走 FontFace 注册的家族名
+  const fontFamilyCss = cssFamilyOf(settings.fontFamily, settings.customFonts);
   const paged = settings.pageTurn !== "scroll";
-  const padX = size.w >= 768 ? 40 : 20;
-  // Android 端 WebView 铺到状态栏下方且 env(safe-area-inset-*) 返回 0，这里手动留出状态栏高度
   const androidUA = /Android/i.test(navigator.userAgent);
-  const padYTop = androidUA ? 34 : 18;
-  const padYBottom = androidUA ? 26 : 18;
-  const contentW = Math.max(
-    240,
-    Math.min(Math.max(size.w - padX * 2, 240), settings.pageWidth),
-  );
-  const pageGap = Math.max(28, padX * 2);
-  const stride = contentW + pageGap;
+  const isLandscape = size.w > size.h * 1.08;
+  const spreadWanted =
+    settings.dualPage === "spread" ||
+    (settings.dualPage === "auto" && size.w >= BOOK_EDGE_SPREAD_MIN_WIDTH && isLandscape);
+  const spread = paged && spreadWanted;
+  const colsPerView = spread ? 2 : 1;
+  const edgeW = paged && settings.bookEdges ? BOOK_EDGE_WIDTH : 0;
+  const outerPad = size.w >= 768 ? 28 : 10;
+  const innerPadX = size.w >= 768 ? 40 : 20;
+  const paperPadY = 22;
+  // Android 端 WebView 铺到状态栏下方且 env(safe-area-inset-*) 返回 0，这里手动留出状态栏高度
+  const padYTop = androidUA ? 34 : 26;
+  const padYBottom = androidUA ? 26 : 26;
+  const usableW = Math.max(260, size.w - (outerPad + edgeW + innerPadX) * 2);
+  const pageGap = Math.max(44, innerPadX * 2);
+  const columnGap = spread ? BOOK_EDGE_SPREAD_GUTTER : pageGap;
+  const singleW = spread
+    ? Math.max(220, Math.min((usableW - columnGap) / 2, settings.pageWidth))
+    : Math.max(220, Math.min(usableW, settings.pageWidth));
+  const contentW = spread ? singleW * 2 + columnGap : singleW;
+  // 单页宽度 = 单栏宽度 + 栏间距，CSS 多栏的每一栏是一页
+  const stride = singleW + columnGap;
   const pageH = Math.max(160, size.h - padYTop - padYBottom);
-  const offsetLeft = Math.max(0, (size.w - contentW) / 2);
+  const paperW = contentW + (edgeW + innerPadX) * 2;
+  const paperLeft = Math.max(outerPad, (size.w - paperW) / 2);
+  const offsetLeft = paperLeft + edgeW + innerPadX;
+  const viewCount = Math.max(1, Math.ceil(pageCount / colsPerView));
+  const viewIdx = Math.floor(pageIdx / colsPerView);
+  const pageLabel =
+    colsPerView === 2
+      ? `第 ${Math.min(pageIdx + 1, pageCount)}–${Math.min(pageIdx + 2, pageCount)} / ${pageCount} 页`
+      : `本章第 ${pageIdx + 1} / ${pageCount} 页`;
+  const paperTextureClass = `paper-tex-${settings.paperTexture}`;
+  const readerArticleVars = {
+    ["--reader-line-height" as string]: String(settings.lineHeight),
+    ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
+    ["--reader-indent" as string]: settings.paragraphIndent ? "2em" : "0em",
+    ["--reader-text-align" as string]: settings.textAlign,
+  } as React.CSSProperties;
+  const typographyStyle: React.CSSProperties = {
+    fontFamily: fontFamilyCss,
+    fontSize: `${settings.fontSize}px`,
+    fontWeight: settings.fontWeight,
+    lineHeight: settings.lineHeight,
+    letterSpacing: `${settings.letterSpacing}em`,
+    textAlign: settings.textAlign,
+  };
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -367,9 +438,13 @@ export function ReaderPage() {
       if (cancelled) return;
       const total = el.scrollWidth;
       if (total <= 0) return;
-      const n = Math.max(1, Math.round((total + pageGap) / stride));
+      const n = Math.max(1, Math.round((total + columnGap) / stride));
       setPageCount(n);
-      setPageIdx((p) => Math.max(0, Math.min(p, n - 1)));
+      setPageIdx((p) => {
+        const maxStart = Math.max(0, (Math.ceil(n / colsPerView) - 1) * colsPerView);
+        const clamped = Math.max(0, Math.min(p, n - 1));
+        return Math.min(maxStart, clamped - (clamped % colsPerView));
+      });
     };
     const timer = window.setTimeout(measure, 40);
     void document.fonts?.ready.then(measure).catch(() => {});
@@ -377,7 +452,37 @@ export function ReaderPage() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [paged, content, paragraphs, settings.fontSize, settings.lineHeight, settings.paragraphGap, settings.fontFamily, fontEpoch, contentW, pageH, stride, pageGap]);
+  }, [
+    paged,
+    content,
+    paragraphs,
+    settings.fontSize,
+    settings.lineHeight,
+    settings.paragraphGap,
+    settings.fontFamily,
+    settings.fontWeight,
+    settings.letterSpacing,
+    settings.paragraphIndent,
+    settings.textAlign,
+    fontEpoch,
+    contentW,
+    singleW,
+    columnGap,
+    stride,
+    pageH,
+    colsPerView,
+  ]);
+
+  const layoutKey = `${singleW}|${columnGap}|${pageH}|${colsPerView}`;
+  const layoutKeyRef = useRef(layoutKey);
+  useEffect(() => {
+    if (layoutKeyRef.current !== layoutKey) {
+      layoutKeyRef.current = layoutKey;
+      prevXRef.current = null;
+      animRef.current?.cancel();
+      animRef.current = null;
+    }
+  }, [layoutKey]);
 
   // 翻页位移（只改 transform，交给 GPU 合成）
   useEffect(() => {
@@ -423,7 +528,7 @@ export function ReaderPage() {
     (dir: number) => {
       if (contentLoading) return;
       if (!paged) return;
-      const next = pageIdx + dir;
+      const next = pageIdx + dir * colsPerView;
       if (next < 0) {
         if (hasPrev) goRelative(-1);
         return;
@@ -434,7 +539,7 @@ export function ReaderPage() {
       }
       setPageIdx(next);
     },
-    [contentLoading, paged, pageIdx, pageCount, hasPrev, hasNext, goRelative],
+    [contentLoading, paged, pageIdx, pageCount, colsPerView, hasPrev, hasNext, goRelative],
   );
 
   // 滚动模式下「翻一页」= 平滑滚动一屏；已到本章底部/顶部则接上一章/下一章
@@ -472,8 +577,8 @@ export function ReaderPage() {
   );
 
   const chapterPct = paged
-    ? pageCount > 1
-      ? Math.round((pageIdx / (pageCount - 1)) * 100)
+    ? viewCount > 1
+      ? Math.round((viewIdx / (viewCount - 1)) * 100)
       : 100
     : Math.round(scrollProgress * 100);
 
@@ -482,11 +587,11 @@ export function ReaderPage() {
   const modeRef = useRef(settings.pageTurn);
   useEffect(() => {
     lastFractionRef.current = paged
-      ? pageCount > 1
-        ? pageIdx / (pageCount - 1)
+      ? viewCount > 1
+        ? viewIdx / (viewCount - 1)
         : 0
       : scrollProgress;
-  }, [paged, pageIdx, pageCount, scrollProgress]);
+  }, [paged, viewIdx, viewCount, scrollProgress]);
 
   useEffect(() => {
     if (modeRef.current === settings.pageTurn) return;
@@ -495,20 +600,22 @@ export function ReaderPage() {
     const fraction = lastFractionRef.current;
     const timer = window.setTimeout(() => {
       if (toPaged) {
-        setPageIdx(Math.round(fraction * Math.max(0, pageCount - 1)));
+        const targetView = Math.round(fraction * Math.max(0, Math.ceil(pageCount / colsPerView) - 1));
+        setPageIdx(targetView * colsPerView);
       } else {
         const el = scrollRef.current;
         if (el) el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
       }
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [settings.pageTurn, pageCount]);
+  }, [settings.pageTurn, pageCount, colsPerView]);
 
   const seekChapter = (pct: number) => {
     const clamped = Math.max(0, Math.min(100, pct));
     if (paged) {
-      const target = pageCount > 1 ? Math.round((clamped / 100) * (pageCount - 1)) : 0;
-      setPageIdx(target);
+      const views = Math.max(1, Math.ceil(pageCount / colsPerView));
+      const targetView = views > 1 ? Math.round((clamped / 100) * (views - 1)) : 0;
+      setPageIdx(targetView * colsPerView);
       return;
     }
     const el = scrollRef.current;
@@ -570,9 +677,6 @@ export function ReaderPage() {
         : settings.readerTheme === "green"
           ? "reader-green"
           : "reader-night";
-
-  // 正文实际使用的 font-family：内置字体走 CSS 变量，自定义字体走 FontFace 注册的家族名
-  const fontFamilyCss = cssFamilyOf(settings.fontFamily, settings.customFonts);
 
   if (!booted) {
     return (
@@ -712,11 +816,42 @@ export function ReaderPage() {
           className={paged ? "absolute inset-0 overflow-hidden" : "h-full"}
           style={paged ? { perspective: "1600px" } : undefined}
         >
+          {paged && (
+            <div className="pointer-events-none absolute inset-0 z-0" aria-hidden>
+              <div
+                className={`reader-paper-surface ${paperTextureClass}`}
+                style={{
+                  left: `${paperLeft}px`,
+                  top: `${padYTop - paperPadY}px`,
+                  width: `${paperW}px`,
+                  height: `${pageH + paperPadY * 2}px`,
+                }}
+              >
+                <div className="reader-paper-texture" />
+                <div className="reader-vignette" />
+                {settings.bookEdges && (
+                  <>
+                    <BookEdge side="left" width={edgeW} />
+                    <BookEdge side="right" width={edgeW} />
+                  </>
+                )}
+                {spread && (
+                  <div
+                    className="reader-spine"
+                    style={{
+                      left: `${edgeW + innerPadX + singleW + columnGap / 2 - 22}px`,
+                      width: "44px",
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          )}
           <main
             ref={scrollRef}
             className={
               paged
-                ? "relative h-full overflow-hidden"
+                ? "relative z-10 h-full overflow-hidden"
                 : "scroll-area relative h-full overflow-y-auto"
             }
             onScroll={
@@ -735,7 +870,7 @@ export function ReaderPage() {
               className={
                 paged
                   ? "absolute overflow-visible"
-                  : "mx-auto w-full px-5 py-8 md:px-8 md:py-12"
+                  : `reader-paper-sheet ${paperTextureClass} relative mx-auto my-4 w-[calc(100%-24px)] overflow-hidden px-6 py-9 md:my-6 md:px-10 md:py-12`
               }
               style={
                 paged
@@ -744,27 +879,23 @@ export function ReaderPage() {
                       top: `${padYTop}px`,
                       width: `${contentW}px`,
                       height: `${pageH}px`,
-                      columnWidth: `${contentW}px`,
-                      columnGap: `${pageGap}px`,
+                      columnWidth: `${singleW}px`,
+                      columnGap: `${columnGap}px`,
                       columnFill: "auto" as const,
-                      fontFamily: fontFamilyCss,
-                      fontSize: `${settings.fontSize}px`,
-                      lineHeight: settings.lineHeight,
+                      ...typographyStyle,
+                      ...readerArticleVars,
                       willChange: "transform",
                       transform: "translate3d(0, 0, 0)",
-                      ["--reader-line-height" as string]: String(settings.lineHeight),
-                      ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
+                      backfaceVisibility: "hidden",
                     }
                   : {
-                      maxWidth: `${settings.pageWidth}px`,
-                      fontFamily: fontFamilyCss,
-                      fontSize: `${settings.fontSize}px`,
-                      lineHeight: settings.lineHeight,
-                      ["--reader-line-height" as string]: String(settings.lineHeight),
-                      ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
+                      maxWidth: `${settings.pageWidth + 80}px`,
+                      ...typographyStyle,
+                      ...readerArticleVars,
                     }
               }
             >
+              {!paged && <div className="reader-paper-texture" aria-hidden />}
           {contentLoading || !content ? (
             contentLoading ? (
               <div>
@@ -940,8 +1071,7 @@ export function ReaderPage() {
           pct={chapterPct}
           onSeek={seekChapter}
           paged={paged}
-          pageIdx={pageIdx}
-          pageCount={pageCount}
+          pageLabel={pageLabel}
           chapterIdx={currentIdx}
           chapterTotal={chapters.length}
           hasPrev={hasPrev}
@@ -984,8 +1114,7 @@ function ReaderBottomBar({
   pct,
   onSeek,
   paged,
-  pageIdx,
-  pageCount,
+  pageLabel,
   chapterIdx,
   chapterTotal,
   hasPrev,
@@ -998,8 +1127,7 @@ function ReaderBottomBar({
   pct: number;
   onSeek: (pct: number) => void;
   paged: boolean;
-  pageIdx: number;
-  pageCount: number;
+  pageLabel: string;
   chapterIdx: number;
   chapterTotal: number;
   hasPrev: boolean;
@@ -1020,7 +1148,7 @@ function ReaderBottomBar({
         </button>
         <div className="min-w-0 flex-1">
           <div className="mb-0.5 flex items-center justify-between text-[10px] tabular-nums text-[var(--rd-muted)]">
-            <span>{paged ? `本章第 ${pageIdx + 1} / ${pageCount} 页` : "本章进度"}</span>
+            <span>{paged ? pageLabel : "本章进度"}</span>
             <span>{pct}%</span>
           </div>
           <Slider
@@ -1300,6 +1428,31 @@ function TocDrawer({
   );
 }
 
+function BookEdge({ side, width }: { side: "left" | "right"; width: number }) {
+  if (width <= 0) return null;
+  const layerW = width / BOOK_EDGE_LAYERS;
+  return (
+    <div className={`reader-book-edge ${side}`} style={{ width }} aria-hidden>
+      {Array.from({ length: BOOK_EDGE_LAYERS }, (_, idx) => {
+        // 从最外层开始画，内层最后覆盖，形成纸页叠放的接缝
+        const i = BOOK_EDGE_LAYERS - 1 - idx;
+        return (
+          <span
+            key={i}
+            className={`reader-edge-layer edge-layer-${i}`}
+            style={{
+              left: side === "left" ? width - (i + 1) * layerW : i * layerW,
+              width: layerW,
+              top: i * BOOK_EDGE_INSET,
+              bottom: i * BOOK_EDGE_INSET,
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 function SettingsDrawer({
   open,
   onClose,
@@ -1496,6 +1649,208 @@ function SettingsDrawer({
               v[0] !== undefined && onPatch({ paragraphGap: Math.round(v[0] * 100) / 100 })
             }
           />
+        </section>
+
+        {/* TaleTin 第一批：文字细节 */}
+        <section>
+          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">文字排版</p>
+
+          <div className="mb-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[11px] text-[var(--rd-muted)]">字重</span>
+              <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">{settings.fontWeight}</span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              {fontWeightOptions.map((opt) => {
+                const active = settings.fontWeight === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onPatch({ fontWeight: opt.value })}
+                    className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 transition-all ${
+                      active
+                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                    }`}
+                  >
+                    <span className="text-sm leading-none" style={{ fontWeight: opt.value }}>
+                      {opt.sample}
+                    </span>
+                    <span className="text-[11px] font-medium">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="mb-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[11px] text-[var(--rd-muted)]">字间距</span>
+              <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">
+                {settings.letterSpacing.toFixed(2)} em
+              </span>
+            </div>
+            <Slider
+              min={0}
+              max={0.12}
+              step={0.01}
+              value={[settings.letterSpacing]}
+              onValueChange={(v) =>
+                v[0] !== undefined && onPatch({ letterSpacing: Math.round(v[0] * 100) / 100 })
+              }
+            />
+          </div>
+
+          <div className="mb-4">
+            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">段落对齐</span>
+            <div className="grid grid-cols-2 gap-2">
+              {textAlignOptions.map((opt) => {
+                const active = settings.textAlign === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={opt.hint}
+                    onClick={() => onPatch({ textAlign: opt.value })}
+                    className={`rounded-xl border px-3 py-2 text-left transition-all ${
+                      active
+                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                    }`}
+                  >
+                    <span className="block text-xs font-medium">{opt.label}</span>
+                    <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
+                      {opt.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onPatch({ paragraphIndent: !settings.paragraphIndent })}
+            className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+              settings.paragraphIndent
+                ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
+                : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+            }`}
+          >
+            <span>
+              <span className="block text-xs font-medium">段首缩进 2 字</span>
+              <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
+                关闭后段落顶格，段间距承担分段
+              </span>
+            </span>
+            <span
+              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                settings.paragraphIndent ? "bg-[var(--rd-accent)]" : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
+                  settings.paragraphIndent ? "left-[18px]" : "left-0.5"
+                }`}
+              />
+            </span>
+          </button>
+          <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
+            已启用中文避头尾与标点挤压（浏览器支持时生效），并保留两端对齐与孤行控制。
+          </p>
+        </section>
+
+        {/* TaleTin 第三批：双页、书边与纸张质感 */}
+        <section>
+          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">书页与双页</p>
+
+          <div className="mb-4">
+            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">分页布局</span>
+            <div className="grid grid-cols-3 gap-2">
+              {dualPageOptions.map((opt) => {
+                const active = settings.dualPage === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={opt.hint}
+                    onClick={() => onPatch({ dualPage: opt.value })}
+                    className={`rounded-xl border px-3 py-2 text-left transition-all ${
+                      active
+                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                    }`}
+                  >
+                    <span className="block text-xs font-medium">{opt.label}</span>
+                    <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
+                      {opt.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {settings.pageTurn === "scroll" && (
+              <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--rd-muted)]">
+                当前为滚动模式，双页分栏仅在分页翻页模式下生效。
+              </p>
+            )}
+          </div>
+
+          <div className="mb-4">
+            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">纸张质感</span>
+            <div className="grid grid-cols-4 gap-2">
+              {paperTextureOptions.map((opt) => {
+                const active = settings.paperTexture === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={opt.hint}
+                    onClick={() => onPatch({ paperTexture: opt.value })}
+                    className={`rounded-xl border py-2 text-center text-xs font-medium transition-all ${
+                      active
+                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--rd-muted)]">
+              {paperTextureOptions.find((o) => o.value === settings.paperTexture)?.hint}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onPatch({ bookEdges: !settings.bookEdges })}
+            className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+              settings.bookEdges
+                ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
+                : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+            }`}
+          >
+            <span>
+              <span className="block text-xs font-medium">书边页叠</span>
+              <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
+                左右书口显示六层纸页叠放，双页中间带书脊阴影
+              </span>
+            </span>
+            <span
+              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                settings.bookEdges ? "bg-[var(--rd-accent)]" : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
+                  settings.bookEdges ? "left-[18px]" : "left-0.5"
+                }`}
+              />
+            </span>
+          </button>
         </section>
 
         {/* 翻页动画 */}

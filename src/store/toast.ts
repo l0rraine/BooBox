@@ -48,4 +48,11 @@ export const defaultSettings: AppSettings = {
   timeoutMs: 15000,
   maxRetries: 0,
   prefetchChapters: 3,
+  fontWeight: 400,
+  letterSpacing: 0.01,
+  paragraphIndent: true,
+  textAlign: "justify",
+  dualPage: "auto",
+  bookEdges: true,
+  paperTexture: "paper",
 };
