@@ -39,7 +39,7 @@ fn options_has_webview(options: &Option<Value>) -> bool {
 fn legacy_selector_to_css(selector: &str) -> Option<(String, Vec<String>)> {
     let mut warnings = Vec::new();
     let mut parts: Vec<String> = Vec::new();
-    for (idx, seg) in selector.split('@').enumerate() {
+    for seg in selector.split('@') {
         let seg = seg.trim();
         if seg.is_empty() {
             continue;
@@ -47,19 +47,39 @@ fn legacy_selector_to_css(selector: &str) -> Option<(String, Vec<String>)> {
         let fields: Vec<&str> = seg.split('.').collect();
         match fields.first().copied() {
             Some("class") if fields.len() >= 2 && !fields[1].is_empty() => {
-                if fields.len() >= 3 && fields[2] != "0" && !fields[2].is_empty() {
+                let (name, excl) = split_index_exclusion(fields[1]);
+                let mut out = format!(".{}", name);
+                if let Some(n) = excl {
+                    out.push_str(&format!(":not(:nth-child({}))", n + 1));
+                } else if fields.len() >= 3 && fields[2] != "0" && !fields[2].is_empty() {
                     warnings.push(format!("Legado 选择器索引 `{}` 已忽略，仅保留 class", seg));
                 }
-                parts.push(format!(".{}", fields[1]));
+                parts.push(out);
             }
             Some("id") if fields.len() >= 2 && !fields[1].is_empty() => {
-                parts.push(format!("#{}", fields[1]));
+                let (name, excl) = split_index_exclusion(fields[1]);
+                let mut out = format!("#{}", name);
+                if let Some(n) = excl {
+                    out.push_str(&format!(":not(:nth-child({}))", n + 1));
+                }
+                parts.push(out);
             }
             Some("tag") if fields.len() >= 2 && !fields[1].is_empty() => {
-                if idx == 0 && fields.len() >= 3 && fields[2] != "0" && !fields[2].is_empty() {
-                    warnings.push(format!("Legado 选择器索引 `{}` 已忽略，仅保留 tag", seg));
+                let (name, excl) = split_index_exclusion(fields[1]);
+                let mut out = name.to_string();
+                if let Some(n) = excl {
+                    out.push_str(&format!(":not(:nth-of-type({}))", n + 1));
+                } else if fields.len() >= 3 && !fields[2].is_empty() {
+                    match fields[2].parse::<usize>() {
+                        Ok(0) => {}
+                        Ok(n) => out.push_str(&format!(":nth-of-type({})", n + 1)),
+                        Err(_) => warnings.push(format!(
+                            "Legado 选择器索引 `{}` 无法识别，已忽略",
+                            seg
+                        )),
+                    }
                 }
-                parts.push(fields[1].to_string());
+                parts.push(out);
             }
             Some("text") => {
                 // 文本节点选择：退化为 * 并由文本提取处理
@@ -74,6 +94,16 @@ fn legacy_selector_to_css(selector: &str) -> Option<(String, Vec<String>)> {
     } else {
         Some((parts.join(" "), warnings))
     }
+}
+
+/// 拆分 Legado 的排除索引写法，例如 `label!0` -> (`label`, Some(0))。
+fn split_index_exclusion(part: &str) -> (&str, Option<usize>) {
+    if let Some((name, n)) = part.rsplit_once('!') {
+        if let Ok(idx) = n.parse::<usize>() {
+            return (name, Some(idx));
+        }
+    }
+    (part, None)
 }
 
 fn selector_warnings(selector: &str) -> Vec<String> {
@@ -114,6 +144,77 @@ fn looks_like_css(selector: &str) -> bool {
         || selector.starts_with('*')
 }
 
+fn looks_like_js(raw: &str) -> bool {
+    let t = raw.trim_start();
+    t.starts_with("<js>") || t.starts_with("<JS>") || t.starts_with("<Js>")
+}
+
+fn css_selector_from_alt(alt: &str, field_path: &str, report: &mut ConversionReport) -> Option<(String, Option<String>, Vec<String>)> {
+    let (selector_raw, attr) = split_selector_attr(alt.trim());
+    let mut selector = selector_raw;
+    let mut notes = Vec::new();
+    if let Some((css, warns)) = legacy_selector_to_css(&selector) {
+        selector = css;
+        notes.extend(warns);
+    } else if looks_like_css(&selector) {
+        // 直接按 CSS 处理
+    } else if selector.starts_with('@') {
+        selector = String::new();
+    } else if !selector
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        report.warnings.push(format!(
+            "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
+            field_path, alt.trim()
+        ));
+    }
+    if selector.is_empty() {
+        selector = "body".to_string();
+    }
+    Some((selector, attr, notes))
+}
+
+/// 从 Legado `<js>` 列表脚本中提取内嵌的 Legado 选择器字面量，例如
+/// `var LR = "class.newbox@tag.li"`。
+fn extract_legacy_selector_from_js(raw: &str, field_path: &str, report: &mut ConversionReport) -> Option<String> {
+    let patterns = [
+        r#""((?:class|id|tag|text)\.[A-Za-z0-9_!.-]+(?:@[A-Za-z0-9_!.-]+)+)""#,
+        r#"'((?:class|id|tag|text)\.[A-Za-z0-9_!.-]+(?:@[A-Za-z0-9_!.-]+)+)'"#,
+    ];
+    for pat in patterns {
+        let Ok(re) = Regex::new(pat) else { continue };
+        for cap in re.captures_iter(raw) {
+            let lit = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            if lit.is_empty() {
+                continue;
+            }
+            if let Some((css, warns)) = legacy_selector_to_css(lit) {
+                report.field_mappings.push(FieldMapping {
+                    field: field_path.to_string(),
+                    original: raw.chars().take(160).collect::<String>(),
+                    converted: format!("css list: {}", css),
+                    status: "adapted".into(),
+                    note: format!("已从 JS 脚本提取列表选择器 `{}`，未执行 JavaScript", lit),
+                });
+                for w in warns {
+                    report.warnings.push(w);
+                }
+                return Some(css);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_legado_body(raw: &str) -> String {
+    let s = raw.replace("{{searchKey}}", "{{key}}");
+    let Ok(re) = Regex::new(r"\{\{\s*java\.(?:put|get)\([^}]*?\b(?:key|searchKey)\b[^}]*\)\s*\}\}") else {
+        return s;
+    };
+    re.replace_all(&s, "{{key}}").to_string()
+}
+
 /// 解析单个 Legado 字段规则为 book-box FieldRule。
 pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionReport) -> Option<FieldRule> {
     let trimmed = raw.trim();
@@ -124,6 +225,46 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
     let mut notes: Vec<String> = Vec::new();
     if options_has_webview(&options) {
         notes.push("已忽略 webView/webJs 选项（由原生 HTTP 引擎处理）".to_string());
+    }
+
+    // 不执行 Legado JavaScript：对常见的取字段脚本做启发式提取，其余明确标记不支持
+    if looks_like_js(trimmed) {
+        let lower_path = field_path.to_ascii_lowercase();
+        if lower_path.ends_with(".intro") && trimmed.contains("navtxt") && trimmed.contains("@tag.p") {
+            let rule = FieldRule {
+                kind: ExtractKind::Css,
+                expr: ".navtxt p".into(),
+                attr: Some("textNodes".into()),
+                regex: None,
+                replacement: None,
+            };
+            report.field_mappings.push(FieldMapping {
+                field: field_path.to_string(),
+                original: trimmed.chars().take(160).collect::<String>(),
+                converted: describe_rule(&rule),
+                status: "adapted".into(),
+                note: "已从 JS 简介脚本提取 `.navtxt p`，未执行 JavaScript".into(),
+            });
+            return Some(rule);
+        }
+        report.warnings.push(format!(
+            "{} 使用了 JavaScript 规则，book-box 不执行 Legado JS，已跳过该字段",
+            field_path
+        ));
+        report.field_mappings.push(FieldMapping {
+            field: field_path.to_string(),
+            original: trimmed.chars().take(160).collect::<String>(),
+            converted: "（空）".into(),
+            status: "unsupported".into(),
+            note: "不执行 Legado JavaScript".into(),
+        });
+        return Some(FieldRule {
+            kind: ExtractKind::Const,
+            expr: String::new(),
+            attr: None,
+            regex: None,
+            replacement: None,
+        });
     }
 
     let mut lower = clean.as_str();
@@ -214,43 +355,80 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             }
         }
         _ => {
-            let (selector_raw, attr) = split_selector_attr(selector_part_raw);
-            let mut selector = selector_raw;
-
-            if !is_css_prefix {
-                if let Some((css, warns)) = legacy_selector_to_css(&selector) {
-                    selector = css;
-                    notes.extend(warns);
-                } else if looks_like_css(&selector) {
-                    // 直接按 CSS 处理
-                } else if selector.starts_with('@') {
-                    // 例如 @text
-                    selector = String::new();
-                } else {
-                    // 最后尝试当作 CSS 标签选择器（如 h1）
-                    if selector
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-                    {
-                        // 当作 tag/class 近似
-                    } else {
-                        report.warnings.push(format!(
-                            "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
-                            field_path, raw
-                        ));
+            if !is_css_prefix && selector_part_raw.contains("||") {
+                let mut css_parts: Vec<String> = Vec::new();
+                let mut attr: Option<String> = None;
+                for alt in selector_part_raw.split("||") {
+                    if alt.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some((css, a, extra_notes)) = css_selector_from_alt(alt, field_path, report) {
+                        if !css_parts.contains(&css) {
+                            css_parts.push(css);
+                        }
+                        if attr.is_none() {
+                            attr = a;
+                        }
+                        notes.extend(extra_notes);
                     }
                 }
-            }
-            if selector.is_empty() {
-                selector = "body".to_string();
-            }
-            notes.extend(selector_warnings(&selector));
-            FieldRule {
-                kind: ExtractKind::Css,
-                expr: selector,
-                attr: attr.or_else(|| Some("text".into())),
-                regex,
-                replacement,
+                if css_parts.is_empty() {
+                    report.warnings.push(format!(
+                        "{} 规则 `{}` 含有 || 备选但均无法识别，已回退 body",
+                        field_path, raw
+                    ));
+                    css_parts.push("body".into());
+                } else {
+                    notes.push("已支持 Legado || 备选选择器（按顺序尝试）".into());
+                }
+                let selector = css_parts.join("||");
+                notes.extend(selector_warnings(&selector));
+                FieldRule {
+                    kind: ExtractKind::Css,
+                    expr: selector,
+                    attr: attr.or_else(|| Some("text".into())),
+                    regex,
+                    replacement,
+                }
+            } else {
+                let (selector_raw, attr) = split_selector_attr(selector_part_raw);
+                let mut selector = selector_raw;
+
+                if !is_css_prefix {
+                    if let Some((css, warns)) = legacy_selector_to_css(&selector) {
+                        selector = css;
+                        notes.extend(warns);
+                    } else if looks_like_css(&selector) {
+                        // 直接按 CSS 处理
+                    } else if selector.starts_with('@') {
+                        // 例如 @text
+                        selector = String::new();
+                    } else {
+                        // 最后尝试当作 CSS 标签选择器（如 h1）
+                        if selector
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                        {
+                            // 当作 tag/class 近似
+                        } else {
+                            report.warnings.push(format!(
+                                "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
+                                field_path, raw
+                            ));
+                        }
+                    }
+                }
+                if selector.is_empty() {
+                    selector = "body".to_string();
+                }
+                notes.extend(selector_warnings(&selector));
+                FieldRule {
+                    kind: ExtractKind::Css,
+                    expr: selector,
+                    attr: attr.or_else(|| Some("text".into())),
+                    regex,
+                    replacement,
+                }
             }
         }
     };
@@ -300,9 +478,35 @@ pub fn describe_rule(rule: &FieldRule) -> String {
 }
 
 fn parse_list_selector(raw: &str, field_path: &str, report: &mut ConversionReport) -> String {
+    parse_list_selector_ex(raw, field_path, report).0
+}
+
+/// 解析列表选择器；返回 (CSS 选择器, 是否倒序)。Legado 列表规则开头的 `-` 表示倒序。
+fn parse_list_selector_ex(raw: &str, field_path: &str, report: &mut ConversionReport) -> (String, bool) {
     let (clean, options) = strip_legado_options(raw);
     let mut s = clean.trim().to_string();
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("@css:") {
+    let mut reverse = false;
+    if let Some(rest) = s.strip_prefix('-') {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            reverse = true;
+            s = trimmed.to_string();
+        }
+    }
+    let mut adapted_from_js = false;
+    if looks_like_js(&s) {
+        if let Some(css) = extract_legacy_selector_from_js(&s, field_path, report) {
+            s = css;
+            adapted_from_js = true;
+        } else {
+            report.warnings.push(format!(
+                "{} 为 JavaScript 列表规则，无法静态提取选择器，已回退 body",
+                field_path
+            ));
+            s = "body".into();
+            adapted_from_js = true;
+        }
+    } else if s.len() >= 5 && s[..5].eq_ignore_ascii_case("@css:") {
         s = s[5..].trim().to_string();
     } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("@xpath:") {
         report.warnings.push(format!("{} 为 XPath 列表选择器，暂不支持，已回退 body", field_path));
@@ -312,6 +516,16 @@ fn parse_list_selector(raw: &str, field_path: &str, report: &mut ConversionRepor
         for w in warns {
             report.warnings.push(w);
         }
+    } else if looks_like_css(&s) {
+        // 直接按 CSS 处理
+    } else if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        report.warnings.push(format!(
+            "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
+            field_path, raw
+        ));
     }
     // 去掉列表选择器末尾意外附带的 @attr
     let (sel, _attr) = split_selector_attr(&s);
@@ -320,14 +534,23 @@ fn parse_list_selector(raw: &str, field_path: &str, report: &mut ConversionRepor
     if options_has_webview(&options) {
         note = "已忽略 webView 选项".into();
     }
-    report.field_mappings.push(FieldMapping {
-        field: field_path.to_string(),
-        original: raw.to_string(),
-        converted: format!("css list: {}", sel),
-        status: if note.is_empty() { "converted".into() } else { "adapted".into() },
-        note,
-    });
-    sel
+    if reverse {
+        note = if note.is_empty() {
+            "Legado 倒序列表规则（- 前缀）".into()
+        } else {
+            format!("{}；Legado 倒序列表规则（- 前缀）", note)
+        };
+    }
+    if !adapted_from_js {
+        report.field_mappings.push(FieldMapping {
+            field: field_path.to_string(),
+            original: raw.to_string(),
+            converted: format!("css list: {}", sel),
+            status: if note.is_empty() { "converted".into() } else { "adapted".into() },
+            note,
+        });
+    }
+    (sel, reverse)
 }
 
 fn req_str(value: &Value, key: &str) -> String {
@@ -348,6 +571,23 @@ fn parse_headers(value: &Value) -> std::collections::BTreeMap<String, String> {
                     for (k, v) in map {
                         if let Some(sv) = v.as_str() {
                             out.insert(k, sv.to_string());
+                        }
+                    }
+                } else if s.contains("<js>") || s.contains("function") {
+                    // Legado header 为 JS 时无法执行，但其中写死的常见请求头（Referer 等）可以直接提取
+                    if let Ok(re) = Regex::new(r#""([A-Za-z0-9-]+)"\s*:\s*"((?:[^"\\]|\\.)*)""#) {
+                        for cap in re.captures_iter(s) {
+                            let k = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+                            let v = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                            if k.eq_ignore_ascii_case("user-agent") || v.is_empty() {
+                                continue;
+                            }
+                            if matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "referer" | "origin" | "accept-language" | "upgrade-insecure-requests"
+                            ) {
+                                out.insert(k.to_string(), v.to_string());
+                            }
                         }
                     }
                 }
@@ -430,7 +670,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                     "body" => {
                         if let Some(b) = v.as_str() {
                             if !b.trim().is_empty() {
-                                search_body = Some(b.replace("{{searchKey}}", "{{key}}"));
+                                search_body = Some(normalize_legado_body(b));
                             }
                         }
                     }
@@ -505,7 +745,8 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
     // 目录
     let toc_val = value.get("ruleToc").cloned().unwrap_or(Value::Null);
-    let toc_list = parse_list_selector(&req_str(&toc_val, "chapterList"), "ruleToc.chapterList", &mut report);
+    let (toc_list, toc_reverse) =
+        parse_list_selector_ex(&req_str(&toc_val, "chapterList"), "ruleToc.chapterList", &mut report);
     let toc_name = parse_field_rule(&req_str(&toc_val, "chapterName"), "ruleToc.chapterName", &mut report)
         .unwrap_or_default();
     let toc_url = parse_field_rule(&req_str(&toc_val, "chapterUrl"), "ruleToc.chapterUrl", &mut report);
@@ -515,6 +756,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         name: toc_name,
         url: toc_url,
         next_url,
+        reverse: toc_reverse,
     };
 
     // 正文
@@ -524,6 +766,30 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         content: parse_field_rule(&req_str(&content_val, "content"), "ruleContent.content", &mut report)
             .unwrap_or_default(),
     };
+    // Legado ruleContent.replaceRegex：整章正文的全局替换，格式 ##pattern##replacement
+    let replace_raw = req_str(&content_val, "replaceRegex");
+    if !replace_raw.is_empty() && content.content.regex.is_none() {
+        let mut body = replace_raw.trim();
+        if let Some(rest) = body.strip_prefix("##") {
+            body = rest;
+        }
+        let mut parts = body.splitn(2, "##");
+        let pattern = parts.next().unwrap_or("").trim();
+        let replacement = parts.next().unwrap_or("").to_string();
+        if !pattern.is_empty() {
+            content.content.regex = Some(pattern.to_string());
+            if !replacement.is_empty() {
+                content.content.replacement = Some(replacement.clone());
+            }
+            report.field_mappings.push(FieldMapping {
+                field: "ruleContent.replaceRegex".into(),
+                original: replace_raw.clone(),
+                converted: format!("正则替换：{}", pattern),
+                status: "converted".into(),
+                note: "应用于提取后的正文".into(),
+            });
+        }
+    }
 
     // 其他未支持字段：记录警告
     for key in ["exploreUrl", "ruleExplore"] {
@@ -553,6 +819,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let mut login_url: Option<String> = None;
     if !login_raw.is_empty() && login_raw != "/" {
         let trimmed = login_raw.trim();
+        let is_js = trimmed.starts_with('<') || trimmed.contains("function") || trimmed.contains("java.");
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             login_url = Some(trimmed.to_string());
             report.summary.push(format!(
@@ -565,6 +832,24 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 converted: format!("网页登录地址：{}", trimmed),
                 status: "converted".into(),
                 note: "由应用内登录窗口完成登录并采集 Cookie".into(),
+            });
+        } else if !is_js && (trimmed.contains(".php") || trimmed.starts_with('/') || trimmed.contains(".html") || trimmed.contains('?')) {
+            let resolved = url::Url::parse(&base)
+                .ok()
+                .and_then(|b| b.join(trimmed).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| format!("{}/{}", base, trimmed.trim_start_matches('/')));
+            login_url = Some(resolved.clone());
+            report.summary.push(format!(
+                "检测到网页登录地址：{}，导入后可在书源详情页点击「登录」打开登录窗口，登录完成后自动保存 Cookie",
+                resolved
+            ));
+            report.field_mappings.push(FieldMapping {
+                field: "loginUrl".into(),
+                original: trimmed.to_string(),
+                converted: format!("网页登录地址：{}", resolved),
+                status: "converted".into(),
+                note: "相对登录地址已按 bookSourceUrl 解析".into(),
             });
         } else {
             report.warnings.push(
@@ -709,5 +994,50 @@ mod tests {
         assert_eq!(rule.regex.as_deref(), Some("$"));
         assert_eq!(rule.replacement.as_deref(), Some(""));
         assert_eq!(rule.attr.as_deref(), Some("href"));
+    }
+
+    #[test]
+    fn converts_69shuba_style_legado_source() {
+        let raw = serde_json::json!({
+            "bookSourceName": "🌙 69书吧",
+            "bookSourceUrl": "https://www.69shuba.com",
+            "header": "<js>(function(){return JSON.stringify({\"User-Agent\":\"u\",\"Referer\":\"https://www.69shuba.com/\",\"Accept-Language\":\"zh-CN,zh;q=0.9\"});})()</js>",
+            "searchUrl": "/modules/article/search.php,{\"method\":\"POST\",\"body\":\"searchkey={{java.put('69key',key)}}&searchtype=all&page={{page}}\",\"charset\":\"gbk\"}",
+            "ruleSearch": {
+                "bookList": "<js>\n(function(){ var LR = \"class.newbox@tag.li\"; return java.getElements(LR); })()\n</js>",
+                "name": "tag.h3@tag.a@text",
+                "bookUrl": "tag.h3@tag.a@href",
+                "kind": "class.labelbox@tag.label!0@text"
+            },
+            "ruleBookInfo": {
+                "intro": "<js>(function(){ var desc = java.getString(\"class.navtxt@tag.p.0@textNodes\"); return desc; })()</js>",
+                "tocUrl": "class.more-btn@href||class.addbtn@tag.a.0@href"
+            },
+            "ruleToc": {
+                "chapterList": "-id.catalog@tag.li",
+                "chapterName": "tag.a@text",
+                "chapterUrl": "tag.a@href"
+            },
+            "ruleContent": {
+                "content": "class.txtnav@textNodes",
+                "replaceRegex": "##\\s*本章完\\s*$|www\\.69shuba\\.com"
+            },
+            "loginUrl": "login.php?jumpurl=https://www.69shuba.com/"
+        });
+        let (source, report) = convert_legado(&raw).expect("convert");
+        assert_eq!(source.search.body.as_deref(), Some("searchkey={{key}}&searchtype=all&page={{page}}"));
+        assert_eq!(source.search.list, ".newbox li");
+        assert_eq!(source.search.kind.as_ref().unwrap().expr, ".labelbox label:not(:nth-of-type(1))");
+        assert_eq!(source.book_info.intro.as_ref().unwrap().expr, ".navtxt p");
+        assert_eq!(source.book_info.intro.as_ref().unwrap().attr.as_deref(), Some("textNodes"));
+        assert_eq!(source.book_info.toc_url.as_ref().unwrap().expr, ".more-btn||.addbtn a");
+        assert_eq!(source.book_info.toc_url.as_ref().unwrap().attr.as_deref(), Some("href"));
+        assert_eq!(source.toc.list, "#catalog li");
+        assert!(source.toc.reverse);
+        assert_eq!(source.content.content.attr.as_deref(), Some("textNodes"));
+        assert!(source.content.content.regex.as_deref().unwrap_or("").contains("本章完"));
+        assert_eq!(source.header.get("Referer").map(|s| s.as_str()), Some("https://www.69shuba.com/"));
+        assert_eq!(source.login_url.as_deref(), Some("https://www.69shuba.com/login.php?jumpurl=https://www.69shuba.com/"));
+        assert!(report.warnings.iter().all(|w| !w.contains("无法识别")));
     }
 }

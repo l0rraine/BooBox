@@ -82,6 +82,27 @@ fn render_template_with_key(tpl: &str, encoded_key: &str, page: Option<&str>) ->
     out
 }
 
+/// 构造交给验证窗口打开的 URL：对于 POST 表单搜索，把表单字段拼到查询串，
+/// 这样验证窗口打开的 URL 本身就会触发站点搜索门禁页（如 69shuba 的 Turnstile 页面），
+/// 完成验证并刷新后 Cookie 才会真正写入浏览器存储。
+fn guard_nav_url(url: &str, method: &str, body: Option<&str>) -> String {
+    if method.eq_ignore_ascii_case("POST") {
+        if let Some(b) = body {
+            let b = b.trim();
+            if !b.is_empty()
+                && b.len() < 2000
+                && b.contains('=')
+                && !b.starts_with('{')
+                && !b.contains('\n')
+                && !url.contains('?')
+            {
+                return format!("{}?{}", url, b);
+            }
+        }
+    }
+    url.to_string()
+}
+
 fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
     let encoded_key = encode_key(key, "utf-8");
     render_template_with_key(tpl, &encoded_key, page)
@@ -256,7 +277,59 @@ pub async fn request_html_with_priority(
                 // Cloudflare 人机验证：交给站点守卫（验证窗口）处理后重试
                 if siteguard::is_cloudflare_challenge(status.as_u16(), &headers, &text) {
                     permit.finish(RequestOutcome::Challenge);
-                    return Err(siteguard::cf_error(url));
+                    // 非浏览器 TLS/HTTP2 指纹会被 Bot 防护拦截（如 69shuba 即使带合法 cf_clearance 仍返回 403），
+                    // 统一改走 WebView 浏览器数据通道：复用浏览器 Cookie、真实指纹，并处理站点 Turnstile 门禁页。
+                    let nav_url = guard_nav_url(url, method, body);
+                    match siteguard::browser_fetch(url, method, &source.header, body, timeout_ms).await {
+                        Ok(b) => {
+                            let mut bheaders = reqwest::header::HeaderMap::new();
+                            if !b.server.is_empty() {
+                                if let Ok(v) = reqwest::header::HeaderValue::from_str(&b.server) {
+                                    bheaders.insert("server", v);
+                                }
+                            }
+                            if siteguard::is_cloudflare_challenge(b.status, &bheaders, &b.text) {
+                                #[cfg(desktop)]
+                                {
+                                    return Err(siteguard::cf_error(&nav_url));
+                                }
+                                #[cfg(not(desktop))]
+                                {
+                                    // Android 的浏览器通道已由原生隐藏 WebView 处理过站点验证；
+                                    // 这里不再回退到“主 WebView 导航验证页”，避免销毁应用前端上下文。
+                                    return Err(format!(
+                                        "请求失败（{}）：站点返回 HTTP {}，可能触发了站点人机验证或风控限制，请稍后重试",
+                                        url, b.status
+                                    ));
+                                }
+                            }
+                            if (200..300).contains(&b.status) && !b.text.trim().is_empty() {
+                                return Ok(FetchedPage {
+                                    final_url: b.final_url,
+                                    text: b.text,
+                                    status: b.status,
+                                    attempts,
+                                    ms: started.elapsed().as_millis() as u64,
+                                });
+                            }
+                            if b.status == 401 && b.text.trim().is_empty() {
+                                return Err(format!(
+                                    "请求失败（{}）：站点返回 HTTP 401，可能暂时限制了访问，请稍后在浏览器中打开站点完成验证后重试",
+                                    url
+                                ));
+                            }
+                            return Err(format!(
+                                "请求失败（{}）：浏览器通道 HTTP {}（{} 字节）",
+                                url,
+                                b.status,
+                                b.text.len()
+                            ));
+                        }
+                        Err(e) => {
+                            // 浏览器通道已经展示过验证窗口/门禁页，这里直接返回可读错误，避免再次弹窗循环
+                            return Err(format!("请求失败（{}）：{}", url, e));
+                        }
+                    }
                 }
                 let latency_ms = permit.elapsed_ms();
                 if status.is_success() && !text.trim().is_empty() {
@@ -496,6 +569,12 @@ pub async fn fetch_toc_with_priority(
     }
     if chapters.is_empty() {
         return Err("目录为空".into());
+    }
+    if source.toc.reverse {
+        chapters.reverse();
+        for (i, c) in chapters.iter_mut().enumerate() {
+            c.idx = i as i64;
+        }
     }
     Ok(TocData {
         chapters,
@@ -1031,6 +1110,30 @@ mod tests {
         assert_eq!(
             rendered,
             "https://book.washai.net/book/bookclass.html?k=%E7%81%B5%E6%A4%8D"
+        );
+    }
+
+    #[test]
+    fn guard_nav_url_appends_post_form_fields() {
+        assert_eq!(
+            guard_nav_url(
+                "https://www.69shuba.com/modules/article/search.php",
+                "POST",
+                Some("searchkey=%CB%DE&searchtype=all&page=1")
+            ),
+            "https://www.69shuba.com/modules/article/search.php?searchkey=%CB%DE&searchtype=all&page=1"
+        );
+        assert_eq!(
+            guard_nav_url("https://example.com/search", "POST", Some("{\"a\":1}")),
+            "https://example.com/search"
+        );
+        assert_eq!(
+            guard_nav_url("https://example.com/search?q=1", "POST", Some("a=1")),
+            "https://example.com/search?q=1"
+        );
+        assert_eq!(
+            guard_nav_url("https://example.com/search", "GET", Some("a=1")),
+            "https://example.com/search"
         );
     }
 }

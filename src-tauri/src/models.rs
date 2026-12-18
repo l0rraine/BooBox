@@ -91,6 +91,13 @@ pub struct TocRule {
     pub url: Option<FieldRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_url: Option<FieldRule>,
+    /// Legado chapterList 以 `-` 开头时表示倒序，转换后在这里记录
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

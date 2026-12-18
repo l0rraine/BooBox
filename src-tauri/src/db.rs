@@ -298,6 +298,23 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_source_rule_and_report(
+        &self,
+        id: &str,
+        rule: &BookSource,
+        report: &ConversionReport,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let rule_json = serde_json::to_string(rule).map_err(|e| e.to_string())?;
+        let report_json = serde_json::to_string(report).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE sources SET rule_json = ?1, report_json = ?2, updated_at = ?3 WHERE id = ?4",
+            params![rule_json, report_json, now_ms(), id],
+        )
+        .map_err(|e| format!("保存书源失败: {}", e))?;
+        Ok(())
+    }
+
     // ---------- 书籍 ----------
     const BOOK_SELECT: &'static str = r#"
         SELECT b.id, b.source_id, COALESCE(s.name, ''), b.url, b.name, b.author, b.cover, b.intro,

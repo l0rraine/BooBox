@@ -2001,6 +2001,30 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the guard_fetch_result command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:allow-guard-fetch-result",
+          "markdownDescription": "Enables the guard_fetch_result command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the guard_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:allow-guard-probe",
+          "markdownDescription": "Enables the guard_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the guard_fetch_result command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:deny-guard-fetch-result",
+          "markdownDescription": "Denies the guard_fetch_result command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the guard_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:deny-guard-probe",
+          "markdownDescription": "Denies the guard_probe command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

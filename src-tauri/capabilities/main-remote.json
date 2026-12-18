@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-remote-guard",
+  "description": "Android 端主 WebView 临时导航到远程站点抓取数据时，仅允许调用守卫探针与抓取结果回报命令",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://*", "http://*", "http://*:*", "https://*:*"]
+  },
+  "permissions": ["bbguard:allow-guard-probe", "bbguard:allow-guard-fetch-result"]
+}

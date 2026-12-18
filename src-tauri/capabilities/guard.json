@@ -1,10 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "guard-remote",
-  "description": "允许登录 / Cloudflare 验证窗口（bb-guard）中加载的远程页面回报验证探针数据",
-  "windows": ["bb-guard"],
+  "description": "允许登录 / Cloudflare 验证窗口（bb-guard）与浏览器数据通道窗口（bb-fetch）中加载的远程页面回报验证探针与抓取结果",
+  "windows": ["bb-guard", "bb-fetch"],
   "remote": {
-    "urls": ["https://*", "http://*"]
+    "urls": ["https://*", "http://*", "http://*:*", "https://*:*"]
   },
-  "permissions": ["core:default"]
+  "permissions": ["bbguard:allow-guard-probe", "bbguard:allow-guard-fetch-result"]
 }

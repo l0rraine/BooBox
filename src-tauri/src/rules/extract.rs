@@ -56,6 +56,15 @@ fn parse_contains(selector: &str) -> (String, Option<String>) {
 }
 
 fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
+    if selector.contains("||") {
+        for alt in selector.split("||") {
+            let found = select_elements(root, alt.trim());
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        return Vec::new();
+    }
     let (base, needle) = parse_contains(selector);
     let Ok(sel) = Selector::parse(&base) else {
         return Vec::new();
@@ -74,6 +83,15 @@ fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'
 }
 
 fn select_doc_elements<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
+    if selector.contains("||") {
+        for alt in selector.split("||") {
+            let found = select_doc_elements(doc, alt.trim());
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        return Vec::new();
+    }
     let (base, needle) = parse_contains(selector);
     let Ok(sel) = Selector::parse(&base) else {
         return Vec::new();
@@ -106,6 +124,7 @@ fn extract_attr(el: &ElementRef, attr: &str) -> String {
     match attr {
         "text" => normalize_ws(&el.text().collect::<Vec<_>>().join(" ")),
         "ownText" | "own_text" => own_text(el),
+        "textNodes" | "textnodes" | "text_nodes" => text_nodes(el),
         "html" => el.html(),
         "outerHtml" => el.html(),
         _ => el
@@ -114,6 +133,15 @@ fn extract_attr(el: &ElementRef, attr: &str) -> String {
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
     }
+}
+
+/// Legado `@textNodes`：收集所有后代文本节点，保留块级元素产生的换行。
+fn text_nodes(el: &ElementRef) -> String {
+    let mut out = String::new();
+    for child in el.children() {
+        walk_node(&child, &mut out);
+    }
+    out.trim().to_string()
 }
 
 /// 从某个列表项元素中提取字段。

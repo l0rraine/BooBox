@@ -142,6 +142,70 @@ fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
     msg.to_string()
 }
 
+/// 早期转换器会把 Legado 的 JS 列表规则、`{{java.put(...)}}` 模板、`-` 倒序目录等原样保留，
+/// 启动时用最新的转换器自动修复这些书源，同时保留已采集的 Cookie、UA 与登录地址。
+fn repair_outdated_sources(db: &Db) {
+    let Ok(list) = db.list_sources() else { return };
+    for rec in list {
+        let r = &rec.rule;
+        let needs_repair = r.search.list.contains("<js>")
+            || r.search.list.contains('@')
+            || r
+                .search
+                .body
+                .as_deref()
+                .map(|b| b.contains("java."))
+                .unwrap_or(false)
+            || r.toc.list.contains("<js>")
+            || r.toc.list.contains('@')
+            || r.toc.list.starts_with('-');
+        if !needs_repair {
+            continue;
+        }
+        let raw = rec.raw.clone();
+        if raw.is_null() {
+            continue;
+        }
+        let Ok((mut converted, report)) = legado::convert_legado(&raw) else {
+            continue;
+        };
+        converted.id = rec.id.clone();
+        converted.name = rec.name.clone();
+        converted.url = rec.url.clone();
+        converted.enabled = r.enabled;
+        if r.timeout_ms.is_some() {
+            converted.timeout_ms = r.timeout_ms;
+        }
+        if r.max_retries.is_some() {
+            converted.max_retries = r.max_retries;
+        }
+        if !r.cookies.is_empty() {
+            converted.cookies = r.cookies.clone();
+        }
+        if r.login_url.is_some() {
+            converted.login_url = r.login_url.clone();
+        }
+        if let Some(ua) = r
+            .header
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.clone())
+        {
+            if let Some(key) = converted
+                .header
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case("user-agent"))
+                .cloned()
+            {
+                converted.header.insert(key, ua);
+            } else {
+                converted.header.insert("User-Agent".into(), ua);
+            }
+        }
+        let _ = db.update_source_rule_and_report(&rec.id, &converted, &report);
+    }
+}
+
 fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["dark", "light", "system"].contains(&s.theme.as_str()) {
         s.theme = "dark".into();
@@ -1265,6 +1329,18 @@ async fn guard_probe(
     Ok(())
 }
 
+#[tauri::command]
+async fn guard_fetch_result(
+    state: State<'_, AppState>,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    if let Ok(mut r) = state.siteguard.fetch_result.lock() {
+        *r = Some(payload);
+    }
+    Ok(())
+}
+
+
 /// 书源登录：在应用内打开登录页（桌面端为独立窗口，Android 为主界面临时跳转），
 /// 用户完成登录后采集 webview 中的 Cookie（含 HttpOnly）并持久化到书源规则。
 #[tauri::command]
@@ -1358,6 +1434,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir).ok();
             let db = Db::open(&data_dir.join("bookbox.db"))
                 .map_err(|e| format!("无法初始化数据库: {}", e))?;
+            repair_outdated_sources(&db);
             let settings = db.get_settings();
             let jar = Arc::new(Jar::default());
             let client = engine::make_http_client(jar.clone())
@@ -1365,17 +1442,24 @@ pub fn run() {
             let guard = Arc::new(GuardState::new(jar));
             let scheduler = HostScheduler::new(Some(db.clone()));
             let _ = db.recover_cache_jobs();
+            let site_guard = Arc::new(siteguard::GuardRuntime::new());
+            siteguard::install_bridge(app.handle().clone(), site_guard.clone());
             app.manage(AppState {
                 db,
                 client,
                 guard,
                 settings: Arc::new(Mutex::new(settings)),
-                siteguard: Arc::new(siteguard::GuardRuntime::new()),
+                siteguard: site_guard,
                 scheduler,
                 cache: CacheManager::new(),
             });
             Ok(())
         })
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("bbguard")
+                .invoke_handler(tauri::generate_handler![guard_probe, guard_fetch_result])
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             list_sources,
             get_source,
@@ -1401,7 +1485,6 @@ pub fn run() {
             save_custom_font,
             read_custom_font,
             delete_custom_font,
-            guard_probe,
             start_source_login,
             clear_source_cookies,
             refresh_shelf,

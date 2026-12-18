@@ -9,7 +9,8 @@ use crate::models::{BookSource, SavedCookie};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
@@ -20,11 +21,16 @@ pub const CF_ERR_PREFIX: &str = "bb-cf::";
 /// 守卫窗口 label（桌面端）
 pub const GUARD_LABEL: &str = "bb-guard";
 
+/// 浏览器数据通道窗口 label（桌面端；用于复现浏览器 TLS/JS 环境抓取被 Bot 防护拦截的页面）
+pub const FETCH_LABEL: &str = "bb-fetch";
+
 /// 运行时状态：最近一次探针上报 + 串行化锁
 pub struct GuardRuntime {
     /// 守卫窗口内注入脚本上报的信息（标题、是否 Cloudflare 挑战页、Turnstile iframe 位置）
     pub probe: Mutex<Option<Value>>,
-    /// 同一时间只允许一个登录 / 验证流程
+    /// 浏览器数据通道 fetch 结果（插件命令 guard_fetch_result 写入）
+    pub fetch_result: Mutex<Option<Value>>,
+    /// 同一时间只允许一个登录 / 验证 / 数据抓取流程
     pub lock: tokio::sync::Mutex<()>,
 }
 
@@ -32,9 +38,34 @@ impl GuardRuntime {
     pub fn new() -> Self {
         Self {
             probe: Mutex::new(None),
+            fetch_result: Mutex::new(None),
             lock: tokio::sync::Mutex::new(()),
         }
     }
+}
+
+struct BrowserBridge {
+    app: AppHandle,
+    rt: Arc<GuardRuntime>,
+}
+
+static BROWSER_BRIDGE: OnceLock<BrowserBridge> = OnceLock::new();
+
+/// 由 setup 注入 AppHandle 与 GuardRuntime，供引擎在 HTTP 指纹被拦截时走浏览器数据通道。
+pub fn install_bridge(app: AppHandle, rt: Arc<GuardRuntime>) {
+    let _ = BROWSER_BRIDGE.set(BrowserBridge { app, rt });
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowserFetchOutcome {
+    pub status: u16,
+    pub final_url: String,
+    pub text: String,
+    pub server: String,
+}
+
+fn bridge() -> Option<&'static BrowserBridge> {
+    BROWSER_BRIDGE.get()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +187,32 @@ pub fn is_cloudflare_challenge(status: u16, headers: &HeaderMap, body: &str) -> 
     if !server_cf {
         return false;
     }
+    // 正常 200 页面也会被 Cloudflare 注入 challenge-platform / challenges.cloudflare.com 脚本，
+    // 因此只有 403/429/503 才用脚本特征判定；200 响应必须出现明确的拦截提示文案。
+    let interstitial = [
+        "Just a moment",
+        "请稍候",
+        "Checking your browser",
+        "Attention Required",
+        "正在进行安全验证",
+        "Verify you are human",
+        "Enable JavaScript and cookies",
+    ]
+    .iter()
+    .any(|m| body.contains(m));
+    if status == 200 {
+        if interstitial && body.len() <= 30_000 {
+            return true;
+        }
+        // 部分站点（如 69shuba）在 Cloudflare 之后还有自建 Turnstile 门禁页：
+        // HTTP 200 返回整站外壳 + 中央 Turnstile 挂件（turnstile.render），验证后 POST /verify.php 写入 Cookie 并刷新。
+        let lower = body.to_ascii_lowercase();
+        let turnstile_gate = lower.contains("challenges.cloudflare.com/turnstile")
+            && (body.contains("verify.php")
+                || lower.contains("onloadturnstilecallback")
+                || lower.contains("turnstile.render"));
+        return turnstile_gate && body.len() <= 30_000;
+    }
     let strong = [
         "challenges.cloudflare.com",
         "cf-chl",
@@ -179,6 +236,21 @@ pub fn is_cloudflare_challenge(status: u16, headers: &HeaderMap, body: &str) -> 
     .iter()
     .any(|m| body.contains(m));
     weak && matches!(status, 403 | 429 | 503)
+        || server_cf
+            && matches!(status, 403 | 429 | 503)
+            && {
+                // 部分开启 Bot 防护的站点（如 69shuba）对非浏览器内核请求不会返回完整挑战页，
+                // 而是由 Cloudflare 边缘直接返回一个很短的 403（例如 "page not found"）。
+                // 这种响应必须同样交给验证窗口，否则 Android/HTTP 引擎只会报普通 403。
+                let body_trim = body.trim();
+                let lower_body = body_trim.to_ascii_lowercase();
+                (body_trim.len() <= 64
+                    && (lower_body == "page not found"
+                        || lower_body == "access denied"
+                        || lower_body.contains("error 1020")
+                        || lower_body.contains("blocked")))
+                    || body_trim.len() <= 64 && body_trim.is_empty()
+            }
 }
 
 pub fn cf_error(url: &str) -> String {
@@ -193,6 +265,47 @@ pub fn parse_cf_error(err: &str) -> Option<(String, String)> {
 
 pub fn has_cf_clearance(cookies: &[SavedCookie]) -> bool {
     cookies.iter().any(|c| c.name == "cf_clearance" && !c.value.is_empty())
+}
+
+fn cf_clearance_values(cookies: &[SavedCookie]) -> Vec<String> {
+    cookies
+        .iter()
+        .filter(|c| c.name == "cf_clearance" && !c.value.is_empty())
+        .map(|c| c.value.clone())
+        .collect()
+}
+
+/// 是否拿到了一个“新”的 cf_clearance（与打开验证窗口前的基线不同），避免把共享 WebView
+/// Cookie 存储里的旧放行 Cookie 当成刚刚验证成功。
+fn has_fresh_cf_clearance(cookies: &[SavedCookie], baseline: &[String]) -> bool {
+    let now_values = cf_clearance_values(cookies);
+    if now_values.is_empty() {
+        return false;
+    }
+    baseline.is_empty() || now_values.iter().any(|v| !baseline.contains(v))
+}
+
+fn same_site_host(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_start_matches('.').to_ascii_lowercase();
+    let b = b.trim().trim_start_matches('.').to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.ends_with(&format!(".{}", b)) || b.ends_with(&format!(".{}", a))
+}
+
+/// 验证窗口探针是否已经落到目标站点的非挑战页面。
+fn probe_landed(probe: &Option<Value>, host: &str) -> bool {
+    let Some(p) = probe else { return false };
+    let href = p.get("href").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if href.is_empty() {
+        return false;
+    }
+    let challenge = p.get("challenge").and_then(|v| v.as_bool()).unwrap_or(true);
+    if challenge {
+        return false;
+    }
+    same_site_host(&host_of(href), host)
 }
 
 fn emit_status(app: &AppHandle, phase: &str, kind: GuardKind, host: &str, message: &str) {
@@ -222,7 +335,7 @@ async fn capture_main_ua(app: &AppHandle, rt: &GuardRuntime) -> String {
     if let Some(main) = app.get_webview_window("main") {
         let view: &tauri::Webview = main.as_ref();
         let _ = view.eval(
-            "try{window.__TAURI_INTERNALS__.invoke('guard_probe',{payload:{ua:navigator.userAgent,ts:Date.now()}}).catch(function(){})}catch(e){}",
+            "try{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe',{payload:{ua:navigator.userAgent,ts:Date.now()}}).catch(function(){})}catch(e){}",
         );
         for _ in 0..12 {
             tokio::time::sleep(Duration::from_millis(70)).await;
@@ -271,7 +384,7 @@ const PROBE_SCRIPT: &str = r#"
     var send = function (payload) {
       try {
         if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
-          window.__TAURI_INTERNALS__.invoke('guard_probe', { payload: payload }).catch(function () {});
+          window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe', { payload: payload }).catch(function () {});
         }
       } catch (e) {}
     };
@@ -393,6 +506,17 @@ pub async fn run_guard(
         *p = None;
     }
     let parsed = Url::parse(url).map_err(|e| format!("无效的地址：{}", e))?;
+    // 打开验证窗口前先记录共享 WebView Cookie 存储里已有的 cf_clearance，
+    // 后续必须看到“新值”或页面探针确实落到了非挑战页，才算验证通过。
+    let baseline_cf: Vec<String> = app
+        .get_webview_window("main")
+        .and_then(|main| {
+            let wv: &tauri::Webview = main.as_ref();
+            wv.cookies_for_url(parsed.clone()).ok().map(|list| {
+                cf_clearance_values(&snapshot_from_cookies(&list, &host, kind))
+            })
+        })
+        .unwrap_or_default();
     let title = match kind {
         GuardKind::Login => format!("登录 - {}（完成登录后关闭本窗口即可）", host),
         GuardKind::Cloudflare => format!("Cloudflare 验证 - {}（通过后自动关闭）", host),
@@ -432,6 +556,7 @@ pub async fn run_guard(
     let started = std::time::Instant::now();
     let mut snapshot: Vec<SavedCookie> = Vec::new();
     let mut cleared_at: Option<std::time::Instant> = None;
+    let mut fresh_at: Option<std::time::Instant> = None;
     let mut click_attempts = 0u32;
     let mut last_click: Option<std::time::Instant> = None;
     let mut announced_wait = false;
@@ -477,11 +602,28 @@ pub async fn run_guard(
             Err(_) => {}
         }
 
-        if kind == GuardKind::Cloudflare && cleared_at.is_none() && has_cf_clearance(&snapshot) {
-            cleared_at = Some(std::time::Instant::now());
-            let _ = win.set_title(&format!("验证通过 ✓ - {}（正在返回应用…）", host));
-            let message = format!("Cloudflare 验证通过，已采集 {} 个 Cookie", snapshot.len());
-            emit_status(app, "passed", kind, &host, &message);
+        if kind == GuardKind::Cloudflare && cleared_at.is_none() {
+            let probe = rt.probe.lock().ok().and_then(|p| p.clone());
+            let landed = probe_landed(&probe, &host);
+            let fresh = has_fresh_cf_clearance(&snapshot, &baseline_cf);
+            if fresh && fresh_at.is_none() {
+                fresh_at = Some(std::time::Instant::now());
+            }
+            // 探针确认已经落到目标站真实页面（非挑战页/非门禁页）：可放行。
+            // 站点自有 Turnstile 门禁刷新后 cf_clearance 不会变化，但页面已落到真实内容，
+            // 且会写入新的业务 Cookie（如 shuba_userverfiy），同样应判定验证通过。
+            // 若页面仍在挑战中，则仅当拿到新的 cf_clearance 且探针缺失（异常页面）12 秒兜底放行。
+            let shot_has_cookie = !snapshot.is_empty();
+            let fallback_ok = fresh_at
+                .map(|t| t.elapsed() > Duration::from_secs(12))
+                .unwrap_or(false)
+                && probe.is_none();
+            if landed && shot_has_cookie || fallback_ok {
+                cleared_at = Some(std::time::Instant::now());
+                let _ = win.set_title(&format!("验证通过 ✓ - {}（正在返回应用…）", host));
+                let message = format!("Cloudflare 验证通过，已采集 {} 个 Cookie", snapshot.len());
+                emit_status(app, "passed", kind, &host, &message);
+            }
         }
         if let Some(t) = cleared_at {
             if t.elapsed() > Duration::from_millis(1000) {
@@ -561,6 +703,11 @@ pub async fn run_guard(
     emit_status(app, "opening", kind, &host, &title);
     // 先读出主 webview（Android System WebView）的 UA，后续 reqwest 请求要用同一个 UA 复用 cf_clearance
     let guard_ua = capture_main_ua(app, rt).await;
+    let baseline_cf: Vec<String> = view
+        .cookies_for_url(parsed.clone())
+        .ok()
+        .map(|list| cf_clearance_values(&snapshot_from_cookies(&list, &host, kind)))
+        .unwrap_or_default();
 
     view.navigate(parsed.clone())
         .map_err(|e| format!("无法打开验证页：{}", e))?;
@@ -589,6 +736,13 @@ pub async fn run_guard(
             last_banner = Some(std::time::Instant::now());
         }
 
+        if kind == GuardKind::Cloudflare {
+            // 在 Android WebView 当前页执行一次探针，上报标题 / 是否挑战页 / Turnstile 位置。
+            // 主 WebView 导航到远程站点后没有初始化脚本，需要每轮主动注入。
+            let _ = view.eval(
+                r#"(function(){try{if(window.top!==window)return;var html=document.documentElement?document.documentElement.innerHTML:'';var title=document.title||'';var challenge=title.toLowerCase().indexOf('just a moment')>=0||title.indexOf('请稍候')>=0||title.indexOf('稍等')>=0||html.indexOf('challenges.cloudflare.com')>=0||html.indexOf('cf-chl')>=0||html.indexOf('challenge-platform')>=0||html.indexOf('cf-turnstile')>=0;var rect=null;var ifr=document.querySelector('iframe[src*="challenges.cloudflare.com"]');if(ifr){var r=ifr.getBoundingClientRect();if(r.width>50&&r.height>20){rect={x:r.left,y:r.top,w:r.width,h:r.height};}}var payload={title:title,challenge:challenge,rect:rect,href:location.href,ua:navigator.userAgent||'',ts:Date.now()};try{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe',{payload:payload}).catch(function(){});}catch(e){}}catch(e){}})();"#,
+            );
+        }
         let cur = view.url().map(|u| u.to_string()).unwrap_or_default();
         let cur_host = host_of(&cur);
         if let Ok(list) = view.cookies_for_url(parsed.clone()) {
@@ -601,7 +755,10 @@ pub async fn run_guard(
 
         match kind {
             GuardKind::Cloudflare => {
-                if cleared_at.is_none() && has_cf_clearance(&snapshot) {
+                let probe = rt.probe.lock().ok().and_then(|p| p.clone());
+                let landed = probe_landed(&probe, &host);
+                let fresh = has_fresh_cf_clearance(&snapshot, &baseline_cf);
+                if cleared_at.is_none() && ((landed && !snapshot.is_empty()) || fresh) {
                     cleared_at = Some(std::time::Instant::now());
                     let message = format!("Cloudflare 验证通过，已采集 {} 个 Cookie", snapshot.len());
                     emit_status(app, "passed", kind, &host, &message);
@@ -653,6 +810,388 @@ pub async fn run_guard(
             Err(e)
         }
     }
+}
+
+fn origin_url_of(parsed: &Url) -> String {
+    let mut root = parsed.clone();
+    root.set_path("/");
+    root.set_query(None);
+    root.set_fragment(None);
+    root.to_string()
+}
+
+fn build_fetch_script(
+    id: u64,
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&str>,
+) -> String {
+    use base64::Engine as _;
+    let mut safe_headers = serde_json::Map::new();
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "user-agent"
+                | "cookie"
+                | "host"
+                | "connection"
+                | "content-length"
+                | "referer"
+                | "origin"
+                | "upgrade-insecure-requests"
+                | "accept-encoding"
+        ) || lower.starts_with("sec-")
+            || lower.starts_with(":")
+        {
+            continue;
+        }
+        safe_headers.insert(k.clone(), Value::String(v.clone()));
+    }
+    let is_post = method.eq_ignore_ascii_case("POST");
+    if is_post && !safe_headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+        safe_headers.insert(
+            "Content-Type".into(),
+            Value::String("application/x-www-form-urlencoded".into()),
+        );
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(body.unwrap_or("").as_bytes());
+    let url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    let method_json = serde_json::to_string(&method.to_ascii_uppercase()).unwrap_or_else(|_| "\"GET\"".into());
+    let headers_json = Value::Object(safe_headers).to_string();
+    let b64_json = serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{
+  var id = {id};
+  var url = {url_json};
+  var method = {method_json};
+  var headers = {headers_json};
+  var b64 = {b64_json};
+  function finish(obj) {{
+    try {{ obj.id = id; window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_fetch_result', {{ payload: obj }}).catch(function(){{}}); }} catch (e) {{}}
+  }}
+  try {{
+    var bin = atob(b64 || '');
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    var init = {{ method: method, headers: headers, credentials: 'include', cache: 'no-store' }};
+    if (method !== 'GET' && method !== 'HEAD') init.body = bytes;
+    fetch(url, init).then(function(resp) {{
+      return resp.arrayBuffer().then(function(buf) {{
+        var ct = resp.headers.get('content-type') || '';
+        var m = /charset\s*=\s*["']?([\w-]+)/i.exec(ct);
+        if (!m) {{
+          try {{
+            var head = new TextDecoder('latin1').decode(buf.slice(0, 4096));
+            m = /charset\s*=\s*["']?([\w-]+)/i.exec(head);
+          }} catch (e) {{}}
+        }}
+        var label = m ? m[1] : 'utf-8';
+        var text;
+        try {{ text = new TextDecoder(label).decode(buf); }}
+        catch (e) {{ text = new TextDecoder('utf-8').decode(buf); }}
+        finish({{ ok: true, status: resp.status, url: resp.url || url, text: text, server: resp.headers.get('server') || '' }});
+      }});
+    }}).catch(function(err) {{
+      finish({{ ok: false, error: String(err && err.message ? err.message : err) }});
+    }});
+  }} catch (e) {{
+    finish({{ ok: false, error: String(e) }});
+  }}
+}})();"#
+    )
+}
+
+static FETCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 是否为站点自建的 Turnstile 验证门禁页（例如 69shuba 搜索时返回的整站外壳 + 中央挂件页）。
+pub fn is_site_turnstile_gate(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("challenges.cloudflare.com/turnstile")
+        && (body.contains("verify.php")
+            || lower.contains("onloadturnstilecallback")
+            || lower.contains("turnstile.render"))
+        && body.len() <= 30_000
+}
+
+/// 把服务端返回的门禁页 HTML 写入当前 WebView 文档，让 Turnstile 挂件真正渲染出来。
+/// 需要与 fetch 在同一个 origin 页面上下文中执行，验证回调里的 /verify.php 与 Cookie 写入才能生效。
+fn build_display_gate_script(html: &str) -> String {
+    let html_json = serde_json::to_string(html).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(function(){{try{{var __bbGateHtml={html_json};document.open();document.write(__bbGateHtml);document.close();window.scrollTo(0,0);try{{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe',{{payload:{{gateShown:true,ts:Date.now()}}}}).catch(function(){{}});}}catch(e){{}}}}catch(e){{}}}})();"#
+    )
+}
+
+const PROBE_ONCE_SCRIPT: &str = r#"(function(){try{if(window.top!==window)return;var title=document.title||'';var html=document.documentElement?document.documentElement.innerHTML:'';var challenge=title.toLowerCase().indexOf('just a moment')>=0||title.indexOf('请稍候')>=0||title.indexOf('稍等')>=0||html.indexOf('challenges.cloudflare.com')>=0||html.indexOf('cf-chl')>=0||html.indexOf('challenge-platform')>=0||html.indexOf('cf-turnstile')>=0;var rect=null;var ifr=document.querySelector('iframe[src*="challenges.cloudflare.com"]');if(ifr){var r=ifr.getBoundingClientRect();if(r.width>50&&r.height>20){rect={x:r.left,y:r.top,w:r.width,h:r.height};}}var payload={title:title,challenge:challenge,rect:rect,href:location.href,ua:navigator.userAgent||'',ts:Date.now()};if(window.__TAURI_INTERNALS__&&window.__TAURI_INTERNALS__.invoke){window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe',{payload:payload}).catch(function(){});}}catch(e){}})();"#;
+
+fn next_fetch_id() -> u64 {
+    let seq = FETCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    (now_ms() as u64).wrapping_mul(1000).wrapping_add(seq % 1000)
+}
+
+async fn wait_fetch_result(rt: &GuardRuntime, id: u64, deadline: tokio::time::Instant) -> Result<Value, String> {
+    loop {
+        if let Ok(mut guard) = rt.fetch_result.lock() {
+            if let Some(v) = guard.as_ref() {
+                let got_id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                if got_id == id {
+                    let v = guard.take().unwrap_or(Value::Null);
+                    *guard = None;
+                    return Ok(v);
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("浏览器通道获取超时".into());
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+fn decode_browser_fetch_payload(v: &Value) -> Result<BrowserFetchOutcome, String> {
+    if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+        let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("浏览器 fetch 失败");
+        return Err(format!("浏览器通道请求失败：{}", e));
+    }
+    let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+    let final_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let server = v.get("server").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    Ok(BrowserFetchOutcome { status, final_url, text, server })
+}
+
+/// 使用 WebView 的真实浏览器上下文抓取页面。
+/// 用于 Cloudflare Bot 防护按 TLS/HTTP2 指纹拦截 reqwest 的站点（如 69shuba）：
+/// 即使请求带了合法的 cf_clearance，非浏览器客户端仍会收到 403，此时改由 WebView 内核 fetch。
+pub async fn browser_fetch(
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&str>,
+    timeout_ms: u64,
+) -> Result<BrowserFetchOutcome, String> {
+    let Some(bridge) = bridge() else {
+        return Err("浏览器数据通道未初始化".into());
+    };
+    browser_fetch_impl(bridge, url, method, headers, body, timeout_ms).await
+}
+
+#[cfg(desktop)]
+async fn browser_fetch_impl(
+    bridge: &BrowserBridge,
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&str>,
+    timeout_ms: u64,
+) -> Result<BrowserFetchOutcome, String> {
+    use tauri::WebviewUrl;
+    let _serial = bridge.rt.lock.lock().await;
+    let parsed = Url::parse(url).map_err(|e| format!("无效的地址：{}", e))?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let origin = origin_url_of(&parsed);
+    let app = &bridge.app;
+    let rt = &bridge.rt;
+
+    if let Some(old) = app.get_webview_window(FETCH_LABEL) {
+        let _ = old.close();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Ok(mut p) = rt.probe.lock() {
+        *p = None;
+    }
+    if let Ok(mut r) = rt.fetch_result.lock() {
+        *r = None;
+    }
+
+    let mut fetch_builder = tauri::WebviewWindowBuilder::new(app, FETCH_LABEL, WebviewUrl::External(origin.parse().unwrap()))
+        .title("book-box · 数据通道")
+        .inner_size(520.0, 360.0)
+        .skip_taskbar(true)
+        .initialization_script(PROBE_SCRIPT);
+    // 必须与主窗口使用完全相同的 WebView2 浏览器参数，否则第二个 WebView 创建会返回 ERROR_INVALID_STATE
+    if let Some(args) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .and_then(|w| w.additional_browser_args.clone())
+    {
+        fetch_builder = fetch_builder.additional_browser_args(&args);
+    }
+    let win = fetch_builder
+        .build()
+        .map_err(|e| format!("创建数据通道窗口失败：{}", e))?;
+    // WebView2 不支持以 visible(false) 首次创建（返回 ERROR_INVALID_STATE），先创建再立即隐藏
+    let _ = win.hide();
+
+    let result: Result<BrowserFetchOutcome, String> = async {
+        let start = std::time::Instant::now();
+        let landing_timeout = Duration::from_millis(timeout_ms.max(45_000));
+        let mut shown = false;
+        loop {
+            if app.get_webview_window(FETCH_LABEL).is_none() {
+                return Err(format!("{} 验证窗口已关闭，验证未完成", host));
+            }
+            let probe = rt.probe.lock().ok().and_then(|p| p.clone());
+            if probe_landed(&probe, &host) {
+                break;
+            }
+            let challenge = probe
+                .as_ref()
+                .and_then(|p| p.get("challenge"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if challenge && !shown {
+                shown = true;
+                let _ = win.show();
+                let _ = win.set_title(&format!("{} · 请在验证页完成验证", host));
+            }
+            if start.elapsed() > landing_timeout {
+                return Err(format!("{} 页面加载 / 验证超时", host));
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
+
+        let wv: &tauri::Webview = win.as_ref();
+        let mut fetch_try = 0u32;
+        loop {
+            fetch_try += 1;
+            if let Ok(mut r) = rt.fetch_result.lock() {
+                *r = None;
+            }
+            let id = next_fetch_id();
+            let script = build_fetch_script(id, url, method, headers, body);
+            wv.eval(script).map_err(|e| format!("注入抓取脚本失败：{}", e))?;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(30_000));
+            let payload = wait_fetch_result(rt, id, deadline).await?;
+            let decoded = decode_browser_fetch_payload(&payload);
+            // 站点自建 Turnstile 门禁页：把门禁 HTML 渲染到当前同源页面中，等待用户/自动点击完成验证，
+            // 验证成功后 Cookie 写入 WebView 共享存储并自动刷新，然后重试一次原始请求。
+            if fetch_try < 2 {
+                if let Ok(o) = &decoded {
+                    if is_site_turnstile_gate(&o.text) {
+                        let _ = win.show();
+                        let _ = win.set_title(&format!("{} · 请完成人机验证", host));
+                        if let Ok(mut p) = rt.probe.lock() {
+                            *p = None;
+                        }
+                        let display = build_display_gate_script(&o.text);
+                        wv.eval(display).map_err(|e| format!("渲染验证页失败：{}", e))?;
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        let _ = wv.eval(PROBE_ONCE_SCRIPT);
+                        let gate_started = std::time::Instant::now();
+                        let mut saw_challenge = false;
+                        let mut attempts = 0u32;
+                        let mut last_click: Option<std::time::Instant> = None;
+                        loop {
+                            if app.get_webview_window(FETCH_LABEL).is_none() {
+                                return Err(format!("{} 验证窗口已关闭，验证未完成", host));
+                            }
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            let _ = wv.eval(PROBE_ONCE_SCRIPT);
+                            let probe = rt.probe.lock().ok().and_then(|p| p.clone());
+                            let challenge = probe
+                                .as_ref()
+                                .and_then(|p| p.get("challenge"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if challenge {
+                                saw_challenge = true;
+                            }
+                            if saw_challenge && probe_landed(&probe, &host) {
+                                break;
+                            }
+                            #[cfg(windows)]
+                            if challenge
+                                && attempts < 3
+                                && gate_started.elapsed() > Duration::from_millis(5000)
+                                && last_click.map(|t| t.elapsed() > Duration::from_millis(8000)).unwrap_or(true)
+                            {
+                                if let Some((cx, cy)) = probe.as_ref().and_then(auto_click_point) {
+                                    let _ = win.set_focus();
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                    if click_client_point(&win, cx, cy).is_ok() {
+                                        attempts += 1;
+                                        last_click = Some(std::time::Instant::now());
+                                    }
+                                }
+                            }
+                            if gate_started.elapsed() > Duration::from_secs(120) {
+                                return Err(format!("{} 人机验证超时，请重试并在验证窗口完成验证", host));
+                            }
+                        }
+                        let _ = win.hide();
+                        let _ = win.set_title("book-box · 数据通道");
+                        if let Ok(mut p) = rt.probe.lock() {
+                            *p = None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        continue;
+                    }
+                }
+            }
+            return decoded;
+        }
+    }
+    .await;
+    let _ = win.close();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    result
+}
+
+#[cfg(not(desktop))]
+async fn browser_fetch_impl(
+    bridge: &BrowserBridge,
+    url: &str,
+    method: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<&str>,
+    timeout_ms: u64,
+) -> Result<BrowserFetchOutcome, String> {
+    // Android 不支持多窗口，也不能让主 WebView 离开应用页面（否则前端 JS 上下文会被销毁，正在等待的命令结果丢失）。
+    // 这里通过主页面注入的 Android 原生桥 __BBAndroidFetch 启动一个隐藏 WebView：
+    // 隐藏 WebView 在同源页面上下文中 fetch、共享系统 Cookie；遇到站点 Turnstile 门禁时由原生层显示验证叠层并自动点击，
+    // 验证完成后重试一次，再把最终 payload 通过主页面回调交回 Rust。主应用界面与前端状态全程不受影响。
+    let _serial = bridge.rt.lock.lock().await;
+    let parsed = Url::parse(url).map_err(|e| format!("无效的地址：{}", e))?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let origin = origin_url_of(&parsed);
+    let app = &bridge.app;
+    let rt = &bridge.rt;
+    let main = app
+        .get_webview_window("main")
+        .ok_or_else(|| "主 WebView 不可用".to_string())?;
+    if let Ok(mut r) = rt.fetch_result.lock() {
+        *r = None;
+    }
+    let id = next_fetch_id();
+    let fetch_script = build_fetch_script(id, url, method, headers, body);
+    let request = serde_json::json!({
+        "id": id,
+        "host": host,
+        "origin": origin,
+        "fetchScript": fetch_script,
+        "probeScript": PROBE_ONCE_SCRIPT,
+        "timeoutMs": timeout_ms.max(30_000),
+    });
+    let req_json = serde_json::to_string(&request).map_err(|e| format!("构造浏览器通道请求失败：{}", e))?;
+    // Android @JavascriptInterface 只可靠接收字符串/基本类型：这里把请求 JSON 作为 JS 字符串字面量传入
+    let req_arg = serde_json::to_string(&req_json).map_err(|e| format!("构造浏览器通道参数失败：{}", e))?;
+    let main_script = format!(
+        r#"(function(){{try{{window.__bbAndroidFetchResult=function(id,payload){{try{{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_fetch_result',{{payload:payload}}).catch(function(){{}});}}catch(e){{}}}};if(window.__BBAndroidFetch&&window.__BBAndroidFetch.start){{window.__BBAndroidFetch.start({req_arg});}}else{{window.__bbAndroidFetchResult({id},{{id:{id},ok:false,error:'Android 浏览器桥不可用'}});}}}}catch(e){{try{{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_fetch_result',{{payload:{{id:{id},ok:false,error:String(e)}}}}).catch(function(){{}});}}catch(_e){{}}}}}})();"#
+    );
+    let wv: &tauri::Webview = main.as_ref();
+    wv.eval(main_script)
+        .map_err(|e| format!("注入 Android 浏览器桥脚本失败：{}", e))?;
+    // Kotlin 内部最多等待一次人机验证（120s），Rust 侧留足余量；正常超时由 Kotlin 的 timeoutMs 控制并回报错误。
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(timeout_ms.max(30_000) + 140_000);
+    let payload = wait_fetch_result(rt, id, deadline).await?;
+    decode_browser_fetch_payload(&payload)
 }
 
 #[cfg(not(desktop))]
@@ -723,5 +1262,49 @@ mod tests {
         });
         let header = cookie_header_for(&jar, &source, &url);
         assert_eq!(header, "cf_clearance=fresh");
+    }
+
+    #[test]
+    fn detects_cf_edge_page_not_found_as_challenge() {
+        let mut headers = HeaderMap::new();
+        headers.insert("server", "cloudflare".parse().unwrap());
+        assert!(is_cloudflare_challenge(403, &headers, "page not found"));
+        assert!(is_cloudflare_challenge(403, &headers, "Just a moment..."));
+        assert!(!is_cloudflare_challenge(404, &headers, "page not found"));
+        assert!(!is_cloudflare_challenge(403, &headers, &"<html><body>forbidden by origin policy</body></html>".repeat(10)));
+    }
+
+    #[test]
+    fn detects_site_turnstile_gate_but_not_normal_cf_script() {
+        let mut headers = HeaderMap::new();
+        headers.insert("server", "cloudflare".parse().unwrap());
+        let gate = r##"<html><head><title>69书吧</title><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback"></script><script>window.onloadTurnstileCallback=function(){turnstile.render("#cfts",{});fetch("/verify.php",{method:"POST"});}</script></head><body><div id="cfts"></div></body></html>"##;
+        assert!(is_site_turnstile_gate(gate));
+        assert!(is_cloudflare_challenge(200, &headers, gate));
+        let normal = format!(
+            "<html><head><script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js\"></script></head><body>{}</body></html>",
+            "正常正文".repeat(2000)
+        );
+        assert!(!is_site_turnstile_gate(&normal));
+        assert!(!is_cloudflare_challenge(200, &headers, &normal));
+    }
+
+    #[test]
+    fn requires_fresh_clearance_or_landed_probe() {
+        let baseline = vec!["old".to_string()];
+        let old = vec![SavedCookie {
+            name: "cf_clearance".into(),
+            value: "old".into(),
+            domain: ".69shuba.com".into(),
+            origin: "cloudflare".into(),
+            saved_at: 1,
+        }];
+        assert!(!has_fresh_cf_clearance(&old, &baseline));
+        let fresh = vec![SavedCookie { value: "new".into(), ..old[0].clone() }];
+        assert!(has_fresh_cf_clearance(&fresh, &baseline));
+        assert!(has_fresh_cf_clearance(&old, &[]));
+        assert!(probe_landed(&Some(json!({"href":"https://www.69shuba.com/","challenge":false})), "www.69shuba.com"));
+        assert!(!probe_landed(&Some(json!({"href":"https://www.69shuba.com/","challenge":true})), "www.69shuba.com"));
+        assert!(!probe_landed(&Some(json!({"href":"http://tauri.localhost/","challenge":false})), "www.69shuba.com"));
     }
 }
