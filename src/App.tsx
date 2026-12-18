@@ -60,7 +60,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
       return (
         <div className="flex h-full min-h-[100dvh] items-center justify-center p-6">
           <div className="glass w-full max-w-lg rounded-3xl p-6 text-center">
-            <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-[color-mix(in_srgb,var(--ux-danger)_15%,transparent)] text-[var(--ux-danger)]">
+            <div className="mx-auto mb-4 grid h-12 w-12 place-items-center rounded-2xl bg-[rgb(var(--ux-danger-rgb)_/_0.15)] text-[var(--ux-danger)]">
               <AlertTriangle className="h-5 w-5" />
             </div>
             <h1 className="text-base font-semibold text-[var(--ux-ink)]">界面出现异常</h1>

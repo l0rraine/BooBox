@@ -66,7 +66,7 @@ function CodeBlock({ code, label }: { code: string; label: string }) {
         <Copy className="h-3 w-3" />
         复制
       </button>
-      <pre className="scroll-area max-h-[560px] overflow-auto rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_65%,transparent)] p-4 pr-20 font-mono text-[11.5px] leading-relaxed text-[var(--ux-ink-2)]">
+      <pre className="scroll-area max-h-[560px] overflow-auto rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.65)] p-4 pr-20 font-mono text-[11.5px] leading-relaxed text-[var(--ux-ink-2)]">
         <code className="whitespace-pre-wrap break-words">{code}</code>
       </pre>
     </div>
@@ -98,13 +98,13 @@ function StepRow({ step, index, last }: { step: TestStep; index: number; last: b
       <div
         className={`relative z-10 grid h-8 w-8 shrink-0 place-items-center rounded-xl ${
           step.ok
-            ? "bg-[color-mix(in_srgb,var(--ux-mint)_16%,transparent)] text-[var(--ux-mint)]"
-            : "bg-[color-mix(in_srgb,var(--ux-danger)_16%,transparent)] text-[var(--ux-danger)]"
+            ? "bg-[rgb(var(--ux-mint-rgb)_/_0.16)] text-[var(--ux-mint)]"
+            : "bg-[rgb(var(--ux-danger-rgb)_/_0.16)] text-[var(--ux-danger)]"
         }`}
       >
         {step.ok ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
       </div>
-      <div className="min-w-0 flex-1 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_45%,transparent)] p-3.5">
+      <div className="min-w-0 flex-1 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.45)] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm font-medium text-[var(--ux-ink)]">
             <span className="mr-2 text-[11px] font-normal tabular-nums text-[var(--ux-ink-3)]">
@@ -132,7 +132,7 @@ function StepRow({ step, index, last }: { step: TestStep; index: number; last: b
               <ChevronDown className={`h-3 w-3 transition-transform ${open ? "rotate-180" : ""}`} />
             </button>
             {open && (
-              <ul className="mt-2 space-y-1 rounded-xl bg-[color-mix(in_srgb,var(--ux-surface-2)_75%,transparent)] p-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+              <ul className="mt-2 space-y-1 rounded-xl bg-[rgb(var(--ux-surface-2-rgb)_/_0.75)] p-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
                 {step.details.map((d, i) => (
                   <li key={i} className="break-words">
                     {d}
@@ -336,8 +336,8 @@ export function SourceDetailPage() {
               <p
                 className={`mt-3 rounded-xl px-3 py-2 text-xs leading-relaxed ${
                   record.testOk
-                    ? "bg-[color-mix(in_srgb,var(--ux-mint)_10%,transparent)] text-[var(--ux-mint)]"
-                    : "bg-[color-mix(in_srgb,var(--ux-danger)_9%,transparent)] text-[var(--ux-danger)]"
+                    ? "bg-[rgb(var(--ux-mint-rgb)_/_0.10)] text-[var(--ux-mint)]"
+                    : "bg-[rgb(var(--ux-danger-rgb)_/_0.09)] text-[var(--ux-danger)]"
                 }`}
               >
                 最近测试：{record.testMsg}
@@ -395,7 +395,7 @@ export function SourceDetailPage() {
         </div>
 
         {testing && (
-          <div className="mt-5 flex items-center gap-3 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] p-4">
+          <div className="mt-5 flex items-center gap-3 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
             <Loader2 className="h-4 w-4 animate-spin text-[var(--ux-accent)]" />
             <p className="text-xs text-[var(--ux-ink-2)]">
               正在按顺序试跑搜索、详情、目录与正文，首次抓取正文需要完成站点校验，请稍候…
@@ -404,7 +404,7 @@ export function SourceDetailPage() {
         )}
 
         {testError && (
-          <div className="mt-5 flex items-start gap-2 rounded-2xl border border-[color-mix(in_srgb,var(--ux-danger)_30%,transparent)] bg-[color-mix(in_srgb,var(--ux-danger)_9%,transparent)] p-4 text-xs leading-relaxed text-[var(--ux-danger)]">
+          <div className="mt-5 flex items-start gap-2 rounded-2xl border border-[rgb(var(--ux-danger-rgb)_/_0.30)] bg-[rgb(var(--ux-danger-rgb)_/_0.09)] p-4 text-xs leading-relaxed text-[var(--ux-danger)]">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span className="break-words">测试执行失败：{testError}</span>
           </div>
@@ -420,8 +420,8 @@ export function SourceDetailPage() {
             <div
               className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-4 ${
                 testResult.ok
-                  ? "border-[color-mix(in_srgb,var(--ux-mint)_32%,transparent)] bg-[color-mix(in_srgb,var(--ux-mint)_8%,transparent)]"
-                  : "border-[color-mix(in_srgb,var(--ux-danger)_32%,transparent)] bg-[color-mix(in_srgb,var(--ux-danger)_8%,transparent)]"
+                  ? "border-[rgb(var(--ux-mint-rgb)_/_0.32)] bg-[rgb(var(--ux-mint-rgb)_/_0.08)]"
+                  : "border-[rgb(var(--ux-danger-rgb)_/_0.32)] bg-[rgb(var(--ux-danger-rgb)_/_0.08)]"
               }`}
             >
               <div className="flex items-center gap-2.5">
@@ -452,7 +452,7 @@ export function SourceDetailPage() {
             </div>
 
             {(testResult.sampleAuthor || testResult.sampleIntro || testResult.chapterSample) && (
-              <div className="mt-2 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_45%,transparent)] p-4">
+              <div className="mt-2 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.45)] p-4">
                 <p className="mb-2 inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--ux-ink-3)]">
                   <Info className="h-3 w-3" />
                   抽样结果
@@ -490,7 +490,7 @@ export function SourceDetailPage() {
             <TabsTrigger value="report">
               转换报告
               {report?.warnings?.length ? (
-                <span className="rounded-full bg-[color-mix(in_srgb,var(--ux-warn)_18%,transparent)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ux-warn)]">
+                <span className="rounded-full bg-[rgb(var(--ux-warn-rgb)_/_0.18)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--ux-warn)]">
                   {report.warnings.length}
                 </span>
               ) : null}
@@ -516,7 +516,7 @@ export function SourceDetailPage() {
                 />
               </div>
               {rule.frontGuard && (
-                <div className="mb-4 rounded-2xl border border-[color-mix(in_srgb,var(--ux-warn)_28%,transparent)] bg-[color-mix(in_srgb,var(--ux-warn)_7%,transparent)] p-4">
+                <div className="mb-4 rounded-2xl border border-[rgb(var(--ux-warn-rgb)_/_0.28)] bg-[rgb(var(--ux-warn-rgb)_/_0.07)] p-4">
                   <p className="text-xs font-semibold text-[var(--ux-warn)]">FrontGuard 浏览器证明配置</p>
                   <div className="mt-2 grid gap-1.5 font-mono text-[11px] text-[var(--ux-ink-2)] sm:grid-cols-2">
                     {Object.entries(rule.frontGuard).map(([k, v]) => (
@@ -560,7 +560,7 @@ export function SourceDetailPage() {
                 </div>
               )}
               {report?.warnings?.length > 0 && (
-                <div className="mb-5 rounded-2xl border border-[color-mix(in_srgb,var(--ux-warn)_30%,transparent)] bg-[color-mix(in_srgb,var(--ux-warn)_7%,transparent)] p-4">
+                <div className="mb-5 rounded-2xl border border-[rgb(var(--ux-warn-rgb)_/_0.30)] bg-[rgb(var(--ux-warn-rgb)_/_0.07)] p-4">
                   <p className="mb-2 inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ux-warn)]">
                     <AlertCircle className="h-3.5 w-3.5" />
                     转换警告（{report.warnings.length}）
@@ -583,7 +583,7 @@ export function SourceDetailPage() {
                 <div className="scroll-area overflow-x-auto rounded-2xl border border-[var(--ux-line)]">
                   <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                     <thead>
-                      <tr className="border-b border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_65%,transparent)] text-[11px] uppercase tracking-wider text-[var(--ux-ink-3)]">
+                      <tr className="border-b border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.65)] text-[11px] uppercase tracking-wider text-[var(--ux-ink-3)]">
                         <th className="w-32 px-3 py-2.5 font-medium">字段</th>
                         <th className="w-24 px-3 py-2.5 font-medium">状态</th>
                         <th className="px-3 py-2.5 font-medium">Legado 原始规则</th>
@@ -656,7 +656,7 @@ export function SourceDetailPage() {
 
 function InfoCell({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_45%,transparent)] px-3.5 py-3">
+    <div className="rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.45)] px-3.5 py-3">
       <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--ux-ink-3)]">
         {label}
       </p>

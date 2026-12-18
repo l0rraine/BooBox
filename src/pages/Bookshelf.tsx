@@ -91,7 +91,7 @@ export function BookshelfPage() {
             </Button>
             {view === "grid" && (
               <div
-                className="flex items-center gap-0.5 rounded-lg border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_70%,transparent)] p-0.5"
+                className="flex items-center gap-0.5 rounded-lg border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.70)] p-0.5"
                 role="group"
                 aria-label="书架列数"
               >

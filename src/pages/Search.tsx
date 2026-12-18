@@ -160,7 +160,7 @@ export function SearchPage() {
                 if (e.key === "Enter") void runSearch();
               }}
               placeholder="搜索书名、作者，例如：灵植"
-              className="h-12 rounded-2xl border-transparent bg-[color-mix(in_srgb,var(--ux-surface-2)_80%,transparent)] pl-11 pr-10 text-[15px]"
+              className="h-12 rounded-2xl border-transparent bg-[rgb(var(--ux-surface-2-rgb)_/_0.80)] pl-11 pr-10 text-[15px]"
             />
             {keyword && (
               <button
@@ -185,7 +185,7 @@ export function SearchPage() {
                 aria-label="选择书源"
                 value={sourceId}
                 onChange={(e) => setSourceId(e.target.value)}
-                className="h-12 w-full appearance-none truncate rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_80%,transparent)] pl-3.5 pr-9 text-sm text-[var(--ux-ink)] outline-none transition-colors focus:border-[var(--ux-accent)]"
+                className="h-12 w-full appearance-none truncate rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.80)] pl-3.5 pr-9 text-sm text-[var(--ux-ink)] outline-none transition-colors focus:border-[var(--ux-accent)]"
               >
                 <option value="">全部启用书源（{enabledSources.length}）</option>
                 {sources.map((s) => (
@@ -216,7 +216,7 @@ export function SearchPage() {
                 key={t.sourceId}
                 className={
                   t.error
-                    ? "inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_srgb,var(--ux-danger)_12%,transparent)] px-2.5 py-1 text-[11px] text-[var(--ux-danger)]"
+                    ? "inline-flex items-center gap-1.5 rounded-full bg-[rgb(var(--ux-danger-rgb)_/_0.12)] px-2.5 py-1 text-[11px] text-[var(--ux-danger)]"
                     : "inline-flex items-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]"
                 }
                 title={t.error ?? undefined}
@@ -257,7 +257,7 @@ export function SearchPage() {
           </div>
         ) : error ? (
           <div className="glass flex flex-col items-center rounded-3xl px-6 py-12 text-center">
-            <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[color-mix(in_srgb,var(--ux-danger)_14%,transparent)] text-[var(--ux-danger)]">
+            <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[rgb(var(--ux-danger-rgb)_/_0.14)] text-[var(--ux-danger)]">
               <AlertCircle className="h-6 w-6" />
             </div>
             <p className="text-sm font-medium text-[var(--ux-ink)]">搜索没有完成</p>
@@ -282,7 +282,7 @@ export function SearchPage() {
                   key={s}
                   type="button"
                   onClick={() => void runSearch(s)}
-                  className="rounded-full border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_65%,transparent)] px-3 py-1.5 text-xs text-[var(--ux-ink-2)] transition-all hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
+                  className="rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.65)] px-3 py-1.5 text-xs text-[var(--ux-ink-2)] transition-all hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
                 >
                   {s}
                 </button>

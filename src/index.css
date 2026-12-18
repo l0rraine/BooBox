@@ -23,6 +23,25 @@
   --font-reading-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
   --font-reading-sans: "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
   --font-reading-kai: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif;
+
+  /* RGB 通道：供 rgb(var(--x-rgb) / a) 使用。
+     不用 color-mix()，因为 Android WebView < 111（Chromium 110 及以下）不支持，
+     会被编译成不透明实色，导致浅色按钮上的文字与底同色而“看不见”。 */
+  --ux-page-rgb: 7 8 13;
+  --ux-surface-rgb: 19 20 28;
+  --ux-surface-2-rgb: 26 27 37;
+  --ux-surface-3-rgb: 37 38 50;
+  --ux-ink-rgb: 244 240 232;
+  --ux-ink-2-rgb: 244 240 232;
+  --ux-ink-3-rgb: 244 240 232;
+  --ux-line-rgb: 255 255 255;
+  --ux-line-2-rgb: 255 255 255;
+  --ux-accent-rgb: 183 164 255;
+  --ux-accent-2-rgb: 125 180 255;
+  --ux-mint-rgb: 126 232 192;
+  --ux-warn-rgb: 255 178 107;
+  --ux-danger-rgb: 255 125 140;
+  --ux-on-accent-rgb: 11 11 20;
 }
 
 html[data-theme="light"] {
@@ -43,6 +62,22 @@ html[data-theme="light"] {
   --ux-danger: #D93A55;
   --ux-grad: linear-gradient(120deg, #7B61FF, #3D8BFF 55%, #1FB89A);
   --ux-on-accent: #FFFFFF;
+
+  --ux-page-rgb: 244 242 238;
+  --ux-surface-rgb: 255 255 255;
+  --ux-surface-2-rgb: 245 243 239;
+  --ux-surface-3-rgb: 234 231 225;
+  --ux-ink-rgb: 22 21 27;
+  --ux-ink-2-rgb: 87 83 95;
+  --ux-ink-3-rgb: 142 138 151;
+  --ux-line-rgb: 22 21 27;
+  --ux-line-2-rgb: 22 21 27;
+  --ux-accent-rgb: 106 87 242;
+  --ux-accent-2-rgb: 47 143 224;
+  --ux-mint-rgb: 17 156 114;
+  --ux-warn-rgb: 214 115 30;
+  --ux-danger-rgb: 217 58 85;
+  --ux-on-accent-rgb: 255 255 255;
 }
 
 * {
@@ -66,7 +101,7 @@ body {
 }
 
 ::selection {
-  background: color-mix(in srgb, var(--ux-accent) 35%, transparent);
+  background: rgb(var(--ux-accent-rgb) / 0.35);
 }
 
 button,
@@ -82,21 +117,21 @@ button {
 
 /* ---------- 玻璃与微光 ---------- */
 .glass {
-  background: color-mix(in srgb, var(--ux-surface) 72%, transparent);
+  background: rgb(var(--ux-surface-rgb) / 0.72);
   backdrop-filter: blur(22px) saturate(1.25);
   -webkit-backdrop-filter: blur(22px) saturate(1.25);
   border: 1px solid var(--ux-line);
 }
 
 .glass-strong {
-  background: color-mix(in srgb, var(--ux-surface) 88%, transparent);
+  background: rgb(var(--ux-surface-rgb) / 0.88);
   backdrop-filter: blur(28px) saturate(1.3);
   -webkit-backdrop-filter: blur(28px) saturate(1.3);
   border: 1px solid var(--ux-line);
 }
 
 .glass-subtle {
-  background: color-mix(in srgb, var(--ux-surface) 48%, transparent);
+  background: rgb(var(--ux-surface-rgb) / 0.48);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--ux-line);
@@ -142,7 +177,7 @@ button {
   height: 520px;
   top: -180px;
   right: -120px;
-  background: radial-gradient(circle at 30% 30%, color-mix(in srgb, var(--ux-accent) 55%, transparent), transparent 68%);
+  background: radial-gradient(circle at 30% 30%, rgb(var(--ux-accent-rgb) / 0.55), transparent 68%);
 }
 
 .ambient::after {
@@ -150,7 +185,7 @@ button {
   height: 480px;
   bottom: -200px;
   left: -140px;
-  background: radial-gradient(circle at 60% 40%, color-mix(in srgb, var(--ux-accent-2) 45%, transparent), transparent 70%);
+  background: radial-gradient(circle at 60% 40%, rgb(var(--ux-accent-2-rgb) / 0.45), transparent 70%);
   animation-delay: -8s;
 }
 
@@ -177,6 +212,10 @@ html[data-theme="light"] .ambient::after {
   --rd-surface: rgba(255, 252, 245, 0.86);
   --rd-line: rgba(42, 38, 32, 0.1);
   --rd-accent: #7A5C36;
+  --rd-accent-rgb: 122 92 54;
+  --rd-ink-rgb: 42 38 32;
+  --rd-bg-rgb: 247 243 234;
+  --rd-bg-2-rgb: 239 233 219;
 }
 
 .reader-sepia {
@@ -187,6 +226,10 @@ html[data-theme="light"] .ambient::after {
   --rd-surface: rgba(248, 241, 226, 0.88);
   --rd-line: rgba(58, 46, 30, 0.12);
   --rd-accent: #8B5E2A;
+  --rd-accent-rgb: 139 94 42;
+  --rd-ink-rgb: 58 46 30;
+  --rd-bg-rgb: 237 226 203;
+  --rd-bg-2-rgb: 227 213 184;
 }
 
 .reader-green {
@@ -197,6 +240,10 @@ html[data-theme="light"] .ambient::after {
   --rd-surface: rgba(240, 247, 240, 0.86);
   --rd-line: rgba(31, 50, 37, 0.12);
   --rd-accent: #2E6E4C;
+  --rd-accent-rgb: 46 110 76;
+  --rd-ink-rgb: 31 50 37;
+  --rd-bg-rgb: 220 232 220;
+  --rd-bg-2-rgb: 206 221 206;
 }
 
 .reader-night {
@@ -207,11 +254,15 @@ html[data-theme="light"] .ambient::after {
   --rd-surface: rgba(24, 26, 36, 0.88);
   --rd-line: rgba(255, 255, 255, 0.09);
   --rd-accent: #B7A4FF;
+  --rd-accent-rgb: 183 164 255;
+  --rd-ink-rgb: 216 212 202;
+  --rd-bg-rgb: 17 18 24;
+  --rd-bg-2-rgb: 23 25 35;
 }
 
 .reader-shell {
   background:
-    radial-gradient(1200px 680px at 50% -12%, color-mix(in srgb, var(--rd-accent) 10%, transparent), transparent 68%),
+    radial-gradient(1200px 680px at 50% -12%, rgb(var(--rd-accent-rgb) / 0.10), transparent 68%),
     linear-gradient(180deg, var(--rd-bg), var(--rd-bg-2));
   color: var(--rd-ink);
   transition: background 0.45s var(--ux-ease), color 0.3s var(--ux-ease);
@@ -245,7 +296,7 @@ html[data-theme="light"] .ambient::after {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--ux-ink-3) 45%, transparent) transparent;
+  scrollbar-color: rgb(var(--ux-ink-3-rgb) / 0.19) transparent;
 }
 
 .scroll-area::-webkit-scrollbar {
@@ -254,7 +305,7 @@ html[data-theme="light"] .ambient::after {
 }
 
 .scroll-area::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--ux-ink-3) 40%, transparent);
+  background: rgb(var(--ux-ink-3-rgb) / 0.17);
   border-radius: 999px;
 }
 
@@ -290,7 +341,7 @@ html[data-theme="light"] .ambient::after {
 .shimmer {
   position: relative;
   overflow: hidden;
-  background: color-mix(in srgb, var(--ux-surface-3) 70%, transparent);
+  background: rgb(var(--ux-surface-3-rgb) / 0.70);
 }
 
 .shimmer::after {
@@ -301,7 +352,7 @@ html[data-theme="light"] .ambient::after {
   background: linear-gradient(
     90deg,
     transparent,
-    color-mix(in srgb, var(--ux-ink) 8%, transparent),
+    rgb(var(--ux-ink-rgb) / 0.08),
     transparent
   );
   animation: shimmer 1.5s infinite;
@@ -413,7 +464,7 @@ html[data-theme="light"] .ambient::after {
 
 .reader-shell .book-cover-fallback {
   background:
-    radial-gradient(120% 90% at 20% 0%, color-mix(in srgb, var(--rd-accent) 45%, transparent), transparent 55%),
+    radial-gradient(120% 90% at 20% 0%, rgb(var(--rd-accent-rgb) / 0.45), transparent 55%),
     linear-gradient(150deg, var(--rd-bg-2), var(--rd-bg));
 }
 

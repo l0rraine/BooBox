@@ -143,14 +143,14 @@ export function ImportSourceDialog({
           </div>
 
           {error && (
-            <div className="flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--ux-danger)_35%,transparent)] bg-[color-mix(in_srgb,var(--ux-danger)_10%,transparent)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ux-danger)]">
+            <div className="flex items-start gap-2 rounded-xl border border-[rgb(var(--ux-danger-rgb)_/_0.35)] bg-[rgb(var(--ux-danger-rgb)_/_0.10)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ux-danger)]">
               <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span className="break-words">{error}</span>
             </div>
           )}
 
           {result && (
-            <div className="space-y-3 rounded-2xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)]/60 p-4">
+            <div className="space-y-3 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.60)] p-4">
               <div className="flex items-center gap-2 text-sm font-medium text-[var(--ux-ink)]">
                 <CheckCircle2 className="h-4 w-4 text-[var(--ux-mint)]" />
                 导入结果：成功 {result.imported.length} 个
@@ -158,7 +158,7 @@ export function ImportSourceDialog({
               {result.imported.map((src) => (
                 <div
                   key={src.id}
-                  className="rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)]/70 p-3"
+                  className="rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)_/_0.70)] p-3"
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-medium text-[var(--ux-ink)]">{src.name}</span>

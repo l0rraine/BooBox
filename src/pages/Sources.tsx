@@ -122,7 +122,7 @@ export function SourcesPage() {
         }
       />
 
-      <div className="mb-6 flex items-start gap-3 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-accent)_7%,var(--ux-surface))] px-4 py-3.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+      <div className="mb-6 flex items-start gap-3 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-accent-rgb)_/_0.07)] px-4 py-3.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
         <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ux-accent)]" />
         <div>
           <span className="font-medium text-[var(--ux-ink)]">自有规则格式 </span>
@@ -260,7 +260,7 @@ export function SourcesPage() {
                     </div>
                   </div>
                   {source.testMsg && source.testOk === false && (
-                    <div className="mt-3 rounded-xl border border-[color-mix(in_srgb,var(--ux-danger)_28%,transparent)] bg-[color-mix(in_srgb,var(--ux-danger)_8%,transparent)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ux-danger)]">
+                    <div className="mt-3 rounded-xl border border-[rgb(var(--ux-danger-rgb)_/_0.28)] bg-[rgb(var(--ux-danger-rgb)_/_0.08)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ux-danger)]">
                       上次测试：{source.testMsg}
                     </div>
                   )}

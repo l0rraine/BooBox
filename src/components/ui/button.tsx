@@ -18,7 +18,7 @@ const buttonVariants = cva(
         ghost:
           "bg-transparent text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
         danger:
-          "bg-[color-mix(in_srgb,var(--ux-danger)_16%,transparent)] text-[var(--ux-danger)] hover:bg-[color-mix(in_srgb,var(--ux-danger)_24%,transparent)]",
+          "bg-[rgb(var(--ux-danger-rgb)_/_0.16)] text-[var(--ux-danger)] hover:bg-[rgb(var(--ux-danger-rgb)_/_0.24)]",
         dangerSolid: "bg-[var(--ux-danger)] text-white hover:brightness-105",
         link: "bg-transparent text-[var(--ux-accent)] underline-offset-4 hover:underline",
       },

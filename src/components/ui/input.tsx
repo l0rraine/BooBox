@@ -8,7 +8,7 @@ export const Input = React.forwardRef<
   <input
     ref={ref}
     className={cn(
-      "flex h-10 w-full rounded-xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_72%,transparent)] px-3.5 text-sm text-[var(--ux-ink)] outline-none transition-all placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--ux-accent)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-50",
+      "flex h-10 w-full rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.72)] px-3.5 text-sm text-[var(--ux-ink)] outline-none transition-all placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] focus:ring-2 focus:ring-[rgb(var(--ux-accent-rgb)_/_0.22)] disabled:cursor-not-allowed disabled:opacity-50",
       className,
     )}
     {...props}
@@ -23,7 +23,7 @@ export const Textarea = React.forwardRef<
   <textarea
     ref={ref}
     className={cn(
-      "flex min-h-28 w-full resize-y rounded-xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_72%,transparent)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ux-ink)] outline-none transition-all placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] focus:ring-2 focus:ring-[color-mix(in_srgb,var(--ux-accent)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-50",
+      "flex min-h-28 w-full resize-y rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.72)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--ux-ink)] outline-none transition-all placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] focus:ring-2 focus:ring-[rgb(var(--ux-accent-rgb)_/_0.22)] disabled:cursor-not-allowed disabled:opacity-50",
       className,
     )}
     {...props}

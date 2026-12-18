@@ -324,7 +324,7 @@ export function SettingsPage() {
               </p>
             </div>
           </div>
-          <div className="mt-4 flex items-start gap-2 rounded-xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] px-3.5 py-3 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+          <div className="mt-4 flex items-start gap-2 rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3.5 py-3 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
             正文解析采用 Rust 原生 HTTP 引擎（支持 FrontGuard 浏览器证明与滑块验证），不依赖隐藏 WebView，因此比 WebView 方案更快、更稳定。
           </div>
@@ -421,7 +421,7 @@ export function SettingsPage() {
 
 function StatTile({ label, value }: { label: string; value: number }) {
   return (
-    <div className="rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] px-3 py-3 text-center">
+    <div className="rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3 py-3 text-center">
       <p className="text-xl font-semibold tabular-nums tracking-tight text-[var(--ux-ink)]">{value}</p>
       <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">{label}</p>
     </div>

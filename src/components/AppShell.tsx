@@ -79,7 +79,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="mt-4 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] p-3.5">
+        <div className="mt-4 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-3.5">
           <p className="text-[11px] font-medium text-[var(--ux-ink-2)]">自有书源规则</p>
           <p className="mt-1 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
             支持导入 Legado 书源并转换为 book-box 规则，运行时不依赖 Legado 运行时。

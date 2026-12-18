@@ -435,7 +435,7 @@ export function ReaderPage() {
             contentLoading ? (
               <div>
                 <div className="mb-3 flex items-center gap-3">
-                  <div className="grid h-10 w-10 place-items-center rounded-xl bg-[color-mix(in_srgb,var(--rd-accent)_14%,transparent)] text-[var(--rd-accent)]">
+                  <div className="grid h-10 w-10 place-items-center rounded-xl bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]">
                     <Loader2 className="h-5 w-5 animate-spin" />
                   </div>
                   <div>
@@ -469,9 +469,9 @@ export function ReaderPage() {
             )
           ) : contentError ? (
             <div className="mx-auto max-w-xl py-6">
-              <div className="rounded-2xl border border-[color-mix(in_srgb,var(--rd-accent)_35%,var(--rd-line))] bg-[var(--rd-surface)] p-5 md:p-6">
+              <div className="rounded-2xl border border-[rgb(var(--rd-accent-rgb)_/_0.35)] bg-[var(--rd-surface)] p-5 md:p-6">
                 <div className="flex items-start gap-3">
-                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[color-mix(in_srgb,var(--rd-accent)_14%,transparent)] text-[var(--rd-accent)]">
+                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]">
                     <AlertCircle className="h-5 w-5" />
                   </div>
                   <div className="min-w-0 flex-1">
@@ -479,7 +479,7 @@ export function ReaderPage() {
                     <p className="mt-1 text-xs text-[var(--rd-muted)]">
                       {currentChapter?.title}
                     </p>
-                    <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-[color-mix(in_srgb,var(--rd-ink)_5%,transparent)] p-3 text-xs leading-relaxed opacity-85">
+                    <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-[rgb(var(--rd-ink-rgb)_/_0.05)] p-3 text-xs leading-relaxed opacity-85">
                       {contentError}
                     </p>
                     <div className="mt-4 flex flex-wrap gap-2">
@@ -494,7 +494,7 @@ export function ReaderPage() {
                       <button
                         type="button"
                         onClick={() => reloadChapter(true)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[color-mix(in_srgb,var(--rd-ink)_6%,transparent)]"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.06)]"
                       >
                         忽略缓存重试
                       </button>
@@ -596,7 +596,7 @@ export function ReaderPage() {
           type="button"
           disabled={!hasPrev || contentLoading}
           onClick={() => goRelative(-1)}
-          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[color-mix(in_srgb,var(--rd-ink)_8%,transparent)] disabled:pointer-events-none disabled:opacity-35"
+          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35"
         >
           <ChevronLeft className="h-4 w-4" />
           上一章
@@ -604,7 +604,7 @@ export function ReaderPage() {
         <button
           type="button"
           onClick={() => setTocOpen(true)}
-          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-[var(--rd-muted)] transition-colors hover:bg-[color-mix(in_srgb,var(--rd-ink)_8%,transparent)] hover:text-[var(--rd-ink)]"
+          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
         >
           <List className="h-4 w-4" />
           <span className="tabular-nums">
@@ -615,7 +615,7 @@ export function ReaderPage() {
           type="button"
           disabled={!hasNext || contentLoading}
           onClick={() => goRelative(1)}
-          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[color-mix(in_srgb,var(--rd-ink)_8%,transparent)] disabled:pointer-events-none disabled:opacity-35"
+          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35"
         >
           下一章
           <ChevronRight className="h-4 w-4" />
@@ -643,7 +643,7 @@ export function ReaderPage() {
 }
 
 function iconButtonClass(disabled?: boolean) {
-  return `grid h-9 w-9 shrink-0 place-items-center rounded-xl text-[var(--rd-ink)] transition-colors hover:bg-[color-mix(in_srgb,var(--rd-ink)_8%,transparent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rd-accent)] ${
+  return `grid h-9 w-9 shrink-0 place-items-center rounded-xl text-[var(--rd-ink)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rd-accent)] ${
     disabled ? "pointer-events-none opacity-35" : ""
   }`;
 }
@@ -826,7 +826,7 @@ function TocDrawer({
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="搜索章节名或章节号"
-            className="h-10 w-full rounded-xl border border-[var(--rd-line)] bg-[color-mix(in_srgb,var(--rd-ink)_4%,transparent)] pl-9 pr-8 text-sm outline-none transition-colors placeholder:text-[var(--rd-muted)] focus:border-[var(--rd-accent)]"
+            className="h-10 w-full rounded-xl border border-[var(--rd-line)] bg-[rgb(var(--rd-ink-rgb)_/_0.04)] pl-9 pr-8 text-sm outline-none transition-colors placeholder:text-[var(--rd-muted)] focus:border-[var(--rd-accent)]"
           />
           {filter && (
             <button
@@ -860,8 +860,8 @@ function TocDrawer({
                 onClick={() => onSelect(ch.idx)}
                 className={`relative flex w-full items-center gap-3 border-b border-[var(--rd-line)] px-4 py-3 text-left transition-colors ${
                   active
-                    ? "bg-[color-mix(in_srgb,var(--rd-accent)_14%,transparent)]"
-                    : "hover:bg-[color-mix(in_srgb,var(--rd-ink)_5%,transparent)]"
+                    ? "bg-[rgb(var(--rd-accent-rgb)_/_0.14)]"
+                    : "hover:bg-[rgb(var(--rd-ink-rgb)_/_0.05)]"
                 }`}
               >
                 {active && (
@@ -930,7 +930,7 @@ function SettingsDrawer({
                   onClick={() => onPatch({ readerTheme: opt.value })}
                   className={`flex flex-col items-center gap-2 rounded-2xl border p-2.5 transition-all ${
                     active
-                      ? "border-[var(--rd-accent)] bg-[color-mix(in_srgb,var(--rd-accent)_12%,transparent)]"
+                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
                       : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
                   }`}
                 >
@@ -965,7 +965,7 @@ function SettingsDrawer({
                   onClick={() => onPatch({ fontFamily: opt.value })}
                   className={`flex flex-col items-center gap-1 rounded-2xl border py-3 transition-all ${
                     active
-                      ? "border-[var(--rd-accent)] bg-[color-mix(in_srgb,var(--rd-accent)_12%,transparent)] text-[var(--rd-accent)]"
+                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
                       : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
                   }`}
                 >
@@ -1066,7 +1066,7 @@ function SettingsDrawer({
                   onClick={() => onPatch({ pageWidth: opt.value })}
                   className={`rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
                     active
-                      ? "border-[var(--rd-accent)] bg-[color-mix(in_srgb,var(--rd-accent)_12%,transparent)] text-[var(--rd-accent)]"
+                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
                       : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
                   }`}
                 >

@@ -17,11 +17,11 @@ export function Badge({
         tone === "accent" &&
           "bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]",
         tone === "mint" &&
-          "bg-[color-mix(in_srgb,var(--ux-mint)_16%,transparent)] text-[var(--ux-mint)]",
+          "bg-[rgb(var(--ux-mint-rgb)_/_0.16)] text-[var(--ux-mint)]",
         tone === "warn" &&
-          "bg-[color-mix(in_srgb,var(--ux-warn)_16%,transparent)] text-[var(--ux-warn)]",
+          "bg-[rgb(var(--ux-warn-rgb)_/_0.16)] text-[var(--ux-warn)]",
         tone === "danger" &&
-          "bg-[color-mix(in_srgb,var(--ux-danger)_16%,transparent)] text-[var(--ux-danger)]",
+          "bg-[rgb(var(--ux-danger-rgb)_/_0.16)] text-[var(--ux-danger)]",
         className,
       )}
       {...props}
@@ -62,7 +62,7 @@ export function Segmented<T extends string>({
   return (
     <div
       className={cn(
-        "inline-flex flex-wrap gap-1 rounded-xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_72%,transparent)] p-1",
+        "inline-flex flex-wrap gap-1 rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.72)] p-1",
         className,
       )}
     >

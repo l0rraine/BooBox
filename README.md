@@ -18,6 +18,7 @@
 - 后端：Tauri 2 + Rust + SQLite（rusqlite bundled）+ reqwest（rustls）+ scraper + p256 / hmac / sha2
 - 规则格式：`book-box/v1`，字段提取支持 CSS / JSON / 正则 / 常量四类；运行时不依赖 Legado 运行时
 - 书海阁适配：`book.washai.net` 的 FrontGuard 浏览器证明（ECDSA P-256 + HMAC-SHA256）与滑块验证码求解均在 Rust 端纯 HTTP 完成，不使用隐藏 WebView
+- 主题色约定：所有带透明度的主题色统一写成 `rgb(var(--ux-xxx-rgb) / 0.16)` 形式（`index.css` 里为每个颜色登记了 `-rgb` 通道变量）。**不要用 `color-mix()`**：Android WebView（Chromium 110 及以下）不支持，Tailwind 会降级成完全不透明实色，导致浅底按钮上的同色文字「消失」（如详情页「移出书架」、阅读设置里的选中项）
 
 ## 开发与构建
 

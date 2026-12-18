@@ -142,7 +142,7 @@ function PreviewDetail() {
               </p>
             )}
             {item.intro && (
-              <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] p-4">
+              <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
                 <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--ux-ink-3)]">
                   简介
                 </p>
@@ -152,7 +152,7 @@ function PreviewDetail() {
               </div>
             )}
             {error && (
-              <div className="mt-4 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--ux-danger)_35%,transparent)] bg-[color-mix(in_srgb,var(--ux-danger)_10%,transparent)] px-3.5 py-2.5 text-xs text-[var(--ux-danger)]">
+              <div className="mt-4 flex items-start gap-2 rounded-xl border border-[rgb(var(--ux-danger-rgb)_/_0.35)] bg-[rgb(var(--ux-danger-rgb)_/_0.10)] px-3.5 py-2.5 text-xs text-[var(--ux-danger)]">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span className="break-words">{error}</span>
               </div>
@@ -369,7 +369,7 @@ function ShelfDetail() {
               <button
                 type="button"
                 onClick={() => navigate(`/sources/${book.sourceId}`)}
-                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] px-3 py-2 text-[11px] text-[var(--ux-ink-2)] transition-colors hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
+                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3 py-2 text-[11px] text-[var(--ux-ink-2)] transition-colors hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
               >
                 <Library className="h-3 w-3" />
                 {book.sourceName}
@@ -414,7 +414,7 @@ function ShelfDetail() {
             )}
 
             {intro && (
-              <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] p-4">
+              <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
                 <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--ux-ink-3)]">
                   简介
                 </p>
@@ -438,7 +438,7 @@ function ShelfDetail() {
             )}
 
             {/* 阅读进度 */}
-            <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[color-mix(in_srgb,var(--ux-surface-2)_55%,transparent)] p-4">
+            <div className="mt-5 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] p-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-[var(--ux-ink)]">阅读进度</p>
                 <span className="text-xs font-medium tabular-nums text-[var(--ux-ink-2)]">
@@ -470,7 +470,7 @@ function ShelfDetail() {
             </div>
 
             {refreshError && (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--ux-warn)_35%,transparent)] bg-[color-mix(in_srgb,var(--ux-warn)_10%,transparent)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ux-warn)]">
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[rgb(var(--ux-warn-rgb)_/_0.35)] bg-[rgb(var(--ux-warn-rgb)_/_0.10)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ux-warn)]">
                 <span className="flex items-start gap-2 break-words">
                   <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   目录同步失败：{refreshError}
