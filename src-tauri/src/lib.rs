@@ -425,6 +425,98 @@ fn read_text_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&clean).map_err(|e| format!("读取文件失败: {}", e))
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+fn image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn cover_data_url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:{};base64,{}",
+        image_mime(bytes),
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// 封面落盘缓存：命中磁盘直接返回 data URL，未命中则下载后保存。
+/// 任何失败都返回 Ok(None)，由前端回退到远端 URL，不打断界面。
+#[tauri::command]
+async fn cache_cover(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Option<String>, String> {
+    use tauri::Manager;
+
+    let url = url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Ok(None);
+    }
+    let dir = match app.path().app_data_dir() {
+        Ok(dir) => dir.join("covers"),
+        Err(_) => return Ok(None),
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Ok(None);
+    }
+    let path = dir.join(format!("{}.img", sha256_hex(url.as_bytes())));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if !bytes.is_empty() {
+            return Ok(Some(cover_data_url(&bytes)));
+        }
+    }
+
+    let referer = url.split('/').take(3).collect::<Vec<_>>().join("/");
+    let resp = state
+        .client
+        .get(&url)
+        .header(reqwest::header::REFERER, referer)
+        .header(
+            reqwest::header::ACCEPT,
+            "image/avif,image/webp,image/*,*/*;q=0.8",
+        )
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(_) => return Ok(None),
+    };
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let bytes = match resp.bytes().await {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    if bytes.len() < 1024 || bytes.len() > 8 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let _ = std::fs::write(&path, &bytes);
+    Ok(Some(cover_data_url(&bytes)))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -472,7 +564,8 @@ pub fn run() {
             save_settings,
             get_overview,
             clear_cache,
-            read_text_file
+            read_text_file,
+            cache_cover
         ])
         .run(tauri::generate_context!())
         .expect("error while running book-box");

@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/misc";
 import { Button } from "@/components/ui/button";
 import { useAppStore } from "@/store/app";
 import { cn, unreadBadgeText } from "@/lib/utils";
+import { prefetchCovers } from "@/lib/coverCache";
 import { ImportSourceDialog } from "@/components/ImportSourceDialog";
 import type { Book } from "@/lib/types";
 
@@ -29,6 +30,11 @@ export function BookshelfPage() {
   useEffect(() => {
     void refreshBookshelf();
   }, [refreshBookshelf]);
+
+  // 拿到书架后批量把封面缓存到本地，之后的打开/返回都不再依赖网络
+  useEffect(() => {
+    if (books.length > 0) prefetchCovers(books.map((b) => b.cover));
+  }, [books]);
 
   const toggleView = () => {
     const next: ViewMode = view === "grid" ? "list" : "grid";
