@@ -219,6 +219,8 @@ export interface AppSettings {
   lineHeight: number;
   pageWidth: number;
   paragraphGap: number;
+  /** 翻页动画：slide 滑动 | curl 仿真 | scroll 滚动 | none 无动画 */
+  pageTurn: "slide" | "curl" | "scroll" | "none";
   timeoutMs: number;
   maxRetries: number;
 }

@@ -43,6 +43,17 @@ const fontOptions: { value: AppSettings["fontFamily"]; label: string; sample: st
   { value: "kai", label: "楷体", sample: "书" },
 ];
 
+const pageTurnOptions: {
+  value: AppSettings["pageTurn"];
+  label: string;
+  hint: string;
+}[] = [
+  { value: "slide", label: "滑动", hint: "整页横向滑入，最顺滑" },
+  { value: "curl", label: "仿真", hint: "带轻微翻折与明暗变化" },
+  { value: "scroll", label: "滚动", hint: "纵向连续滚动，不分页" },
+  { value: "none", label: "无动画", hint: "瞬间切换，最省电" },
+];
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>();
   const [searchParams] = useSearchParams();
@@ -82,6 +93,17 @@ export function ReaderPage() {
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const contentTopTimerRef = useRef<number | null>(null);
 
+  // ---------- 分页 / 工具栏 ----------
+  const [barsVisible, setBarsVisible] = useState(false);
+  const [pageIdx, setPageIdx] = useState(0);
+  const [pageCount, setPageCount] = useState(1);
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const pagerRef = useRef<HTMLDivElement>(null);
+  const animRef = useRef<Animation | null>(null);
+  const prevXRef = useRef<number | null>(null);
+
   const clearPrefetch = () => {
     if (prefetchTimerRef.current) {
       window.clearTimeout(prefetchTimerRef.current);
@@ -103,6 +125,9 @@ export function ReaderPage() {
       setContentLoading(true);
       setContentElapsed(0);
       scrollRef.current?.scrollTo({ top: 0 });
+      setPageIdx(0);
+      setScrollProgress(0);
+      prevXRef.current = null;
       try {
         const res = await api.getChapterContent(bookId, target, force);
         if (token !== requestTokenRef.current) return;
@@ -278,17 +303,10 @@ export function ReaderPage() {
         return;
       }
       if (tocOpen || settingsOpen) return;
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        goRelative(-1);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        goRelative(1);
-      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [goRelative, tocOpen, settingsOpen]);
+  }, [tocOpen, settingsOpen]);
 
   const paragraphs = useMemo(() => {
     if (!content) return [];
@@ -302,6 +320,203 @@ export function ReaderPage() {
   const currentChapter = currentIdx >= 0 ? chapters[currentIdx] : undefined;
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx >= 0 && currentIdx < chapters.length - 1;
+
+  // ---------- 分页排版 ----------
+  const paged = settings.pageTurn !== "scroll";
+  const padX = size.w >= 768 ? 40 : 20;
+  // Android 端 WebView 铺到状态栏下方且 env(safe-area-inset-*) 返回 0，这里手动留出状态栏高度
+  const androidUA = /Android/i.test(navigator.userAgent);
+  const padYTop = androidUA ? 34 : 18;
+  const padYBottom = androidUA ? 26 : 18;
+  const contentW = Math.max(
+    240,
+    Math.min(Math.max(size.w - padX * 2, 240), settings.pageWidth),
+  );
+  const pageGap = Math.max(28, padX * 2);
+  const stride = contentW + pageGap;
+  const pageH = Math.max(160, size.h - padYTop - padYBottom);
+  const offsetLeft = Math.max(0, (size.w - contentW) / 2);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const sync = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [booted]);
+
+  // 重新计算本章页数
+  useEffect(() => {
+    if (!paged) {
+      setPageCount(1);
+      return;
+    }
+    const el = pagerRef.current;
+    if (!el) return;
+    let cancelled = false;
+    const measure = () => {
+      if (cancelled) return;
+      const total = el.scrollWidth;
+      if (total <= 0) return;
+      const n = Math.max(1, Math.round((total + pageGap) / stride));
+      setPageCount(n);
+      setPageIdx((p) => Math.max(0, Math.min(p, n - 1)));
+    };
+    const timer = window.setTimeout(measure, 40);
+    void document.fonts?.ready.then(measure).catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [paged, content, paragraphs, settings.fontSize, settings.lineHeight, settings.paragraphGap, contentW, pageH, stride, pageGap]);
+
+  // 翻页位移（只改 transform，交给 GPU 合成）
+  useEffect(() => {
+    if (!paged) {
+      prevXRef.current = null;
+      animRef.current?.cancel();
+      animRef.current = null;
+      return;
+    }
+    const el = pagerRef.current;
+    if (!el) return;
+    const x = pageIdx * stride;
+    const from = prevXRef.current;
+    prevXRef.current = x;
+    animRef.current?.cancel();
+    animRef.current = null;
+    if (from === null || from === x || settings.pageTurn === "none") {
+      el.style.transform = `translate3d(${-x}px, 0, 0)`;
+      return;
+    }
+    const dir = x > from ? 1 : -1;
+    const curl = settings.pageTurn === "curl";
+    const frames: Keyframe[] = curl
+      ? [
+          {
+            transform: `translate3d(${-from}px, 0, 0) rotateY(${dir * 8}deg)`,
+            filter: "brightness(0.94)",
+          },
+          { transform: `translate3d(${-x}px, 0, 0) rotateY(0deg)`, filter: "brightness(1)" },
+        ]
+      : [
+          { transform: `translate3d(${-from}px, 0, 0)` },
+          { transform: `translate3d(${-x}px, 0, 0)` },
+        ];
+    animRef.current = el.animate(frames, {
+      duration: curl ? 420 : 300,
+      easing: "cubic-bezier(.22,1,.36,1)",
+      fill: "forwards",
+    });
+  }, [pageIdx, stride, paged, settings.pageTurn]);
+
+  const turnPage = useCallback(
+    (dir: number) => {
+      if (contentLoading) return;
+      if (!paged) return;
+      const next = pageIdx + dir;
+      if (next < 0) {
+        if (hasPrev) goRelative(-1);
+        return;
+      }
+      if (next >= pageCount) {
+        if (hasNext) goRelative(1);
+        return;
+      }
+      setPageIdx(next);
+    },
+    [contentLoading, paged, pageIdx, pageCount, hasPrev, hasNext, goRelative],
+  );
+
+  const chapterPct = paged
+    ? pageCount > 1
+      ? Math.round((pageIdx / (pageCount - 1)) * 100)
+      : 100
+    : Math.round(scrollProgress * 100);
+
+  // 切换翻页模式时保持本章内相对位置
+  const lastFractionRef = useRef(0);
+  const modeRef = useRef(settings.pageTurn);
+  useEffect(() => {
+    lastFractionRef.current = paged
+      ? pageCount > 1
+        ? pageIdx / (pageCount - 1)
+        : 0
+      : scrollProgress;
+  }, [paged, pageIdx, pageCount, scrollProgress]);
+
+  useEffect(() => {
+    if (modeRef.current === settings.pageTurn) return;
+    const toPaged = settings.pageTurn !== "scroll";
+    modeRef.current = settings.pageTurn;
+    const fraction = lastFractionRef.current;
+    const timer = window.setTimeout(() => {
+      if (toPaged) {
+        setPageIdx(Math.round(fraction * Math.max(0, pageCount - 1)));
+      } else {
+        const el = scrollRef.current;
+        if (el) el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
+      }
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [settings.pageTurn, pageCount]);
+
+  const seekChapter = (pct: number) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    if (paged) {
+      const target = pageCount > 1 ? Math.round((clamped / 100) * (pageCount - 1)) : 0;
+      setPageIdx(target);
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    const max = el.scrollHeight - el.clientHeight;
+    el.scrollTop = (clamped / 100) * Math.max(0, max);
+  };
+
+  // 九宫格：只有正中格切换工具栏
+  const handleTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, textarea, select, [role='slider']")) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const col = Math.floor(((e.clientX - rect.left) / rect.width) * 3);
+    const row = Math.floor(((e.clientY - rect.top) / rect.height) * 3);
+    if (col === 1 && row === 1) {
+      setBarsVisible((v) => !v);
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (tocOpen || settingsOpen) return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        if (paged) turnPage(-1);
+        else goRelative(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        if (paged) turnPage(1);
+        else goRelative(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [paged, turnPage, goRelative, tocOpen, settingsOpen]);
 
   const readerThemeClass =
     settings.readerTheme === "paper"
@@ -390,20 +605,29 @@ export function ReaderPage() {
   }
 
   return (
-    <div className={`reader-shell ${readerThemeClass} flex h-[100dvh] flex-col overflow-hidden`}>
-      <ReaderTopBar
-        bookName={book?.name ?? "阅读"}
-        chapterTitle={currentChapter?.title ?? ""}
-        onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
-        onOpenToc={() => setTocOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onReload={() => reloadChapter(true)}
-        loading={contentLoading}
-      />
+    <div className={`reader-shell ${readerThemeClass} relative h-[100dvh] overflow-hidden`}>
+      <motion.div
+        className="absolute inset-x-0 top-0 z-40"
+        initial={false}
+        animate={{ y: barsVisible ? 0 : "-108%" }}
+        transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+        style={{ pointerEvents: barsVisible ? "auto" : "none" }}
+      >
+        <ReaderTopBar
+          bookName={book?.name ?? "阅读"}
+          chapterTitle={currentChapter?.title ?? ""}
+          onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
+          onOpenToc={() => setTocOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onReload={() => reloadChapter(true)}
+          loading={contentLoading}
+        />
+      </motion.div>
 
-      <main
-        ref={scrollRef}
-        className="scroll-area relative flex-1 overflow-y-auto"
+      <div
+        ref={viewportRef}
+        className="absolute inset-0 select-none"
+        onClick={handleTap}
         onTouchStart={(e) => {
           const t = e.touches[0];
           if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
@@ -416,21 +640,70 @@ export function ReaderPage() {
           if (!t) return;
           const dx = t.clientX - start.x;
           const dy = t.clientY - start.y;
-          if (Math.abs(dx) > 76 && Math.abs(dx) > Math.abs(dy) * 1.8) {
-            goRelative(dx < 0 ? 1 : -1);
+          if (Math.abs(dx) > Math.abs(dy) * 1.6 && Math.abs(dx) > 44) {
+            if (paged) {
+              turnPage(dx < 0 ? 1 : -1);
+            } else if (Math.abs(dx) > 76) {
+              goRelative(dx < 0 ? 1 : -1);
+            }
           }
         }}
       >
-        <article
-          className={`${fontClass} mx-auto w-full px-5 py-8 md:px-8 md:py-12`}
-          style={{
-            maxWidth: `${settings.pageWidth}px`,
-            fontSize: `${settings.fontSize}px`,
-            lineHeight: settings.lineHeight,
-            ["--reader-line-height" as string]: String(settings.lineHeight),
-            ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
-          }}
+        <div
+          className={paged ? "absolute inset-0 overflow-hidden" : "h-full"}
+          style={paged ? { perspective: "1600px" } : undefined}
         >
+          <main
+            ref={scrollRef}
+            className={
+              paged
+                ? "relative h-full overflow-hidden"
+                : "scroll-area relative h-full overflow-y-auto"
+            }
+            onScroll={
+              paged
+                ? undefined
+                : () => {
+                    const el = scrollRef.current;
+                    if (!el) return;
+                    const max = el.scrollHeight - el.clientHeight;
+                    setScrollProgress(max > 0 ? el.scrollTop / max : 0);
+                  }
+            }
+          >
+            <article
+              ref={pagerRef as React.RefObject<HTMLElement>}
+              className={
+                paged
+                  ? `${fontClass} absolute overflow-visible`
+                  : `${fontClass} mx-auto w-full px-5 py-8 md:px-8 md:py-12`
+              }
+              style={
+                paged
+                  ? {
+                      left: `${offsetLeft}px`,
+                      top: `${padYTop}px`,
+                      width: `${contentW}px`,
+                      height: `${pageH}px`,
+                      columnWidth: `${contentW}px`,
+                      columnGap: `${pageGap}px`,
+                      columnFill: "auto" as const,
+                      fontSize: `${settings.fontSize}px`,
+                      lineHeight: settings.lineHeight,
+                      willChange: "transform",
+                      transform: "translate3d(0, 0, 0)",
+                      ["--reader-line-height" as string]: String(settings.lineHeight),
+                      ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
+                    }
+                  : {
+                      maxWidth: `${settings.pageWidth}px`,
+                      fontSize: `${settings.fontSize}px`,
+                      lineHeight: settings.lineHeight,
+                      ["--reader-line-height" as string]: String(settings.lineHeight),
+                      ["--reader-paragraph-gap" as string]: String(settings.paragraphGap),
+                    }
+              }
+            >
           {contentLoading || !content ? (
             contentLoading ? (
               <div>
@@ -561,66 +834,63 @@ export function ReaderPage() {
                 )}
               </div>
 
-              <footer className="mt-12 border-t border-[var(--rd-line)] pt-7">
-                <div className="flex items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    disabled={!hasPrev}
-                    onClick={() => goRelative(-1)}
-                    className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl border border-[var(--rd-line)] bg-[var(--rd-surface)] px-4 text-sm font-medium transition-colors hover:border-[var(--rd-accent)] disabled:pointer-events-none disabled:opacity-35"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                    上一章
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!hasNext}
-                    onClick={() => goRelative(1)}
-                    className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-[var(--rd-accent)] px-4 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-35"
-                  >
-                    下一章
-                    <ChevronRight className="h-4 w-4" />
-                  </button>
-                </div>
-                <p className="mt-4 text-center text-[0.7em] text-[var(--rd-muted)]">
-                  {hasNext ? "右上角目录可跳转任意章节 · 左右滑动或方向键翻章" : "已是最后一章"}
-                </p>
-              </footer>
+              {!paged && (
+                <footer className="mt-12 border-t border-[var(--rd-line)] pt-7">
+                  <div className="flex items-center justify-between gap-3">
+                    <button
+                      type="button"
+                      disabled={!hasPrev}
+                      onClick={() => goRelative(-1)}
+                      className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl border border-[var(--rd-line)] bg-[var(--rd-surface)] px-4 text-sm font-medium transition-colors hover:border-[var(--rd-accent)] disabled:pointer-events-none disabled:opacity-35"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                      上一章
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasNext}
+                      onClick={() => goRelative(1)}
+                      className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-[var(--rd-accent)] px-4 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-35"
+                    >
+                      下一章
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                  <p className="mt-4 text-center text-[0.7em] text-[var(--rd-muted)]">
+                    {hasNext ? "点屏幕正中间显示工具栏 · 左右滑动或方向键翻章" : "已是最后一章"}
+                  </p>
+                </footer>
+              )}
             </motion.div>
           )}
         </article>
-      </main>
+          </main>
+        </div>
+      </div>
 
-      <footer className="z-30 flex shrink-0 items-center justify-between gap-2 border-t border-[var(--rd-line)] bg-[var(--rd-surface)] px-3 py-2.5 backdrop-blur-xl">
-        <button
-          type="button"
-          disabled={!hasPrev || contentLoading}
-          onClick={() => goRelative(-1)}
-          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35"
-        >
-          <ChevronLeft className="h-4 w-4" />
-          上一章
-        </button>
-        <button
-          type="button"
-          onClick={() => setTocOpen(true)}
-          className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-medium text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
-        >
-          <List className="h-4 w-4" />
-          <span className="tabular-nums">
-            {currentIdx >= 0 ? `${currentIdx + 1} / ${chapters.length}` : "目录"}
-          </span>
-        </button>
-        <button
-          type="button"
-          disabled={!hasNext || contentLoading}
-          onClick={() => goRelative(1)}
-          className="inline-flex h-10 flex-1 items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35"
-        >
-          下一章
-          <ChevronRight className="h-4 w-4" />
-        </button>
-      </footer>
+      <motion.div
+        className="absolute inset-x-0 bottom-0 z-40"
+        initial={false}
+        animate={{ y: barsVisible ? 0 : "118%" }}
+        transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+        style={{ pointerEvents: barsVisible ? "auto" : "none" }}
+      >
+        <ReaderBottomBar
+          pct={chapterPct}
+          onSeek={seekChapter}
+          paged={paged}
+          pageIdx={pageIdx}
+          pageCount={pageCount}
+          chapterIdx={currentIdx}
+          chapterTotal={chapters.length}
+          hasPrev={hasPrev}
+          hasNext={hasNext}
+          loading={contentLoading}
+          onPrev={() => goRelative(-1)}
+          onNext={() => goRelative(1)}
+          onOpenToc={() => setTocOpen(true)}
+        />
+      </motion.div>
 
       <TocDrawer
         open={tocOpen}
@@ -648,6 +918,79 @@ function iconButtonClass(disabled?: boolean) {
   }`;
 }
 
+function ReaderBottomBar({
+  pct,
+  onSeek,
+  paged,
+  pageIdx,
+  pageCount,
+  chapterIdx,
+  chapterTotal,
+  hasPrev,
+  hasNext,
+  loading,
+  onPrev,
+  onNext,
+  onOpenToc,
+}: {
+  pct: number;
+  onSeek: (pct: number) => void;
+  paged: boolean;
+  pageIdx: number;
+  pageCount: number;
+  chapterIdx: number;
+  chapterTotal: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+  loading: boolean;
+  onPrev: () => void;
+  onNext: () => void;
+  onOpenToc: () => void;
+}) {
+  const navClass =
+    "inline-flex h-9 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[var(--rd-ink)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35";
+  return (
+    <div className="border-t border-[var(--rd-line)] bg-[var(--rd-surface)] px-3 pb-[max(10px,env(safe-area-inset-bottom))] pt-2.5 backdrop-blur-xl">
+      <div className="flex items-center gap-2">
+        <button type="button" disabled={!hasPrev || loading} onClick={onPrev} className={navClass}>
+          <ChevronLeft className="h-4 w-4" />
+          上一章
+        </button>
+        <div className="min-w-0 flex-1">
+          <div className="mb-0.5 flex items-center justify-between text-[10px] tabular-nums text-[var(--rd-muted)]">
+            <span>{paged ? `本章第 ${pageIdx + 1} / ${pageCount} 页` : "本章进度"}</span>
+            <span>{pct}%</span>
+          </div>
+          <Slider
+            min={0}
+            max={100}
+            step={1}
+            value={[pct]}
+            onValueChange={(v) => v[0] !== undefined && onSeek(v[0])}
+          />
+        </div>
+        <button type="button" disabled={!hasNext || loading} onClick={onNext} className={navClass}>
+          下一章
+          <ChevronRight className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="mt-1 flex items-center justify-between px-1">
+        <button
+          type="button"
+          onClick={onOpenToc}
+          className="inline-flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
+        >
+          <List className="h-3.5 w-3.5" />
+          目录
+        </button>
+        <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">
+          第 {chapterIdx + 1} / {chapterTotal} 章
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ReaderTopBar({
   bookName,
   chapterTitle,
@@ -668,7 +1011,7 @@ function ReaderTopBar({
   disableTools?: boolean;
 }) {
   return (
-    <header className="z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2.5 backdrop-blur-xl md:px-4">
+    <header className="z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2.5 pt-[env(safe-area-inset-top)] backdrop-blur-xl md:px-4">
       <button type="button" aria-label="返回书籍详情" title="返回书籍详情" className={iconButtonClass()} onClick={onBack}>
         <ArrowLeft className="h-4.5 w-4.5" />
       </button>
@@ -1046,6 +1389,37 @@ function SettingsDrawer({
               v[0] !== undefined && onPatch({ paragraphGap: Math.round(v[0] * 100) / 100 })
             }
           />
+        </section>
+
+        {/* 翻页动画 */}
+        <section>
+          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">翻页动画</p>
+          <div className="grid grid-cols-2 gap-2">
+            {pageTurnOptions.map((opt) => {
+              const active = settings.pageTurn === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => onPatch({ pageTurn: opt.value })}
+                  title={opt.hint}
+                  className={`rounded-xl border px-3 py-2 text-left transition-all ${
+                    active
+                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                  }`}
+                >
+                  <span className="block text-xs font-medium">{opt.label}</span>
+                  <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
+                    {opt.hint}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
+            滑动 / 仿真 / 无动画为分页模式，左右滑动或方向键翻页；滚动为连续纵向阅读。
+          </p>
         </section>
 
         {/* 版心宽度 */}

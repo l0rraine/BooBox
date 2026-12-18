@@ -349,8 +349,15 @@ pub struct AppSettings {
     pub line_height: f64,
     pub page_width: i64,
     pub paragraph_gap: f64,
+    /// slide | curl | scroll | none
+    #[serde(default = "default_page_turn")]
+    pub page_turn: String,
     pub timeout_ms: u64,
     pub max_retries: u32,
+}
+
+fn default_page_turn() -> String {
+    "slide".to_string()
 }
 
 impl Default for AppSettings {
@@ -363,6 +370,7 @@ impl Default for AppSettings {
             line_height: 1.85,
             page_width: 760,
             paragraph_gap: 0.95,
+            page_turn: "slide".into(),
             timeout_ms: 15000,
             max_retries: 0,
         }

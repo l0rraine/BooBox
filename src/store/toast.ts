@@ -43,6 +43,7 @@ export const defaultSettings: AppSettings = {
   lineHeight: 1.85,
   pageWidth: 760,
   paragraphGap: 0.95,
+  pageTurn: "slide",
   timeoutMs: 15000,
   maxRetries: 0,
 };

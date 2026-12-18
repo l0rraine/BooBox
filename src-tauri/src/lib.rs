@@ -42,6 +42,9 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     s.line_height = s.line_height.clamp(1.2, 3.0);
     s.page_width = s.page_width.clamp(520, 1400);
     s.paragraph_gap = s.paragraph_gap.clamp(0.2, 2.0);
+    if !["slide", "curl", "scroll", "none"].contains(&s.page_turn.as_str()) {
+        s.page_turn = "slide".into();
+    }
     s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
     s.max_retries = s.max_retries.min(5);
     s
