@@ -40,6 +40,12 @@ export const api = {
     call<void>("set_source_enabled", { id, enabled }),
   testSource: (id: string, keyword?: string) =>
     call<SourceTestResult>("test_source", { id, keyword: keyword ?? null }),
+  /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
+  startSourceLogin: (sourceId: string, loginUrl?: string) =>
+    call<SourceRecord>("start_source_login", { sourceId, loginUrl: loginUrl ?? null }),
+  /** 清除书源的 Cookie（kind 为空清除全部；"login" 只清登录态） */
+  clearSourceCookies: (sourceId: string, kind?: string) =>
+    call<SourceRecord>("clear_source_cookies", { sourceId, kind: kind ?? null }),
   searchBooks: (keyword: string, sourceId?: string | null) =>
     call<SearchResponse>("search_books", { keyword, sourceId: sourceId || null }),
   addBook: (input: AddBookInput) => call<Book>("add_book", { input }),

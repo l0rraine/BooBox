@@ -8,6 +8,7 @@ use reqwest::cookie::Jar;
 use rules::engine::{self, EngineContext};
 use rules::front_guard::GuardState;
 use rules::legado;
+use rules::siteguard::{self, GuardKind};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::State;
@@ -17,6 +18,7 @@ pub struct AppState {
     client: reqwest::Client,
     guard: Arc<GuardState>,
     settings: Mutex<AppSettings>,
+    siteguard: siteguard::GuardRuntime,
 }
 
 impl AppState {
@@ -26,6 +28,111 @@ impl AppState {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+}
+
+/// 把新采集的 Cookie 合并进书源规则并落库（同来源、同域名、同名的旧 Cookie 被替换）。
+fn merge_source_cookies(
+    db: &Db,
+    source_id: &str,
+    origin: &str,
+    cookies: &[SavedCookie],
+) -> Result<SourceRecord, String> {
+    let rec = db
+        .get_source(source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let mut rule = rec.rule.clone();
+    let incoming: std::collections::HashSet<(String, String)> = cookies
+        .iter()
+        .map(|c| (c.domain.to_ascii_lowercase(), c.name.clone()))
+        .collect();
+    rule.cookies.retain(|c| {
+        !(c.origin == origin && incoming.contains(&(c.domain.to_ascii_lowercase(), c.name.clone())))
+    });
+    rule.cookies.extend(cookies.iter().cloned());
+    if rule.cookies.len() > 300 {
+        let cut = rule.cookies.len() - 300;
+        rule.cookies.drain(0..cut);
+    }
+    db.update_source_rule(source_id, &rule)?;
+    db.get_source(source_id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
+/// 把守卫窗口采集到的 Cookie 与 UA 一起写回书源：
+/// cf_clearance 与 User-Agent 绑定，所以后续请求必须沿用验证窗口的 UA。
+fn apply_guard_result(
+    db: &Db,
+    source_id: &str,
+    origin: &str,
+    cookies: &[SavedCookie],
+    user_agent: &str,
+) -> Result<SourceRecord, String> {
+    let rec = merge_source_cookies(db, source_id, origin, cookies)?;
+    let ua = user_agent.trim();
+    if ua.is_empty() {
+        return Ok(rec);
+    }
+    let existing_key = rec
+        .rule
+        .header
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("user-agent"))
+        .cloned();
+    if let Some(key) = &existing_key {
+        if rec.rule.header.get(key).map(|v| v.as_str()) == Some(ua) {
+            return Ok(rec);
+        }
+    }
+    let mut rule = rec.rule.clone();
+    match existing_key {
+        Some(key) => {
+            rule.header.insert(key, ua.to_string());
+        }
+        None => {
+            rule.header.insert("User-Agent".to_string(), ua.to_string());
+        }
+    }
+    db.update_source_rule(source_id, &rule)?;
+    db.get_source(source_id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
+/// 对单个书源执行 Cloudflare 验证（打开验证窗口 / 验证页），成功后把放行 Cookie 写回书源。
+async fn verify_cloudflare(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source: &SourceRecord,
+    challenge_url: &str,
+) -> Result<SourceRecord, String> {
+    let ua = engine::effective_ua(&source.rule);
+    let outcome =
+        siteguard::run_guard(app, &state.siteguard, challenge_url, GuardKind::Cloudflare, &ua)
+            .await?;
+    if outcome.cookies.is_empty() {
+        return Err("Cloudflare 验证通过但未采集到 Cookie".into());
+    }
+    apply_guard_result(
+        &state.db,
+        &source.id,
+        GuardKind::Cloudflare.as_str(),
+        &outcome.cookies,
+        &outcome.user_agent,
+    )
+}
+
+/// 把引擎里的 Cloudflare 挑战标记转换成用户能看懂的提示。
+fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
+    if let Some((host, _)) = siteguard::parse_cf_error(msg) {
+        let host_part = if host.is_empty() { "目标站点".to_string() } else { host };
+        return match verify_err {
+            Some(e) => format!("{} 需要 Cloudflare 人机验证，但验证未通过：{}", host_part, e),
+            None => format!(
+                "{} 需要 Cloudflare 人机验证；请在验证窗口 / 验证页完成验证后重试",
+                host_part
+            ),
+        };
+    }
+    msg.to_string()
 }
 
 fn sanitize_settings(mut s: AppSettings) -> AppSettings {
@@ -109,15 +216,26 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
             .unwrap_or("")
             .to_string();
         match legado::convert_legado(&item) {
-            Ok((source, report)) => match state.db.save_source(&source, &report, &item) {
-                Ok(record) => result.imported.push(record),
-                Err(e) => result.errors.push(format!(
-                    "第 {} 项《{}》保存失败: {}",
-                    idx + 1,
-                    if name.is_empty() { "未命名" } else { &name },
-                    e
-                )),
-            },
+            Ok((mut source, report)) => {
+                // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie 与手动填写的登录地址
+                if let Ok(Some(existing)) = state.db.get_source(&source.id) {
+                    if source.cookies.is_empty() {
+                        source.cookies = existing.rule.cookies;
+                    }
+                    if source.login_url.is_none() {
+                        source.login_url = existing.rule.login_url;
+                    }
+                }
+                match state.db.save_source(&source, &report, &item) {
+                    Ok(record) => result.imported.push(record),
+                    Err(e) => result.errors.push(format!(
+                        "第 {} 项《{}》保存失败: {}",
+                        idx + 1,
+                        if name.is_empty() { "未命名" } else { &name },
+                        e
+                    )),
+                }
+            }
             Err(e) => result.errors.push(format!(
                 "第 {} 项{}转换失败: {}",
                 idx + 1,
@@ -145,25 +263,56 @@ fn set_source_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> 
 
 #[tauri::command]
 async fn test_source(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     keyword: Option<String>,
 ) -> Result<SourceTestResult, String> {
-    let source = state
-        .db
-        .get_source(&id)?
-        .ok_or_else(|| "书源不存在".to_string())?;
     let keyword = keyword
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| "灵植".to_string());
+    let mut record = state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
     let settings = state.settings();
-    let ctx = EngineContext {
-        client: &state.client,
-        guard: &state.guard,
-        settings: &settings,
+    let mut result = {
+        let ctx = EngineContext {
+            client: &state.client,
+            guard: &state.guard,
+            settings: &settings,
+        };
+        engine::run_source_test(&ctx, &record.rule, &keyword).await
     };
-    let result = engine::run_source_test(&ctx, &source.rule, &keyword).await;
+    // 若试跑中遇到 Cloudflare 挑战：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
+    let cf = result
+        .steps
+        .iter()
+        .find_map(|s| if s.ok { None } else { siteguard::parse_cf_error(&s.message) });
+    if let Some((_host, url)) = cf {
+        let mut verify_err: Option<String> = None;
+        match verify_cloudflare(&app, &state, &record, &url).await {
+            Ok(updated) => {
+                record = updated;
+                let ctx = EngineContext {
+                    client: &state.client,
+                    guard: &state.guard,
+                    settings: &settings,
+                };
+                result = engine::run_source_test(&ctx, &record.rule, &keyword).await;
+            }
+            Err(e) => verify_err = Some(e),
+        }
+        for step in result.steps.iter_mut() {
+            if !step.ok && siteguard::parse_cf_error(&step.message).is_some() {
+                step.message = humanize_site_error(&step.message, verify_err.as_deref());
+            }
+        }
+        if !result.ok && verify_err.is_some() {
+            result.summary = "试跑失败：站点要求 Cloudflare 验证且验证未通过".into();
+        }
+    }
     let msg = result.summary.clone();
     let _ = state.db.update_source_test(&id, result.ok, &msg);
     Ok(result)
@@ -171,6 +320,7 @@ async fn test_source(
 
 #[tauri::command]
 async fn search_books(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     keyword: String,
     source_id: Option<String>,
@@ -217,7 +367,37 @@ async fn search_books(
             (source, result, ms)
         });
     }
-    let results = futures::future::join_all(futs).await;
+    let mut results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
+        futures::future::join_all(futs).await;
+
+    // 遇到 Cloudflare 挑战的书源：依次打开验证窗口 / 验证页，通过后自动重试该源
+    for i in 0..results.len() {
+        let cf_url = match &results[i].1 {
+            Err(e) => siteguard::parse_cf_error(e).map(|(_, u)| u),
+            Ok(_) => None,
+        };
+        let Some(url) = cf_url else { continue };
+        match verify_cloudflare(&app, &state, &results[i].0, &url).await {
+            Ok(updated) => {
+                let started = Instant::now();
+                let ctx = EngineContext {
+                    client: &state.client,
+                    guard: &state.guard,
+                    settings: &settings,
+                };
+                let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
+                results[i].0 = updated;
+                results[i].1 = again;
+                results[i].2 = started.elapsed().as_millis() as u64;
+            }
+            Err(e) => {
+                if let Err(orig) = &results[i].1 {
+                    results[i].1 = Err(humanize_site_error(orig, Some(&e)));
+                }
+            }
+        }
+    }
+
     let mut items = Vec::new();
     let mut timings = Vec::new();
     for (source, result, ms) in results {
@@ -239,7 +419,7 @@ async fn search_books(
                     source_name: source.name.clone(),
                     ms,
                     count: 0,
-                    error: Some(e),
+                    error: Some(humanize_site_error(&e, None)),
                 });
             }
         }
@@ -266,23 +446,46 @@ fn get_book(state: State<'_, AppState>, id: String) -> Result<Book, String> {
 }
 
 #[tauri::command]
-async fn refresh_book(state: State<'_, AppState>, book_id: String) -> Result<FetchTocResult, String> {
+async fn refresh_book(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<FetchTocResult, String> {
     let book = state
         .db
         .get_book(&book_id)?
         .ok_or_else(|| "书籍不存在".to_string())?;
-    let source = state
+    let mut source = state
         .db
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
-    let detail = {
+    // 详情页：遇到 Cloudflare 挑战时自动验证并重试一次
+    let mut detail_retry = false;
+    let detail = loop {
         let ctx = EngineContext {
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
         };
-        engine::fetch_detail(&ctx, &source.rule, &book.url).await?
+        match engine::fetch_detail(&ctx, &source.rule, &book.url).await {
+            Ok(d) => break d,
+            Err(e) => {
+                if !detail_retry {
+                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                        detail_retry = true;
+                        match verify_cloudflare(&app, &state, &source, &url).await {
+                            Ok(updated) => {
+                                source = updated;
+                                continue;
+                            }
+                            Err(ve) => return Err(humanize_site_error(&e, Some(&ve))),
+                        }
+                    }
+                }
+                return Err(humanize_site_error(&e, None));
+            }
+        }
     };
     // 保留已有书名作为后备，避免详情页偶发空值覆盖
     let detail_for_db = engine::BookInfoData {
@@ -297,13 +500,31 @@ async fn refresh_book(state: State<'_, AppState>, book_id: String) -> Result<Fet
     };
     state.db.update_book_detail(&book_id, &detail_for_db)?;
     let toc_url = detail.toc_url.clone();
-    let toc = {
+    let mut toc_retry = false;
+    let toc = loop {
         let ctx = EngineContext {
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
         };
-        engine::fetch_toc(&ctx, &source.rule, &toc_url).await?
+        match engine::fetch_toc(&ctx, &source.rule, &toc_url).await {
+            Ok(t) => break t,
+            Err(e) => {
+                if !toc_retry {
+                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                        toc_retry = true;
+                        match verify_cloudflare(&app, &state, &source, &url).await {
+                            Ok(updated) => {
+                                source = updated;
+                                continue;
+                            }
+                            Err(ve) => return Err(humanize_site_error(&e, Some(&ve))),
+                        }
+                    }
+                }
+                return Err(humanize_site_error(&e, None));
+            }
+        }
     };
     state.db.save_chapters(&book_id, &toc_url, &toc.chapters)?;
     let updated = state
@@ -326,6 +547,7 @@ fn get_chapters(state: State<'_, AppState>, book_id: String) -> Result<Vec<Chapt
 
 #[tauri::command]
 async fn get_chapter_content(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     book_id: String,
     idx: i64,
@@ -358,18 +580,37 @@ async fn get_chapter_content(
             });
         }
     }
-    let source = state
+    let mut source = state
         .db
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
-    let fetched = {
+    // 正文页：遇到 Cloudflare 挑战时自动验证并重试一次
+    let mut content_retry = false;
+    let fetched = loop {
         let ctx = EngineContext {
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
         };
-        engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await?
+        match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
+            Ok(f) => break f,
+            Err(e) => {
+                if !content_retry {
+                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                        content_retry = true;
+                        match verify_cloudflare(&app, &state, &source, &url).await {
+                            Ok(updated) => {
+                                source = updated;
+                                continue;
+                            }
+                            Err(ve) => return Err(humanize_site_error(&e, Some(&ve))),
+                        }
+                    }
+                }
+                return Err(humanize_site_error(&e, None));
+            }
+        }
     };
     state
         .db
@@ -634,6 +875,97 @@ async fn cache_cover(
     Ok(Some(cover_data_url(&bytes)))
 }
 
+/// 守卫窗口内注入脚本上报的探针信息（仅桌面端使用）。
+#[tauri::command]
+async fn guard_probe(
+    state: State<'_, AppState>,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    if let Ok(mut p) = state.siteguard.probe.lock() {
+        *p = Some(payload);
+    }
+    Ok(())
+}
+
+/// 书源登录：在应用内打开登录页（桌面端为独立窗口，Android 为主界面临时跳转），
+/// 用户完成登录后采集 webview 中的 Cookie（含 HttpOnly）并持久化到书源规则。
+#[tauri::command]
+async fn start_source_login(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    login_url: Option<String>,
+) -> Result<SourceRecord, String> {
+    let rec = state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let url = login_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rec.rule
+                .login_url
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            "该书源没有配置登录地址，请填写网页登录地址（以 http:// 或 https:// 开头）".to_string()
+        })?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("登录地址必须以 http:// 或 https:// 开头".into());
+    }
+    if rec.rule.login_url.as_deref() != Some(url.as_str()) {
+        let mut rule = rec.rule.clone();
+        rule.login_url = Some(url.clone());
+        state.db.update_source_rule(&source_id, &rule)?;
+    }
+    let rec = state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let ua = engine::effective_ua(&rec.rule);
+    let outcome = siteguard::run_guard(&app, &state.siteguard, &url, GuardKind::Login, &ua).await?;
+    if outcome.cookies.is_empty() {
+        return Err("没有采集到任何 Cookie，请确认已在登录窗口中完成登录".into());
+    }
+    apply_guard_result(
+        &state.db,
+        &source_id,
+        GuardKind::Login.as_str(),
+        &outcome.cookies,
+        &outcome.user_agent,
+    )
+}
+
+/// 清除书源的登录态 / Cloudflare 放行 Cookie。kind 为 None 时清除全部，Some("login") 只清登录态。
+#[tauri::command]
+fn clear_source_cookies(
+    state: State<'_, AppState>,
+    source_id: String,
+    kind: Option<String>,
+) -> Result<SourceRecord, String> {
+    let rec = state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let mut rule = rec.rule.clone();
+    match kind
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => rule.cookies.retain(|c| c.origin != k),
+        None => rule.cookies.clear(),
+    }
+    state.db.update_source_rule(&source_id, &rule)?;
+    state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -658,6 +990,7 @@ pub fn run() {
                 client,
                 guard,
                 settings: Mutex::new(settings),
+                siteguard: siteguard::GuardRuntime::new(),
             });
             Ok(())
         })
@@ -685,7 +1018,10 @@ pub fn run() {
             cache_cover,
             save_custom_font,
             read_custom_font,
-            delete_custom_font
+            delete_custom_font,
+            guard_probe,
+                            start_source_login,
+            clear_source_cookies
         ])
         .run(tauri::generate_context!())
         .expect("error while running book-box");

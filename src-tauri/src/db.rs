@@ -157,6 +157,8 @@ impl Db {
                 toc: Default::default(),
                 content: Default::default(),
                 front_guard: None,
+                login_url: None,
+                cookies: Vec::new(),
             }),
             report: serde_json::from_str(&report_json).unwrap_or_default(),
             raw: serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null),
@@ -216,6 +218,18 @@ impl Db {
             params![if ok { 1 } else { 0 }, msg, id],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 回写书源规则 JSON（如保存登录地址、采集到的 Cookie 等）。
+    pub fn update_source_rule(&self, id: &str, rule: &BookSource) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let rule_json = serde_json::to_string(rule).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE sources SET rule_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![rule_json, now_ms(), id],
+        )
+        .map_err(|e| format!("保存书源失败: {}", e))?;
         Ok(())
     }
 
@@ -518,6 +532,8 @@ mod tests {
             toc: Default::default(),
             content: Default::default(),
             front_guard: None,
+            login_url: None,
+            cookies: Vec::new(),
         };
         db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
         let input = AddBookInput {

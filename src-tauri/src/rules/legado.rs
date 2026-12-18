@@ -410,13 +410,59 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
     // 搜索
     let (search_url, search_opts) = strip_legado_options(&req_str(value, "searchUrl"));
-    if search_opts.is_some() {
+    // searchUrl 的可选 JSON：支持 method / body / charset（POST 搜索、GBK 站点关键词编码）
+    let mut search_method: Option<String> = None;
+    let mut search_body: Option<String> = None;
+    let mut search_charset: Option<String> = None;
+    let mut dropped_opts: Vec<String> = Vec::new();
+    if let Some(opts) = &search_opts {
+        if let Some(obj) = opts.as_object() {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "method" => {
+                        if let Some(m) = v.as_str() {
+                            let m = m.trim().to_ascii_uppercase();
+                            if !m.is_empty() && m != "GET" {
+                                search_method = Some(m);
+                            }
+                        }
+                    }
+                    "body" => {
+                        if let Some(b) = v.as_str() {
+                            if !b.trim().is_empty() {
+                                search_body = Some(b.replace("{{searchKey}}", "{{key}}"));
+                            }
+                        }
+                    }
+                    "charset" => {
+                        if let Some(c) = v.as_str() {
+                            let c = c.trim().to_ascii_lowercase();
+                            if !c.is_empty() {
+                                search_charset = Some(c);
+                            }
+                        }
+                    }
+                    "webView" | "webJs" => dropped_opts.push(k.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let mut note_parts: Vec<String> = Vec::new();
+        if let Some(m) = &search_method {
+            note_parts.push(format!("{} 请求（body 模板已保留）", m));
+        }
+        if let Some(c) = &search_charset {
+            note_parts.push(format!("关键词按 {} 编码", c));
+        }
+        if !dropped_opts.is_empty() {
+            note_parts.push(format!("忽略 {} 选项，改为原生 HTTP 请求", dropped_opts.join("/")));
+        }
         report.field_mappings.push(FieldMapping {
             field: "searchUrl".into(),
             original: req_str(value, "searchUrl"),
             converted: search_url.clone(),
-            status: "adapted".into(),
-            note: "已去掉 webView/webJs 选项，改为原生 HTTP 请求".into(),
+            status: if note_parts.iter().any(|n| n.contains("忽略")) { "adapted".into() } else { "converted".into() },
+            note: if note_parts.is_empty() { "已解析 searchUrl 选项".into() } else { note_parts.join("；") },
         });
     }
     if search_url.contains("{{searchKey}}") {
@@ -430,6 +476,9 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         .unwrap_or_default();
     let search = SearchRule {
         url: search_url.replace("{{searchKey}}", "{{key}}"),
+        method: search_method,
+        body: search_body,
+        charset: search_charset,
         list,
         name: s_name,
         book_url: s_url,
@@ -497,8 +546,44 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
             });
         }
     }
-    if !req_str(value, "loginUrl").is_empty() && req_str(value, "loginUrl") != "/" {
-        report.warnings.push("书源包含 loginUrl，book-box 不会使用内置登录页；需要登录的书源可能无法访问".into());
+    // 登录：
+    // - loginUrl 为 http(s) 地址：可直接在应用内嵌登录窗口打开，用户登录后自动采集 Cookie
+    // - loginUrl 为 JS 函数（配合 loginUi 自定义账号密码表单）：依赖 Legado JS 运行时，暂不支持
+    let login_raw = req_str(value, "loginUrl");
+    let mut login_url: Option<String> = None;
+    if !login_raw.is_empty() && login_raw != "/" {
+        let trimmed = login_raw.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            login_url = Some(trimmed.to_string());
+            report.summary.push(format!(
+                "检测到网页登录地址：{}，导入后可在书源详情页点击「登录」打开登录窗口，登录完成后自动保存 Cookie",
+                trimmed
+            ));
+            report.field_mappings.push(FieldMapping {
+                field: "loginUrl".into(),
+                original: trimmed.to_string(),
+                converted: format!("网页登录地址：{}", trimmed),
+                status: "converted".into(),
+                note: "由应用内登录窗口完成登录并采集 Cookie".into(),
+            });
+        } else {
+            report.warnings.push(
+                "书源的 loginUrl 是 JavaScript 登录脚本（通常配合 loginUi 账号密码表单），book-box 不执行 Legado JS，无法直接使用；若站点支持网页登录，可在书源详情页手动填写登录页地址并点「登录」".into(),
+            );
+            report.field_mappings.push(FieldMapping {
+                field: "loginUrl".into(),
+                original: trimmed.chars().take(120).collect::<String>(),
+                converted: "—".into(),
+                status: "unsupported".into(),
+                note: "JS 登录脚本不支持；可改用网页登录地址".into(),
+            });
+        }
+    }
+    if !req_str(value, "loginUi").is_empty() {
+        report.warnings.push("书源包含 loginUi（Legado 自定义登录表单），book-box 不渲染该表单".into());
+    }
+    if !req_str(value, "loginCheckJs").is_empty() {
+        report.warnings.push("书源包含 loginCheckJs（登录态检测脚本），book-box 不执行".into());
     }
     if !req_str(value, "jsLib").is_empty() {
         report.warnings.push("书源包含 jsLib，第一版规则引擎不执行通用 JavaScript".into());
@@ -578,6 +663,8 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         toc,
         content,
         front_guard,
+        login_url,
+        cookies: Vec::new(),
     };
 
     if report.field_mappings.is_empty() {

@@ -11,12 +11,14 @@ import {
   Globe,
   Info,
   Loader2,
+  LogIn,
   Play,
   ShieldCheck,
   Trash2,
   XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { LoginDialog } from "@/components/LoginDialog";
 import { EmptyState } from "@/components/PageHeader";
 import { Badge, SectionCard, Skeleton } from "@/components/ui/misc";
 import { Tabs, TabsContent, TabsList, TabsTrigger, Switch } from "@/components/ui/controls";
@@ -164,6 +166,7 @@ export function SourceDetailPage() {
   const [toggling, setToggling] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [loginOpen, setLoginOpen] = useState(false);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -325,6 +328,19 @@ export function SourceDetailPage() {
               <span>书源 ID：{record.id}</span>
               <span>规则更新：{formatRelativeTime(record.updatedAt)}</span>
               <span>字段映射：{report?.fieldMappings?.length ?? 0} 项</span>
+              {(() => {
+                const all = rule.cookies ?? [];
+                const loginCount = all.filter((c) => c.origin === "login").length;
+                const cfCount = all.filter((c) => c.origin === "cloudflare").length;
+                if (all.length === 0) return <span>登录状态：未登录</span>;
+                return (
+                  <span className="inline-flex items-center gap-1 text-[var(--ux-mint)]">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    {loginCount > 0 ? `已登录（${loginCount} 个 Cookie）` : "已保存 Cookie"}
+                    {cfCount > 0 ? ` · Cloudflare 放行 ${cfCount} 个` : ""}
+                  </span>
+                );
+              })()}
               {(report?.warnings?.length ?? 0) > 0 && (
                 <span className="inline-flex items-center gap-1 text-[var(--ux-warn)]">
                   <AlertCircle className="h-3.5 w-3.5" />
@@ -354,6 +370,10 @@ export function SourceDetailPage() {
                 aria-label="启用或停用书源"
               />
             </div>
+            <Button variant="glass" size="sm" onClick={() => setLoginOpen(true)}>
+              <LogIn className="h-3.5 w-3.5" />
+              登录
+            </Button>
             <Button variant="danger" size="sm" onClick={() => setDeleteOpen(true)}>
               <Trash2 className="h-3.5 w-3.5" />
               删除
@@ -649,6 +669,16 @@ export function SourceDetailPage() {
         danger
         loading={deleting}
         onConfirm={deleteSource}
+      />
+
+      <LoginDialog
+        open={loginOpen}
+        record={record}
+        onOpenChange={setLoginOpen}
+        onUpdated={(next) => {
+          setRecord(next);
+          void refreshSources();
+        }}
       />
     </div>
   );

@@ -2,7 +2,10 @@ import { useEffect, useRef } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { motion } from "motion/react";
 import { BookOpen, LibraryBig, Library, Search, Settings2 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 import { cn } from "@/lib/utils";
+import { toast } from "@/store/toast";
+import type { GuardStatusEvent } from "@/lib/types";
 
 const navItems = [
   { to: "/", label: "书架", icon: BookOpen, match: (p: string) => p === "/" || p.startsWith("/book/") || p.startsWith("/preview") },
@@ -18,6 +21,36 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0, behavior: "auto" });
   }, [location.pathname]);
+
+  // 站点守卫（登录窗口 / Cloudflare 验证窗口）状态提示
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<GuardStatusEvent>("guard-status", (event) => {
+      const p = event.payload;
+      if (!p) return;
+      if (p.phase === "opening") {
+        toast.info(p.kind === "login" ? "正在打开登录窗口" : "需要 Cloudflare 验证", p.message);
+      } else if (p.phase === "waiting" || p.phase === "auto-click") {
+        toast.info(p.kind === "login" ? "等待完成登录" : "Cloudflare 验证中", p.message);
+      } else if (p.phase === "passed") {
+        toast.success(p.kind === "login" ? "登录状态已保存" : "Cloudflare 验证通过", p.message);
+      } else if (p.phase === "failed") {
+        toast.error(p.kind === "login" ? "登录未完成" : "Cloudflare 验证未通过", p.message);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // 非 Tauri 环境下忽略
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   return (
     <div className="relative h-full">

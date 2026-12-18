@@ -23,6 +23,7 @@ import { toast } from "@/store/toast";
 import type { SearchItem, SearchResponse } from "@/lib/types";
 
 const suggestions = ["灵植", "诡秘之主", "赤心巡天", "斗破苍穹"];
+const PENDING_SEARCH_KEY = "bb_pending_search";
 
 export function SearchPage() {
   const navigate = useNavigate();
@@ -70,19 +71,31 @@ export function SearchPage() {
     return map;
   }, [books]);
 
-  const runSearch = async (kw?: string) => {
+  const runSearch = async (kw?: string, srcOverride?: string) => {
     const query = (kw ?? keyword).trim();
+    const chosenSource = srcOverride !== undefined ? srcOverride : sourceId;
     if (!query) {
       setError("请输入要搜索的书名或作者");
       inputRef.current?.focus();
       return;
     }
     if (kw !== undefined) setKeyword(kw);
+    if (srcOverride !== undefined) setSourceId(srcOverride);
     setLoading(true);
     setError(null);
     setResponse(null);
+    // Android 端遇到 Cloudflare 验证时会临时跳转到验证页再返回，应用会重新加载；
+    // 记下待搜索关键词，返回后自动续跑这次搜索（此时放行 Cookie 已保存，可直接成功）。
     try {
-      const res = await api.searchBooks(query, sourceId || null);
+      sessionStorage.setItem(
+        PENDING_SEARCH_KEY,
+        JSON.stringify({ kw: query, sourceId: chosenSource, at: Date.now() }),
+      );
+    } catch {
+      // 忽略存储失败
+    }
+    try {
+      const res = await api.searchBooks(query, chosenSource || null);
       setResponse(res);
       if (res.items.length === 0) {
         const failed = res.timings.filter((t) => t.error);
@@ -96,8 +109,34 @@ export function SearchPage() {
       setResponse(null);
     } finally {
       setLoading(false);
+      try {
+        sessionStorage.removeItem(PENDING_SEARCH_KEY);
+      } catch {
+        // 忽略
+      }
     }
   };
+
+  // 应用重新加载后（如 Android 端完成 Cloudflare 验证返回）自动续跑上次被打断的搜索
+  const resumedRef = useRef(false);
+  useEffect(() => {
+    if (resumedRef.current) return;
+    resumedRef.current = true;
+    try {
+      const raw = sessionStorage.getItem(PENDING_SEARCH_KEY);
+      if (!raw) return;
+      const pending = JSON.parse(raw) as { kw?: string; sourceId?: string; at?: number };
+      if (!pending.kw || !pending.at) return;
+      if (Date.now() - pending.at > 5 * 60 * 1000) {
+        sessionStorage.removeItem(PENDING_SEARCH_KEY);
+        return;
+      }
+      void runSearch(pending.kw, pending.sourceId ?? "");
+    } catch {
+      // 忽略
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const addToShelf = async (item: SearchItem) => {
     const key = `${item.sourceId}|${item.bookUrl}`;

@@ -10,6 +10,9 @@ export interface FieldRule {
 
 export interface SearchRule {
   url: string;
+  method?: string;
+  body?: string;
+  charset?: string;
   list: string;
   name: FieldRule;
   bookUrl: FieldRule;
@@ -69,6 +72,28 @@ export interface BookSource {
   toc: TocRule;
   content: ContentRule;
   frontGuard?: FrontGuardConfig;
+  /** 网页登录地址（Legado loginUrl 为 http(s) 地址时自动带入，也可手动填写） */
+  loginUrl?: string;
+  /** 已采集并持久化的登录 / Cloudflare 放行 Cookie */
+  cookies?: SavedCookie[];
+}
+
+/** 从登录窗口 / Cloudflare 验证窗口采集并持久化的 Cookie */
+export interface SavedCookie {
+  name: string;
+  value: string;
+  domain?: string;
+  /** login（网页登录）| cloudflare（Cloudflare 验证放行） */
+  origin?: string;
+  savedAt?: number;
+}
+
+/** 站点守卫（登录窗口 / Cloudflare 验证）状态事件 */
+export interface GuardStatusEvent {
+  phase: "opening" | "waiting" | "auto-click" | "passed" | "failed";
+  kind: "login" | "cloudflare";
+  host: string;
+  message: string;
 }
 
 export interface FieldMapping {

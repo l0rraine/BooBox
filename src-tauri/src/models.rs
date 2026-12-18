@@ -35,6 +35,15 @@ pub struct FieldRule {
 #[serde(rename_all = "camelCase")]
 pub struct SearchRule {
     pub url: String,
+    /// HTTP 方法（默认 GET）。Legado searchUrl 的 `,{"method":"POST"}` 选项转换而来。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// POST 请求体模板（支持 {{key}}，按 charset 指定的字符集做 URL 编码）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// 关键词 URL 编码字符集（如 gbk），默认 UTF-8
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
     pub list: String,
     pub name: FieldRule,
     pub book_url: FieldRule,
@@ -134,6 +143,22 @@ fn default_chapter_api() -> String { "/book/queryReadPage".into() }
 fn default_captcha_challenge() -> String { "/browser/captcha/slide".into() }
 fn default_captcha_verify() -> String { "/browser/captcha/slide/verify".into() }
 
+/// 从登录窗口 / Cloudflare 验证窗口采集并持久化的 Cookie。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedCookie {
+    pub name: String,
+    pub value: String,
+    /// 归属域名（host 或 .example.com）
+    #[serde(default)]
+    pub domain: String,
+    /// 来源：login（网页登录）| cloudflare（Cloudflare 验证放行）
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub saved_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookSource {
@@ -156,6 +181,12 @@ pub struct BookSource {
     pub content: ContentRule,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_guard: Option<FrontGuardConfig>,
+    /// 需要登录的书源：点击「登录」时打开的网页登录地址（Legado loginUrl 为 http(s) 地址时自动带入，也可手动填写）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    /// 已采集的登录 / Cloudflare 放行 Cookie
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<SavedCookie>,
 }
 fn default_format() -> String { "book-box/v1".into() }
 fn default_true() -> bool { true }

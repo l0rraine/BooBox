@@ -4,6 +4,7 @@ use crate::rules::extract::{
     select_list,
 };
 use crate::rules::front_guard::{self, GuardState, DEFAULT_UA};
+use crate::rules::siteguard;
 use reqwest::cookie::Jar;
 use reqwest::Client;
 use scraper::Html;
@@ -58,15 +59,74 @@ fn source_ua(source: &BookSource) -> String {
         .unwrap_or_else(|| DEFAULT_UA.to_string())
 }
 
-fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
-    let encoded_key: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+/// 该请求实际使用的 User-Agent（登录 / Cloudflare 验证窗口也使用同一个 UA，保证 Cookie 可复用）。
+pub fn effective_ua(source: &BookSource) -> String {
+    source_ua(source)
+}
+
+fn encode_key(key: &str, charset: &str) -> String {
+    let enc = encoding_rs::Encoding::for_label(charset.trim().as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (cow, _, _) = enc.encode(key);
+    url::form_urlencoded::byte_serialize(&cow).collect()
+}
+
+fn render_template_with_key(tpl: &str, encoded_key: &str, page: Option<&str>) -> String {
     let mut out = tpl
-        .replace("{{key}}", &encoded_key)
-        .replace("{{searchKey}}", &encoded_key);
+        .replace("{{key}}", encoded_key)
+        .replace("{{searchKey}}", encoded_key);
     if let Some(p) = page {
         out = out.replace("{{page}}", p);
     }
     out
+}
+
+fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
+    let encoded_key = encode_key(key, "utf-8");
+    render_template_with_key(tpl, &encoded_key, page)
+}
+
+fn charset_from_content_type(ct: &str) -> Option<String> {
+    let lower = ct.to_ascii_lowercase();
+    let pos = lower.find("charset=")?;
+    let rest = &lower[pos + 8..];
+    let label: String = rest
+        .trim_start_matches(['"', '\'', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .collect();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label)
+    }
+}
+
+/// 按响应头 / HTML meta / BOM 识别字符集并解码（大量中文小说站仍是 GBK / GB2312）。
+pub fn decode_body(headers: &reqwest::header::HeaderMap, bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    let ct = headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut label = charset_from_content_type(ct);
+    if label.is_none() {
+        // 只看页面头部 4096 字节里的 <meta charset> / <meta http-equiv="Content-Type" content="...charset=...">
+        let head_len = bytes.len().min(4096);
+        let head = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
+        label = head.find("charset=").map(|pos| {
+            let rest = &head[pos + 8..];
+            rest.trim_start_matches(['"', '\'', ' ', '='])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .collect::<String>()
+        });
+    }
+    let label = label.unwrap_or_else(|| "utf-8".to_string());
+    let enc = encoding_rs::Encoding::for_label(label.trim().as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (cow, _, _) = enc.decode(bytes);
+    cow.into_owned()
 }
 
 pub async fn get_html(
@@ -74,16 +134,42 @@ pub async fn get_html(
     source: &BookSource,
     url: &str,
 ) -> Result<FetchedPage, String> {
+    request_html(ctx, source, "GET", url, None).await
+}
+
+/// 发起一次页面请求（GET / POST），返回解码后的 HTML。
+pub async fn request_html(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+) -> Result<FetchedPage, String> {
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 120000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
+    let is_post = method.eq_ignore_ascii_case("POST");
     let mut last_err = String::new();
     let started = Instant::now();
     let mut attempts = 0u32;
     for attempt in 0..=retries {
         attempts = attempt + 1;
-        let mut builder = ctx
-            .client
-            .get(url)
+        // 合并书源 header 里的 Cookie、内存 Jar 会话 Cookie 与持久化的登录 / Cloudflare Cookie
+        let cookie = url::Url::parse(url)
+            .ok()
+            .map(|u| siteguard::cookie_header_for(&ctx.guard.jar, source, &u))
+            .unwrap_or_default();
+        let mut builder = if is_post {
+            ctx.client
+                .post(url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(body.unwrap_or("").to_string())
+        } else {
+            ctx.client.get(url)
+        };
+        builder = builder
             .timeout(Duration::from_millis(timeout_ms))
             .header("User-Agent", source_ua(source))
             .header(
@@ -92,15 +178,28 @@ pub async fn get_html(
             )
             .header("Accept-Language", "zh-CN,zh;q=0.9");
         for (k, v) in &source.header {
-            if !k.eq_ignore_ascii_case("user-agent") {
-                builder = builder.header(k, v);
+            if k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("cookie")
+                || (is_post && k.eq_ignore_ascii_case("content-type"))
+            {
+                continue;
             }
+            builder = builder.header(k, v);
+        }
+        if !cookie.is_empty() {
+            builder = builder.header(reqwest::header::COOKIE, cookie.as_str());
         }
         match builder.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let final_url = resp.url().to_string();
-                let text = resp.text().await.unwrap_or_default();
+                let headers = resp.headers().clone();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let text = decode_body(&headers, &bytes);
+                // Cloudflare 人机验证：交给站点守卫（验证窗口）处理后重试
+                if siteguard::is_cloudflare_challenge(status.as_u16(), &headers, &text) {
+                    return Err(siteguard::cf_error(url));
+                }
                 if status.is_success() && !text.trim().is_empty() {
                     return Ok(FetchedPage {
                         final_url,
@@ -135,13 +234,22 @@ pub async fn search_source(
     if source.search.url.is_empty() {
         return Err("书源未配置 searchUrl".into());
     }
-    let rendered = render_template(&source.search.url, keyword, Some("1"));
+    let charset = source.search.charset.as_deref().unwrap_or("utf-8");
+    let encoded_key = encode_key(keyword, charset);
+    let rendered = render_template_with_key(&source.search.url, &encoded_key, Some("1"));
     let url = if rendered.starts_with("http://") || rendered.starts_with("https://") {
         rendered
     } else {
         resolve_url(&source.url, &rendered)
     };
-    let page = get_html(ctx, source, &url).await?;
+    let method = source.search.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let page = if method == "POST" {
+        let body_tpl = source.search.body.clone().unwrap_or_default();
+        let body = render_template_with_key(&body_tpl, &encoded_key, Some("1"));
+        request_html(ctx, source, "POST", &url, Some(&body)).await?
+    } else {
+        request_html(ctx, source, "GET", &url, None).await?
+    };
     let doc = Html::parse_document(&page.text);
     let list = select_list(&doc, &source.search.list);
     let mut items = Vec::new();

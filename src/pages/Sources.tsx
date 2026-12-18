@@ -9,7 +9,9 @@ import {
   Globe,
   Info,
   Loader2,
+  LogIn,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   Upload,
   XCircle,
@@ -17,6 +19,7 @@ import {
 import { PageHeader, EmptyState, IconButton } from "@/components/PageHeader";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { ImportSourceDialog } from "@/components/ImportSourceDialog";
+import { LoginDialog } from "@/components/LoginDialog";
 import { Badge, SectionCard, Skeleton } from "@/components/ui/misc";
 import { Switch } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
@@ -40,6 +43,7 @@ export function SourcesPage() {
   const [deleteTarget, setDeleteTarget] = useState<SourceRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [loginSource, setLoginSource] = useState<SourceRecord | null>(null);
 
   useEffect(() => {
     void refreshSources();
@@ -196,6 +200,18 @@ export function SourcesPage() {
                           )}
                           {source.testOk === null && <Badge tone="neutral">未测试</Badge>}
                           {!source.enabled && <Badge tone="warn">已停用</Badge>}
+                          {(source.rule?.cookies ?? []).some((c) => c.origin === "login") && (
+                            <Badge tone="mint">
+                              <ShieldCheck className="h-3 w-3" />
+                              已登录
+                            </Badge>
+                          )}
+                          {(source.rule?.cookies ?? []).some((c) => c.origin === "cloudflare") && (
+                            <Badge tone="accent">
+                              <ShieldCheck className="h-3 w-3" />
+                              CF 已放行
+                            </Badge>
+                          )}
                         </div>
                         <p className="mt-1 truncate text-xs text-[var(--ux-ink-3)]">{source.url}</p>
                         <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ux-ink-2)]">
@@ -243,6 +259,14 @@ export function SourcesPage() {
                           {isTesting ? "测试中…" : "测试"}
                         </Button>
                         <Button
+                          variant="glass"
+                          size="sm"
+                          onClick={() => setLoginSource(source)}
+                        >
+                          <LogIn className="h-3.5 w-3.5" />
+                          登录
+                        </Button>
+                        <Button
                           variant="default"
                           size="sm"
                           onClick={() => navigate(`/sources/${source.id}`)}
@@ -272,6 +296,18 @@ export function SourcesPage() {
       )}
 
       <ImportSourceDialog open={importOpen} onOpenChange={setImportOpen} />
+
+      <LoginDialog
+        open={loginSource !== null}
+        record={loginSource ?? sources[0]}
+        onOpenChange={(open) => {
+          if (!open) setLoginSource(null);
+        }}
+        onUpdated={(next) => {
+          setLoginSource(next);
+          void refreshSources();
+        }}
+      />
 
       <ConfirmDialog
         open={deleteTarget !== null}

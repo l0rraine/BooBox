@@ -76,6 +76,12 @@ Android 端固定竖屏：`src-tauri/gen/android/app/src/main/AndroidManifest.xm
 
 暂不支持发现页（`exploreUrl` / `ruleExplore`），相关字段会保留在原始书源中并在转换报告中提示。
 
+### 书源登录与 Cloudflare 验证（应用层）
+
+- **书源登录**：书源卡片 / 详情页的「登录」按钮会打开书源配置的 `loginUrl`（可在登录框里手动填写网页登录地址）。桌面端弹独立窗口，Android 端将主界面临时跳到登录页、按系统返回键回到 book-box；关闭（或返回）后自动采集 webview Cookie（含 HttpOnly）并持久化到书源的 `rule.cookies`（`origin: login`），后续所有请求自动携带；支持「清除登录状态」。Legado 的 `loginUrl` 为 `@js:` 登录脚本（如 `loginUi` 账号密码表单）时无法执行 JS，转换报告会给出警告，需要手动填写网页登录地址。
+- **Cloudflare 自动处理**：请求命中 Cloudflare 质询（`cf-mitigated: challenge`、挑战页标题 / `challenges.cloudflare.com` 等标记）时，引擎返回 `bb-cf::` 标记错误，由 `test_source / search_books / refresh_book / get_chapter_content` 外层弹出验证窗口；桌面端检测到交互式验证框会尝试自动点击，通过后采集 `cf_clearance` 等 Cookie 并把验证窗口的 UA 一起写入书源 header，然后自动重试原请求（Cloudflare 的 `cf_clearance` 与 UA 绑定，所以二者必须成对复用）。Android 端同样走主 webview 临时跳转、过验证后自动返回，搜索页会用 `sessionStorage` 记录待续跑的关键词并自动重新搜索。
+- **POST 搜索与 GBK**：Legado `searchUrl` 的 `,{"method":"POST","body":"...","charset":"gbk"}` 选项会转换为 `search.method / search.body / search.charset`，关键词按 `charset` 做 URL 编码后以 `application/x-www-form-urlencoded` 提交；响应体按响应头 / `<meta charset>` / BOM 自动识别字符集（GBK、GB2312 等）解码。
+
 ## 书海阁书源
 
 本机验证用书源文件位于 `D:\work\legado-bs-maker\sources\book.washai.net.json`。首次导入后书源详情会显示：
