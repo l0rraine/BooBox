@@ -1327,6 +1327,10 @@ function SettingsDrawer({
   onReload: () => void;
 }) {
   const [fontOpen, setFontOpen] = useState(false);
+  // 抽屉一关就把字体库状态清掉，避免下次打开阅读设置时字体选择弹窗"自己冒出来"
+  useEffect(() => {
+    if (!open) setFontOpen(false);
+  }, [open]);
   return (
     <>
     <ReaderDrawer
