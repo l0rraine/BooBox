@@ -29,14 +29,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     void listen<GuardStatusEvent>("guard-status", (event) => {
       const p = event.payload;
       if (!p) return;
+      const label =
+        p.kind === "login" ? "登录" : p.kind === "site" ? "站点验证" : "Cloudflare 验证";
       if (p.phase === "opening") {
-        toast.info(p.kind === "login" ? "正在打开登录窗口" : "需要 Cloudflare 验证", p.message);
+        toast.info(p.kind === "login" ? "正在打开登录窗口" : `需要${label}`, p.message);
       } else if (p.phase === "waiting" || p.phase === "auto-click") {
-        toast.info(p.kind === "login" ? "等待完成登录" : "Cloudflare 验证中", p.message);
+        toast.info(p.kind === "login" ? "等待完成登录" : `${label}中`, p.message);
       } else if (p.phase === "passed") {
-        toast.success(p.kind === "login" ? "登录状态已保存" : "Cloudflare 验证通过", p.message);
+        toast.success(p.kind === "login" ? "登录状态已保存" : `${label}通过`, p.message);
       } else if (p.phase === "failed") {
-        toast.error(p.kind === "login" ? "登录未完成" : "Cloudflare 验证未通过", p.message);
+        toast.error(p.kind === "login" ? "登录未完成" : `${label}未通过`, p.message);
       }
     })
       .then((fn) => {

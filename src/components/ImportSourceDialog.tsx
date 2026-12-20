@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readTextFile as fsReadTextFile } from "@tauri-apps/plugin-fs";
-import { CheckCircle2, FileJson, FolderOpen, Loader2, TriangleAlert, Upload } from "lucide-react";
+import { CheckCircle2, CloudDownload, FileJson, FolderOpen, Loader2, TriangleAlert, Upload } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -10,7 +10,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/input";
+import { Input, Textarea } from "@/components/ui/input";
 import { Badge } from "@/components/ui/misc";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
@@ -28,6 +28,7 @@ export function ImportSourceDialog({
   const refreshSources = useAppStore((s) => s.refreshSources);
   const refreshOverview = useAppStore((s) => s.refreshOverview);
   const [payload, setPayload] = useState("");
+  const [urlInput, setUrlInput] = useState("");
   const [fileName, setFileName] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,6 +36,7 @@ export function ImportSourceDialog({
 
   const reset = () => {
     setPayload("");
+    setUrlInput("");
     setFileName("");
     setError(null);
     setResult(null);
@@ -54,7 +56,7 @@ export function ImportSourceDialog({
       const picked = await open({
         multiple: false,
         directory: false,
-        filters: [{ name: "Legado 书源", extensions: ["json", "txt"] }],
+        filters: [{ name: "书源文件", extensions: ["json", "txt", "md"] }],
       });
       if (!picked) return;
       const path = Array.isArray(picked) ? picked[0] : picked;
@@ -68,20 +70,23 @@ export function ImportSourceDialog({
       setPayload(text);
       setFileName(path.split(/[\\/]/).pop() ?? "已选择文件");
     } catch (e) {
-      setError(`读取文件失败：${cleanError(e)}`);
+      setError(
+        `读取文件失败：${cleanError(e)}。手机上的文件选择器常拿不到内容，请把书源 JSON 直接粘贴到下方文本框再导入。`,
+      );
     }
   };
 
-  const submit = async () => {
-    if (!payload.trim()) {
-      setError("请选择 Legado 书源 JSON 文件，或将书源 JSON 粘贴到下方文本框。");
+  const submit = async (raw?: string) => {
+    const text = (raw ?? payload).trim();
+    if (!text) {
+      setError("请选择 Legado 书源 JSON 文件、填写书源网址，或将书源 JSON 粘贴到下方文本框。");
       return;
     }
     setLoading(true);
     setError(null);
     setResult(null);
     try {
-      const res = await api.importLegadoSource(payload);
+      const res = await api.importLegadoSource(text);
       setResult(res);
       await Promise.all([refreshSources(), refreshOverview()]);
       if (res.imported.length > 0) {
@@ -98,22 +103,45 @@ export function ImportSourceDialog({
     }
   };
 
+  const fetchFromUrl = async () => {
+    const target = urlInput.trim();
+    if (!target) {
+      setError("请输入书源 JSON 的网址（http:// 或 https:// 开头）");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    try {
+      const text = await api.fetchSourceText(target);
+      setPayload(text);
+      setFileName("");
+      setLoading(false);
+      await submit(text);
+    } catch (e) {
+      const msg = cleanError(e);
+      setError(`拉取失败：${msg}`);
+      toast.error("拉取失败", msg);
+      setLoading(false);
+    }
+  };
+
   return (
     <Dialog open={isOpen} onOpenChange={handleClose}>
-      <DialogContent className="w-[min(94vw,660px)] p-0">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <span className="grid h-8 w-8 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+      <DialogContent className="flex max-h-[88vh] w-[min(94vw,660px)] flex-col overflow-hidden p-0">
+        <DialogHeader className="shrink-0 px-4 pb-2 pt-5 md:px-6 md:pt-6">
+          <DialogTitle className="flex items-center gap-2 pr-8">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
               <FileJson className="h-4 w-4" />
             </span>
-            导入 Legado 书源
+            导入书源
           </DialogTitle>
-          <DialogDescription>
-            选择 Legado 导出的书源 JSON（数组或单个书源对象）。导入时会自动转换为 book-box 自有规则格式，并生成转换报告；若包含书海阁书源会自动启用原生 FrontGuard 适配。
+          <DialogDescription className="text-xs leading-relaxed md:text-sm">
+            支持 Legado 书源与 book-box/v1 自有规则：可选 JSON 文件、填网址拉取（网址里是书源 JSON）、或直接粘贴。
           </DialogDescription>
         </DialogHeader>
 
-        <div className="scroll-area max-h-[62vh] space-y-4 px-6 pb-6 pt-2">
+        <div className="scroll-area min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4 pt-2 md:px-6 md:pb-6">
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="glass" onClick={() => void pickFile()} disabled={loading}>
               <FolderOpen className="h-4 w-4" />
@@ -127,7 +155,37 @@ export function ImportSourceDialog({
           </div>
 
           <div className="space-y-1.5">
-            <p className="text-xs text-[var(--ux-ink-3)]">或直接粘贴书源 JSON：</p>
+            <p className="text-xs text-[var(--ux-ink-3)]">或填写书源网址（网址返回的内容仍是书源 JSON）：</p>
+            <div className="flex items-center gap-2">
+              <Input
+                value={urlInput}
+                onChange={(e) => {
+                  setUrlInput(e.target.value);
+                  setError(null);
+                }}
+                placeholder="https://example.com/legado-sources.json"
+                className="min-w-0 flex-1 text-xs"
+                inputMode="url"
+                autoCapitalize="off"
+                autoCorrect="off"
+                disabled={loading}
+              />
+              <Button
+                variant="glass"
+                className="shrink-0"
+                onClick={() => void fetchFromUrl()}
+                disabled={loading || !urlInput.trim()}
+              >
+                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
+                拉取
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <p className="text-xs text-[var(--ux-ink-3)]">
+              或直接粘贴书源 JSON（Legado 书源或 book-box/v1 自有规则均可）：
+            </p>
             <Textarea
               value={payload}
               onChange={(e) => {
@@ -196,7 +254,7 @@ export function ImportSourceDialog({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-3 border-t border-[var(--ux-line)] px-6 py-4">
+        <div className="flex shrink-0 items-center justify-end gap-3 border-t border-[var(--ux-line)] px-4 py-3 md:px-6 md:py-4">
           <p className="hidden text-[11px] text-[var(--ux-ink-3)] sm:block">
             转换后的规则保存在本地 SQLite，可随时在书源详情查看
           </p>

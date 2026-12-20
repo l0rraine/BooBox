@@ -5,19 +5,23 @@ import type { AppSettings, CustomFont } from "@/lib/types";
 import {
   builtinStacks,
   customFamily,
+  customFontError,
   fontFileExts,
   isCustomFamily,
   loadCustomFont,
 } from "@/lib/customFonts";
 import { toast } from "@/store/toast";
 
-const builtinOptions = [
-  { value: "serif" as const, label: "宋体", hint: "默认，正文最好读", stack: builtinStacks.serif },
-  { value: "sans" as const, label: "黑体", hint: "清晰利落", stack: builtinStacks.sans },
-  { value: "kai" as const, label: "楷体", hint: "偏手写感", stack: builtinStacks.kai },
-];
+/** 每次经 IPC 传给 Rust 的字体分片大小（原始字节）。512KB → base64 约 683KB，真机 WebView 稳定。 */
+const FONT_CHUNK_BYTES = 512 * 1024;
 
-function readFileAsBase64(file: File): Promise<string> {
+function randomToken(): string {
+  const buf = new Uint8Array(12);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function readBlobSliceAsBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -29,9 +33,15 @@ function readFileAsBase64(file: File): Promise<string> {
       resolve(result.includes(",") ? result.slice(result.indexOf(",") + 1) : result);
     };
     reader.onerror = () => reject(new Error("读取字体文件失败"));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(blob);
   });
 }
+
+const builtinOptions = [
+  { value: "serif" as const, label: "宋体", hint: "默认，正文最好读", stack: builtinStacks.serif },
+  { value: "sans" as const, label: "黑体", hint: "清晰利落", stack: builtinStacks.sans },
+  { value: "kai" as const, label: "楷体", hint: "偏手写感", stack: builtinStacks.kai },
+];
 
 export function FontPickerDialog({
   open,
@@ -49,8 +59,22 @@ export function FontPickerDialog({
   onFontsChange: (fonts: CustomFont[]) => Promise<void> | void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [, setFontPreviewTick] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fonts = useMemo(() => settings.customFonts ?? [], [settings.customFonts]);
+
+  // 打开字体库时预加载所有已导入字体，供列表里的「书」字预览使用
+  useEffect(() => {
+    if (!open || fonts.length === 0) return;
+    let alive = true;
+    void Promise.all(fonts.map((f) => loadCustomFont(f))).then(() => {
+      if (alive) setFontPreviewTick((n) => n + 1);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [open, fonts]);
 
   useEffect(() => {
     if (!open) return;
@@ -70,8 +94,13 @@ export function FontPickerDialog({
     if (!file) return;
     const dot = file.name.lastIndexOf(".");
     const ext = dot >= 0 ? file.name.slice(dot + 1).toLowerCase() : "";
-    if (!(fontFileExts as readonly string[]).includes(ext)) {
+    // 没有扩展名的文件也放行，交给 Rust 按文件头魔数判断是不是字体；有扩展名但不是字体格式的直接拦下
+    if (ext && !(fontFileExts as readonly string[]).includes(ext)) {
       toast.error("不支持的字体格式", "请选择 ttf / otf / ttc / woff / woff2 文件");
+      return;
+    }
+    if (file.size < 512) {
+      toast.error("字体文件为空或已损坏", "换一个字体文件试试");
       return;
     }
     if (file.size > 60 * 1024 * 1024) {
@@ -79,27 +108,43 @@ export function FontPickerDialog({
       return;
     }
     setBusy(true);
+    setProgress(0);
+    const token = randomToken();
     try {
-      const base64 = await readFileAsBase64(file);
+      const chunks = Math.max(1, Math.ceil(file.size / FONT_CHUNK_BYTES));
+      for (let i = 0; i < chunks; i += 1) {
+        const slice = file.slice(i * FONT_CHUNK_BYTES, Math.min(file.size, (i + 1) * FONT_CHUNK_BYTES));
+        const part = await readBlobSliceAsBase64(slice);
+        await invoke("custom_font_import_chunk", { token, index: i, dataBase64: part });
+        setProgress(Math.round(((i + 1) / chunks) * 90));
+      }
       const name = file.name.slice(0, dot >= 0 ? dot : file.name.length).slice(0, 40);
-      const saved = await invoke<CustomFont>("save_custom_font", {
+      const saved = await invoke<CustomFont>("custom_font_import_finish", {
+        token,
         name,
-        ext,
-        dataBase64: base64,
+        ext: ext || "ttf",
       });
+      setProgress(95);
       const ok = await loadCustomFont(saved);
       const nextFonts = [saved, ...fonts.filter((f) => f.id !== saved.id)];
       await onFontsChange(nextFonts);
       if (!ok) {
-        toast.error("字体无法加载", "文件可能是字体集合或已损坏，换一个文件试试");
+        const isTtc = saved.path.toLowerCase().endsWith(".ttc");
+        const detail = isTtc
+          ? "这是字体集合（TTC），暂时无法直接加载，请换单个 ttf / otf 字体文件"
+          : `加载失败：${customFontError(saved.id) || "文件可能已损坏"}`;
+        toast.error("字体无法加载", detail);
         return;
       }
       onApply(`custom:${saved.id}`);
       toast.success("已添加字体", saved.name);
     } catch (e) {
-      toast.error("添加字体失败", e instanceof Error ? e.message : String(e));
+      void invoke("custom_font_import_cancel", { token }).catch(() => undefined);
+      const msg = e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e);
+      toast.error("添加字体失败", msg);
     } finally {
       setBusy(false);
+      setProgress(0);
       if (inputRef.current) inputRef.current.value = "";
     }
   };
@@ -254,7 +299,7 @@ export function FontPickerDialog({
             className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--rd-accent)] py-3 text-sm font-semibold text-[var(--rd-bg)] transition-opacity disabled:opacity-60"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
-            {busy ? "正在导入…" : "选择字体文件"}
+            {busy ? (progress > 0 ? `正在导入 ${progress}%` : "正在导入…") : "选择字体文件"}
           </button>
           <p className="mt-2 text-center text-[11px] text-[var(--rd-muted)]">
             字体文件会复制到应用数据目录，卸载重装前一直有效

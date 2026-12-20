@@ -1,3 +1,4 @@
+import java.io.FileInputStream
 import java.util.Properties
 
 plugins {
@@ -13,6 +14,18 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// 签名密钥从 gen/android/keystore.properties 读（该文件已在 .gitignore 中）。
+// 文件不存在时 release 产物为未签名 APK，无法安装——构建前必须先准备密钥。
+val keystoreProperties = Properties().apply {
+    val propFile = rootProject.file("keystore.properties")
+    if (propFile.exists()) {
+        FileInputStream(propFile).use { load(it) }
+    }
+}
+val hasKeystore = keystoreProperties.getProperty("storeFile") != null &&
+    keystoreProperties.getProperty("keyAlias") != null &&
+    keystoreProperties.getProperty("password") != null
+
 android {
     compileSdk = 36
     namespace = "com.bookbox.reader"
@@ -23,6 +36,16 @@ android {
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    signingConfigs {
+        if (hasKeystore) {
+            create("release") {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["password"] as String
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["password"] as String
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -37,12 +60,22 @@ android {
             }
         }
         getByName("release") {
+            // 书源和站点验证通道会访问明文 HTTP 的站点，与 debug 保持一致放开
+            manifestPlaceholders["usesCleartextTraffic"] = "true"
             isMinifyEnabled = true
+            isShrinkResources = true
+            if (hasKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))
                     .toList().toTypedArray()
             )
+            // 保留原生库符号会显著增大包体；release 需要 strip 后的小体积产物
+            packaging {
+                jniLibs.keepDebugSymbols.clear()
+            }
         }
     }
     kotlinOptions {

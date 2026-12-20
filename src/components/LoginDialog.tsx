@@ -25,18 +25,19 @@ export function LoginDialog({
   onUpdated,
 }: {
   open: boolean;
-  record: SourceRecord;
+  record?: SourceRecord | null;
   onOpenChange: (open: boolean) => void;
   onUpdated: (next: SourceRecord) => void;
 }) {
-  const savedLoginUrl = record.rule.loginUrl ?? "";
+  const rule = record?.rule;
+  const savedLoginUrl = rule?.loginUrl ?? "";
   const [url, setUrl] = useState(savedLoginUrl);
   const [busy, setBusy] = useState(false);
   const [clearing, setClearing] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setUrl(record.rule.loginUrl ?? "");
+      setUrl(record?.rule?.loginUrl ?? "");
       setBusy(false);
       setClearing(false);
     }
@@ -44,12 +45,13 @@ export function LoginDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const cookies = record.rule.cookies ?? [];
+  const cookies = rule?.cookies ?? [];
   const loginCookies = cookies.filter((c) => c.origin === "login");
   const cfCookies = cookies.filter((c) => c.origin === "cloudflare");
 
   const startLogin = async () => {
     const target = url.trim();
+    if (!record) return;
     if (!(target.startsWith("http://") || target.startsWith("https://"))) {
       toast.error("登录地址无效", "请填写以 http:// 或 https:// 开头的网页登录地址");
       return;
@@ -69,6 +71,7 @@ export function LoginDialog({
   };
 
   const clearLogin = async () => {
+    if (!record) return;
     setClearing(true);
     try {
       const next = await api.clearSourceCookies(record.id);
@@ -107,7 +110,7 @@ export function LoginDialog({
               className="h-10 rounded-xl"
             />
             <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-              {record.rule.loginUrl
+              {rule?.loginUrl
                 ? "已从书源 loginUrl 自动带入，可修改。"
                 : "该书源没有提供网页登录地址，请手动填写站点登录页地址。"}
               书源的 loginUrl 若是 Legado JS 登录脚本（配合 loginUi 账号密码表单），book-box 不执行 JS，需要在这里填写该站点的普通网页登录地址。
@@ -164,7 +167,7 @@ export function LoginDialog({
             <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>
-            <Button size="sm" onClick={() => void startLogin()} disabled={busy}>
+            <Button size="sm" onClick={() => void startLogin()} disabled={busy || !record}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
               {busy ? "等待登录完成…" : "打开登录页"}
             </Button>

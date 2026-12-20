@@ -145,6 +145,19 @@ pub fn solve_slide(master_data_url: &str, tile_data_url: &str, tile_y: f64) -> R
 
 /// 构造接近真人滑动的轨迹点并返回提交负载。
 pub fn build_payload(id: &str, target_x: i64, tile_y: f64) -> SlideshowPayload {
+    build_payload_with(id, target_x, tile_y, "", "")
+}
+
+/// `book_id` / `purpose` 必须回传服务端在滑块 challenge 里下发的绑定值：
+/// 站点 JS 提交的是 `state.challenge.bookId || ""` 与调用方传入的 `purpose`，
+/// 留空会被判为验证未通过（403）。
+pub fn build_payload_with(
+    id: &str,
+    target_x: i64,
+    tile_y: f64,
+    book_id: &str,
+    purpose: &str,
+) -> SlideshowPayload {
     let ty = tile_y.round() as i64;
     let mut rng = rand::thread_rng();
     let duration: i64 = 760 + rng.gen_range(0..380);
@@ -185,8 +198,8 @@ pub fn build_payload(id: &str, target_x: i64, tile_y: f64) -> SlideshowPayload {
         x: target_x,
         y: ty,
         duration_ms: duration,
-        book_id: String::new(),
-        purpose: String::new(),
+        book_id: book_id.to_string(),
+        purpose: purpose.to_string(),
         points,
     }
 }
@@ -194,6 +207,30 @@ pub fn build_payload(id: &str, target_x: i64, tile_y: f64) -> SlideshowPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_carries_server_binding() {
+        // 服务端在滑块 challenge 里下发的 bookId / 调用方给的 purpose 必须原样回传，
+        // 留空会被 verify 判为验证未通过（HTTP 403）。
+        let p = build_payload_with("cid", 67, 97.0, "1234567890123456789", "renew");
+        assert_eq!(p.id, "cid");
+        assert_eq!(p.x, 67);
+        assert_eq!(p.y, 97);
+        assert_eq!(p.book_id, "1234567890123456789");
+        assert_eq!(p.purpose, "renew");
+
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["bookId"], "1234567890123456789");
+        assert_eq!(json["purpose"], "renew");
+        assert_eq!(json["durationMs"], p.duration_ms);
+        // bookId 是长整型 ID，必须保持字符串，不能被序列化成数字
+        assert!(json["bookId"].is_string());
+
+        // 旧入口仍可用，绑定值为空
+        let d = build_payload("cid", 67, 97.0);
+        assert_eq!(d.book_id, "");
+        assert_eq!(d.purpose, "");
+    }
 
     #[test]
     fn builds_monotonic_track() {

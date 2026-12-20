@@ -1,0 +1,357 @@
+/**
+ * Android 系统 TTS（window.__BBTts，MainActivity 注入 SystemTtsBridge）。
+ *
+ * 把系统 / 第三方「文字转语音」引擎包装成和本地 Hojo、在线 MiMo 一样的朗读方式：
+ *  - systemTtsAvailable()  当前平台有没有这条通道（桌面端为 false）；
+ *  - waitSystemTtsInfo()   等引擎初始化完成，拿引擎名与可用音色；失败返回带 error 的快照；
+ *  - SystemTtsPlayer       与 TtsPlayer 同接口的播放器：逐句交给系统引擎念，
+ *                          引擎通过 window.__bbTtsEvent 回报 start / done / error。
+ *
+ * 系统引擎没有「暂停」接口：暂停 = stop()，记住当前句的字位（onRangeStart），
+ * 继续时从该字位用 speak(offset) 续念。
+ */
+import type { PlayerState, SpeakItem, TtsConfig, TtsPlayerLike } from "./tts";
+
+export interface SystemVoiceInfo {
+  name: string;
+  label: string;
+  /** 简短中文名（如「普通话」「粤语」），可能缺省 */
+  display?: string;
+  locale: string;
+  /** 该音色需要联网（网络音色） */
+  network: boolean;
+  /** 语音数据是否已安装（false = 还需在系统设置里下载） */
+  installed: boolean;
+}
+
+export interface SystemTtsInfo {
+  ok: boolean;
+  ready: boolean;
+  error: string | null;
+  engine?: string;
+  engineLabel?: string;
+  voices: SystemVoiceInfo[];
+  zhVoices?: number;
+  totalVoices?: number;
+}
+
+interface NativeTtsBridge {
+  info(): string;
+  retry?(): void;
+  speak(id: string, text: string, voice: string, rate: number, offset: number): void;
+  stop(): void;
+  offsetOf(id: string): number;
+  openSettings?(): void;
+}
+
+type TtsEvent = { id: string; type: "start" | "done" | "error"; message?: string };
+type Listener = (ev: TtsEvent) => void;
+
+const listeners = new Map<string, Listener>();
+let eventHooked = false;
+
+declare global {
+  interface Window {
+    __BBTts?: NativeTtsBridge;
+    __bbTtsEvent?: (ev: TtsEvent) => void;
+  }
+}
+
+function bridge(): NativeTtsBridge | null {
+  if (typeof window === "undefined") return null;
+  const b = window.__BBTts;
+  if (!b) return null;
+  if (!eventHooked) {
+    eventHooked = true;
+    window.__bbTtsEvent = (ev) => {
+      if (!ev || !ev.id) return;
+      const fn = listeners.get(ev.id);
+      if (fn) fn(ev);
+    };
+  }
+  return b;
+}
+
+/** 当前端有没有系统 TTS 通道（只有 Android 有） */
+export function systemTtsAvailable(): boolean {
+  return bridge() !== null;
+}
+
+/** 打开 Android 系统设置里的「文字转语音输出」页面 */
+export function openSystemTtsSettings(): boolean {
+  const b = bridge();
+  if (!b?.openSettings) return false;
+  try {
+    b.openSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseInfo(raw: string): SystemTtsInfo | null {
+  try {
+    const o = JSON.parse(raw) as Partial<SystemTtsInfo> & { error?: unknown };
+    return {
+      ok: o.ok !== false,
+      ready: Boolean(o.ready),
+      error: typeof o.error === "string" && o.error ? o.error : null,
+      engine: typeof o.engine === "string" ? o.engine : undefined,
+      engineLabel: typeof o.engineLabel === "string" ? o.engineLabel : undefined,
+      voices: Array.isArray(o.voices) ? (o.voices as SystemVoiceInfo[]) : [],
+      zhVoices: typeof o.zhVoices === "number" ? o.zhVoices : undefined,
+      totalVoices: typeof o.totalVoices === "number" ? o.totalVoices : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 读一次当前状态（不做等待） */
+export function systemTtsInfo(): SystemTtsInfo | null {
+  const b = bridge();
+  if (!b) return null;
+  try {
+    return parseInfo(b.info());
+  } catch {
+    return null;
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * 等系统 TTS 引擎初始化完成。
+ * 首次调用会触发原生 TextToSpeech 绑定（异步，通常 0.2–2 秒）。
+ * 上次初始化失败过时会先让原生重试一次（用户可能刚装了引擎）。
+ */
+export async function waitSystemTtsInfo(timeoutMs = 12000): Promise<SystemTtsInfo | null> {
+  const b = bridge();
+  if (!b) return null;
+  const t0 = Date.now();
+  let retried = false;
+  for (;;) {
+    const info = systemTtsInfo();
+    if (!info) return null;
+    if (info.ready) return info;
+    if (info.error) {
+      if (!retried) {
+        retried = true;
+        try {
+          b.retry?.();
+        } catch {
+          // ignore
+        }
+        await sleep(300);
+        continue;
+      }
+      return info;
+    }
+    if (Date.now() - t0 > timeoutMs) {
+      return { ...info, error: "系统 TTS 引擎初始化超时，请检查系统的「文字转语音」引擎设置" };
+    }
+    await sleep(250);
+  }
+}
+
+const WATCHDOG_MS = 10000;
+
+/**
+ * 系统 TTS 播放器：接口与 TtsPlayer 完全一致，Reader 可以无差别替换。
+ */
+export class SystemTtsPlayer implements TtsPlayerLike {
+  private cfg: TtsConfig;
+  private items: SpeakItem[] = [];
+  private idx = 0;
+  /** 当前句已念到的字符偏移（暂停时记下，继续时传给 speak 续读） */
+  private offset = 0;
+  private token = 0;
+  private curId = "";
+  private phase: PlayerState = "idle";
+  private watchdog: number | null = null;
+
+  onIndex?: (item: SpeakItem) => void;
+  onState?: (state: PlayerState) => void;
+  onEnd?: () => void;
+  onError?: (msg: string) => void;
+  onNearEnd?: () => void;
+
+  constructor(cfg: TtsConfig) {
+    this.cfg = cfg;
+    bridge();
+  }
+
+  get state(): PlayerState {
+    return this.phase;
+  }
+
+  readonly isSystem = true;
+
+  setConfig(cfg: TtsConfig) {
+    this.cfg = cfg;
+  }
+
+  async warm(_texts: string[]): Promise<void> {
+    // 系统引擎边合边播，没有可提前缓存的音频
+  }
+
+  start(items: SpeakItem[], from = 0) {
+    this.stop();
+    this.items = items;
+    this.idx = Math.max(0, from);
+    this.offset = 0;
+    this.speakCurrent();
+  }
+
+  pause() {
+    if (this.phase !== "playing" && this.phase !== "buffering") return;
+    this.token += 1;
+    this.clearWatchdog();
+    let off = this.offset;
+    if (this.curId) {
+      try {
+        const o = bridge()?.offsetOf(this.curId) ?? 0;
+        if (o > off) off = o;
+      } catch {
+        // 拿不到字位就从头续读本句
+      }
+      listeners.delete(this.curId);
+      this.curId = "";
+    }
+    try {
+      bridge()?.stop();
+    } catch {
+      // ignore
+    }
+    this.offset = off;
+    this.setPhase("paused");
+  }
+
+  resume() {
+    if (this.phase !== "paused") return;
+    this.speakCurrent();
+  }
+
+  stop() {
+    this.token += 1;
+    this.clearWatchdog();
+    if (this.curId) {
+      listeners.delete(this.curId);
+      this.curId = "";
+    }
+    try {
+      bridge()?.stop();
+    } catch {
+      // ignore
+    }
+    this.items = [];
+    this.idx = 0;
+    this.offset = 0;
+    this.setPhase("idle");
+  }
+
+  private setPhase(p: PlayerState) {
+    this.phase = p;
+    this.onState?.(p);
+  }
+
+  private clearWatchdog() {
+    if (this.watchdog !== null) {
+      window.clearTimeout(this.watchdog);
+      this.watchdog = null;
+    }
+  }
+
+  private armWatchdog(my: number) {
+    this.clearWatchdog();
+    this.watchdog = window.setTimeout(() => {
+      this.watchdog = null;
+      if (my !== this.token) return;
+      this.fail(my, "系统 TTS 10 秒没有响应：请检查系统「文字转语音」引擎是否正常，或换一个本地音色。");
+    }, WATCHDOG_MS);
+  }
+
+  private handleEvent(my: number, id: string, ev: TtsEvent) {
+    if (my !== this.token) return;
+    if (ev.type === "start") {
+      this.clearWatchdog();
+      if (this.phase !== "playing") this.setPhase("playing");
+      if (this.items.length - this.idx <= 2) this.onNearEnd?.();
+      return;
+    }
+    if (ev.type === "done") {
+      this.clearWatchdog();
+      listeners.delete(id);
+      if (this.curId === id) this.curId = "";
+      this.idx += 1;
+      this.offset = 0;
+      if (this.idx >= this.items.length) {
+        this.setPhase("idle");
+        this.onEnd?.();
+      } else {
+        this.speakCurrent();
+      }
+      return;
+    }
+    if (ev.type === "error") {
+      this.fail(my, ev.message || "系统 TTS 朗读出错");
+    }
+  }
+
+  private fail(my: number, msg: string) {
+    if (my !== this.token) return;
+    this.token += 1;
+    this.clearWatchdog();
+    if (this.curId) {
+      listeners.delete(this.curId);
+      this.curId = "";
+    }
+    try {
+      bridge()?.stop();
+    } catch {
+      // ignore
+    }
+    this.items = [];
+    this.idx = 0;
+    this.offset = 0;
+    this.setPhase("idle");
+    this.onError?.(msg);
+  }
+
+  private speakCurrent() {
+    const b = bridge();
+    const my = ++this.token;
+    if (!b) {
+      this.fail(my, "当前不是 Android 环境，无法使用系统 TTS");
+      return;
+    }
+    if (this.idx >= this.items.length) {
+      this.setPhase("idle");
+      this.onEnd?.();
+      return;
+    }
+    let item = this.items[this.idx];
+    // 暂停前刚好念完这一句（游标停在末尾）→ 直接进入下一句
+    if (this.offset >= item.text.length) {
+      this.idx += 1;
+      this.offset = 0;
+      if (this.idx >= this.items.length) {
+        this.setPhase("idle");
+        this.onEnd?.();
+        return;
+      }
+      item = this.items[this.idx];
+    }
+    const id = `t${my}-${Date.now().toString(36)}-${this.idx}`;
+    this.curId = id;
+    listeners.set(id, (ev) => this.handleEvent(my, id, ev));
+    this.setPhase("buffering");
+    this.onIndex?.(item);
+    this.armWatchdog(my);
+    try {
+      b.speak(id, item.text, this.cfg.voice || "", this.cfg.speed || 1, this.offset);
+    } catch (e) {
+      this.fail(my, `调用系统 TTS 失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}

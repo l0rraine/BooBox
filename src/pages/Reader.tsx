@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
@@ -11,21 +11,35 @@ import {
   ListTree,
   Loader2,
   Minus,
+  Pause,
+  Play,
   Plus,
   RotateCw,
   Search,
   Settings2,
+  Square,
+  Volume2,
   X,
 } from "lucide-react";
 import { EmptyState } from "@/components/PageHeader";
 import { Skeleton } from "@/components/ui/misc";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
 import { cleanError, formatMs } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
-import { cssFamilyOf, isCustomFamily, loadAllCustomFonts, customFontIdOf } from "@/lib/customFonts";
+import { TtsSetupDialog } from "@/components/TtsSetupDialog";
+import { buildSpeakItems, createTtsPlayer, type TtsPlayerLike } from "@/lib/tts";
+import { createPowerMeter } from "@/lib/power";
+import {
+  cssFamilyOf,
+  customFontError,
+  customFontIdOf,
+  isCustomFamily,
+  loadCustomFont,
+} from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
 
 const serifStack = "var(--font-reading-serif)";
@@ -90,12 +104,28 @@ const BOOK_EDGE_INSET = 1.2;
 const BOOK_EDGE_SPREAD_GUTTER = 60;
 const BOOK_EDGE_SPREAD_MIN_WIDTH = 960;
 
+/**
+ * 版心宽度档位。
+ *
+ * 实际栏宽是 `min(可用宽度, pageWidth)`，所以**只有最窄档也小于可用宽度时这些选项才有区别**。
+ * 手机竖屏可用宽度只有 500 多 px，四档全部被裁到同一个值，设置项毫无意义——
+ * 这时不该把选项摆给用户看。
+ */
+const PAGE_WIDTH_OPTIONS = [
+  { value: 640, label: "窄版 · 舒适" },
+  { value: 760, label: "标准" },
+  { value: 920, label: "宽版" },
+  { value: 1200, label: "铺满 · 大屏" },
+];
+const PAGE_WIDTH_MIN = Math.min(...PAGE_WIDTH_OPTIONS.map((o) => o.value));
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>();
   const [searchParams] = useSearchParams();
   const chapterParam = searchParams.get("chapter");
   const openTocParam = searchParams.get("toc");
   const navigate = useNavigate();
+  const location = useLocation();
 
   const settings = useAppStore((s) => s.settings);
   const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
@@ -114,7 +144,28 @@ export function ReaderPage() {
   const [contentElapsed, setContentElapsed] = useState(0);
 
   const [tocOpen, setTocOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  // 阅读设置是独立的整页（?settings=1），不再是从右侧滑出的浮层抽屉。
+  // 打开时往历史栈压一条记录：Android 返回键 / 手势返回会先关掉设置回到阅读页，
+  // 再按一次才退出到书籍详情。
+  const settingsOpen = searchParams.get("settings") === "1";
+  const setSettingsOpen = useCallback(
+    (next: boolean) => {
+      const cur = new URLSearchParams(location.search);
+      const isOpen = cur.get("settings") === "1";
+      if (next === isOpen) return;
+      if (next) {
+        cur.set("settings", "1");
+        navigate({ pathname: location.pathname, search: `?${cur.toString()}` });
+      } else if (location.key !== "default") {
+        navigate(-1);
+      } else {
+        cur.delete("settings");
+        const s = cur.toString();
+        navigate({ pathname: location.pathname, search: s ? `?${s}` : "" }, { replace: true });
+      }
+    },
+    [location.pathname, location.search, location.key, navigate],
+  );
   // 自定义字体加载完成后 +1，触发一次重新分页（字体度量变了，页数要重算）
   const [fontEpoch, setFontEpoch] = useState(0);
 
@@ -124,6 +175,9 @@ export function ReaderPage() {
   chaptersRef.current = chapters;
   const currentIdxRef = useRef(-1);
   currentIdxRef.current = currentIdx;
+  const currentTitleRef = useRef("");
+  currentTitleRef.current =
+    currentIdx >= 0 ? (chapters[currentIdx]?.title ?? content?.title ?? "") : "";
   const loadingRef = useRef(false);
   loadingRef.current = contentLoading;
   const persistTimerRef = useRef<number | null>(null);
@@ -137,20 +191,80 @@ export function ReaderPage() {
   const [barsVisible, setBarsVisible] = useState(false);
   const [pageIdx, setPageIdx] = useState(0);
   const [pageCount, setPageCount] = useState(1);
+  // 切到上一章时置位：等新章内容排好版后直接落到最后一页/最底部，而不是从开头读
+  const landAtEndRef = useRef(false);
+  // 打开书/重新加载时要恢复到的页内位置（分页列号 + 滚动比例）
+  const restoreProgressRef = useRef<{ page: number; scrollPct: number } | null>(null);
+  // 正文排版/恢复完成前不回写页号，避免加载瞬间的 0 覆盖已保存进度
+  const progressReadyRef = useRef(false);
+  const progressTimerRef = useRef<number | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
+  const pageIdxRef = useRef(0);
+  pageIdxRef.current = pageIdx;
+  const scrollProgressRef = useRef(0);
+  scrollProgressRef.current = scrollProgress;
+  const pagedRef = useRef(true);
+  pagedRef.current = settings.pageTurn !== "scroll";
   const [size, setSize] = useState({ w: 0, h: 0 });
   const viewportRef = useRef<HTMLDivElement>(null);
   const pagerRef = useRef<HTMLDivElement>(null);
   const animRef = useRef<Animation | null>(null);
   const prevXRef = useRef<number | null>(null);
 
+  // ---------- 朗读 ----------
+  const [ttsOn, setTtsOn] = useState(false);
+  const [ttsPhase, setTtsPhase] = useState<"idle" | "buffering" | "playing" | "paused">("idle");
+  // 当前正在读的段落下标，用来画高亮 + 对齐翻页
+  const [speakPara, setSpeakPara] = useState(-1);
+  const [ttsSetupOpen, setTtsSetupOpen] = useState(false);
+  const playerRef = useRef<TtsPlayerLike | null>(null);
+  // 本章读完、要自动接下一章时置位；等新章节内容到了再起播
+  const autoNextRef = useRef<number | null>(null);
+  // 朗读中的章号（换章续读用）与「已预热过的下一章」标记
+  const speakChapterRef = useRef<number | null>(null);
+  const warmChapterRef = useRef<number | null>(null);
+  const warmNextChapterRef = useRef<(() => void) | null>(null);
+  const hintedLoadRef = useRef(false);
+  const meterRef = useRef<ReturnType<typeof createPowerMeter> | null>(null);
+
   // ---------- 正文加载 ----------
+  const persistProgress = useCallback(
+    (page: number, scrollPct: number, idxOverride?: number, titleOverride?: string) => {
+      if (!bookId) return;
+      const idx = idxOverride ?? currentIdxRef.current;
+      if (idx < 0) return;
+      const title = titleOverride ?? currentTitleRef.current;
+      void api
+        .updateReadingProgress(
+          bookId,
+          idx,
+          title,
+          Math.max(0, Math.round(page)),
+          Math.max(0, Math.min(1, scrollPct)),
+        )
+        .catch(() => {});
+    },
+    [bookId],
+  );
+
   const loadChapter = useCallback(
-    async (target: number, force = false) => {
+    async (
+      target: number,
+      force = false,
+      landAtEnd = false,
+      restore: { page: number; scrollPct: number } | null = null,
+    ) => {
       if (!bookId) return;
       const list = chaptersRef.current;
       if (target < 0 || target >= list.length) return;
       const token = ++requestTokenRef.current;
+      if (progressTimerRef.current) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+      landAtEndRef.current = landAtEnd;
+      restoreProgressRef.current = restore;
+      progressReadyRef.current = false;
       setCurrentIdx(target);
       setContent(null);
       setContentError(null);
@@ -158,16 +272,22 @@ export function ReaderPage() {
       setContentElapsed(0);
       scrollRef.current?.scrollTo({ top: 0 });
       setPageIdx(0);
+      pageIdxRef.current = 0;
       setScrollProgress(0);
+      scrollProgressRef.current = 0;
       prevXRef.current = null;
       try {
         const res = await api.getChapterContent(bookId, target, force);
         if (token !== requestTokenRef.current) return;
         setContent(res);
         setContentLoading(false);
+        const title = list[target]?.title ?? res.title;
+        // 恢复打开书时的页进度；换新章/上一章先写 0，排版完成后再写实际页号
+        const initPage = restore && !landAtEnd ? Math.max(0, Math.round(restore.page)) : 0;
+        const initPct = restore && !landAtEnd ? Math.max(0, Math.min(1, restore.scrollPct)) : 0;
         // 更新阅读进度（异步，不阻塞阅读）
         void api
-          .updateReadingProgress(bookId, target, list[target]?.title ?? res.title)
+          .updateReadingProgress(bookId, target, title, initPage, initPct)
           .then((updated) => {
             if (token !== requestTokenRef.current) return;
             setBook((prev) =>
@@ -176,6 +296,8 @@ export function ReaderPage() {
                     ...prev,
                     currentChapterIdx: updated.currentChapterIdx,
                     currentChapterTitle: updated.currentChapterTitle,
+                    currentPageIdx: updated.currentPageIdx,
+                    currentScrollPct: updated.currentScrollPct,
                   }
                 : prev,
             );
@@ -228,7 +350,11 @@ export function ReaderPage() {
               ? b.currentChapterIdx
               : 0;
         setBooted(true);
-        void loadChapter(initial, false);
+        const sameAsSaved = initial === b.currentChapterIdx;
+        const restore = sameAsSaved
+          ? { page: b.currentPageIdx ?? 0, scrollPct: b.currentScrollPct ?? 0 }
+          : null;
+        void loadChapter(initial, false, false, restore);
       } catch (e) {
         if (cancelled) return;
         setFatal(cleanError(e));
@@ -282,6 +408,40 @@ export function ReaderPage() {
     };
   }, []);
 
+  // ---------- Android 状态栏（仅阅读页生效，离开时复位） ----------
+  const hideStatusBar = settings.hideStatusBar ?? false;
+  useEffect(() => {
+    setStatusBarHidden(hideStatusBar);
+  }, [hideStatusBar]);
+
+  // 状态栏透明，背景就是页面顶部留白区。阅读页主题可能是浅色（纸色/护眼绿），
+  // 必须把留白区刷成阅读桌面色，否则状态栏会是一条黑带、图标也看不见。
+  const readerTheme = settings.readerTheme;
+  useEffect(() => {
+    if (!isAndroid()) return;
+    const id = window.requestAnimationFrame(() => {
+      const shell = document.querySelector<HTMLElement>(".reader-shell");
+      if (!shell) return;
+      const desk = window.getComputedStyle(shell).getPropertyValue("--rd-desk").trim();
+      if (desk) setStatusBarBackground(desk);
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [readerTheme]);
+
+  useEffect(() => {
+    return () => {
+      // 退出阅读页必须恢复状态栏，否则书架等页面会一直缺状态栏
+      setStatusBarHidden(false);
+      if (isAndroid()) {
+        const page = window
+          .getComputedStyle(document.documentElement)
+          .getPropertyValue("--ux-page")
+          .trim();
+        setStatusBarBackground(page || "#07080D");
+      }
+    };
+  }, []);
+
   // ---------- 章节切换 ----------
   const goRelative = useCallback(
     (delta: number) => {
@@ -291,7 +451,8 @@ export function ReaderPage() {
       if (target < 0 || target >= list.length) return;
       setTocOpen(false);
       setSettingsOpen(false);
-      void loadChapter(target, false);
+      // 后退到上一章（翻页到本章开头、滑到顶、或点“上一章”）时，落在上一章的末尾
+      void loadChapter(target, false, delta < 0);
     },
     [contentLoading, loadChapter],
   );
@@ -309,7 +470,10 @@ export function ReaderPage() {
   const reloadChapter = useCallback(
     (force = false) => {
       if (currentIdxRef.current < 0) return;
-      void loadChapter(currentIdxRef.current, force);
+      void loadChapter(currentIdxRef.current, force, false, {
+        page: pagedRef.current ? pageIdxRef.current : 0,
+        scrollPct: pagedRef.current ? 0 : scrollProgressRef.current,
+      });
     },
     [loadChapter],
   );
@@ -355,7 +519,6 @@ export function ReaderPage() {
   // 正文实际使用的 font-family：内置字体走 CSS 变量，自定义字体走 FontFace 注册的家族名
   const fontFamilyCss = cssFamilyOf(settings.fontFamily, settings.customFonts);
   const paged = settings.pageTurn !== "scroll";
-  const androidUA = /Android/i.test(navigator.userAgent);
   const isLandscape = size.w > size.h * 1.08;
   const spreadWanted =
     settings.dualPage === "spread" ||
@@ -366,9 +529,9 @@ export function ReaderPage() {
   const outerPad = size.w >= 768 ? 28 : 10;
   const innerPadX = size.w >= 768 ? 40 : 20;
   const paperPadY = 22;
-  // Android 端 WebView 铺到状态栏下方且 env(safe-area-inset-*) 返回 0，这里手动留出状态栏高度
-  const padYTop = androidUA ? 34 : 26;
-  const padYBottom = androidUA ? 26 : 26;
+  // 系统状态栏已在原生侧（MainActivity.hideStatusBar）隐藏，这里两端统一留白
+  const padYTop = 26;
+  const padYBottom = 26;
   const usableW = Math.max(260, size.w - (outerPad + edgeW + innerPadX) * 2);
   const pageGap = Math.max(44, innerPadX * 2);
   const columnGap = spread ? BOOK_EDGE_SPREAD_GUTTER : pageGap;
@@ -376,6 +539,14 @@ export function ReaderPage() {
     ? Math.max(220, Math.min((usableW - columnGap) / 2, settings.pageWidth))
     : Math.max(220, Math.min(usableW, settings.pageWidth));
   const contentW = spread ? singleW * 2 + columnGap : singleW;
+  // 版心宽度设置项只有在各档位真能产生差异时才有意义，否则等于给用户一个无效开关。
+  // 分页模式栏宽 = min(可用宽度, pageWidth)；滚动模式是 maxWidth = pageWidth + 80
+  // 配 w-[calc(100%-24px)]，即 min(视口宽 - 24, pageWidth + 80)。手机竖屏下四档全被裁到同一值。
+  const pageWidthMatters = paged
+    ? spread
+      ? (usableW - columnGap) / 2 > PAGE_WIDTH_MIN
+      : usableW > PAGE_WIDTH_MIN
+    : size.w - 24 > PAGE_WIDTH_MIN + 80;
   // 单页宽度 = 单栏宽度 + 栏间距，CSS 多栏的每一栏是一页
   const stride = singleW + columnGap;
   const pageH = Math.max(160, size.h - padYTop - padYBottom);
@@ -414,16 +585,32 @@ export function ReaderPage() {
     return () => ro.disconnect();
   }, [booted]);
 
-  // 自定义字体：启动时把落盘的字体注册进 document.fonts
+  // 自定义字体：只加载当前选中的字体（二进制经分片 IPC 读取），失败时明确提示而不是静默回退
   useEffect(() => {
     let alive = true;
-    void loadAllCustomFonts(settings.customFonts).then(() => {
-      if (alive) setFontEpoch((n) => n + 1);
+    const fonts = settings.customFonts ?? [];
+    if (!isCustomFamily(settings.fontFamily)) {
+      setFontEpoch((n) => n + 1);
+      return;
+    }
+    const id = customFontIdOf(settings.fontFamily);
+    const font = fonts.find((f) => f.id === id);
+    if (!font) {
+      setFontEpoch((n) => n + 1);
+      toast.error("自定义字体加载失败", "字体已不存在，请在字体库重新选择或导入");
+      return;
+    }
+    void loadCustomFont(font).then((ok) => {
+      if (!alive) return;
+      setFontEpoch((n) => n + 1);
+      if (!ok) {
+        toast.error("自定义字体加载失败", customFontError(id) || "字体文件可能已损坏，请重新导入");
+      }
     });
     return () => {
       alive = false;
     };
-  }, [settings.customFonts]);
+  }, [settings.customFonts, settings.fontFamily]);
 
   // 重新计算本章页数
   useEffect(() => {
@@ -431,6 +618,8 @@ export function ReaderPage() {
       setPageCount(1);
       return;
     }
+    // 加载中/没有正文时不能排版测量：否则会按加载占位算出 1 页，把「落在上一章末尾」的标记提前消耗掉
+    if (contentLoading || !content) return;
     const el = pagerRef.current;
     if (!el) return;
     let cancelled = false;
@@ -440,11 +629,39 @@ export function ReaderPage() {
       if (total <= 0) return;
       const n = Math.max(1, Math.round((total + columnGap) / stride));
       setPageCount(n);
+      const maxStart = Math.max(0, (Math.ceil(n / colsPerView) - 1) * colsPerView);
+      if (landAtEndRef.current) {
+        // 从下一章切回上一章：直接停到最后一屏（双栏时是最后一屏的起始列）
+        landAtEndRef.current = false;
+        setPageIdx(maxStart);
+        pageIdxRef.current = maxStart;
+        persistProgress(maxStart, 0);
+        window.setTimeout(() => {
+          if (!cancelled) progressReadyRef.current = true;
+        }, 0);
+        return;
+      }
+      const restore = restoreProgressRef.current;
+      if (restore) {
+        // 重新打开书：回到上次读到的页（排版变化时按新页数夹取并落到整屏起始列）
+        restoreProgressRef.current = null;
+        const clamped = Math.max(0, Math.min(Math.round(restore.page), n - 1));
+        const aligned = Math.min(maxStart, clamped - (clamped % colsPerView));
+        setPageIdx(aligned);
+        pageIdxRef.current = aligned;
+        persistProgress(aligned, 0);
+        window.setTimeout(() => {
+          if (!cancelled) progressReadyRef.current = true;
+        }, 0);
+        return;
+      }
       setPageIdx((p) => {
-        const maxStart = Math.max(0, (Math.ceil(n / colsPerView) - 1) * colsPerView);
         const clamped = Math.max(0, Math.min(p, n - 1));
         return Math.min(maxStart, clamped - (clamped % colsPerView));
       });
+      window.setTimeout(() => {
+        if (!cancelled) progressReadyRef.current = true;
+      }, 0);
     };
     const timer = window.setTimeout(measure, 40);
     void document.fonts?.ready.then(measure).catch(() => {});
@@ -454,6 +671,7 @@ export function ReaderPage() {
     };
   }, [
     paged,
+    contentLoading,
     content,
     paragraphs,
     settings.fontSize,
@@ -471,7 +689,85 @@ export function ReaderPage() {
     stride,
     pageH,
     colsPerView,
+    persistProgress,
   ]);
+
+  // 滚动模式：恢复上次滚动位置 / 从下一章切回上一章时落到上一章底部
+  useEffect(() => {
+    if (paged || contentLoading || !content) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const landAtEnd = landAtEndRef.current;
+    const restore = restoreProgressRef.current;
+    if (!landAtEnd && !restore) {
+      progressReadyRef.current = true;
+      return;
+    }
+    landAtEndRef.current = false;
+    restoreProgressRef.current = null;
+    const targetPct = landAtEnd ? 1 : Math.max(0, Math.min(1, restore?.scrollPct ?? 0));
+    const jump = () => {
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = targetPct * max;
+      setScrollProgress(targetPct);
+      scrollProgressRef.current = targetPct;
+      progressReadyRef.current = true;
+      persistProgress(0, targetPct);
+    };
+    const raf = window.requestAnimationFrame(() => window.requestAnimationFrame(jump));
+    const timer = window.setTimeout(jump, 140);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [paged, contentLoading, content, persistProgress]);
+
+  // 分页模式：页码变化后防抖写回（排版恢复期间跳过，恢复/落尾由 measure 显式写入）
+  useEffect(() => {
+    if (!paged || !bookId || contentLoading || !content) return;
+    if (!progressReadyRef.current) return;
+    if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+    const idx = currentIdxRef.current;
+    const title = currentTitleRef.current;
+    const page = pageIdx;
+    progressTimerRef.current = window.setTimeout(() => {
+      progressTimerRef.current = null;
+      void api.updateReadingProgress(bookId, idx, title, page, 0).catch(() => {});
+    }, 280);
+    return () => {
+      if (progressTimerRef.current) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+    };
+  }, [paged, contentLoading, content, pageIdx, bookId]);
+
+  // 离开阅读页 / 切到后台时立即落盘最新页进度，避免防抖窗口内退出丢失
+  useEffect(() => {
+    const flush = () => {
+      if (!bookId || !progressReadyRef.current) return;
+      const idx = currentIdxRef.current;
+      if (idx < 0) return;
+      const page = pagedRef.current ? pageIdxRef.current : 0;
+      const pct = pagedRef.current ? 0 : scrollProgressRef.current;
+      const title = currentTitleRef.current;
+      void api.updateReadingProgress(bookId, idx, title, page, pct).catch(() => {});
+    };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVis);
+      if (progressTimerRef.current) {
+        window.clearTimeout(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+      flush();
+    };
+  }, [bookId]);
 
   const layoutKey = `${singleW}|${columnGap}|${pageH}|${colsPerView}`;
   const layoutKeyRef = useRef(layoutKey);
@@ -624,6 +920,268 @@ export function ReaderPage() {
     el.scrollTop = (clamped / 100) * Math.max(0, max);
   };
 
+  // ---------- 朗读：分段 → 合成 → 播放 → 对齐翻页 ----------
+  const hasNextRef = useRef(hasNext);
+  hasNextRef.current = hasNext;
+  const goRelativeRef = useRef(goRelative);
+  goRelativeRef.current = goRelative;
+
+  const locatePara = useCallback((i: number) => {
+    return pagerRef.current?.querySelector<HTMLElement>(`[data-para="${i}"]`) ?? null;
+  }, []);
+
+  // 当前视口第一段的段号：从这一页/这一屏开始读，而不是每次都跳回章首
+  const firstVisiblePara = useCallback(() => {
+    const pager = pagerRef.current;
+    const nodes = pager ? Array.from(pager.querySelectorAll<HTMLElement>("[data-para]")) : [];
+    if (nodes.length === 0) return 0;
+    if (paged && pager) {
+      const pr = pager.getBoundingClientRect();
+      const edge = pageIdx * stride - 2;
+      for (const n of nodes) {
+        if (n.getBoundingClientRect().left - pr.left >= edge) {
+          return Number(n.dataset.para ?? 0);
+        }
+      }
+      return 0;
+    }
+    const sc = scrollRef.current;
+    if (!sc) return 0;
+    const top = sc.getBoundingClientRect().top + 4;
+    for (const n of nodes) {
+      if (n.getBoundingClientRect().bottom > top) return Number(n.dataset.para ?? 0);
+    }
+    return 0;
+  }, [paged, pageIdx, stride]);
+
+  // 把某一段翻/滚进视野。分页模式下按段落左边缘落在第几栏来算页码。
+  const revealPara = useCallback(
+    (i: number) => {
+      const el = locatePara(i);
+      if (!el) return;
+      if (paged) {
+        const pager = pagerRef.current;
+        if (!pager) return;
+        const pr = pager.getBoundingClientRect();
+        // pager 与段落都被同一个 transform 平移到当前页，差值就是内容坐标系里的 x
+        const col = Math.round((el.getBoundingClientRect().left - pr.left) / stride);
+        const clamped = Math.max(0, Math.min(pageCount - 1, col));
+        const target = clamped - (clamped % colsPerView);
+        setPageIdx((cur) => (cur === target ? cur : target));
+        return;
+      }
+      const sc = scrollRef.current;
+      if (!sc) return;
+      const r = el.getBoundingClientRect();
+      const sr = sc.getBoundingClientRect();
+      if (r.top >= sr.top - 2 && r.bottom <= sr.bottom) return;
+      sc.scrollTo({ top: sc.scrollTop + (r.top - sr.top) - 12, behavior: "smooth" });
+    },
+    [paged, stride, pageCount, colsPerView, locatePara],
+  );
+
+  const ensurePlayer = useCallback(() => {
+    // 每次都从 store 取最新配置：刚在弹窗里选完模型时组件还没重渲染
+    const s = useAppStore.getState().settings;
+    const cfg = {
+      provider: s.ttsProvider,
+      voice: s.ttsVoice,
+      speed: s.ttsSpeed ?? 1,
+      apiKey: s.ttsMimoKey,
+      style: s.ttsStyle,
+      params: s.ttsModelParams?.[s.ttsProvider],
+    };
+    let p = playerRef.current;
+    // 已有播放器但朗读方式换了（比如本地 Hojo ↔ Android 系统 TTS）：接口不同，必须重建
+    if (p && (s.ttsProvider === "system") !== p.isSystem) {
+      p.stop();
+      playerRef.current = null;
+      p = null;
+    }
+    if (!p) {
+      p = createTtsPlayer(cfg);
+      p.onIndex = (item) => {
+        setSpeakPara(item.para);
+        revealPara(item.para);
+      };
+      p.onState = (s) => setTtsPhase(s);
+      p.onError = (msg) => {
+        toast.error("朗读中断", msg);
+        setTtsOn(false);
+        setTtsPhase("idle");
+      };
+      p.onEnd = () => {
+        setTtsPhase("idle");
+        if (hasNextRef.current) {
+          // 本章读完直接接下一章：换章后由「换章续读」effect 起播
+          goRelativeRef.current(1);
+        } else {
+          toast.info("已读完最后一章");
+          setTtsOn(false);
+          setSpeakPara(-1);
+        }
+      };
+      // 本章快读完时提前合成下一章开头，翻过去能立刻出声
+      p.onNearEnd = () => warmNextChapterRef.current?.();
+      playerRef.current = p;
+    } else {
+      p.setConfig(cfg);
+    }
+    return p;
+  }, [revealPara]);
+
+  const startSpeak = useCallback(
+    (fromPara?: number) => {
+      if (!useAppStore.getState().settings.ttsProvider) {
+        setTtsSetupOpen(true);
+        return;
+      }
+      autoNextRef.current = null;
+      speakChapterRef.current = currentIdxRef.current;
+      const items = buildSpeakItems(paragraphs, { fromPara: fromPara ?? firstVisiblePara() });
+      if (items.length === 0) {
+        toast.info("本章没有可朗读的正文");
+        return;
+      }
+      if (!hintedLoadRef.current) {
+        hintedLoadRef.current = true;
+        toast.info("开始朗读", "本地模型首次加载要十几秒，之后这句接一句就快了");
+      }
+      setTtsOn(true);
+      ensurePlayer().start(items, 0);
+    },
+    [paragraphs, firstVisiblePara, ensurePlayer],
+  );
+
+  const stopSpeak = useCallback(() => {
+    playerRef.current?.stop();
+    autoNextRef.current = null;
+    speakChapterRef.current = null;
+    setTtsOn(false);
+    setTtsPhase("idle");
+    setSpeakPara(-1);
+  }, []);
+
+  // 提前合成下一章开头（读到本章倒数第二段时触发一次），翻章时就不用再等
+  const warmNextChapter = useCallback(() => {
+    if (!bookId) return;
+    const nextIdx = currentIdxRef.current + 1;
+    if (nextIdx >= chaptersRef.current.length) return;
+    if (warmChapterRef.current === nextIdx) return;
+    const p = playerRef.current;
+    if (!p) return;
+    warmChapterRef.current = nextIdx;
+    void (async () => {
+      try {
+        const res = await api.getChapterContent(bookId, nextIdx, false);
+        const paras =
+          res.paragraphs && res.paragraphs.length > 0
+            ? res.paragraphs
+            : (res.content ?? "")
+                .split(/\n+/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+        const texts = buildSpeakItems(paras)
+          .slice(0, 3)
+          .map((it) => it.text);
+        if (texts.length > 0) await p.warm(texts);
+      } catch {
+        // 预取失败就允许下次再试，不影响当前朗读
+        warmChapterRef.current = null;
+      }
+    })();
+  }, [bookId]);
+  warmNextChapterRef.current = warmNextChapter;
+
+  const toggleSpeak = useCallback(() => {
+    if (!ttsOn || ttsPhase === "idle") {
+      startSpeak();
+      return;
+    }
+    if (ttsPhase === "paused") playerRef.current?.resume();
+    else playerRef.current?.pause();
+  }, [ttsOn, ttsPhase, startSpeak]);
+
+  // 自动跨章续读由下面的「换章续读」统一处理，这里不再单独起播
+
+  // 换章（手动翻章或朗读接下一章）不打断朗读：新章内容到位后直接接着念。
+  // 上一章快读完时已经 warm 过新章开头，所以这里通常秒起播。
+  useEffect(() => {
+    if (!ttsOn) return;
+    if (contentLoading || !content) return;
+    if (speakChapterRef.current === currentIdx) return;
+    speakChapterRef.current = currentIdx;
+    const items = buildSpeakItems(paragraphs);
+    if (items.length === 0) {
+      setTtsOn(false);
+      setTtsPhase("idle");
+      return;
+    }
+    setTtsOn(true);
+    ensurePlayer().start(items, 0);
+  }, [content, contentLoading, currentIdx, paragraphs, ttsOn, ensurePlayer]);
+
+  // 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏后当前段播完还能继续下一段
+  useEffect(() => {
+    setTtsKeepAlive(isAndroid() && ttsOn);
+    return () => {
+      setTtsKeepAlive(false);
+    };
+  }, [ttsOn]);
+
+  // 朗读「准备中」计时：模型首次加载可能要几十秒，必须让用户看到时间在走
+  const [ttsBusySec, setTtsBusySec] = useState(0);
+  useEffect(() => {
+    if (ttsPhase !== "buffering") {
+      setTtsBusySec(0);
+      return;
+    }
+    const t0 = Date.now();
+    setTtsBusySec(0);
+    const id = window.setInterval(() => setTtsBusySec(Math.floor((Date.now() - t0) / 1000)), 1000);
+    return () => window.clearInterval(id);
+  }, [ttsPhase]);
+
+  // 耗电：阅读页在场就开窗采样，朗读窗口与纯阅读窗口分别累计到 settings
+  useEffect(() => {
+    const s = useAppStore.getState().settings;
+    const meter = createPowerMeter({
+      initial: {
+        readMwh: s.readPowerMwh ?? 0,
+        readSecs: s.readPowerSecs ?? 0,
+        ttsMwh: s.ttsPowerMwh ?? 0,
+        ttsSecs: s.ttsPowerSecs ?? 0,
+      },
+      flush: (b) => {
+        useAppStore.getState().updateSettingsLocal({
+          readPowerMwh: b.readMwh,
+          readPowerSecs: b.readSecs,
+          ttsPowerMwh: b.ttsMwh,
+          ttsPowerSecs: b.ttsSecs,
+          powerUpdatedAt: Date.now(),
+        });
+        void useAppStore.getState().persistSettings().catch(() => {});
+      },
+    });
+    meterRef.current = meter;
+    meter.start();
+    return () => {
+      meter.stop();
+      meterRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    meterRef.current?.setMode(ttsOn ? "tts" : "read");
+  }, [ttsOn]);
+
+  useEffect(() => {
+    return () => {
+      playerRef.current?.stop();
+      playerRef.current = null;
+    };
+  }, []);
+
   // 九宫格：正中格切换工具栏，其余八格点击向后翻一页
   const handleTap = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
@@ -680,7 +1238,7 @@ export function ReaderPage() {
 
   if (!booted) {
     return (
-      <div className={`reader-shell ${readerThemeClass} flex h-[100dvh] flex-col`}>
+      <div className={`reader-shell ${readerThemeClass} flex h-full flex-col`}>
         <div className="flex h-14 items-center gap-3 border-b border-[var(--rd-line)] px-4">
           <Skeleton className="h-8 w-8 rounded-xl" />
           <div className="flex-1 space-y-1.5">
@@ -707,7 +1265,7 @@ export function ReaderPage() {
 
   if (fatal) {
     return (
-      <div className={`reader-shell ${readerThemeClass} flex h-[100dvh] flex-col overflow-hidden`}>
+      <div className={`reader-shell ${readerThemeClass} flex h-full flex-col overflow-hidden`}>
         <ReaderTopBar
           bookName={book?.name ?? "阅读"}
           chapterTitle=""
@@ -749,13 +1307,12 @@ export function ReaderPage() {
   }
 
   return (
-    <div className={`reader-shell ${readerThemeClass} relative h-[100dvh] overflow-hidden`}>
+    <div className={`reader-shell ${readerThemeClass} relative h-full overflow-hidden`}>
       <motion.div
-        className="absolute inset-x-0 top-0 z-40"
+        className={`absolute inset-x-0 top-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
         initial={false}
         animate={{ y: barsVisible ? 0 : "-108%" }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-        style={{ pointerEvents: barsVisible ? "auto" : "none" }}
       >
         <ReaderTopBar
           bookName={book?.name ?? "阅读"}
@@ -861,7 +1418,17 @@ export function ReaderPage() {
                     const el = scrollRef.current;
                     if (!el) return;
                     const max = el.scrollHeight - el.clientHeight;
-                    setScrollProgress(max > 0 ? el.scrollTop / max : 0);
+                    const pct = max > 0 ? el.scrollTop / max : 0;
+                    setScrollProgress(pct);
+                    scrollProgressRef.current = pct;
+                    if (!bookId || !progressReadyRef.current || currentIdxRef.current < 0) return;
+                    if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+                    const idx = currentIdxRef.current;
+                    const title = currentTitleRef.current;
+                    progressTimerRef.current = window.setTimeout(() => {
+                      progressTimerRef.current = null;
+                      void api.updateReadingProgress(bookId, idx, title, 0, pct).catch(() => {});
+                    }, 320);
                   }
             }
           >
@@ -938,6 +1505,17 @@ export function ReaderPage() {
                   ))}
                 </div>
               </div>
+            ) : contentError ? (
+              <ChapterErrorPanel
+                chapterTitle={currentChapter?.title}
+                error={contentError}
+                hasPrev={hasPrev}
+                hasNext={hasNext}
+                onReload={() => reloadChapter(false)}
+                onForceReload={() => reloadChapter(true)}
+                onPrev={() => goRelative(-1)}
+                onNext={() => goRelative(1)}
+              />
             ) : (
               <div className="py-6">
                 <h1 className="text-[1.5em] font-semibold leading-snug">
@@ -945,62 +1523,6 @@ export function ReaderPage() {
                 </h1>
               </div>
             )
-          ) : contentError ? (
-            <div className="mx-auto max-w-xl py-6">
-              <div className="rounded-2xl border border-[rgb(var(--rd-accent-rgb)_/_0.35)] bg-[var(--rd-surface)] p-5 md:p-6">
-                <div className="flex items-start gap-3">
-                  <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]">
-                    <AlertCircle className="h-5 w-5" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h2 className="text-base font-semibold">本章正文加载失败</h2>
-                    <p className="mt-1 text-xs text-[var(--rd-muted)]">
-                      {currentChapter?.title}
-                    </p>
-                    <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-[rgb(var(--rd-ink-rgb)_/_0.05)] p-3 text-xs leading-relaxed opacity-85">
-                      {contentError}
-                    </p>
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => reloadChapter(false)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90"
-                      >
-                        <RotateCw className="h-3.5 w-3.5" />
-                        重新加载
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => reloadChapter(true)}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.06)]"
-                      >
-                        忽略缓存重试
-                      </button>
-                      {hasPrev && (
-                        <button
-                          type="button"
-                          onClick={() => goRelative(-1)}
-                          className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium opacity-75 hover:opacity-100"
-                        >
-                          <ChevronLeft className="h-3.5 w-3.5" />
-                          上一章
-                        </button>
-                      )}
-                      {hasNext && (
-                        <button
-                          type="button"
-                          onClick={() => goRelative(1)}
-                          className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium opacity-75 hover:opacity-100"
-                        >
-                          下一章
-                          <ChevronRight className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
           ) : (
             <motion.div
               key={`${content.idx}-${content.cached ? "c" : "n"}`}
@@ -1033,7 +1555,17 @@ export function ReaderPage() {
 
               <div className="reader-article">
                 {paragraphs.length > 0 ? (
-                  paragraphs.map((p, i) => <p key={i}>{p}</p>)
+                  paragraphs.map((p, i) => (
+                    <p
+                      key={i}
+                      data-para={i}
+                      className={
+                        settings.ttsHighlight && i === speakPara ? "tts-speaking" : undefined
+                      }
+                    >
+                      {p}
+                    </p>
+                  ))
                 ) : (
                   <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>
                 )}
@@ -1075,11 +1607,10 @@ export function ReaderPage() {
       </div>
 
       <motion.div
-        className="absolute inset-x-0 bottom-0 z-40"
+        className={`absolute inset-x-0 bottom-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
         initial={false}
         animate={{ y: barsVisible ? 0 : "118%" }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-        style={{ pointerEvents: barsVisible ? "auto" : "none" }}
       >
         <ReaderBottomBar
           pct={chapterPct}
@@ -1094,6 +1625,12 @@ export function ReaderPage() {
           onPrev={() => goRelative(-1)}
           onNext={() => goRelative(1)}
           onOpenToc={() => setTocOpen(true)}
+          ttsOn={ttsOn}
+          ttsPhase={ttsPhase}
+          onToggleTts={toggleSpeak}
+          onStopTts={stopSpeak}
+          onOpenTtsSetup={() => setTtsSetupOpen(true)}
+          ttsBusySec={ttsBusySec}
         />
       </motion.div>
 
@@ -1106,14 +1643,97 @@ export function ReaderPage() {
         onSelect={selectChapter}
       />
 
-      <SettingsDrawer
+      <ReaderSettingsPage
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
         themeClass={readerThemeClass}
         onPatch={patchSettings}
         onReload={() => reloadChapter(true)}
+        pageWidthMatters={pageWidthMatters}
       />
+
+      <TtsSetupDialog
+        open={ttsSetupOpen}
+        onOpenChange={setTtsSetupOpen}
+        onReady={() => startSpeak()}
+      />
+    </div>
+  );
+}
+
+function ChapterErrorPanel({
+  chapterTitle,
+  error,
+  hasPrev,
+  hasNext,
+  onReload,
+  onForceReload,
+  onPrev,
+  onNext,
+}: {
+  chapterTitle?: string;
+  error: string;
+  hasPrev: boolean;
+  hasNext: boolean;
+  onReload: () => void;
+  onForceReload: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  return (
+    <div className="mx-auto max-w-xl py-6">
+      <div className="rounded-2xl border border-[rgb(var(--rd-accent-rgb)_/_0.35)] bg-[var(--rd-surface)] p-5 md:p-6">
+        <div className="flex items-start gap-3">
+          <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]">
+            <AlertCircle className="h-5 w-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold">本章正文加载失败</h2>
+            {chapterTitle && <p className="mt-1 text-xs text-[var(--rd-muted)]">{chapterTitle}</p>}
+            <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-[rgb(var(--rd-ink-rgb)_/_0.05)] p-3 text-xs leading-relaxed opacity-85">
+              {error}
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={onReload}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                重新加载
+              </button>
+              <button
+                type="button"
+                onClick={onForceReload}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.06)]"
+              >
+                忽略缓存重试
+              </button>
+              {hasPrev && (
+                <button
+                  type="button"
+                  onClick={onPrev}
+                  className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium opacity-75 hover:opacity-100"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  上一章
+                </button>
+              )}
+              {hasNext && (
+                <button
+                  type="button"
+                  onClick={onNext}
+                  className="inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium opacity-75 hover:opacity-100"
+                >
+                  下一章
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1137,6 +1757,12 @@ function ReaderBottomBar({
   onPrev,
   onNext,
   onOpenToc,
+  ttsOn,
+  ttsPhase,
+  onToggleTts,
+  onStopTts,
+  onOpenTtsSetup,
+  ttsBusySec = 0,
 }: {
   pct: number;
   onSeek: (pct: number) => void;
@@ -1150,6 +1776,12 @@ function ReaderBottomBar({
   onPrev: () => void;
   onNext: () => void;
   onOpenToc: () => void;
+  ttsOn: boolean;
+  ttsPhase: "idle" | "buffering" | "playing" | "paused";
+  onToggleTts: () => void;
+  onStopTts: () => void;
+  onOpenTtsSetup: () => void;
+  ttsBusySec?: number;
 }) {
   const navClass =
     "inline-flex h-9 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[var(--rd-ink)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35";
@@ -1178,17 +1810,73 @@ function ReaderBottomBar({
           <ChevronRight className="h-4 w-4" />
         </button>
       </div>
-      <div className="mt-1 flex items-center justify-between px-1">
+      <div className="mt-1.5 flex min-w-0 items-center gap-1 px-0.5">
         <button
           type="button"
           onClick={onOpenToc}
-          className="inline-flex items-center gap-1.5 rounded-lg px-1.5 py-1 text-[11px] font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
+          className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11px] font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
         >
-          <List className="h-3.5 w-3.5" />
+          <List className="h-3.5 w-3.5 shrink-0" />
           目录
         </button>
-        <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">
-          第 {chapterIdx + 1} / {chapterTotal} 章
+
+        {/* 中部：朗读控制（不换行，窄屏只压缩文字不挤乱图标） */}
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-0.5">
+          <button
+            type="button"
+            onClick={onToggleTts}
+            disabled={loading}
+            aria-label={ttsOn ? (ttsPhase === "paused" ? "继续朗读" : "暂停朗读") : "朗读本页"}
+            className={`inline-flex h-8 min-w-0 shrink items-center justify-center gap-1 whitespace-nowrap rounded-xl px-2.5 text-[12px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-40 ${
+              ttsOn
+                ? "bg-[rgb(var(--rd-accent-rgb)_/_0.16)] text-[var(--rd-accent)]"
+                : "border border-[var(--rd-line)] text-[var(--rd-ink)] hover:border-[var(--rd-accent)]/60"
+            }`}
+          >
+            {ttsPhase === "buffering" ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : ttsOn && ttsPhase === "playing" ? (
+              <Pause className="h-3.5 w-3.5 shrink-0" />
+            ) : ttsOn && ttsPhase === "paused" ? (
+              <Play className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span className="truncate">
+              {!ttsOn
+                ? "朗读"
+                : ttsPhase === "paused"
+                  ? "继续"
+                  : ttsPhase === "buffering"
+                    ? ttsBusySec > 0
+                      ? `准备中 ${ttsBusySec}s`
+                      : "准备中"
+                    : "暂停"}
+            </span>
+          </button>
+          {/* 朗读配置按钮常驻：未开始朗读时也能直接打开朗读方式/模型配置 */}
+          <button
+            type="button"
+            onClick={onOpenTtsSetup}
+            aria-label="朗读设置"
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-xl text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
+          >
+            <Settings2 className="h-3.5 w-3.5" />
+          </button>
+          {ttsOn && (
+            <button
+              type="button"
+              onClick={onStopTts}
+              aria-label="停止朗读"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-xl text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
+            >
+              <Square className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+
+        <span className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-[var(--rd-muted)]">
+          第 {chapterIdx + 1}/{chapterTotal} 章
         </span>
       </div>
     </div>
@@ -1467,13 +2155,14 @@ function BookEdge({ side, width }: { side: "left" | "right"; width: number }) {
   );
 }
 
-function SettingsDrawer({
+function ReaderSettingsPage({
   open,
   onClose,
   settings,
   themeClass,
   onPatch,
   onReload,
+  pageWidthMatters,
 }: {
   open: boolean;
   onClose: () => void;
@@ -1481,22 +2170,45 @@ function SettingsDrawer({
   themeClass: string;
   onPatch: (patch: Partial<AppSettings>) => void;
   onReload: () => void;
+  /** 版心宽度各档位在当前屏幕下是否真能产生差异；false 时整组隐藏 */
+  pageWidthMatters: boolean;
 }) {
   const [fontOpen, setFontOpen] = useState(false);
-  // 抽屉一关就把字体库状态清掉，避免下次打开阅读设置时字体选择弹窗"自己冒出来"
+  // 状态栏开关只在 Android 端有意义，PC 上不显示这一组
+  const android = useMemo(() => isAndroid(), []);
+  // 页面一关就把字体库状态清掉，避免下次打开阅读设置时字体选择弹窗"自己冒出来"
   useEffect(() => {
     if (!open) setFontOpen(false);
   }, [open]);
   return (
     <>
-    <ReaderDrawer
-      open={open}
-      onClose={onClose}
-      title="阅读设置"
-      subtitle="字体、版心与主题"
-      widthClass="w-[min(90vw,380px)]"
-    >
-      <div className="scroll-area flex-1 space-y-7 overflow-y-auto p-5">
+    <AnimatePresence>
+      {open && (
+        /* 整页切换（占满阅读页区域、顶部不再被状态栏遮住），不再是右侧浮动抽屉 */
+        <motion.div
+          key="reader-settings-page"
+          className="absolute inset-0 z-50 flex flex-col bg-[var(--rd-bg)] text-[var(--rd-ink)]"
+          initial={{ x: "100%" }}
+          animate={{ x: 0 }}
+          exit={{ x: "100%" }}
+          transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+        >
+          <header className="flex h-14 shrink-0 items-center gap-1 border-b border-[var(--rd-line)] pl-2 pr-4">
+            <button
+              type="button"
+              aria-label="返回阅读"
+              onClick={onClose}
+              className={iconButtonClass()}
+            >
+              <ArrowLeft className="h-5 w-5" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[15px] font-semibold">阅读设置</p>
+              <p className="mt-0.5 truncate text-[11px] text-[var(--rd-muted)]">字体、版心与主题</p>
+            </div>
+          </header>
+          <div className="scroll-area flex-1 overflow-y-auto overscroll-contain">
+            <div className="mx-auto w-full max-w-2xl space-y-7 px-4 pb-[max(28px,env(safe-area-inset-bottom))] pt-5 md:px-8">
         {/* 主题 */}
         <section>
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">背景主题</p>
@@ -1898,34 +2610,67 @@ function SettingsDrawer({
           </p>
         </section>
 
-        {/* 版心宽度 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">版心宽度</p>
-          <div className="grid grid-cols-2 gap-2">
-            {[
-              { value: 640, label: "窄版 · 舒适" },
-              { value: 760, label: "标准" },
-              { value: 920, label: "宽版" },
-              { value: 1200, label: "铺满 · 大屏" },
-            ].map((opt) => {
-              const active = settings.pageWidth === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onPatch({ pageWidth: opt.value })}
-                  className={`rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
-                    active
-                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+        {/* 版心宽度：只在各档位真能拉开差距的屏幕上显示（手机竖屏全部被裁到同一值，隐藏） */}
+        {pageWidthMatters && (
+          <section>
+            <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">版心宽度</p>
+            <div className="grid grid-cols-2 gap-2">
+              {PAGE_WIDTH_OPTIONS.map((opt) => {
+                const active = settings.pageWidth === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => onPatch({ pageWidth: opt.value })}
+                    className={`rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
+                      active
+                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
+                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* Android 状态栏 */}
+        {android && (
+          <section>
+            <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">系统状态栏</p>
+            <button
+              type="button"
+              onClick={() => onPatch({ hideStatusBar: !settings.hideStatusBar })}
+              className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
+                settings.hideStatusBar
+                  ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
+                  : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
+              }`}
+            >
+              <span>
+                <span className="block text-xs font-medium">阅读时隐藏状态栏</span>
+                <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
+                  只在阅读页生效，退出后自动恢复；隐藏后下拉仍可临时唤出
+                </span>
+              </span>
+              <span
+                className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                  settings.hideStatusBar
+                    ? "bg-[var(--rd-accent)]"
+                    : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
+                    settings.hideStatusBar ? "left-[18px]" : "left-0.5"
                   }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-        </section>
+                />
+              </span>
+            </button>
+          </section>
+        )}
 
         <section className="border-t border-[var(--rd-line)] pt-5">
           <button
@@ -1940,11 +2685,14 @@ function SettingsDrawer({
             重新解析当前章节（忽略缓存）
           </button>
           <p className="mt-3 text-center text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            设置会自动保存 · 键盘 ← / → 翻章 · Esc 关闭抽屉
+            设置会自动保存 · 键盘 ← / → 翻章 · Esc 返回阅读
           </p>
         </section>
-      </div>
-    </ReaderDrawer>
+            </div>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
     <FontPickerDialog
       open={fontOpen && open}
       settings={settings}

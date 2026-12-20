@@ -14,12 +14,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+libloading = "0.9"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "gzip", "brotli", "deflate", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "gzip", "brotli", "deflate", "rustls-tls", "stream"] }
 encoding_rs = "0.8"
 scraper = "0.21"
 regex = "1"
@@ -33,6 +34,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 ego-tree = "0.9"
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 futures = "0.3"
+
+# 本地朗读（Hojo 40M / 80M）用的 ONNX 推理栈
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
+ndarray = "0.17"
+realfft = "3"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
@@ -48,3 +57,8 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# 本地 TTS 的语音前处理（重采样、mel、ISTFT）是纯 Rust 循环，debug 包里必须开优化，
+# 否则手机上会慢到没法用。
+[profile.dev]
+opt-level = 1

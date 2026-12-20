@@ -7,7 +7,9 @@ import type {
   CacheJob,
   Chapter,
   ChapterContent,
+  CustomDetector,
   FetchTocResult,
+  GuardDetector,
   ImportResult,
   SchedulerStatus,
   SearchResponse,
@@ -36,11 +38,30 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const api = {
   listSources: () => call<SourceRecord[]>("list_sources"),
   getSource: (id: string) => call<SourceRecord>("get_source", { id }),
+  /** 新建一个空的 book-box/v1 书源，之后在详情页补选择器 */
+  createSource: (name: string, url: string) =>
+    call<SourceRecord>("create_source", { name, url }),
   importLegadoSource: (payload: string) =>
     call<ImportResult>("import_legado_source", { payload }),
+  /** 从网址拉取书源 JSON 文本（远程书源列表） */
+  fetchSourceText: (url: string) => call<string>("fetch_source_text", { url }),
   deleteSource: (id: string) => call<void>("delete_source", { id }),
   setSourceEnabled: (id: string, enabled: boolean) =>
     call<void>("set_source_enabled", { id, enabled }),
+  /** 切换书源「有验证」标记：打开后内容为空时会检测站点验证并可能弹出验证窗口 */
+  setSourceNeedsGuard: (id: string, needsGuard: boolean) =>
+    call<SourceRecord>("set_source_needs_guard", { id, needsGuard }),
+  /** 站点验证检测器清单（内置 + 自定义） */
+  listGuardDetectors: () => call<GuardDetector[]>("list_guard_detectors"),
+  /** 设置页新增一个自定义检测器 */
+  addCustomDetector: (detector: CustomDetector) =>
+    call<AppSettings>("add_custom_detector", { detector }),
+  /** 删除一个自定义检测器（同时从全局开关与各站点规则里清掉） */
+  removeCustomDetector: (id: string) =>
+    call<AppSettings>("remove_custom_detector", { id }),
+  /** 按站点 host 保存检测器选择；detectors 传 null 表示删除单独配置、沿用全局开关 */
+  setSiteGuardRule: (host: string, detectors: string[] | null) =>
+    call<AppSettings>("set_site_guard_rule", { host, detectors }),
   testSource: (id: string, keyword?: string) =>
     call<SourceTestResult>("test_source", { id, keyword: keyword ?? null }),
   /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
@@ -58,8 +79,14 @@ export const api = {
   getChapters: (bookId: string) => call<Chapter[]>("get_chapters", { bookId }),
   getChapterContent: (bookId: string, idx: number, forceRefresh = false) =>
     call<ChapterContent>("get_chapter_content", { bookId, idx, forceRefresh }),
-  updateReadingProgress: (bookId: string, idx: number, title: string) =>
-    call<Book>("update_reading_progress", { bookId, idx, title }),
+  updateReadingProgress: (
+    bookId: string,
+    idx: number,
+    title: string,
+    pageIdx?: number,
+    scrollPct?: number,
+  ) =>
+    call<Book>("update_reading_progress", { bookId, idx, title, pageIdx, scrollPct }),
   removeBook: (bookId: string) => call<void>("remove_book", { bookId }),
   getSettings: () => call<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>

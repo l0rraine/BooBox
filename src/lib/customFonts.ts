@@ -15,13 +15,57 @@ export const customFamily = (id: string) => `bbfont-${id}`;
 
 const loaded = new Set<string>();
 const pending = new Map<string, Promise<boolean>>();
+const loadErrors = new Map<string, string>();
+
+/** 每次从 Rust 读取的字体分片（原始字节）：512KB → base64 约 683KB，真机 IPC 稳定 */
+const FONT_READ_CHUNK = 512 * 1024;
+const FONT_MAX_BYTES = 64 * 1024 * 1024;
 
 function base64ToBytes(b64: string): Uint8Array {
-  const clean = b64.includes(",") ? b64.slice(b64.indexOf(",") + 1) : b64;
-  const bin = atob(clean);
+  const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+/**
+ * 分片读取字体二进制并拼成完整 ArrayBuffer。
+ * 之前用 `convertFileSrc(id, "bbfont")` + 自定义协议在模拟器可用，但部分真机
+ * WebView 会拦截该 URL 请求导致 FontFace 加载失败；分片 IPC + 二进制 FontFace
+ * 完全不经过网络栈，双端行为一致。
+ */
+async function readFontBytes(id: string): Promise<ArrayBuffer> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  let offset = 0;
+  for (;;) {
+    const chunk = await invoke<string>("custom_font_read_chunk", {
+      id,
+      offset,
+      len: FONT_READ_CHUNK,
+    });
+    if (!chunk) break;
+    const bytes = base64ToBytes(chunk);
+    if (bytes.length === 0) break;
+    parts.push(bytes);
+    total += bytes.length;
+    offset += bytes.length;
+    if (total > FONT_MAX_BYTES) throw new Error("字体文件过大（上限 64MB）");
+    if (bytes.length < FONT_READ_CHUNK) break;
+  }
+  if (total === 0) throw new Error("字体文件为空，请重新导入");
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+  return out.buffer;
+}
+
+/** 最近一次加载失败的原因（按字体 id），给界面 toast 用 */
+export function customFontError(id: string): string {
+  return loadErrors.get(id) ?? "";
 }
 
 /** 把字体注册进 document.fonts，成功后返回 true（同一 id 只加载一次） */
@@ -31,14 +75,15 @@ export function loadCustomFont(font: CustomFont): Promise<boolean> {
   if (existing) return existing;
   const task = (async () => {
     try {
-      const b64 = await invoke<string>("read_custom_font", { id: font.id });
-      const bytes = base64ToBytes(b64);
-      const face = new FontFace(customFamily(font.id), bytes.buffer as ArrayBuffer);
+      const buffer = await readFontBytes(font.id);
+      const face = new FontFace(customFamily(font.id), buffer);
       await face.load();
       document.fonts.add(face);
       loaded.add(font.id);
+      loadErrors.delete(font.id);
       return true;
-    } catch {
+    } catch (e) {
+      loadErrors.set(font.id, e instanceof Error ? e.message : String(e));
       return false;
     } finally {
       pending.delete(font.id);

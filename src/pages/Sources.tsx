@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { motion } from "motion/react";
 import {
@@ -18,21 +18,25 @@ import {
 } from "lucide-react";
 import { PageHeader, EmptyState, IconButton } from "@/components/PageHeader";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { GuardRuleDialog } from "@/components/GuardRuleDialog";
 import { ImportSourceDialog } from "@/components/ImportSourceDialog";
 import { LoginDialog } from "@/components/LoginDialog";
 import { Badge, SectionCard, Skeleton } from "@/components/ui/misc";
 import { Switch } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { hostOf } from "@/lib/android";
 import { cleanError, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { SourceRecord } from "@/lib/types";
+import type { GuardDetector, SourceRecord } from "@/lib/types";
 
 export function SourcesPage() {
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
   const sourcesLoaded = useAppStore((s) => s.sourcesLoaded);
+  const settings = useAppStore((s) => s.settings);
+  const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
   const refreshSources = useAppStore((s) => s.refreshSources);
   const refreshOverview = useAppStore((s) => s.refreshOverview);
   const refreshBookshelf = useAppStore((s) => s.refreshBookshelf);
@@ -40,14 +44,34 @@ export function SourcesPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [guardTogglingId, setGuardTogglingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SourceRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loginSource, setLoginSource] = useState<SourceRecord | null>(null);
+  const [detectors, setDetectors] = useState<GuardDetector[]>([]);
+  /** 正在选择验证规则的书源（打开「有验证」时弹出） */
+  const [ruleTarget, setRuleTarget] = useState<SourceRecord | null>(null);
 
   useEffect(() => {
     void refreshSources();
   }, [refreshSources]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        setDetectors(await api.listGuardDetectors());
+      } catch {
+        // 非 Tauri 环境忽略
+      }
+    })();
+  }, []);
+
+  /** 设置页全局启用的检测器 = 书源规则选择的候选清单 */
+  const enabledDetectors = useMemo(() => {
+    const on = settings.guardDetectors ?? [];
+    return detectors.filter((d) => on.length === 0 || on.includes(d.id));
+  }, [detectors, settings.guardDetectors]);
 
   const manualRefresh = async () => {
     setRefreshing(true);
@@ -71,21 +95,85 @@ export function SourcesPage() {
     }
   };
 
+  /** 关闭「有验证」：直接取消标记，站点已保存的规则选择保留，下次打开可直接沿用 */
+  const toggleNeedsGuard = async (source: SourceRecord, needsGuard: boolean) => {
+    if (needsGuard) {
+      // 打开时先弹规则选择，保存后再落 needs_guard；取消则不生效
+      setRuleTarget(source);
+      return;
+    }
+    setGuardTogglingId(source.id);
+    try {
+      await api.setSourceNeedsGuard(source.id, false);
+      await refreshSources();
+      toast.success("已取消验证标记", source.name);
+    } catch (e) {
+      toast.error("操作失败", cleanError(e));
+    } finally {
+      setGuardTogglingId(null);
+    }
+  };
+
+  /** 规则选择保存后：同步内存设置、打开该书源的「有验证」标记 */
+  const applyGuardRule = async () => {
+    const target = ruleTarget;
+    if (!target) return;
+    const alreadyOn = target.rule?.needsGuard === true;
+    try {
+      const saved = await api.getSettings();
+      updateSettingsLocal(saved);
+    } catch {
+      // 忽略：设置快照不同步不影响本次保存
+    }
+    setGuardTogglingId(target.id);
+    try {
+      await api.setSourceNeedsGuard(target.id, true);
+      await refreshSources();
+      if (!alreadyOn) {
+        toast.success("已标记为有验证", "内容为空时会检测站点验证，可能会弹出验证窗口");
+      }
+    } catch (e) {
+      toast.error("操作失败", cleanError(e));
+    } finally {
+      setGuardTogglingId(null);
+    }
+  };
+
   const runTest = async (source: SourceRecord) => {
     setTestingId(source.id);
+    let verdict: { ok: boolean; summary: string; keyword: string; totalMs: number } | null = null;
     try {
       const result = await api.testSource(source.id);
-      if (result.ok) {
-        toast.success(`测试通过 · ${result.summary}`, `关键词：${result.keyword} · 总耗时 ${result.totalMs} ms`);
-      } else {
-        toast.error("测试未通过", result.summary);
-      }
-      await refreshSources();
+      verdict = {
+        ok: result.ok,
+        summary: result.summary,
+        keyword: result.keyword,
+        totalMs: result.totalMs,
+      };
     } catch (e) {
       toast.error("测试失败", cleanError(e));
     } finally {
+      // 先把卡片从「测试中」恢复，再弹结果，避免按钮还转着就报成功
       setTestingId(null);
     }
+    if (verdict) {
+      if (verdict.ok) {
+        toast.success(`测试通过 · ${verdict.summary}`, `关键词：${verdict.keyword} · 总耗时 ${verdict.totalMs} ms`);
+      } else {
+        toast.error("测试未通过", verdict.summary);
+      }
+    }
+    // 列表刷新放到 toast 之后且不阻塞按钮状态
+    void refreshSources();
+  };
+
+  /** 书源卡片上显示的规则摘要：未单独配置 → 沿用全局；空数组 → 不检测 */
+  const ruleSummary = (source: SourceRecord): string => {
+    const host = hostOf(source.url);
+    const rule = settings.guardSiteRules?.[host];
+    if (rule === undefined) return `规则：沿用全局（${enabledDetectors.length} 条）`;
+    if (rule.length === 0) return "规则：不检测";
+    return `规则：${rule.length} 条 · 修改`;
   };
 
   const confirmDelete = async () => {
@@ -120,7 +208,7 @@ export function SourcesPage() {
             </IconButton>
             <Button onClick={() => setImportOpen(true)}>
               <Upload className="h-4 w-4" />
-              导入 Legado 书源
+              导入书源
             </Button>
           </>
         }
@@ -148,11 +236,11 @@ export function SourcesPage() {
         <EmptyState
           icon={<BookMarked className="h-7 w-7" />}
           title="还没有书源"
-          description="导入 Legado JSON 书源文件，系统会自动转换为 book-box 自有规则并生成转换报告。转换完成后可立即测试、搜索。"
+          description="导入 Legado JSON 书源文件或填写书源网址，系统会自动转换为 book-box 自有规则并生成转换报告。转换完成后可立即测试、搜索。"
           action={
             <Button onClick={() => setImportOpen(true)}>
               <Upload className="h-4 w-4" />
-              导入 Legado 书源
+              导入书源
             </Button>
           }
         />
@@ -233,16 +321,41 @@ export function SourcesPage() {
                     </button>
 
                     <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 sm:flex-col sm:items-end sm:justify-start">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-[var(--ux-ink-2)]">
-                          {source.enabled ? "已启用" : "已停用"}
-                        </span>
-                        <Switch
-                          checked={source.enabled}
-                          disabled={togglingId === source.id}
-                          onCheckedChange={(v) => void toggleEnabled(source, v)}
-                          aria-label={`启用或停用 ${source.name}`}
-                        />
+                      <div className="flex flex-col items-end gap-1.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-[var(--ux-ink-2)]">
+                            {source.enabled ? "已启用" : "已停用"}
+                          </span>
+                          <Switch
+                            checked={source.enabled}
+                            disabled={togglingId === source.id}
+                            onCheckedChange={(v) => void toggleEnabled(source, v)}
+                            aria-label={`启用或停用 ${source.name}`}
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="text-[11px] text-[var(--ux-ink-2)]"
+                            title="打开后，内容为空时会检测站点验证，可能会弹出验证窗口"
+                          >
+                            有验证
+                          </span>
+                          <Switch
+                            checked={source.rule?.needsGuard ?? false}
+                            disabled={guardTogglingId === source.id}
+                            onCheckedChange={(v) => void toggleNeedsGuard(source, v)}
+                            aria-label={`标记 ${source.name} 为有站点验证`}
+                          />
+                        </div>
+                        {source.rule?.needsGuard && (
+                          <button
+                            type="button"
+                            onClick={() => setRuleTarget(source)}
+                            className="text-[11px] text-[var(--ux-accent)] underline-offset-2 hover:underline"
+                          >
+                            {ruleSummary(source)}
+                          </button>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         <Button
@@ -296,6 +409,20 @@ export function SourcesPage() {
       )}
 
       <ImportSourceDialog open={importOpen} onOpenChange={setImportOpen} />
+
+      <GuardRuleDialog
+        open={ruleTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRuleTarget(null);
+        }}
+        host={ruleTarget ? hostOf(ruleTarget.url) : ""}
+        sourceName={ruleTarget?.name ?? ""}
+        detectors={enabledDetectors}
+        currentRule={
+          ruleTarget ? settings.guardSiteRules?.[hostOf(ruleTarget.url)] : undefined
+        }
+        onSaved={applyGuardRule}
+      />
 
       <LoginDialog
         open={loginSource !== null}

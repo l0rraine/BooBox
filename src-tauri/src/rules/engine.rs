@@ -6,6 +6,7 @@ use crate::rules::extract::{
 use crate::rules::front_guard::{self, GuardState, DEFAULT_UA};
 use crate::rules::scheduler::{bucket_host, HostScheduler, Priority, RequestOutcome};
 use crate::rules::siteguard;
+use crate::rules::verify;
 use reqwest::cookie::Jar;
 use reqwest::Client;
 use scraper::Html;
@@ -13,6 +14,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// 单章正文最多跟随的额外分页数（防止站点分页成环导致无限抓取）。
+const MAX_CONTENT_PAGES: usize = 20;
 
 pub struct EngineContext<'a> {
     pub client: &'a Client,
@@ -27,6 +31,8 @@ pub struct FetchedPage {
     pub status: u16,
     pub attempts: u32,
     pub ms: u64,
+    /// 响应头（验证检测器需要读取 cf-mitigated / x-browser-renew 等信号）
+    pub headers: reqwest::header::HeaderMap,
 }
 
 pub struct BookInfoData {
@@ -152,6 +158,39 @@ pub fn decode_body(headers: &reqwest::header::HeaderMap, bytes: &[u8]) -> String
     cow.into_owned()
 }
 
+/// 内容为空时的验证兜底：书源声明「有验证」时，用检测器判断这次响应是否被站点验证拦截。
+/// 命中返回通用守卫错误（上层据此弹出验证窗口并重试），未命中返回 None，交给原有的规则错误。
+///
+/// 生效的检测器 = 全局开关 ∩ 该站点（按 host）单独配置；站点未配置时沿用全局开关。
+fn guard_verdict(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+    page: &FetchedPage,
+) -> Option<String> {
+    if !source.needs_guard {
+        return None;
+    }
+    let host = siteguard::host_of(&source.url);
+    let enabled = verify::resolve_enabled(
+        &ctx.settings.guard_detectors,
+        ctx.settings.guard_site_rules.get(&host),
+        &ctx.settings.custom_detectors,
+    );
+    if enabled.is_empty() {
+        return None;
+    }
+    let probe = verify::Probe {
+        url,
+        status: page.status,
+        headers: &page.headers,
+        body: &page.text,
+        expects_content: true,
+    };
+    let verdict = verify::detect(&probe, &enabled, &ctx.settings.custom_detectors)?;
+    Some(siteguard::guard_error(url, &verdict))
+}
+
 pub async fn get_html(
     ctx: &EngineContext<'_>,
     source: &BookSource,
@@ -159,7 +198,6 @@ pub async fn get_html(
 ) -> Result<FetchedPage, String> {
     request_html(ctx, source, "GET", url, None).await
 }
-
 pub async fn get_html_with_priority(
     ctx: &EngineContext<'_>,
     source: &BookSource,
@@ -266,7 +304,18 @@ pub async fn request_html_with_priority(
                             timeout: e.is_timeout(),
                             latency_ms,
                         });
-                        last_err = format!("读取响应失败: {}", e);
+                        // 响应头已到、body 还在传时撞上总超时，reqwest 会报
+                        // "error decoding response body"，这里统一按超时给出可操作的提示
+                        let timed_out = e.is_timeout()
+                            || e.to_string().contains("error decoding response body");
+                        last_err = if timed_out {
+                            format!(
+                                "读取响应超时（单次请求上限 {} ms，可在「设置 → 请求超时」调大）",
+                                timeout_ms
+                            )
+                        } else {
+                            format!("读取响应失败: {}", e)
+                        };
                         if attempt < retries {
                             tokio::time::sleep(Duration::from_millis(550 * (attempt as u64 + 1))).await;
                         }
@@ -328,6 +377,7 @@ pub async fn request_html_with_priority(
                                     status: b.status,
                                     attempts,
                                     ms: started.elapsed().as_millis() as u64,
+                                    headers: bheaders,
                                 });
                             }
                             if b.status == 401 && b.text.trim().is_empty() {
@@ -361,6 +411,7 @@ pub async fn request_html_with_priority(
                         status: status.as_u16(),
                         attempts,
                         ms: started.elapsed().as_millis() as u64,
+                        headers,
                     });
                 }
                 if status.is_success() {
@@ -452,6 +503,12 @@ pub async fn search_source(
             intro: field(&source.search.intro),
         });
     }
+    if items.is_empty() {
+        // 搜索 0 条本身可能是正常情况，但书源声明「有验证」时先让检测器判断是否被拦
+        if let Some(e) = guard_verdict(ctx, source, &url, &page) {
+            return Err(e);
+        }
+    }
     Ok(items)
 }
 
@@ -490,6 +547,11 @@ pub async fn fetch_detail_with_priority(
     } else {
         resolve_url(&page.final_url, &toc_raw)
     };
+    if name.trim().is_empty() {
+        if let Some(e) = guard_verdict(ctx, source, book_url, &page) {
+            return Err(e);
+        }
+    }
     Ok(BookInfoData {
         name,
         author,
@@ -532,6 +594,9 @@ pub async fn fetch_toc_with_priority(
         let doc = Html::parse_document(&page.text);
         let list = select_list(&doc, &source.toc.list);
         if list.is_empty() && pages == 1 && chapters.is_empty() {
+            if let Some(e) = guard_verdict(ctx, source, &current, &page) {
+                return Err(e);
+            }
             return Err(format!(
                 "目录页未匹配到任何章节（选择器：{}）",
                 source.toc.list
@@ -580,7 +645,13 @@ pub async fn fetch_toc_with_priority(
             .map(|r| extract_from_doc(r, &doc, &page.final_url))
             .unwrap_or_default();
         let next = resolve_url(&page.final_url, &next_raw);
-        if next.is_empty() || next == current || visited.contains(&next) {
+        // 末页的「下一页」常是 javascript:void(0) 之类的假链接，必须过滤，否则会当成地址去请求
+        if next.is_empty()
+            || next.starts_with("javascript")
+            || next == "#"
+            || next == current
+            || visited.contains(&next)
+        {
             break;
         }
         current = next;
@@ -673,6 +744,69 @@ fn classify_fetch_error(msg: &str, latency_ms: u64) -> RequestOutcome {
     }
 }
 
+/// 单页正文的解析结果。解析逻辑全部放在这个同步函数里，
+/// 这样 `scraper::Html`（非 Send）不会跨越 async 函数的 await 点。
+struct ContentPageParts {
+    paragraphs: Vec<String>,
+    title: String,
+    /// 下一页链接原始值（未 resolve）；未配置 nextContentUrl 时为空
+    next_raw: String,
+}
+
+fn parse_content_page(
+    source: &BookSource,
+    page: &FetchedPage,
+    title_hint: &str,
+) -> ContentPageParts {
+    let doc = Html::parse_document(&page.text);
+
+    // 正文规则若是 JSON 规则，则尝试把页面作为 JSON 解析
+    let content_value = if matches!(source.content.content.kind, ExtractKind::Json) {
+        match serde_json::from_str::<Value>(&page.text) {
+            Ok(json) => extract_from_json(&source.content.content, &json),
+            Err(_) => String::new(),
+        }
+    } else {
+        extract_from_doc(&source.content.content, &doc, &page.final_url)
+    };
+    let paragraphs = html_fragment_to_paragraphs(&content_value);
+
+    let mut title = source
+        .content
+        .title
+        .as_ref()
+        .map(|r| extract_from_doc(r, &doc, &page.final_url))
+        .unwrap_or_default();
+    if title.trim().is_empty() {
+        let fallback = FieldRule {
+            kind: ExtractKind::Css,
+            expr: "h1".into(),
+            attr: Some("text".into()),
+            regex: None,
+            replacement: None,
+        };
+        let h1 = extract_from_doc(&fallback, &doc, &page.final_url);
+        title = if h1.trim().is_empty() {
+            title_hint.to_string()
+        } else {
+            h1
+        };
+    }
+
+    let next_raw = source
+        .content
+        .next_url
+        .as_ref()
+        .map(|r| extract_from_doc(r, &doc, &page.final_url))
+        .unwrap_or_default();
+
+    ContentPageParts {
+        paragraphs,
+        title,
+        next_raw,
+    }
+}
+
 pub async fn fetch_content_with_priority(
     ctx: &EngineContext<'_>,
     source: &BookSource,
@@ -711,45 +845,51 @@ pub async fn fetch_content_with_priority(
     }
 
     let page = get_html_with_priority(ctx, source, chapter_url, priority).await?;
-    let doc = Html::parse_document(&page.text);
-
-    // 正文规则若是 JSON 规则，则尝试把页面作为 JSON 解析
-    let content_value = if matches!(source.content.content.kind, ExtractKind::Json) {
-        match serde_json::from_str::<Value>(&page.text) {
-            Ok(json) => extract_from_json(&source.content.content, &json),
-            Err(_) => String::new(),
-        }
-    } else {
-        extract_from_doc(&source.content.content, &doc, &page.final_url)
-    };
-    let paragraphs = html_fragment_to_paragraphs(&content_value);
+    let first = parse_content_page(source, &page, title_hint);
+    let mut paragraphs = first.paragraphs;
     if paragraphs.is_empty() {
+        if let Some(e) = guard_verdict(ctx, source, chapter_url, &page) {
+            return Err(e);
+        }
         return Err(format!(
             "未提取到正文内容（规则：{}）",
             source.content.content.expr
         ));
     }
-    let mut title = source
-        .content
-        .title
-        .as_ref()
-        .map(|r| extract_from_doc(r, &doc, &page.final_url))
-        .unwrap_or_default();
-    if title.trim().is_empty() {
-        let fallback = FieldRule {
-            kind: ExtractKind::Css,
-            expr: "h1".into(),
-            attr: Some("text".into()),
-            regex: None,
-            replacement: None,
-        };
-        let h1 = extract_from_doc(&fallback, &doc, &page.final_url);
-        title = if h1.trim().is_empty() {
-            title_hint.to_string()
-        } else {
-            h1
-        };
+    let title = first.title;
+
+    // 正文分页：跟随 nextContentUrl 继续抓取并拼接（章节被站点拆成多页时必须补齐）。
+    // scraper::Html 不是 Send，不能跨 await 持有，因此所有解析都放在同步函数里，
+    // 跨 await 只保留 String。
+    if source.content.next_url.is_some() {
+        let mut current_url = page.final_url.clone();
+        let mut next_raw = first.next_raw;
+        let mut visited: Vec<String> = vec![current_url.clone()];
+        for _ in 1..MAX_CONTENT_PAGES {
+            let next = resolve_url(&current_url, &next_raw);
+            if next.is_empty()
+                || next.starts_with("javascript")
+                || next == "#"
+                || visited.contains(&next)
+            {
+                break;
+            }
+            let next_page = match get_html_with_priority(ctx, source, &next, priority).await {
+                Ok(p) => p,
+                // 后续页拿不到时保留已抓到的正文，不让整章失败
+                Err(_) => break,
+            };
+            let parts = parse_content_page(source, &next_page, title_hint);
+            if parts.paragraphs.is_empty() {
+                break;
+            }
+            paragraphs.extend(parts.paragraphs);
+            visited.push(next.clone());
+            current_url = next_page.final_url;
+            next_raw = parts.next_raw;
+        }
     }
+
     Ok(FetchedContent {
         title,
         content: paragraphs.join("\n"),
@@ -912,11 +1052,12 @@ pub async fn run_source_test(
             });
         }
         return SourceTestResult {
-            ok: false,
+            // 搜索已经有结果就说明这个源能用；详情失败只提示，不改可用状态
+            ok: true,
             keyword: keyword.to_string(),
             total_ms: started.elapsed().as_millis() as u64,
             steps,
-            summary: "试跑失败：详情阶段未通过".into(),
+            summary: "搜索可用；详情阶段未通过（进书详情可能缺简介/封面）".into(),
             sample_cover,
             sample_author,
             sample_intro,
@@ -972,11 +1113,12 @@ pub async fn run_source_test(
             details: vec![],
         });
         return SourceTestResult {
-            ok: false,
+            // 同上：目录失败也保留搜索可用，避免整源被标异常后搜索被跳过
+            ok: true,
             keyword: keyword.to_string(),
             total_ms: started.elapsed().as_millis() as u64,
             steps,
-            summary: "试跑失败：目录阶段未通过".into(),
+            summary: "搜索可用；目录阶段未通过（打开书可能拿不到章节列表）".into(),
             sample_cover,
             sample_author,
             sample_intro,
@@ -1023,9 +1165,25 @@ pub async fn run_source_test(
         }
     }
 
-    let ok = steps.iter().all(|s| s.ok);
+    let search_ok = steps
+        .iter()
+        .find(|s| s.key == "search")
+        .map(|s| s.ok)
+        .unwrap_or(false);
+    // 判定书源「可用」只看搜索能否出结果；详情/目录/正文的失败在步骤里可见，
+    // 但不再把整个源打成异常（否则搜索时会被跳过）。
+    let ok = search_ok;
     let summary = if ok {
-        "全部阶段通过：搜索 → 详情 → 目录 → 正文".to_string()
+        let failed = steps
+            .iter()
+            .filter(|s| !s.ok)
+            .map(|s| s.label.clone())
+            .collect::<Vec<_>>();
+        if failed.is_empty() {
+            "全部阶段通过：搜索 → 详情 → 目录 → 正文".to_string()
+        } else {
+            format!("搜索可用；{} 阶段未通过", failed.join("、"))
+        }
     } else {
         let failed = steps
             .iter()

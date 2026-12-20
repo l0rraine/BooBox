@@ -106,6 +106,9 @@ pub struct ContentRule {
     #[serde(default)]
     pub title: Option<FieldRule>,
     pub content: FieldRule,
+    /// 正文下一页链接（Legado ruleContent.nextContentUrl）。存在时引擎会继续抓取并拼接后续页。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_url: Option<FieldRule>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,8 +186,11 @@ pub struct BookSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
     pub search: SearchRule,
+    #[serde(default)]
     pub book_info: BookInfoRule,
+    #[serde(default)]
     pub toc: TocRule,
+    #[serde(default)]
     pub content: ContentRule,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub front_guard: Option<FrontGuardConfig>,
@@ -194,6 +200,9 @@ pub struct BookSource {
     /// 已采集的登录 / Cloudflare 放行 Cookie
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cookies: Vec<SavedCookie>,
+    /// 该书源可能带站点人机验证：内容为空时启用验证检测，命中则弹出验证窗口兜底
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_guard: bool,
 }
 fn default_format() -> String { "book-box/v1".into() }
 fn default_true() -> bool { true }
@@ -293,6 +302,10 @@ pub struct Book {
     pub total_chapters: i64,
     pub current_chapter_idx: i64,
     pub current_chapter_title: String,
+    /// 分页模式下的页内列号（从 0 开始）
+    pub current_page_idx: i64,
+    /// 滚动模式下的本章滚动比例（0~1）
+    pub current_scroll_pct: f64,
     pub unread: i64,
     /// 最近一次成功同步目录的时间（毫秒时间戳）
     pub toc_synced_at: i64,
@@ -387,6 +400,37 @@ pub struct CustomFont {
     pub path: String,
 }
 
+/// 本地 Hojo 模型的采样参数。每个模型一份，存在设置的 ttsModelParams 里；
+/// 缺省值取自官方 onnx_model.py（temperature 0.8 / top_p 0.95 / repetition 1.1 /
+/// max_new_tokens 2048），改之前 Rust 侧硬编码成 0.7 / 0.9 / 1200，听感比官方更平、
+/// 音色也更闷，这是「和浏览器里不一样」的主因。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TtsModelParams {
+    /// 采样温度：越大起伏和情绪越明显
+    pub temperature: f32,
+    /// 核采样阈值（累计概率）
+    pub top_p: f32,
+    /// 重复惩罚，>1 抑制复读
+    pub repetition_penalty: f32,
+    /// 单段最多生成多少声学 token（官方默认 2048；约 50 秒/1200）
+    pub max_new_tokens: u32,
+    /// 随机种子，固定则同一句结果可复现
+    pub seed: u64,
+}
+
+impl Default for TtsModelParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_p: 0.95,
+            repetition_penalty: 1.1,
+            max_new_tokens: 2048,
+            seed: 42,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -432,6 +476,59 @@ pub struct AppSettings {
     /// 纸张质感：none | subtle | paper | linen
     #[serde(default = "default_paper_texture")]
     pub paper_texture: String,
+    /// 启用的站点验证检测器 id 列表（空表示全部启用）
+    #[serde(default)]
+    pub guard_detectors: Vec<String>,
+    /// 用户在设置页手动添加的检测器（关键词 / 响应头 / 状态码）
+    #[serde(default)]
+    pub custom_detectors: Vec<crate::rules::verify::CustomDetector>,
+    /// 按站点 host 持久化的检测器选择：host → 该站实际生效的检测器 id 列表。
+    /// 键不存在表示该站未单独配置，沿用全局开关；空数组表示该站明确「一个都不用」。
+    #[serde(default)]
+    pub guard_site_rules: std::collections::BTreeMap<String, Vec<String>>,
+    /// 阅读页是否隐藏 Android 系统状态栏（仅阅读页生效，默认关闭）
+    #[serde(default)]
+    pub hide_status_bar: bool,
+
+    // ---- 朗读（TTS）----
+    /// 朗读引擎：空 = 还没选过 | hojo40 | hojo80 | mimo
+    #[serde(default)]
+    pub tts_provider: String,
+    /// 音色：本地模型是模型自带音色 / 参考音频文件名，在线是预置音色名
+    #[serde(default)]
+    pub tts_voice: String,
+    /// 语速倍率（0.5–2.0）
+    #[serde(default = "default_tts_speed")]
+    pub tts_speed: f64,
+    /// 在线 MiMo 的 API Key
+    #[serde(default)]
+    pub tts_mimo_key: String,
+    /// 在线风格指令（自然语言，可为空）
+    #[serde(default)]
+    pub tts_style: String,
+    /// 朗读时是否跟随高亮当前段落
+    #[serde(default = "default_true")]
+    pub tts_highlight: bool,
+    /// 每个本地模型各自的采样参数（键 = 模型 id，缺省用官方默认）
+    #[serde(default)]
+    pub tts_model_params: std::collections::BTreeMap<String, TtsModelParams>,
+    /// 朗读耗电：累计毫瓦时 / 累计秒数
+    #[serde(default)]
+    pub tts_power_mwh: f64,
+    #[serde(default)]
+    pub tts_power_secs: f64,
+    /// 纯阅读耗电：累计毫瓦时 / 累计秒数
+    #[serde(default)]
+    pub read_power_mwh: f64,
+    #[serde(default)]
+    pub read_power_secs: f64,
+    /// 上次采样的时间戳（毫秒）
+    #[serde(default)]
+    pub power_updated_at: i64,
+}
+
+fn default_tts_speed() -> f64 {
+    1.0
 }
 
 fn default_page_turn() -> String {
@@ -482,7 +579,7 @@ impl Default for AppSettings {
             paragraph_gap: 0.95,
             page_turn: "slide".into(),
             custom_fonts: Vec::new(),
-            timeout_ms: 15000,
+            timeout_ms: 30000,
             max_retries: 0,
             prefetch_chapters: 3,
             font_weight: 400,
@@ -492,6 +589,22 @@ impl Default for AppSettings {
             dual_page: "auto".into(),
             book_edges: true,
             paper_texture: "paper".into(),
+            guard_detectors: crate::rules::verify::builtin_ids(),
+            custom_detectors: Vec::new(),
+            guard_site_rules: Default::default(),
+            hide_status_bar: false,
+            tts_provider: String::new(),
+            tts_voice: String::new(),
+            tts_speed: 1.0,
+            tts_mimo_key: String::new(),
+            tts_style: String::new(),
+            tts_highlight: true,
+            tts_model_params: Default::default(),
+            tts_power_mwh: 0.0,
+            tts_power_secs: 0.0,
+            read_power_mwh: 0.0,
+            read_power_secs: 0.0,
+            power_updated_at: 0,
         }
     }
 }

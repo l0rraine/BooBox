@@ -70,6 +70,14 @@ fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'
         return Vec::new();
     };
     let mut out = Vec::new();
+    // 列表项本身可能就是目标元素（如目录直接是 <a> 列表）。ElementRef::select 只匹配后代，
+    // 因此先检查 root 自身是否命中，命中则排在最前。
+    if sel.matches(&root) {
+        let text: String = root.text().collect::<Vec<_>>().join(" ");
+        if needle.as_ref().map(|n| text.contains(n.as_str())).unwrap_or(true) {
+            out.push(root);
+        }
+    }
     for el in root.select(&sel) {
         if let Some(needle) = &needle {
             let text: String = el.text().collect::<Vec<_>>().join(" ");

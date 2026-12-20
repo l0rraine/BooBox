@@ -76,6 +76,33 @@ export interface BookSource {
   loginUrl?: string;
   /** 已采集并持久化的登录 / Cloudflare 放行 Cookie */
   cookies?: SavedCookie[];
+  /** 该书源可能带站点人机验证：内容为空时跑验证检测，命中则弹出验证窗口 */
+  needsGuard?: boolean;
+}
+
+/** 自定义检测器的匹配方式 */
+export type CustomDetectorKind = "body" | "header" | "status";
+
+/** 用户在设置页手动添加的检测器 */
+export interface CustomDetector {
+  /** `custom:` 前缀 + 随机串 */
+  id: string;
+  name: string;
+  desc?: string;
+  kind: CustomDetectorKind;
+  /** body：关键词；header：`头名` 或 `头名:期望值`；status：状态码列表，逗号分隔 */
+  value: string;
+}
+
+/** 站点验证检测器（设置页列表项 / 书源规则选择项） */
+export interface GuardDetector {
+  id: string;
+  name: string;
+  desc: string;
+  /** true 内置注册表项，false 用户手动添加 */
+  builtin: boolean;
+  kind?: CustomDetectorKind;
+  value?: string;
 }
 
 /** 从登录窗口 / Cloudflare 验证窗口采集并持久化的 Cookie */
@@ -91,7 +118,7 @@ export interface SavedCookie {
 /** 站点守卫（登录窗口 / Cloudflare 验证）状态事件 */
 export interface GuardStatusEvent {
   phase: "opening" | "waiting" | "auto-click" | "passed" | "failed";
-  kind: "login" | "cloudflare";
+  kind: "login" | "cloudflare" | "site";
   host: string;
   message: string;
 }
@@ -174,6 +201,10 @@ export interface Book {
   totalChapters: number;
   currentChapterIdx: number;
   currentChapterTitle: string;
+  /** 分页模式下的页内列号（从 0 开始） */
+  currentPageIdx: number;
+  /** 滚动模式下的本章滚动比例（0~1） */
+  currentScrollPct: number;
   unread: number;
   /** 最近一次成功同步目录的时间（毫秒时间戳） */
   tocSyncedAt: number;
@@ -247,6 +278,29 @@ export interface CustomFont {
   path: string;
 }
 
+/** 本地模型的采样参数（每个模型一份，存进设置的 ttsModelParams） */
+export interface TtsModelParams {
+  /** 采样温度：越大起伏和情绪越明显（官方 0.8） */
+  temperature: number;
+  /** 核采样阈值（官方 0.95） */
+  topP: number;
+  /** 重复惩罚，>1 抑制复读（官方 1.1） */
+  repetitionPenalty: number;
+  /** 单段最多生成多少声学 token，1200 ≈ 50 秒（官方 2048） */
+  maxNewTokens: number;
+  /** 随机种子，固定则同一句可复现 */
+  seed: number;
+}
+
+/** 官方 onnx_model.py 的默认采样参数 */
+export const TTS_PARAMS_DEFAULT: TtsModelParams = {
+  temperature: 0.8,
+  topP: 0.95,
+  repetitionPenalty: 1.1,
+  maxNewTokens: 2048,
+  seed: 42,
+};
+
 export interface AppSettings {
   theme: "dark" | "light" | "system";
   readerTheme: "paper" | "sepia" | "green" | "night";
@@ -278,6 +332,36 @@ export interface AppSettings {
   bookEdges: boolean;
   /** 纸张质感：none | subtle | paper | linen */
   paperTexture: "none" | "subtle" | "paper" | "linen";
+  /** 启用的站点验证检测器 id 列表（空表示全部启用） */
+  guardDetectors: string[];
+  /** 用户在设置页手动添加的检测器 */
+  customDetectors: CustomDetector[];
+  /** 按站点 host 持久化的检测器选择；键不存在 = 沿用全局开关，空数组 = 该站一个都不用 */
+  guardSiteRules: Record<string, string[]>;
+  /** 阅读页是否隐藏 Android 系统状态栏（仅阅读页生效，默认关闭） */
+  hideStatusBar: boolean;
+  /** 朗读引擎：空 = 还没选过 | hojo40 | hojo80 | mimo */
+  ttsProvider: string;
+  /** 音色（本地模型自带音色 / 参考音频文件名 / 在线预置音色名） */
+  ttsVoice: string;
+  /** 语速倍率 0.5–2.0 */
+  ttsSpeed: number;
+  /** 在线 MiMo 的 API Key */
+  ttsMimoKey: string;
+  /** 在线风格指令 */
+  ttsStyle: string;
+  /** 朗读时高亮当前段落 */
+  ttsHighlight: boolean;
+  /** 每个本地模型各自的采样参数，键为模型 id；缺省用 TTS_PARAMS_DEFAULT */
+  ttsModelParams?: Record<string, TtsModelParams>;
+  /** 朗读累计耗电（毫瓦时）与累计时长（秒） */
+  ttsPowerMwh: number;
+  ttsPowerSecs: number;
+  /** 纯阅读累计耗电（毫瓦时）与累计时长（秒） */
+  readPowerMwh: number;
+  readPowerSecs: number;
+  /** 上次采样时间戳（毫秒） */
+  powerUpdatedAt: number;
 }
 
 /** 整本批量缓存任务 */

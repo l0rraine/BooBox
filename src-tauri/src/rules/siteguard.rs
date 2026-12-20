@@ -18,6 +18,9 @@ use url::Url;
 /// 引擎返回的 Cloudflare 挑战错误前缀：`bb-cf::<host>|<url>`
 pub const CF_ERR_PREFIX: &str = "bb-cf::";
 
+/// 引擎返回的通用站点验证错误前缀：`bb-guard::<host>|<url>|<检测器>：<理由>`
+pub const GUARD_ERR_PREFIX: &str = "bb-guard::";
+
 /// 守卫窗口 label（桌面端）
 pub const GUARD_LABEL: &str = "bb-guard";
 
@@ -72,6 +75,8 @@ fn bridge() -> Option<&'static BrowserBridge> {
 pub enum GuardKind {
     Login,
     Cloudflare,
+    /// 通用站点验证（自建滑块 / 第三方验证码等），成功判据不依赖 cf_clearance
+    Site,
 }
 
 impl GuardKind {
@@ -79,6 +84,7 @@ impl GuardKind {
         match self {
             GuardKind::Login => "login",
             GuardKind::Cloudflare => "cloudflare",
+            GuardKind::Site => "site",
         }
     }
 }
@@ -257,10 +263,41 @@ pub fn cf_error(url: &str) -> String {
     format!("{}{}|{}", CF_ERR_PREFIX, host_of(url), url)
 }
 
+/// 通用站点验证错误：带上命中的检测器与理由，供上层决定是否弹出验证窗口。
+pub fn guard_error(url: &str, verdict: &crate::rules::verify::Verdict) -> String {
+    format!(
+        "{}{}|{}|{}：{}",
+        GUARD_ERR_PREFIX,
+        host_of(url),
+        url,
+        verdict.detector_name,
+        verdict.reason
+    )
+}
+
+/// 解析通用站点验证错误，返回（host, url, 检测器与理由）。
+pub fn parse_guard_error(err: &str) -> Option<(String, String, String)> {
+    let rest = err.strip_prefix(GUARD_ERR_PREFIX)?;
+    let mut parts = rest.splitn(3, '|');
+    let host = parts.next()?.to_string();
+    let url = parts.next()?.to_string();
+    let detail = parts.next().unwrap_or("站点人机验证").to_string();
+    Some((host, url, detail))
+}
+
 pub fn parse_cf_error(err: &str) -> Option<(String, String)> {
     let rest = err.strip_prefix(CF_ERR_PREFIX)?;
     let (host, url) = rest.split_once('|')?;
     Some((host.to_string(), url.to_string()))
+}
+
+/// 统一入口：先按通用验证标记解析，再按 Cloudflare 标记解析。
+/// 返回（host, url, 说明）。
+pub fn parse_site_error(err: &str) -> Option<(String, String, String)> {
+    if let Some((host, url, detail)) = parse_guard_error(err) {
+        return Some((host, url, detail));
+    }
+    parse_cf_error(err).map(|(host, url)| (host, url, "Cloudflare 人机验证".to_string()))
 }
 
 pub fn has_cf_clearance(cookies: &[SavedCookie]) -> bool {
@@ -273,6 +310,22 @@ fn cf_clearance_values(cookies: &[SavedCookie]) -> Vec<String> {
         .filter(|c| c.name == "cf_clearance" && !c.value.is_empty())
         .map(|c| c.value.clone())
         .collect()
+}
+
+/// Cookie 指纹（name=value），用于判断验证前后 Cookie 集合是否发生变化。
+fn cookie_fingerprints(cookies: &[SavedCookie]) -> Vec<String> {
+    cookies
+        .iter()
+        .filter(|c| !c.name.is_empty() && !c.value.is_empty())
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect()
+}
+
+/// 是否有 Cookie 相对基线新增或取值变化。
+fn has_new_cookies(cookies: &[SavedCookie], baseline: &[String]) -> bool {
+    cookie_fingerprints(cookies)
+        .iter()
+        .any(|fp| !baseline.contains(fp))
 }
 
 /// 是否拿到了一个“新”的 cf_clearance（与打开验证窗口前的基线不同），避免把共享 WebView
@@ -376,7 +429,7 @@ fn snapshot_from_cookies(
         .collect()
 }
 
-/// 注入到守卫窗口的探针脚本（document start）：上报页面标题、是否 Cloudflare 挑战页、Turnstile iframe 位置。
+/// 注入到守卫窗口的探针脚本（document start）：上报页面标题、是否处于验证页、Turnstile iframe 位置。
 const PROBE_SCRIPT: &str = r#"
 (function () {
   try {
@@ -393,13 +446,20 @@ const PROBE_SCRIPT: &str = r#"
       try {
         var title = document.title || '';
         var html = document.documentElement ? document.documentElement.innerHTML : '';
+        var low = html.toLowerCase();
         var challenge = title.toLowerCase().indexOf('just a moment') >= 0
           || title.indexOf('请稍候') >= 0
           || title.indexOf('稍等') >= 0
-          || html.indexOf('challenges.cloudflare.com') >= 0
-          || html.indexOf('cf-chl') >= 0
-          || html.indexOf('challenge-platform') >= 0
-          || html.indexOf('cf-turnstile') >= 0;
+          || low.indexOf('challenges.cloudflare.com') >= 0
+          || low.indexOf('cf-chl') >= 0
+          || low.indexOf('challenge-platform') >= 0
+          || low.indexOf('cf-turnstile') >= 0
+          || low.indexOf('captcha') >= 0
+          || html.indexOf('人机验证') >= 0
+          || html.indexOf('安全验证') >= 0
+          || html.indexOf('滑动验证') >= 0
+          || html.indexOf('滑块验证') >= 0
+          || html.indexOf('请完成验证') >= 0;
         var rect = null;
         var ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
         if (ifr) {
@@ -506,20 +566,23 @@ pub async fn run_guard(
         *p = None;
     }
     let parsed = Url::parse(url).map_err(|e| format!("无效的地址：{}", e))?;
-    // 打开验证窗口前先记录共享 WebView Cookie 存储里已有的 cf_clearance，
-    // 后续必须看到“新值”或页面探针确实落到了非挑战页，才算验证通过。
-    let baseline_cf: Vec<String> = app
+    // 打开验证窗口前先记录共享 WebView Cookie 存储里已有的 Cookie 快照，
+    // 后续必须看到“新值”或页面探针确实落到了非验证页，才算验证通过。
+    let baseline: Vec<SavedCookie> = app
         .get_webview_window("main")
         .and_then(|main| {
             let wv: &tauri::Webview = main.as_ref();
-            wv.cookies_for_url(parsed.clone()).ok().map(|list| {
-                cf_clearance_values(&snapshot_from_cookies(&list, &host, kind))
-            })
+            wv.cookies_for_url(parsed.clone())
+                .ok()
+                .map(|list| snapshot_from_cookies(&list, &host, kind))
         })
         .unwrap_or_default();
+    let baseline_cf = cf_clearance_values(&baseline);
+    let baseline_fp = cookie_fingerprints(&baseline);
     let title = match kind {
         GuardKind::Login => format!("登录 - {}（完成登录后关闭本窗口即可）", host),
         GuardKind::Cloudflare => format!("Cloudflare 验证 - {}（通过后自动关闭）", host),
+        GuardKind::Site => format!("站点验证 - {}（完成验证后自动关闭）", host),
     };
     // 注意：不能用 .user_agent() 给守卫窗口单独设 UA —— WebView2 不允许同一用户数据目录下
     // 用不同的环境选项创建第二个环境（会报 0x8007139F）。守卫窗口沿用主窗口的
@@ -551,7 +614,7 @@ pub async fn run_guard(
 
     let timeout = match kind {
         GuardKind::Login => Duration::from_secs(600),
-        GuardKind::Cloudflare => Duration::from_secs(120),
+        GuardKind::Cloudflare | GuardKind::Site => Duration::from_secs(180),
     };
     let started = std::time::Instant::now();
     let mut snapshot: Vec<SavedCookie> = Vec::new();
@@ -584,6 +647,14 @@ pub async fn run_guard(
                     }
                     return Err("验证窗口已关闭，Cloudflare 验证未完成".into());
                 }
+                GuardKind::Site => {
+                    if has_new_cookies(&snapshot, &baseline_fp) {
+                        let message = format!("站点验证通过，已保存 {} 个 Cookie", snapshot.len());
+                        emit_status(app, "passed", kind, &host, &message);
+                        return Ok(GuardOutcome { kind, host, cookies: snapshot, user_agent: guard_ua, message });
+                    }
+                    return Err("验证窗口已关闭，站点验证未完成".into());
+                }
             }
         };
         // 探针脚本上报的 UA（守卫窗口自身的 navigator.userAgent）
@@ -602,7 +673,7 @@ pub async fn run_guard(
             Err(_) => {}
         }
 
-        if kind == GuardKind::Cloudflare && cleared_at.is_none() {
+        if matches!(kind, GuardKind::Cloudflare | GuardKind::Site) && cleared_at.is_none() {
             let probe = rt.probe.lock().ok().and_then(|p| p.clone());
             let landed = probe_landed(&probe, &host);
             let fresh = has_fresh_cf_clearance(&snapshot, &baseline_cf);
@@ -618,10 +689,14 @@ pub async fn run_guard(
                 .map(|t| t.elapsed() > Duration::from_secs(12))
                 .unwrap_or(false)
                 && probe.is_none();
-            if landed && shot_has_cookie || fallback_ok {
+            // 通用站点验证：滑块通过后站点未必换 Cookie，但页面会跳到真实内容，
+            // 因此「探针落地 + Cookie 相对基线有变化」即视为通过。
+            let site_ok = kind == GuardKind::Site && landed && has_new_cookies(&snapshot, &baseline_fp);
+            if landed && shot_has_cookie || fallback_ok || site_ok {
                 cleared_at = Some(std::time::Instant::now());
                 let _ = win.set_title(&format!("验证通过 ✓ - {}（正在返回应用…）", host));
-                let message = format!("Cloudflare 验证通过，已采集 {} 个 Cookie", snapshot.len());
+                let label = if kind == GuardKind::Site { "站点验证" } else { "Cloudflare 验证" };
+                let message = format!("{}通过，已采集 {} 个 Cookie", label, snapshot.len());
                 emit_status(app, "passed", kind, &host, &message);
             }
         }
@@ -629,9 +704,23 @@ pub async fn run_guard(
             if t.elapsed() > Duration::from_millis(1000) {
                 let _ = win.close();
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let message = format!("Cloudflare 验证通过，已保存 {} 个 Cookie", snapshot.len());
+                let label = if kind == GuardKind::Site { "站点验证" } else { "Cloudflare 验证" };
+                let message = format!("{}通过，已保存 {} 个 Cookie", label, snapshot.len());
                 return Ok(GuardOutcome { kind, host, cookies: snapshot, user_agent: guard_ua, message });
             }
+        }
+        if matches!(kind, GuardKind::Cloudflare | GuardKind::Site)
+            && !announced_wait
+            && started.elapsed() > Duration::from_millis(2500)
+        {
+            announced_wait = true;
+            emit_status(
+                app,
+                "waiting",
+                kind,
+                &host,
+                "请在验证窗口中完成验证（拖动滑块 / 勾选复选框），通过后窗口会自动关闭",
+            );
         }
         if kind == GuardKind::Login && !announced_wait && started.elapsed() > Duration::from_millis(1500) {
             announced_wait = true;
@@ -640,7 +729,7 @@ pub async fn run_guard(
 
         // Windows：Cloudflare 交互式验证自动点击（Turnstile 复选框）
         #[cfg(windows)]
-        if kind == GuardKind::Cloudflare
+        if matches!(kind, GuardKind::Cloudflare | GuardKind::Site)
             && cleared_at.is_none()
             && click_attempts < 3
             && started.elapsed() > Duration::from_millis(6000)
@@ -655,8 +744,8 @@ pub async fn run_guard(
                     last_click = Some(std::time::Instant::now());
                     if !announced_click {
                         announced_click = true;
-                        let _ = win.set_title(&format!("Cloudflare 验证 - {}（已自动点击验证框，等待放行…）", host));
-                        emit_status(app, "auto-click", kind, &host, "检测到 Cloudflare 交互式验证框，已自动点击验证");
+                        let _ = win.set_title(&format!("站点验证 - {}（已自动点击验证框，等待放行…）", host));
+                        emit_status(app, "auto-click", kind, &host, "检测到交互式验证框，已自动点击验证");
                     }
                 }
             }
@@ -666,8 +755,8 @@ pub async fn run_guard(
             let _ = win.close();
             return Err(match kind {
                 GuardKind::Login => "登录等待超时（10 分钟），已关闭登录窗口".into(),
-                GuardKind::Cloudflare => {
-                    "Cloudflare 验证超时（120 秒）；请在验证窗口中完成验证，或检查网络后重试".into()
+                GuardKind::Cloudflare | GuardKind::Site => {
+                    "站点验证超时（180 秒）；请在验证窗口中完成验证，或检查网络后重试".into()
                 }
             });
         }
@@ -699,22 +788,25 @@ pub async fn run_guard(
     let title = match kind {
         GuardKind::Login => format!("登录 - {}", host),
         GuardKind::Cloudflare => format!("Cloudflare 验证 - {}", host),
+        GuardKind::Site => format!("站点验证 - {}", host),
     };
     emit_status(app, "opening", kind, &host, &title);
     // 先读出主 webview（Android System WebView）的 UA，后续 reqwest 请求要用同一个 UA 复用 cf_clearance
     let guard_ua = capture_main_ua(app, rt).await;
-    let baseline_cf: Vec<String> = view
+    let baseline: Vec<SavedCookie> = view
         .cookies_for_url(parsed.clone())
         .ok()
-        .map(|list| cf_clearance_values(&snapshot_from_cookies(&list, &host, kind)))
+        .map(|list| snapshot_from_cookies(&list, &host, kind))
         .unwrap_or_default();
+    let baseline_cf = cf_clearance_values(&baseline);
+    let baseline_fp = cookie_fingerprints(&baseline);
 
     view.navigate(parsed.clone())
         .map_err(|e| format!("无法打开验证页：{}", e))?;
 
     let timeout = match kind {
         GuardKind::Login => Duration::from_secs(600),
-        GuardKind::Cloudflare => Duration::from_secs(120),
+        GuardKind::Cloudflare | GuardKind::Site => Duration::from_secs(180),
     };
     let started = std::time::Instant::now();
     let mut snapshot: Vec<SavedCookie> = Vec::new();
@@ -731,12 +823,15 @@ pub async fn run_guard(
                 GuardKind::Cloudflare => {
                     "正在等待 Cloudflare 验证通过，通过后会自动返回 book-box；如出现验证框请点一下"
                 }
+                GuardKind::Site => {
+                    "请在当前页面完成站点验证（拖动滑块 / 勾选复选框），通过后会自动返回 book-box"
+                }
             };
             let _ = view.eval(format!("{}", banner_script(msg)));
             last_banner = Some(std::time::Instant::now());
         }
 
-        if kind == GuardKind::Cloudflare {
+        if matches!(kind, GuardKind::Cloudflare | GuardKind::Site) {
             // 在 Android WebView 当前页执行一次探针，上报标题 / 是否挑战页 / Turnstile 位置。
             // 主 WebView 导航到远程站点后没有初始化脚本，需要每轮主动注入。
             let _ = view.eval(
@@ -754,13 +849,19 @@ pub async fn run_guard(
         let back_in_app = cur_host == app_host && started.elapsed() > Duration::from_millis(1800);
 
         match kind {
-            GuardKind::Cloudflare => {
+            GuardKind::Cloudflare | GuardKind::Site => {
                 let probe = rt.probe.lock().ok().and_then(|p| p.clone());
                 let landed = probe_landed(&probe, &host);
                 let fresh = has_fresh_cf_clearance(&snapshot, &baseline_cf);
-                if cleared_at.is_none() && ((landed && !snapshot.is_empty()) || fresh) {
+                let site_ok = kind == GuardKind::Site
+                    && landed
+                    && has_new_cookies(&snapshot, &baseline_fp);
+                if cleared_at.is_none()
+                    && ((landed && !snapshot.is_empty()) || fresh || site_ok)
+                {
                     cleared_at = Some(std::time::Instant::now());
-                    let message = format!("Cloudflare 验证通过，已采集 {} 个 Cookie", snapshot.len());
+                    let label = if kind == GuardKind::Site { "站点验证" } else { "Cloudflare 验证" };
+                    let message = format!("{}通过，已采集 {} 个 Cookie", label, snapshot.len());
                     emit_status(app, "passed", kind, &host, &message);
                 }
                 if let Some(t) = cleared_at {
@@ -768,7 +869,7 @@ pub async fn run_guard(
                         break Ok(snapshot.clone());
                     }
                 } else if back_in_app {
-                    break Err("Cloudflare 验证未完成（已返回应用）".into());
+                    break Err("站点验证未完成（已返回应用）".into());
                 }
             }
             GuardKind::Login => {
@@ -784,8 +885,8 @@ pub async fn run_guard(
         if started.elapsed() > timeout {
             break Err(match kind {
                 GuardKind::Login => "登录等待超时（10 分钟），已返回应用".into(),
-                GuardKind::Cloudflare => {
-                    "Cloudflare 验证超时（120 秒），已返回应用；请重试并在验证页内完成验证".into()
+                GuardKind::Cloudflare | GuardKind::Site => {
+                    "站点验证超时（180 秒），已返回应用；请重试并在验证页内完成验证".into()
                 }
             });
         }

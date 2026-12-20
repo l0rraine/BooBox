@@ -1,5 +1,5 @@
 use crate::models::{BookSource, FrontGuardConfig};
-use crate::rules::captcha::{build_payload, solve_slide};
+use crate::rules::captcha::{build_payload_with, solve_slide};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Signer;
@@ -9,7 +9,7 @@ use rand::RngCore;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -116,7 +116,7 @@ fn user_agent(source: &BookSource) -> String {
 }
 
 fn timeout_for(source: &BookSource) -> Duration {
-    Duration::from_millis(source.timeout_ms.unwrap_or(15000).clamp(3000, 60000))
+    Duration::from_millis(source.timeout_ms.unwrap_or(30000).clamp(3000, 60000))
 }
 
 fn apply_source_headers(
@@ -149,13 +149,15 @@ async fn renew_token(
     source: &BookSource,
     session: &mut FrontGuardSession,
     referer: &str,
+    force: bool,
 ) -> Result<String, String> {
     let url = format!("{}{}", session.base_url, session.config.renew_path);
     let mut last_err = String::new();
     for attempt in 0..4 {
-        // 续期前先看 Cookie 是否已经被滑块验证/上一次续期写入
+        // 首次取 token 时可复用已有 Cookie；服务端明确要求续期时必须真正请求 renew，
+        // 否则会把同一个过期 token 原样带回去，续期与滑块分支永远不会执行。
         let existing = cookie_value(jar, &session.base_url, "novel_browser_token");
-        if !existing.is_empty() {
+        if !force && !existing.is_empty() {
             if !session.token.is_empty() && session.token != existing {
                 session.registered = false;
                 session.verified = false;
@@ -171,13 +173,14 @@ async fn renew_token(
             .header("Referer", referer)
             .header("Origin", session.base_url.clone())
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("X-Browser-Token", cookie_value(jar, &session.base_url, "novel_browser_token"));
+            .header("X-Browser-Token", existing.clone());
         match builder.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
                 let mut token = cookie_value(jar, &session.base_url, "novel_browser_token");
-                if !token.is_empty() {
+                // 强制续期时旧 Cookie 仍会留在 Jar 中，只有确实换了新值才算续期成功。
+                if !token.is_empty() && (!force || token != existing) {
                     if !session.token.is_empty() && session.token != token {
                         session.registered = false;
                         session.verified = false;
@@ -192,20 +195,34 @@ async fn renew_token(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if captcha_required {
+                    // 服务端在响应里给出本次滑块的用途绑定，原样回传。
+                    let purpose = json
+                        .as_ref()
+                        .and_then(|v| v.get("purpose"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     // 新会话首次续期常需过滑块：验证通过后服务端会直接 Set-Cookie novel_browser_token
-                    match solve_captcha(client, source, session, referer).await {
+                    match solve_captcha(client, source, session, referer, &purpose).await {
                         Ok(()) => {
                             token = cookie_value(jar, &session.base_url, "novel_browser_token");
-                            if !token.is_empty() {
+                            if !token.is_empty() && (!force || token != existing) {
                                 session.token = token.clone();
                                 session.registered = true;
                                 session.verified = true;
                                 return Ok(token);
                             }
-                            last_err = "滑块验证已通过但未获得 novel_browser_token".into();
+                            last_err = "滑块验证已通过但未获得新的 novel_browser_token".into();
                         }
                         Err(e) => last_err = e,
                     }
+                } else if force && !existing.is_empty() && token == existing {
+                    last_err = format!(
+                        "续期接口未签发新 token（HTTP {}，{} 字节）：{}",
+                        status,
+                        text.len(),
+                        snippet(&text)
+                    );
                 } else {
                     last_err = format!(
                         "续期失败 HTTP {}（{} 字节）：{}",
@@ -304,7 +321,11 @@ fn build_environment(source: &BookSource) -> Value {
     } else {
         ("Linux x86_64", false)
     };
-    let (sw, sh, ratio): (i32, i32, f64) = if mobile { (412, 915, 2.625) } else { (1920, 1080, 1.0) };
+    let (sw, sh, ratio): (i32, i32, f64) = if mobile {
+        (412, 915, 2.625)
+    } else {
+        (1920, 1080, 1.0)
+    };
     json!({
         "userAgent": ua,
         "platform": platform,
@@ -367,7 +388,9 @@ async fn prove(
             &token,
             referer,
         )
-        .timeout(Duration::from_millis(source.timeout_ms.unwrap_or(15000).min(12000)))
+        .timeout(Duration::from_millis(
+            source.timeout_ms.unwrap_or(30000).min(30000),
+        ))
         .send()
         .await;
         let response = match challenge_resp {
@@ -421,7 +444,9 @@ async fn prove(
             &token,
             referer,
         )
-        .timeout(Duration::from_millis(source.timeout_ms.unwrap_or(15000).min(12000)))
+        .timeout(Duration::from_millis(
+            source.timeout_ms.unwrap_or(30000).min(30000),
+        ))
         .header("Content-Type", "application/json")
         .json(&payload)
         .send()
@@ -439,7 +464,31 @@ async fn prove(
                     session.verified = true;
                     return Ok(());
                 }
-                last_err = format!("proof verify HTTP {}：{}", vstatus, snippet(&vtext));
+                // 站点在 proof verify 也会下发 captchaRequired：此时必须先过滑块再重试证明，
+                // 否则会一直拿同一份失败响应空转到超时。
+                let captcha_required = vjson
+                    .as_ref()
+                    .and_then(|v| v.get("captchaRequired"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if captcha_required && attempt < 5 {
+                    let purpose = vjson
+                        .as_ref()
+                        .and_then(|v| v.get("purpose"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    match solve_captcha(client, source, session, referer, &purpose).await {
+                        Ok(()) => {
+                            session.registered = true;
+                            last_err = "滑块已通过，重试浏览器证明".into();
+                            continue;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                } else {
+                    last_err = format!("proof verify HTTP {}：{}", vstatus, snippet(&vtext));
+                }
             }
             Err(e) => last_err = format!("proof verify 请求失败: {}", e),
         }
@@ -455,11 +504,15 @@ async fn solve_captcha(
     source: &BookSource,
     session: &mut FrontGuardSession,
     referer: &str,
+    purpose: &str,
 ) -> Result<(), String> {
     let token = session.token.clone();
     let mut last_err = String::new();
     for attempt in 0..3 {
-        let slide_url = format!("{}{}", session.base_url, session.config.captcha_challenge_path);
+        let slide_url = format!(
+            "{}{}",
+            session.base_url, session.config.captcha_challenge_path
+        );
         let resp = apply_source_headers(
             client.get(&slide_url),
             source,
@@ -481,9 +534,14 @@ async fn solve_captcha(
             .map_err(|_| format!("滑块验证码返回非 JSON：{}", snippet(&text)))?;
         let data = body.get("data").cloned().unwrap_or(Value::Null);
         let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let master = data.get("masterImage").and_then(|v| v.as_str()).unwrap_or("");
+        let master = data
+            .get("masterImage")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let tile = data.get("tileImage").and_then(|v| v.as_str()).unwrap_or("");
         let tile_y = data.get("tileY").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        // 服务端下发的绑定值必须原样回传，否则 verify 判为未通过（403）。
+        let book_id = data.get("bookId").and_then(|v| v.as_str()).unwrap_or("");
         if id.is_empty() || master.is_empty() || tile.is_empty() {
             last_err = format!("滑块验证码数据不完整：{}", snippet(&text));
             continue;
@@ -495,7 +553,7 @@ async fn solve_captcha(
                 continue;
             }
         };
-        let payload = build_payload(id, target_x, tile_y);
+        let payload = build_payload_with(id, target_x, tile_y, book_id, purpose);
         let verify_url = format!("{}{}", session.base_url, session.config.captcha_verify_path);
         let vr = apply_source_headers(
             client.post(&verify_url),
@@ -601,7 +659,8 @@ fn parse_read_session(html: &str) -> String {
     let Some(caps) = re.captures(html) else {
         return String::new();
     };
-    let Ok(value) = serde_json::from_str::<Value>(caps.get(1).map(|m| m.as_str()).unwrap_or("")) else {
+    let Ok(value) = serde_json::from_str::<Value>(caps.get(1).map(|m| m.as_str()).unwrap_or(""))
+    else {
         return String::new();
     };
     value
@@ -695,7 +754,7 @@ pub async fn fetch_content(
         prove(client, source, session, chapter_url).await?;
     }
     if session.token.is_empty() {
-        token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+        token = renew_token(client, &guard.jar, source, session, chapter_url, false).await?;
         session.token = token.clone();
     }
 
@@ -718,7 +777,7 @@ pub async fn fetch_content(
     for _attempt in 0..5 {
         token = cookie_value(&guard.jar, &session.base_url, "novel_browser_token");
         if token.is_empty() {
-            token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+            token = renew_token(client, &guard.jar, source, session, chapter_url, false).await?;
         }
         if session.token != token {
             session.token = token.clone();
@@ -804,7 +863,12 @@ pub async fn fetch_content(
                     .unwrap_or(false);
                 let msg = body.get("msg").and_then(|v| v.as_str()).unwrap_or("");
                 if status.as_u16() == 403 && flag_captcha {
-                    solve_captcha(client, source, session, chapter_url).await?;
+                    let purpose = body
+                        .get("purpose")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    solve_captcha(client, source, session, chapter_url, &purpose).await?;
                     retry_header = Some("slider");
                     continue;
                 }
@@ -814,7 +878,8 @@ pub async fn fetch_content(
                     retry_header = Some("proof");
                     continue;
                 }
-                if flag_read_session || msg.contains("阅读会话") || msg.contains("刷新页面") {
+                if flag_read_session || msg.contains("阅读会话") || msg.contains("刷新页面")
+                {
                     if session_refreshes < 2 {
                         session_refreshes += 1;
                         if let Ok(html) = fetch_chapter_page(client, source, chapter_url).await {
@@ -831,7 +896,8 @@ pub async fn fetch_content(
                 if renew_header == "1" || msg.contains("过期") || msg.contains("凭证") {
                     if !renew_retried {
                         renew_retried = true;
-                        token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+                        token = renew_token(client, &guard.jar, source, session, chapter_url, true)
+                            .await?;
                         session.token = token;
                         retry_header = Some("renew");
                         continue;
@@ -843,7 +909,8 @@ pub async fn fetch_content(
                     if !renew_retried {
                         // 只在确属 403 且未续期过时尝试一次续期，避免原来的 6 次重试拖到 1 分钟
                         renew_retried = true;
-                        token = renew_token(client, &guard.jar, source, session, chapter_url).await?;
+                        token = renew_token(client, &guard.jar, source, session, chapter_url, true)
+                            .await?;
                         session.token = token;
                         retry_header = Some("renew");
                         continue;
@@ -863,3 +930,179 @@ pub async fn fetch_content(
     Err(format!("章节正文抓取失败：{}", last_err))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_source(base_url: &str) -> BookSource {
+        let raw = json!({
+            "bookSourceName": "front-guard-test",
+            "bookSourceUrl": base_url,
+        });
+        let (mut source, _) = crate::rules::legado::convert_legado(&raw).expect("转换测试书源");
+        source.timeout_ms = Some(3_000);
+        source
+    }
+
+    fn test_session(base_url: &str) -> FrontGuardSession {
+        let config = FrontGuardConfig {
+            base_url: base_url.to_string(),
+            ..Default::default()
+        };
+        let mut session = FrontGuardSession::new(&config);
+        session.token = "stale".into();
+        session
+    }
+
+    fn spawn_renew_server(
+        requests: usize,
+        set_cookie: Option<&'static str>,
+    ) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("监听测试端口");
+        let base_url = format!("http://{}", listener.local_addr().expect("读取测试端口"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().expect("接受续期请求");
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("设置读取超时");
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let read = stream.read(&mut buf).expect("读取续期请求");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                assert!(
+                    request.starts_with("post /browser/renew "),
+                    "request={request}"
+                );
+                assert!(
+                    request.contains("x-browser-token: stale"),
+                    "request={request}"
+                );
+
+                let body = r#"{"code":200}"#;
+                let cookie = set_cookie
+                    .map(|value| format!("Set-Cookie: {value}\r\n"))
+                    .unwrap_or_default();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("写入续期响应");
+            }
+        });
+        (base_url, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn existing_token_is_reused_without_forcing_renewal() {
+        let base_url = "http://127.0.0.1:9";
+        let jar = Arc::new(Jar::default());
+        jar.add_cookie_str(
+            "novel_browser_token=stale; Path=/",
+            &Url::parse(&format!("{base_url}/")).expect("解析测试地址"),
+        );
+        let client = Client::builder()
+            .cookie_provider(jar.clone())
+            .build()
+            .expect("创建测试客户端");
+        let source = test_source(base_url);
+        let mut session = test_session(base_url);
+
+        let token = renew_token(
+            &client,
+            jar.as_ref(),
+            &source,
+            &mut session,
+            &format!("{base_url}/book/1/2.html"),
+            false,
+        )
+        .await
+        .expect("复用已有 token");
+
+        assert_eq!(token, "stale");
+        assert_eq!(session.token, "stale");
+    }
+
+    #[tokio::test]
+    async fn forced_renewal_requests_and_rotates_existing_token() {
+        let (base_url, hits, server) =
+            spawn_renew_server(1, Some("novel_browser_token=fresh; Path=/"));
+        let jar = Arc::new(Jar::default());
+        jar.add_cookie_str(
+            "novel_browser_token=stale; Path=/",
+            &Url::parse(&format!("{base_url}/")).expect("解析测试地址"),
+        );
+        let client = Client::builder()
+            .cookie_provider(jar.clone())
+            .build()
+            .expect("创建测试客户端");
+        let source = test_source(&base_url);
+        let mut session = test_session(&base_url);
+
+        let token = renew_token(
+            &client,
+            jar.as_ref(),
+            &source,
+            &mut session,
+            &format!("{base_url}/book/1/2.html"),
+            true,
+        )
+        .await
+        .expect("强制续期");
+
+        server.join().expect("测试服务结束");
+        assert_eq!(token, "fresh");
+        assert_eq!(session.token, "fresh");
+        assert!(!session.registered);
+        assert!(!session.verified);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn forced_renewal_does_not_accept_the_same_stale_token() {
+        let (base_url, hits, server) = spawn_renew_server(4, None);
+        let jar = Arc::new(Jar::default());
+        jar.add_cookie_str(
+            "novel_browser_token=stale; Path=/",
+            &Url::parse(&format!("{base_url}/")).expect("解析测试地址"),
+        );
+        let client = Client::builder()
+            .cookie_provider(jar.clone())
+            .build()
+            .expect("创建测试客户端");
+        let source = test_source(&base_url);
+        let mut session = test_session(&base_url);
+
+        let err = renew_token(
+            &client,
+            jar.as_ref(),
+            &source,
+            &mut session,
+            &format!("{base_url}/book/1/2.html"),
+            true,
+        )
+        .await
+        .expect_err("未签发新 token 时必须失败");
+
+        server.join().expect("测试服务结束");
+        assert!(err.contains("未签发新 token"), "err={err}");
+        assert_eq!(session.token, "stale");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+}

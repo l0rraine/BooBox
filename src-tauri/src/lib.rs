@@ -2,6 +2,7 @@ mod cache;
 mod db;
 mod models;
 mod rules;
+mod tts;
 
 use cache::CacheManager;
 use db::Db;
@@ -104,38 +105,56 @@ fn apply_guard_result(
         .ok_or_else(|| "读取书源失败".to_string())
 }
 
-/// 对单个书源执行 Cloudflare 验证（打开验证窗口 / 验证页），成功后把放行 Cookie 写回书源。
-async fn verify_cloudflare(
+/// 对单个书源执行站点验证（打开验证窗口 / 验证页），成功后把放行 Cookie 写回书源。
+/// `kind` 决定成功判据：Cloudflare 依赖 cf_clearance，通用站点验证依赖 Cookie 变化 + 探针落地。
+async fn verify_site(
     app: &tauri::AppHandle,
     state: &AppState,
     source: &SourceRecord,
     challenge_url: &str,
+    kind: GuardKind,
 ) -> Result<SourceRecord, String> {
     let ua = engine::effective_ua(&source.rule);
-    let outcome =
-        siteguard::run_guard(app, &state.siteguard, challenge_url, GuardKind::Cloudflare, &ua)
-            .await?;
+    let outcome = siteguard::run_guard(app, &state.siteguard, challenge_url, kind, &ua).await?;
     if outcome.cookies.is_empty() {
-        return Err("Cloudflare 验证通过但未采集到 Cookie".into());
+        return Err("验证通过但未采集到 Cookie".into());
     }
     apply_guard_result(
         &state.db,
         &source.id,
-        GuardKind::Cloudflare.as_str(),
+        kind.as_str(),
         &outcome.cookies,
         &outcome.user_agent,
     )
 }
 
-/// 把引擎里的 Cloudflare 挑战标记转换成用户能看懂的提示。
+/// 引擎抛出的验证错误：Cloudflare 走原通道，通用站点验证走 Site 通道。
+async fn verify_for_error(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source: &SourceRecord,
+    err: &str,
+) -> Result<SourceRecord, String> {
+    let Some((_host, url, _detail)) = siteguard::parse_site_error(err) else {
+        return Err("不是站点验证错误".into());
+    };
+    let kind = if siteguard::parse_cf_error(err).is_some() {
+        GuardKind::Cloudflare
+    } else {
+        GuardKind::Site
+    };
+    verify_site(app, state, source, &url, kind).await
+}
+
+/// 把引擎里的站点验证标记转换成用户能看懂的提示。
 fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
-    if let Some((host, _)) = siteguard::parse_cf_error(msg) {
+    if let Some((host, _url, detail)) = siteguard::parse_site_error(msg) {
         let host_part = if host.is_empty() { "目标站点".to_string() } else { host };
         return match verify_err {
-            Some(e) => format!("{} 需要 Cloudflare 人机验证，但验证未通过：{}", host_part, e),
+            Some(e) => format!("{} 需要人机验证（{}），但验证未通过：{}", host_part, detail, e),
             None => format!(
-                "{} 需要 Cloudflare 人机验证；请在验证窗口 / 验证页完成验证后重试",
-                host_part
+                "{} 需要人机验证（{}）；请在验证窗口 / 验证页完成验证后重试",
+                host_part, detail
             ),
         };
     }
@@ -234,6 +253,37 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
     s.max_retries = s.max_retries.min(5);
     s.prefetch_chapters = s.prefetch_chapters.clamp(0, 5);
+    // 丢弃已不存在的检测器 id（升级后检测器被移除时避免残留），全空则恢复默认全开。
+    // 自定义检测器先清洗：id 非法、重复、校验不过的一律丢掉。
+    let mut seen_custom = std::collections::HashSet::new();
+    s.custom_detectors.retain(|c| {
+        rules::verify::validate_custom(c).is_ok() && seen_custom.insert(c.id.clone())
+    });
+    let custom_ids: Vec<String> = s.custom_detectors.iter().map(|c| c.id.clone()).collect();
+    let known: Vec<String> = rules::verify::builtin_ids()
+        .into_iter()
+        .chain(custom_ids.iter().cloned())
+        .collect();
+    s.guard_detectors.retain(|id| known.contains(id));
+    if s.guard_detectors.is_empty() {
+        s.guard_detectors = known.clone();
+    }
+    // 站点规则：host 小写化、丢弃已不存在的检测器 id；规则里的 id 去掉重复
+    let mut cleaned_rules = std::collections::BTreeMap::new();
+    for (host, ids) in s.guard_site_rules.iter() {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            continue;
+        }
+        let mut kept: Vec<String> = Vec::new();
+        for id in ids {
+            if known.contains(id) && !kept.contains(id) {
+                kept.push(id.clone());
+            }
+        }
+        cleaned_rules.insert(h, kept);
+    }
+    s.guard_site_rules = cleaned_rules;
     s
 }
 
@@ -250,26 +300,120 @@ fn get_source(state: State<'_, AppState>, id: String) -> Result<SourceRecord, St
         .ok_or_else(|| "书源不存在".to_string())
 }
 
+/// 新建一个空的 book-box/v1 书源骨架（选择器留给用户在详情页里填）
+#[tauri::command]
+fn create_source(state: State<'_, AppState>, name: String, url: String) -> Result<SourceRecord, String> {
+    let name = name.trim().to_string();
+    let url = url.trim().trim_end_matches('/').to_string();
+    if name.is_empty() || url.is_empty() {
+        return Err("书源名称和网址都不能为空".into());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("网址需要以 http:// 或 https:// 开头".into());
+    }
+    let id = legado::make_source_id(&name, &url);
+    if matches!(state.db.get_source(&id), Ok(Some(_))) {
+        return Err("同名同网址的书源已存在，直接编辑原书源即可".into());
+    }
+    let source = models::BookSource {
+        format: "book-box/v1".into(),
+        id,
+        name: name.clone(),
+        url,
+        enabled: true,
+        header: Default::default(),
+        timeout_ms: None,
+        max_retries: None,
+        search: Default::default(),
+        book_info: Default::default(),
+        toc: Default::default(),
+        content: Default::default(),
+        front_guard: None,
+        login_url: None,
+        cookies: Vec::new(),
+        needs_guard: false,
+    };
+    let raw = serde_json::to_value(&source).map_err(|e| e.to_string())?;
+    let report = models::ConversionReport {
+        source_name: name,
+        engine: "book-box/v1".into(),
+        summary: vec!["新建的空书源，请补全搜索 / 目录 / 正文选择器".into()],
+        ..Default::default()
+    };
+    state.db.save_source(&source, &report, &raw)
+}
+
+/// 判断一个 JSON 对象是不是 book-box 自有规则（而不是 Legado 书源）
+fn is_book_box_source(v: &serde_json::Value) -> bool {
+    if !v.is_object() {
+        return false;
+    }
+    let declared = v
+        .get("format")
+        .and_then(|f| f.as_str())
+        .map(|f| f.trim().eq_ignore_ascii_case("book-box/v1"))
+        .unwrap_or(false);
+    if declared {
+        return true;
+    }
+    // 没写 format 的老自有书源：靠规则结构特征识别
+    v.get("search").is_some() && v.get("toc").is_some() && v.get("content").is_some()
+}
+
 #[tauri::command]
 fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<ImportResult, String> {
-    let trimmed = payload.trim();
+    // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
+    let cleaned: String = payload
+        .trim_start_matches('\u{feff}')
+        .chars()
+        .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+        .map(|c| if c == '\u{00a0}' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Err("导入内容为空".into());
     }
-    let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("JSON 解析失败: {}", e))?;
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        let head: String = trimmed.chars().take(40).collect();
+        format!(
+            "JSON 解析失败: {}（内容 {} 字符，开头：{}）",
+            e,
+            trimmed.chars().count(),
+            head
+        )
+    })?;
     let list: Vec<(usize, serde_json::Value)> = match value {
         serde_json::Value::Array(items) => items.into_iter().enumerate().collect(),
         serde_json::Value::Object(ref map) => {
+            // 常见导出包装：{"format":"book-box/v1","sources":[...]} / {"rule":{...}} /
+            // {"bookSource":{...}} / 数据库 SourceRecord 形状（id/name/url/rule/report）。
+            // 这些都要能认出来，否则用户从详情页复制的 JSON 会报"无法识别"。
+            let unwrapped = map
+                .get("rule")
+                .filter(|v| v.is_object())
+                .or_else(|| map.get("bookSource").filter(|v| v.is_object()))
+                .or_else(|| map.get("source").filter(|v| v.is_object()));
             if map.contains_key("bookSourceUrl") || map.contains_key("bookSourceName") {
                 vec![(0, value.clone())]
             } else if let Some(serde_json::Value::Array(items)) = map.get("sources") {
                 items.iter().cloned().enumerate().collect()
+            } else if let Some(inner) = unwrapped {
+                vec![(0, inner.clone())]
+            } else if is_book_box_source(&value) {
+                vec![(0, value.clone())]
             } else {
-                return Err("无法识别的 Legado 书源格式：需要书源对象或书源数组".into());
+                return Err(
+                    "无法识别的书源格式：需要 Legado 书源对象 / 书源数组，或 book-box/v1 自有规则"
+                        .into(),
+                );
             }
         }
-        _ => return Err("无法识别的 Legado 书源格式".into()),
+        _ => {
+            return Err(
+                "无法识别的书源格式：需要 JSON 对象或 JSON 数组（Legado 书源或 book-box/v1 自有规则）"
+                    .into(),
+            )
+        }
     };
 
     let mut result = ImportResult {
@@ -280,6 +424,51 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
     for (idx, item) in list {
         if !item.is_object() {
             result.skipped.push(format!("第 {} 项不是对象，已跳过", idx + 1));
+            continue;
+        }
+        // 自有 book-box/v1 规则：原样反序列化直接入库，不做 Legado 转换
+        if is_book_box_source(&item) {
+            match serde_json::from_value::<models::BookSource>(item.clone()) {
+                Ok(mut source) => {
+                    if source.name.trim().is_empty() || source.url.trim().is_empty() {
+                        result
+                            .errors
+                            .push(format!("第 {} 项自有书源缺少 name 或 url", idx + 1));
+                        continue;
+                    }
+                    if source.id.trim().is_empty() {
+                        source.id = legado::make_source_id(&source.name, &source.url);
+                    }
+                    let name = source.name.clone();
+                    let mut report = models::ConversionReport {
+                        source_name: name.clone(),
+                        engine: "book-box/v1".into(),
+                        ..Default::default()
+                    };
+                    report
+                        .summary
+                        .push("自有 book-box/v1 规则，未做转换，原样导入".into());
+                    if let Ok(Some(existing)) = state.db.get_source(&source.id) {
+                        if source.cookies.is_empty() {
+                            source.cookies = existing.rule.cookies;
+                        }
+                        if source.login_url.is_none() {
+                            source.login_url = existing.rule.login_url;
+                        }
+                    }
+                    match state.db.save_source(&source, &report, &item) {
+                        Ok(record) => result.imported.push(record),
+                        Err(e) => result
+                            .errors
+                            .push(format!("第 {} 项《{}》保存失败: {}", idx + 1, name, e)),
+                    }
+                }
+                Err(e) => result.errors.push(format!(
+                    "第 {} 项自有 book-box/v1 规则解析失败: {}（缺字段请对照导出样例检查）",
+                    idx + 1,
+                    e
+                )),
+            }
             continue;
         }
         let name = item
@@ -333,6 +522,105 @@ fn set_source_enabled(state: State<'_, AppState>, id: String, enabled: bool) -> 
     state.db.set_source_enabled(&id, enabled)
 }
 
+/// 切换书源的「有验证」标记：打开后，内容为空时会跑验证检测器，命中则弹出验证窗口。
+#[tauri::command]
+fn set_source_needs_guard(
+    state: State<'_, AppState>,
+    id: String,
+    needs_guard: bool,
+) -> Result<SourceRecord, String> {
+    let rec = state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let mut rule = rec.rule.clone();
+    rule.needs_guard = needs_guard;
+    state.db.update_source_rule(&id, &rule)?;
+    state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
+/// 站点验证检测器清单（设置页与书源规则选择弹窗渲染用）。
+/// 内置注册表 + 用户在设置页添加的自定义检测器，统一结构返回。
+#[tauri::command]
+fn list_guard_detectors(state: State<'_, AppState>) -> Vec<rules::verify::DetectorInfo> {
+    rules::verify::list_detectors(&state.settings().custom_detectors)
+}
+
+/// 新增或替换一个自定义检测器（设置页「添加检测规则」）。
+#[tauri::command]
+fn add_custom_detector(
+    state: State<'_, AppState>,
+    detector: rules::verify::CustomDetector,
+) -> Result<AppSettings, String> {
+    rules::verify::validate_custom(&detector)?;
+    let mut s = state.settings();
+    if s.custom_detectors.iter().any(|c| c.id == detector.id) {
+        return Err("该检测器 id 已存在".into());
+    }
+    if s.custom_detectors.iter().any(|c| c.name == detector.name) {
+        return Err("已有同名检测器".into());
+    }
+    s.custom_detectors.push(detector.clone());
+    // 新加的检测器默认全局启用，否则用户添加完发现书源弹窗里看不到它
+    s.guard_detectors.push(detector.id);
+    save_and_apply_settings(&state, s)
+}
+
+/// 删除一个自定义检测器，并从全局开关与各站点规则里一并清掉。
+#[tauri::command]
+fn remove_custom_detector(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AppSettings, String> {
+    let mut s = state.settings();
+    if !s.custom_detectors.iter().any(|c| c.id == id) {
+        return Err("检测器不存在".into());
+    }
+    s.custom_detectors.retain(|c| c.id != id);
+    s.guard_detectors.retain(|d| *d != id);
+    for ids in s.guard_site_rules.values_mut() {
+        ids.retain(|d| *d != id);
+    }
+    save_and_apply_settings(&state, s)
+}
+
+/// 设置某个站点的验证检测器选择（按 host 持久化）。
+/// `detectors` 传 null 表示删除该站单独配置，恢复「沿用全局开关」。
+#[tauri::command]
+fn set_site_guard_rule(
+    state: State<'_, AppState>,
+    host: String,
+    detectors: Option<Vec<String>>,
+) -> Result<AppSettings, String> {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return Err("站点 host 不能为空".into());
+    }
+    let mut s = state.settings();
+    match detectors {
+        None => {
+            s.guard_site_rules.remove(&h);
+        }
+        Some(ids) => {
+            s.guard_site_rules.insert(h, ids);
+        }
+    }
+    save_and_apply_settings(&state, s)
+}
+
+/// 落库并刷新内存里的设置快照（sanitize 会顺带清洗非法值）。
+fn save_and_apply_settings(state: &AppState, s: AppSettings) -> Result<AppSettings, String> {
+    let clean = sanitize_settings(s);
+    state.db.save_settings(&clean)?;
+    if let Ok(mut guard) = state.settings.lock() {
+        *guard = clean.clone();
+    }
+    Ok(clean)
+}
+
 #[tauri::command]
 async fn test_source(
     app: tauri::AppHandle,
@@ -358,14 +646,20 @@ async fn test_source(
         };
         engine::run_source_test(&ctx, &record.rule, &keyword).await
     };
-    // 若试跑中遇到 Cloudflare 挑战：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
-    let cf = result
+    // 若试跑中遇到站点验证：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
+    let blocked = result
         .steps
         .iter()
-        .find_map(|s| if s.ok { None } else { siteguard::parse_cf_error(&s.message) });
-    if let Some((_host, url)) = cf {
+        .find_map(|s| if s.ok { None } else { siteguard::parse_site_error(&s.message) });
+    if let Some((_host, _url, _detail)) = blocked {
         let mut verify_err: Option<String> = None;
-        match verify_cloudflare(&app, &state, &record, &url).await {
+        let err_msg = result
+            .steps
+            .iter()
+            .find(|s| !s.ok && siteguard::parse_site_error(&s.message).is_some())
+            .map(|s| s.message.clone())
+            .unwrap_or_default();
+        match verify_for_error(&app, &state, &record, &err_msg).await {
             Ok(updated) => {
                 record = updated;
                 let ctx = EngineContext {
@@ -379,12 +673,12 @@ async fn test_source(
             Err(e) => verify_err = Some(e),
         }
         for step in result.steps.iter_mut() {
-            if !step.ok && siteguard::parse_cf_error(&step.message).is_some() {
+            if !step.ok && siteguard::parse_site_error(&step.message).is_some() {
                 step.message = humanize_site_error(&step.message, verify_err.as_deref());
             }
         }
         if !result.ok && verify_err.is_some() {
-            result.summary = "试跑失败：站点要求 Cloudflare 验证且验证未通过".into();
+            result.summary = "试跑失败：站点要求人机验证且验证未通过".into();
         }
     }
     let msg = result.summary.clone();
@@ -447,14 +741,20 @@ async fn search_books(
     let mut results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
         futures::future::join_all(futs).await;
 
-    // 遇到 Cloudflare 挑战的书源：依次打开验证窗口 / 验证页，通过后自动重试该源
+    // 遇到站点验证的书源：依次打开验证窗口 / 验证页，通过后自动重试该源
     for i in 0..results.len() {
-        let cf_url = match &results[i].1 {
-            Err(e) => siteguard::parse_cf_error(e).map(|(_, u)| u),
-            Ok(_) => None,
+        let blocked = match &results[i].1 {
+            Err(e) => siteguard::parse_site_error(e).is_some(),
+            Ok(_) => false,
         };
-        let Some(url) = cf_url else { continue };
-        match verify_cloudflare(&app, &state, &results[i].0, &url).await {
+        if !blocked {
+            continue;
+        }
+        let err_msg = match &results[i].1 {
+            Err(e) => e.clone(),
+            Ok(_) => continue,
+        };
+        match verify_for_error(&app, &state, &results[i].0, &err_msg).await {
             Ok(updated) => {
                 let started = Instant::now();
                 let ctx = EngineContext {
@@ -492,12 +792,18 @@ async fn search_books(
                 items.append(&mut found);
             }
             Err(e) => {
+                let mut msg = humanize_site_error(&e, None);
+                let lower = msg.to_lowercase();
+                if lower.contains("请求超时") || lower.contains("timeout") || lower.contains("timed out") {
+                    let limit = source.rule.timeout_ms.unwrap_or(settings.timeout_ms);
+                    msg = format!("{}（单次请求上限 {} ms，可在「设置 → 请求超时」调整）", msg, limit);
+                }
                 timings.push(SourceTiming {
                     source_id: source.id.clone(),
                     source_name: source.name.clone(),
                     ms,
                     count: 0,
-                    error: Some(humanize_site_error(&e, None)),
+                    error: Some(msg),
                 });
             }
         }
@@ -551,9 +857,9 @@ async fn refresh_book(
             Ok(d) => break d,
             Err(e) => {
                 if !detail_retry {
-                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                    if siteguard::parse_site_error(&e).is_some() {
                         detail_retry = true;
-                        match verify_cloudflare(&app, &state, &source, &url).await {
+                        match verify_for_error(&app, &state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -591,9 +897,9 @@ async fn refresh_book(
             Ok(t) => break t,
             Err(e) => {
                 if !toc_retry {
-                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                    if siteguard::parse_site_error(&e).is_some() {
                         toc_retry = true;
-                        match verify_cloudflare(&app, &state, &source, &url).await {
+                        match verify_for_error(&app, &state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -683,9 +989,9 @@ async fn get_chapter_content(
             Ok(f) => break f,
             Err(e) => {
                 if !content_retry {
-                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                    if siteguard::parse_site_error(&e).is_some() {
                         content_retry = true;
-                        match verify_cloudflare(&app, &state, &source, &url).await {
+                        match verify_for_error(&app, &state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -718,9 +1024,13 @@ fn update_reading_progress(
     book_id: String,
     idx: i64,
     title: String,
+    page_idx: Option<i64>,
+    scroll_pct: Option<f64>,
 ) -> Result<Book, String> {
     // 仅保存进度不代表正在阅读；阅读让路由 get_chapter_content 触发
-    state.db.update_progress(&book_id, idx, &title)?;
+    let page = page_idx.map(|p| p.max(0));
+    let pct = scroll_pct.map(|p| if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 });
+    state.db.update_progress(&book_id, idx, &title, page, pct)?;
     state
         .db
         .get_book(&book_id)?
@@ -740,12 +1050,7 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
-    let clean = sanitize_settings(settings);
-    state.db.save_settings(&clean)?;
-    if let Ok(mut guard) = state.settings.lock() {
-        *guard = clean.clone();
-    }
-    Ok(clean)
+    save_and_apply_settings(&state, settings)
 }
 
 #[tauri::command]
@@ -791,9 +1096,9 @@ async fn refresh_single_book(
                 Ok(d) => break d,
                 Err(e) => {
                     if detail_retry {
-                        if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                        if siteguard::parse_site_error(&e).is_some() {
                             detail_retry = false;
-                            match verify_cloudflare(app, state, &source, &url).await {
+                            match verify_for_error(app, state, &source, &e).await {
                                 Ok(updated) => {
                                     source = updated;
                                     continue;
@@ -835,9 +1140,9 @@ async fn refresh_single_book(
             Ok(t) => break t,
             Err(e) => {
                 if toc_retry {
-                    if let Some((_, url)) = siteguard::parse_cf_error(&e) {
+                    if siteguard::parse_site_error(&e).is_some() {
                         toc_retry = false;
-                        match verify_cloudflare(app, state, &source, &url).await {
+                        match verify_for_error(app, state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -1124,19 +1429,150 @@ fn safe_font_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 
-/// 把前端读到的字体字节落盘到应用数据目录，返回字体记录（id 取内容哈希前 16 位，重复导入自动复用）。
-#[tauri::command]
-fn save_custom_font(
-    app: tauri::AppHandle,
-    name: String,
-    ext: String,
-    data_base64: String,
-) -> Result<CustomFont, String> {
-    use base64::Engine;
+/// 按字体标识（内容哈希前 16 位）在字体目录里找落盘文件。
+fn find_font_file(app: &tauri::AppHandle, id: &str) -> Result<std::path::PathBuf, String> {
+    let id = safe_font_id(id)?;
+    let dir = font_dir(app)?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if stem == id && path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    Err("字体文件不存在，请重新导入".to_string())
+}
 
-    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    if !["ttf", "otf", "ttc", "woff", "woff2"].contains(&ext.as_str()) {
-        return Err("只支持 ttf / otf / ttc / woff / woff2 字体文件".into());
+fn normalize_font_ext(ext: &str) -> Result<&'static str, String> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match lower.as_str() {
+        "ttf" => Ok("ttf"),
+        "otf" => Ok("otf"),
+        "ttc" => Ok("ttc"),
+        "woff" => Ok("woff"),
+        "woff2" => Ok("woff2"),
+        _ => Err("只支持 ttf / otf / ttc / woff / woff2 字体文件".into()),
+    }
+}
+
+/// 按文件头魔数识别字体格式，返回扩展名；不是字体时返回 None。
+fn sniff_font_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let head = &bytes[..4];
+    if head == b"wOFF" {
+        return Some("woff");
+    }
+    if head == b"wOF2" {
+        return Some("woff2");
+    }
+    if head == b"ttcf" {
+        return Some("ttc");
+    }
+    if head == b"OTTO" {
+        return Some("otf");
+    }
+    if head == [0x00, 0x01, 0x00, 0x00] || head == b"true" || head == b"typ1" {
+        return Some("ttf");
+    }
+    None
+}
+
+/// 部分中文字体把 vhea 表版本写成 0x00010001，Android WebView 的 OTS 校验会直接拒绝整份字体
+/// （前端表现为 FontFace 报 “Invalid font data in ArrayBuffer.”）。OTS 只认 0x00010000 / 0x00011000，
+/// 两个版本的 vhea 布局一致，这里统一按 1.1 修正为 0x00011000。
+const VHEA_BAD_VERSION: [u8; 4] = [0x00, 0x01, 0x00, 0x01];
+const VHEA_FIXED_VERSION: [u8; 4] = [0x00, 0x01, 0x10, 0x00];
+
+fn sfnt_num_tables(header: &[u8]) -> Option<usize> {
+    if header.len() < 12 {
+        return None;
+    }
+    let sig = &header[..4];
+    if !(sig == [0x00, 0x01, 0x00, 0x00] || sig == b"OTTO" || sig == b"true" || sig == b"typ1") {
+        return None;
+    }
+    Some(u16::from_be_bytes([header[4], header[5]]) as usize)
+}
+
+/// 在完整字体字节里定位需要修正的 vhea 版本字段，返回文件内偏移。
+fn find_bad_vhea_offset(bytes: &[u8]) -> Option<usize> {
+    let num = sfnt_num_tables(bytes)?;
+    let dir_end = 12usize.checked_add(num.checked_mul(16)?)?;
+    if num == 0 || bytes.len() < dir_end {
+        return None;
+    }
+    for i in 0..num {
+        let rec = 12 + i * 16;
+        if &bytes[rec..rec + 4] == b"vhea" {
+            let off = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().ok()?) as usize;
+            let len = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().ok()?) as usize;
+            if len >= 4 && off.checked_add(4)? <= bytes.len() && bytes[off..off + 4] == VHEA_BAD_VERSION {
+                return Some(off);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 从已打开文件里定位需要修正的 vhea 版本字段（供分片读取时按需打补丁，不改磁盘文件）。
+fn find_bad_vhea_offset_in_file(file: &mut std::fs::File) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut header = [0u8; 12];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_exact(&mut header).ok()?;
+    let num = sfnt_num_tables(&header)?;
+    if num == 0 || num > 4096 {
+        return None;
+    }
+    let mut dir = vec![0u8; num * 16];
+    file.read_exact(&mut dir).ok()?;
+    for i in 0..num {
+        let rec = i * 16;
+        if &dir[rec..rec + 4] == b"vhea" {
+            let off = u32::from_be_bytes(dir[rec + 8..rec + 12].try_into().ok()?) as u64;
+            let len = u32::from_be_bytes(dir[rec + 12..rec + 16].try_into().ok()?);
+            if len < 4 {
+                return None;
+            }
+            let mut ver = [0u8; 4];
+            file.seek(SeekFrom::Start(off)).ok()?;
+            file.read_exact(&mut ver).ok()?;
+            if ver == VHEA_BAD_VERSION {
+                return Some(off);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 导入落盘前修正常见的 OTS 拒绝项，保证真机 WebView 能加载。
+fn patch_font_for_webview(bytes: &mut [u8]) {
+    if let Some(off) = find_bad_vhea_offset(bytes) {
+        bytes[off..off + 4].copy_from_slice(&VHEA_FIXED_VERSION);
+    }
+}
+
+/// 接收分片上传的字体字节（每片 ≤ 1MB，避免大字体整段 base64 走 IPC 在真机 WebView 里卡死/失败）。
+/// index == 0 时新建临时文件，之后按序追加；完成后调用 custom_font_import_finish 落盘。
+#[tauri::command]
+fn custom_font_import_chunk(
+    app: tauri::AppHandle,
+    token: String,
+    index: u32,
+    data_base64: String,
+) -> Result<(), String> {
+    use base64::Engine;
+    use std::io::Write;
+
+    let token = safe_font_id(&token)?;
+    if token.len() < 8 {
+        return Err("导入标识非法".into());
     }
     let payload = data_base64.trim();
     let payload = payload
@@ -1146,15 +1582,58 @@ fn save_custom_font(
         .unwrap_or(payload);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.as_bytes())
-        .map_err(|e| format!("字体数据解析失败: {}", e))?;
+        .map_err(|e| format!("字体分片解析失败: {}", e))?;
+    let dir = font_dir(&app)?;
+    let part = dir.join(format!(".import-{}.part", token));
+    let existing = if index == 0 {
+        0u64
+    } else {
+        std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+    };
+    if existing + bytes.len() as u64 > 60 * 1024 * 1024 {
+        let _ = std::fs::remove_file(&part);
+        return Err("字体文件过大（上限 60MB）".into());
+    }
+    let mut file = if index == 0 {
+        std::fs::File::create(&part)
+    } else {
+        std::fs::OpenOptions::new().append(true).open(&part)
+    }
+    .map_err(|e| format!("写入字体分片失败: {}", e))?;
+    file.write_all(&bytes)
+        .and_then(|_| file.flush())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("写入字体分片失败: {}", e)
+        })
+}
+
+/// 合并分片：校验字体魔数、计算内容哈希、挪到正式文件名，返回字体记录。
+#[tauri::command]
+fn custom_font_import_finish(
+    app: tauri::AppHandle,
+    token: String,
+    name: String,
+    ext: String,
+) -> Result<CustomFont, String> {
+    let token = safe_font_id(&token)?;
+    let dir = font_dir(&app)?;
+    let part = dir.join(format!(".import-{}.part", token));
+    let mut bytes = std::fs::read(&part).map_err(|e| format!("读取字体临时文件失败: {}", e))?;
+    let _ = std::fs::remove_file(&part);
     if bytes.len() < 512 {
         return Err("字体文件为空或已损坏".into());
     }
     if bytes.len() > 60 * 1024 * 1024 {
         return Err("字体文件过大（上限 60MB）".into());
     }
+    let sniffed = sniff_font_ext(&bytes)
+        .ok_or_else(|| "不是有效的字体文件（支持 ttf / otf / ttc / woff / woff2）".to_string())?;
+    patch_font_for_webview(&mut bytes);
+    // 以文件头识别的格式为准，避免用户把 .ttf 改名成别的后缀时 Content-Type 不匹配
+    let _ = normalize_font_ext(&ext)?;
+    let ext = sniffed;
     let id = sha256_hex(&bytes)[..16].to_string();
-    let dir = font_dir(&app)?;
     let path = dir.join(format!("{}.{}", id, ext));
     if !path.exists() {
         std::fs::write(&path, &bytes).map_err(|e| format!("保存字体失败: {}", e))?;
@@ -1172,27 +1651,54 @@ fn save_custom_font(
     })
 }
 
-/// 读回字体字节（base64），前端用 FontFace 注册到 document.fonts。
+/// 取消未完成的字体导入，删掉临时分片。
+/// 分片读取已导入的字体（base64），前端拼成 ArrayBuffer 后直接交给 FontFace。
+/// 不走自定义协议 / 网络栈，避免部分真机 WebView 对 localhost 字体 URL 的拦截。
 #[tauri::command]
-fn read_custom_font(app: tauri::AppHandle, id: String) -> Result<String, String> {
+fn custom_font_read_chunk(
+    app: tauri::AppHandle,
+    id: String,
+    offset: u64,
+    len: u32,
+) -> Result<String, String> {
     use base64::Engine;
+    use std::io::{Read, Seek, SeekFrom};
 
-    let id = safe_font_id(&id)?;
-    let dir = font_dir(&app)?;
-    let mut found: Option<std::path::PathBuf> = None;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            if stem == id {
-                found = Some(path);
-                break;
+    let path = find_font_file(&app, &id)?;
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("打开字体文件失败: {}", e))?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = offset.min(total);
+    let take = (len as u64).min(total - start).min(2 * 1024 * 1024) as usize;
+    let patch_at = find_bad_vhea_offset_in_file(&mut file);
+    let mut buf = vec![0u8; take];
+    if take > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("定位字体文件失败: {}", e))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("读取字体文件失败: {}", e))?;
+    }
+    // 旧版本导入、尚未落盘修正的字体：读取时实时修正 vhea 版本，无需用户重新导入
+    if let Some(off) = patch_at {
+        let chunk_end = start + take as u64;
+        let patch_end = off + 4;
+        let ov_start = off.max(start);
+        let ov_end = patch_end.min(chunk_end);
+        if ov_start < ov_end {
+            for abs in ov_start..ov_end {
+                let idx = (abs - start) as usize;
+                buf[idx] = VHEA_FIXED_VERSION[(abs - off) as usize];
             }
         }
     }
-    let path = found.ok_or_else(|| "字体文件不存在，请重新导入".to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取字体失败: {}", e))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(base64::engine::general_purpose::STANDARD.encode(&buf))
+}
+
+#[tauri::command]
+fn custom_font_import_cancel(app: tauri::AppHandle, token: String) -> Result<(), String> {
+    let token = safe_font_id(&token)?;
+    let dir = font_dir(&app)?;
+    let _ = std::fs::remove_file(dir.join(format!(".import-{}.part", token)));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1223,6 +1729,41 @@ fn clear_cache(state: State<'_, AppState>) -> Result<AppOverview, String> {
 fn read_text_file(path: String) -> Result<String, String> {
     let clean = path.trim().trim_start_matches("file://").to_string();
     std::fs::read_to_string(&clean).map_err(|e| format!("读取文件失败: {}", e))
+}
+
+/// 从网址拉取书源 JSON（远程书源列表），返回原始文本交给导入流程清洗解析
+#[tauri::command]
+async fn fetch_source_text(url: String) -> Result<String, String> {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("请输入以 http:// 或 https:// 开头的地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(
+            "Mozilla/5.0 (Linux; Android 14; SM-S9080) AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/120.0.0.0 Mobile Safari/537.36",
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(u)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", e))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {}", e))?;
+    if !status.is_success() {
+        let head: String = text.chars().take(150).collect();
+        return Err(format!("HTTP {}：{}", status.as_u16(), head));
+    }
+    if text.trim().is_empty() {
+        return Err("网址返回了空内容".into());
+    }
+    Ok(text)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1425,6 +1966,45 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .register_uri_scheme_protocol("bbfont", |ctx, request| {
+            use tauri::http::{header, Response, StatusCode};
+            let fail = |status: StatusCode, body: &str| -> Response<Vec<u8>> {
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(body.as_bytes().to_vec())
+                    .unwrap()
+            };
+            let id = request.uri().path().trim_matches('/');
+            match find_font_file(ctx.app_handle(), id) {
+                Ok(path) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("ttf")
+                            .to_ascii_lowercase();
+                        let mime = match ext.as_str() {
+                            "otf" => "font/otf",
+                            "ttc" => "font/collection",
+                            "woff" => "font/woff",
+                            "woff2" => "font/woff2",
+                            _ => "font/ttf",
+                        };
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(bytes)
+                            .unwrap()
+                    }
+                    Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("读取字体失败: {}", e)),
+                },
+                Err(e) => fail(StatusCode::NOT_FOUND, &e),
+            }
+        })
         .setup(|app| {
             use tauri::Manager;
             let data_dir = app
@@ -1453,6 +2033,7 @@ pub fn run() {
                 scheduler,
                 cache: CacheManager::new(),
             });
+            app.manage(tts::TtsState::new());
             Ok(())
         })
         .plugin(
@@ -1463,9 +2044,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_sources,
             get_source,
+            create_source,
             import_legado_source,
+            fetch_source_text,
             delete_source,
             set_source_enabled,
+            set_source_needs_guard,
+            list_guard_detectors,
+            add_custom_detector,
+            remove_custom_detector,
+            set_site_guard_rule,
             test_source,
             search_books,
             add_book,
@@ -1482,8 +2070,10 @@ pub fn run() {
             clear_cache,
             read_text_file,
             cache_cover,
-            save_custom_font,
-            read_custom_font,
+            custom_font_import_chunk,
+            custom_font_import_finish,
+            custom_font_import_cancel,
+            custom_font_read_chunk,
             delete_custom_font,
             start_source_login,
             clear_source_cookies,
@@ -1496,7 +2086,11 @@ pub fn run() {
             get_cache_status,
             list_cache_jobs,
             get_scheduler_status,
-            reset_scheduler_cooldown
+            reset_scheduler_cooldown,
+            tts::tts_info,
+            tts::tts_model_download,
+            tts::tts_model_delete,
+            tts::tts_synth
         ])
         .run(tauri::generate_context!())
         .expect("error while running book-box");
@@ -1507,6 +2101,48 @@ mod integration_tests {
     use super::*;
     use crate::rules::engine::{run_source_test, EngineContext};
     use crate::rules::legado::convert_legado;
+
+    /// 自有 book-box/v1 规则必须能被导入入口识别并原样反序列化
+    #[test]
+    fn book_box_native_source_is_recognized() {
+        let cases = [
+            serde_json::json!({
+                "format": "book-box/v1",
+                "id": "src_c65a12ac03995888",
+                "name": "书海阁（book.washai.net）",
+                "url": "https://book.washai.net",
+                "search": { "url": "https://book.washai.net/book/bookclass.html?k={{key}}", "list": "#bookList > article",
+                    "name": {"kind": "css", "expr": "h3 a", "attr": "text"},
+                    "bookUrl": {"kind": "css", "expr": "h3 a", "attr": "href"} },
+                "bookInfo": {},
+                "toc": { "list": "#bookIndexList > li", "name": {"kind": "css", "expr": "a", "attr": "ownText"},
+                    "url": {"kind": "css", "expr": "a", "attr": "href"} },
+                "content": { "content": {"kind": "json", "expr": "data.contentHtml"} },
+                "frontGuard": { "baseUrl": "https://book.washai.net" },
+                "needsGuard": true
+            }),
+            // 老自有书源可能没写 format
+            serde_json::json!({
+                "id": "src_old",
+                "name": "老书源",
+                "url": "https://example.com",
+                "search": { "url": "https://example.com/s?q={{key}}", "list": "ul li",
+                    "name": {"kind": "css", "expr": "a", "attr": "text"},
+                    "bookUrl": {"kind": "css", "expr": "a", "attr": "href"} },
+                "toc": { "list": "ul li", "name": {"kind": "css", "expr": "a", "attr": "text"},
+                    "url": {"kind": "css", "expr": "a", "attr": "href"} },
+                "content": { "content": {"kind": "css", "expr": "#content", "attr": "html"} }
+            }),
+        ];
+        for item in cases {
+            assert!(is_book_box_source(&item), "应识别为自有格式: {}", item);
+            let source: models::BookSource =
+                serde_json::from_value(item.clone()).expect("反序列化自有书源");
+            assert!(!source.name.is_empty() && !source.url.is_empty());
+            // 不能被误当成 Legado（Legado 转换会因为缺 bookSourceName 失败）
+            assert!(convert_legado(&item).is_err());
+        }
+    }
 
     #[tokio::test]
     #[ignore]
@@ -1530,6 +2166,51 @@ mod integration_tests {
             scheduler: &sched,
         };
         let result = run_source_test(&ctx, &source, "灵植").await;
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        assert!(result.ok, "试跑失败: {}", result.summary);
+    }
+
+    /// 篱笆好文学全链路：POST 搜索 → 详情 → 目录（分页）→ 正文（分页拼接）。
+    /// 首次访问会被 302 到 /challenge.php 做指纹验证；本测试直接带上已签发的
+    /// client_fingerprint Cookie，验证规则本身是否正确（验证链路另由检测器 + 守卫窗口覆盖）。
+    #[tokio::test]
+    #[ignore]
+    async fn live_libahao_full_chain() {
+        let raw = std::fs::read_to_string(r"D:\work\legado-bs-maker\sources\m.libahao22.com.json")
+            .expect("读取篱笆好书源");
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let item = if value.is_array() { value[0].clone() } else { value };
+        let (mut source, report) = convert_legado(&item).expect("转换书源");
+        println!("=== 转换报告 warnings ===\n{}", report.warnings.join("\n"));
+        // 确认 POST 搜索与正文分页规则被正确转换
+        assert_eq!(source.search.method.as_deref(), Some("POST"), "搜索应为 POST");
+        assert!(source.search.body.is_some(), "搜索应带 body 模板");
+        assert!(source.content.next_url.is_some(), "正文应支持分页");
+
+        // 预先签发一个放行 Cookie（服务端不校验指纹内容，任意 hash 均可）
+        let jar = Arc::new(Jar::default());
+        let client = engine::make_http_client(jar.clone()).unwrap();
+        let verify = client
+            .post("https://m.libahao22.com/challenge.php?redirect=https%3A%2F%2Fm.libahao22.com%2F")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .body("action=verify&fingerprint_hash=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&fingerprint_version=2.0&fingerprint_entropy=3.7000")
+            .send()
+            .await
+            .expect("提交指纹");
+        println!("指纹提交状态: {}", verify.status());
+        assert!(verify.status().is_success(), "指纹提交失败");
+
+        let guard = GuardState::new(jar);
+        let settings = AppSettings::default();
+        let sched = HostScheduler::new(None);
+        let ctx = EngineContext {
+            client: &client,
+            guard: &guard,
+            settings: &settings,
+            scheduler: &sched,
+        };
+        let result = run_source_test(&ctx, &source, "斗罗").await;
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
         assert!(result.ok, "试跑失败: {}", result.summary);
     }

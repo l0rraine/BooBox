@@ -90,6 +90,30 @@ body,
   height: 100%;
 }
 
+/* Android 状态栏留白：Tauri 的 Android WebView 里 env(safe-area-inset-top) 恒为 0，
+   状态栏可见时由原生把高度写进 --android-status-bar（见 src/lib/android.ts）。
+   PC 端该变量未定义，回退 0px，布局不受影响。
+
+   edge-to-edge 下状态栏本身透明，body 的 padding-top 会露出 body 背景色；
+   阅读页背景是浅色（护眼绿/纸色），若留白区仍是深色的 --ux-page，
+   状态栏就会变成一条黑带。::before 负责把留白区刷成页面真正在用的背景色。 */
+body {
+  box-sizing: border-box;
+  padding-top: var(--android-status-bar, 0px);
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--android-status-bar, 0px);
+  background: var(--android-status-bar-bg, var(--ux-page));
+  z-index: 9999;
+  pointer-events: none;
+}
+
 body {
   margin: 0;
   background: var(--ux-page);
@@ -288,8 +312,11 @@ html[data-theme="light"] .ambient::after {
   line-break: strict;
   word-break: normal;
   overflow-wrap: anywhere;
-  orphans: 2;
-  widows: 2;
+  /* 分页/分栏时允许段落在页底断开：orphans/widows 设为 2 会让两行的短段落
+     永远无法拆分，整段被推到下一页，页底留下近一段高度的空白。设为 1 后
+     段落可正常跨页，栏底被填满，孤行由 text-wrap: pretty 做柔性规避。 */
+  orphans: 1;
+  widows: 1;
   text-align: inherit;
   text-justify: inter-ideograph;
   text-spacing-trim: space-first;
@@ -307,6 +334,14 @@ html[data-theme="light"] .ambient::after {
 
 .reader-article p + p {
   margin-top: calc(var(--reader-line-height, 1.85) * 1em * var(--reader-paragraph-gap, 0.95));
+}
+
+/* 正在朗读的段落：底色 + 左侧竖线。只动背景与内阴影，不加 padding/边框，
+   避免朗读推进时行高变化导致重新分页、页面自己跳动。 */
+.reader-article p.tts-speaking {
+  background-color: rgb(var(--rd-accent-rgb) / 0.12);
+  box-shadow: inset 2px 0 0 rgb(var(--rd-accent-rgb) / 0.9);
+  border-radius: 3px;
 }
 
 /* ---------- 纸张、书边与书脊 ---------- */
@@ -612,6 +647,8 @@ html[data-theme="light"] .ambient::after {
   top: 50%;
   width: min(92vw, 560px);
   max-height: 86vh;
+  /* 弹窗主体用不透明底色：移动端 WebView 上背景模糊常失效，半透明会透出底下的页面文字显得杂乱 */
+  background: var(--ux-surface);
   transform: translate(-50%, -50%);
   border-radius: 24px;
   animation: dialogIn 0.3s var(--ux-spring) both;

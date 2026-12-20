@@ -1,20 +1,255 @@
 package com.bookbox.reader
 
+import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.util.Log
+import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : TauriActivity() {
   private var browserBridge: AndroidBrowserBridge? = null
+  private var ttsBridge: SystemTtsBridge? = null
+  private var mainWebView: WebView? = null
+  /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
+  private var ttsKeepAlive: Boolean = false
+  private var ttsWakeLock: PowerManager.WakeLock? = null
+
+  /**
+   * 前端期望的状态栏状态。
+   *
+   * 默认 false（显示）。只有阅读页在用户打开「隐藏状态栏」后才会置 true，
+   * 离开阅读页时由前端复位，所以书架、搜索等页面始终正常显示状态栏。
+   */
+  private var statusBarHidden: Boolean = false
+
+  /**
+   * 状态栏下方是否为浅色背景。
+   *
+   * edge-to-edge 下状态栏本身透明，颜色完全由 WebView 顶部留白区决定；
+   * 图标明暗必须跟着这个背景走，否则深色图标压在深色留白上会彻底看不见（表现为“状态栏黑黑一条、什么都没有”）。
+   */
+  private var statusBarLightBackground: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     browserBridge = AndroidBrowserBridge(this)
+    ttsBridge = SystemTtsBridge(this)
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    // 挖孔屏：不让窗口铺进刘海/摄像头开孔区域，避免阅读页标题被开孔遮挡
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      window.attributes = window.attributes.apply {
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+      }
+    }
+    applyStatusBar()
+    preloadOnnxRuntime()
+  }
+
+  /**
+   * 提前把 onnxruntime 装进进程。
+   *
+   * Rust 侧（ort 的 load-dynamic）在朗读时才 dlopen("libonnxruntime.so")，
+   * 在部分机型/WebView 进程上这一步会长时间阻塞，表现为朗读一直停在「准备中」。
+   * 这里由 Java 在启动时后台加载一次，之后 Rust 的 dlopen 命中已加载的库会立即返回。
+   */
+  private fun preloadOnnxRuntime() {
+    Thread({
+      val t0 = System.currentTimeMillis()
+      try {
+        System.loadLibrary("onnxruntime")
+        Log.i("BookBoxTts", "onnxruntime preloaded in ${System.currentTimeMillis() - t0}ms")
+      } catch (t: Throwable) {
+        Log.w("BookBoxTts", "onnxruntime preload failed after ${System.currentTimeMillis() - t0}ms: $t")
+      }
+    }, "onnx-preload").start()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    // 系统弹窗、下拉通知栏等会让状态栏重新出现，失焦回来后需要按当前期望状态再应用一次
+    if (hasFocus) applyStatusBar()
+  }
+
+  /**
+   * 朗读期间切后台或熄屏：
+   * 1) WryActivity.onPause 会调用 mWebView.onPause() 冻结 JS，导致当前音频播完后
+   *    onended 不触发、下一段不会合成。这里在朗读进行中立刻把 WebView 恢复运行。
+   * 2) 持一个 PARTIAL_WAKE_LOCK，避免熄屏后 CPU 休眠把合成/播放一起停掉。
+   */
+  override fun onPause() {
+    super.onPause()
+    if (ttsKeepAlive) {
+      try {
+        mainWebView?.resumeTimers()
+        mainWebView?.onResume()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    if (ttsKeepAlive) {
+      try {
+        mainWebView?.resumeTimers()
+        mainWebView?.onResume()
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  private fun setTtsKeepAlive(active: Boolean) {
+    ttsKeepAlive = active
+    if (active) {
+      acquireTtsWakeLock()
+      try {
+        mainWebView?.resumeTimers()
+        mainWebView?.onResume()
+      } catch (_: Throwable) {
+      }
+    } else {
+      releaseTtsWakeLock()
+    }
+  }
+
+  private fun acquireTtsWakeLock() {
+    try {
+      if (ttsWakeLock?.isHeld == true) return
+      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BookBox:tts")
+      lock.setReferenceCounted(false)
+      lock.acquire()
+      ttsWakeLock = lock
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun releaseTtsWakeLock() {
+    try {
+      if (ttsWakeLock?.isHeld == true) ttsWakeLock?.release()
+    } catch (_: Throwable) {
+    }
+    ttsWakeLock = null
+  }
+
+  /**
+   * 前端通过 window.__BBAndroidUi 调用。
+   *
+   * 只负责显隐 + 上报高度：WebView 铺满全屏（edge-to-edge）后状态栏会直接压在内容上，
+   * 而 Tauri 的 Android WebView 里 env(safe-area-inset-top) 恒为 0，前端拿不到安全区高度，
+   * 所以由原生把高度报给前端，前端统一在根节点留白。
+   */
+  private inner class UiJsInterface {
+    @JavascriptInterface
+    fun setStatusBarHidden(hidden: Boolean) {
+      runOnUiThread {
+        statusBarHidden = hidden
+        applyStatusBar()
+      }
+    }
+
+    /** 状态栏下方背景是否为浅色：决定图标用深色还是浅色。 */
+    @JavascriptInterface
+    fun setStatusBarLightBackground(light: Boolean) {
+      runOnUiThread {
+        statusBarLightBackground = light
+        applyStatusBar()
+      }
+    }
+
+    /** 状态栏高度（物理像素）。前端按 devicePixelRatio 换算成 CSS 像素。 */
+    @JavascriptInterface
+    fun statusBarHeight(): Int = statusBarHeightPx()
+
+    /** 朗读开始/停止时由前端通知：期间保持 WebView 运行并持有 WakeLock。 */
+    @JavascriptInterface
+    fun setTtsKeepAlive(active: Boolean) {
+      runOnUiThread { this@MainActivity.setTtsKeepAlive(active) }
+    }
+  }
+
+  /** 按 [statusBarHidden] 应用状态栏显隐。隐藏后仍可下拉临时唤出，松开后自动收回。 */
+  private fun applyStatusBar() {
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    // 图标明暗跟背景走：浅色背景 → 深色图标；深色背景 → 浅色图标
+    controller.isAppearanceLightStatusBars = statusBarLightBackground
+    controller.isAppearanceLightNavigationBars = statusBarLightBackground
+    if (statusBarHidden) {
+      controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+      controller.hide(WindowInsetsCompat.Type.statusBars())
+    } else {
+      controller.show(WindowInsetsCompat.Type.statusBars())
+    }
+  }
+
+  /**
+   * 状态栏高度（物理像素）。
+   *
+   * 优先取当前窗口 insets；edge-to-edge 下 insets 可能已被消费或尚未派发，
+   * 所以退回系统 `status_bar_height` 资源——这个值在所有 ROM 上都稳定可读。
+   */
+  private fun statusBarHeightPx(): Int {
+    val wv = mainWebView
+    if (wv != null) {
+      val fromInsets = ViewCompat.getRootWindowInsets(wv)
+        ?.getInsets(WindowInsetsCompat.Type.statusBars())
+        ?.top ?: 0
+      if (fromInsets > 0) return fromInsets
+    }
+    val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+    val fallback = if (id > 0) resources.getDimensionPixelSize(id) else 0
+    Log.i("BookBoxUi", "statusBarHeight=$fallback (res id=$id)")
+    return fallback
   }
 
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    mainWebView = webView
     browserBridge?.attachMain(webView)
+    try {
+      webView.addJavascriptInterface(UiJsInterface(), "__BBAndroidUi")
+    } catch (_: Throwable) {
+    }
+    // 朗读需要「一段播完自动播下一段」，没有用户手势的那种 play() 会被默认策略拦掉
+    try {
+      webView.settings.mediaPlaybackRequiresUserGesture = false
+    } catch (_: Throwable) {
+    }
+    try {
+      webView.addJavascriptInterface(PowerJsInterface(applicationContext), "__BBPower")
+    } catch (_: Throwable) {
+    }
+    try {
+      ttsBridge?.let { webView.addJavascriptInterface(it, "__BBTts") }
+    } catch (_: Throwable) {
+    }
+  }
+
+  /** 在主 WebView 里执行一段 JS（在 UI 线程排队）。原生回调前端统一走这里。 */
+  fun runJs(script: String) {
+    val wv = mainWebView ?: return
+    wv.post {
+      try {
+        wv.evaluateJavascript(script, null)
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
+  override fun onDestroy() {
+    releaseTtsWakeLock()
+    try {
+      ttsBridge?.shutdown()
+    } catch (_: Throwable) {
+    }
+    super.onDestroy()
   }
 }

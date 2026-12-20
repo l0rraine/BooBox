@@ -4,30 +4,36 @@ import {
   BookOpen,
   Check,
   Database,
+  Gauge,
   HardDrive,
   Info,
   Loader2,
   Monitor,
   Moon,
   Palette,
+  Plus,
   RefreshCw,
   Settings2,
+  ShieldCheck,
   Sun,
   Trash2,
   Type,
+  Volume2,
   Wifi,
 } from "lucide-react";
-import { PageHeader } from "@/components/PageHeader";
+import { PageHeader, IconButton } from "@/components/PageHeader";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { AddDetectorDialog } from "@/components/AddDetectorDialog";
+import { TtsSetupDialog } from "@/components/TtsSetupDialog";
 import { Badge, SectionCard, Segmented } from "@/components/ui/misc";
-import { Slider } from "@/components/ui/controls";
+import { Slider, Switch } from "@/components/ui/controls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { cleanError, formatMs } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { AppSettings, SchedulerStatus } from "@/lib/types";
+import type { AppSettings, CustomDetector, GuardDetector, SchedulerStatus } from "@/lib/types";
 
 const readerThemes: { value: AppSettings["readerTheme"]; label: string; bg: string; ink: string }[] = [
   { value: "paper", label: "日间", bg: "#F7F3EA", ink: "#2A2620" },
@@ -54,6 +60,9 @@ export function SettingsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
   const [schedulerLoading, setSchedulerLoading] = useState(false);
+  const [detectors, setDetectors] = useState<GuardDetector[]>([]);
+  const [addOpen, setAddOpen] = useState(false);
+  const [ttsOpen, setTtsOpen] = useState(false);
   const [resettingHost, setResettingHost] = useState<string | null>(null);
   const savedTimerRef = useRef<number | null>(null);
   const debounceRef = useRef<number | null>(null);
@@ -72,6 +81,55 @@ export function SettingsPage() {
   useEffect(() => {
     void loadSchedulerStatus();
   }, []);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        setDetectors(await api.listGuardDetectors());
+      } catch {
+        // 非 Tauri 环境忽略
+      }
+    })();
+  }, []);
+
+  const reloadDetectors = async () => {
+    try {
+      setDetectors(await api.listGuardDetectors());
+    } catch {
+      // 非 Tauri 环境忽略
+    }
+  };
+
+  /** 后端返回清洗后的完整设置，同步进 store，避免本地残留已被清掉的 id */
+  const applyServerSettings = (saved: AppSettings) => {
+    updateSettingsLocal(saved);
+  };
+
+  const addCustom = async (detector: CustomDetector) => {
+    const saved = await api.addCustomDetector(detector);
+    applyServerSettings(saved);
+    await reloadDetectors();
+    toast.success("已添加检测规则", `${detector.name}（默认全局启用）`);
+  };
+
+  const removeCustom = async (id: string, name: string) => {
+    try {
+      const saved = await api.removeCustomDetector(id);
+      applyServerSettings(saved);
+      await reloadDetectors();
+      toast.success("已删除检测规则", name);
+    } catch (e) {
+      toast.error("删除失败", cleanError(e));
+    }
+  };
+
+  const enabledDetectors = settings.guardDetectors ?? [];
+  const toggleDetector = (id: string, on: boolean) => {
+    const next = on
+      ? Array.from(new Set([...enabledDetectors, id]))
+      : enabledDetectors.filter((d) => d !== id);
+    void saveNow({ guardDetectors: next });
+  };
 
   const resetCooldown = async (host?: string) => {
     setResettingHost(host ?? "*");
@@ -104,8 +162,7 @@ export function SettingsPage() {
     savedTimerRef.current = window.setTimeout(() => setSaveState("idle"), 1800);
   };
 
-  const saveNow = async (patch: Partial<AppSettings>) => {
-    setSaveState("saving");
+  const saveNow = async (patch: Partial<AppSettings>) => {    setSaveState("saving");
     try {
       await persistSettings(patch);
       flashSaved();
@@ -114,6 +171,35 @@ export function SettingsPage() {
       toast.error("保存设置失败", cleanError(e));
     }
   };
+
+  // ---------- 朗读相关派生值 ----------
+  const ttsSpeed = settings.ttsSpeed ?? 1;
+  const ttsLabel = (() => {
+    const p = settings.ttsProvider;
+    if (!p) return "未选择 · 首次点朗读时会让你挑一个";
+    const name =
+      p === "hojo40"
+        ? "本地 Hojo 40M"
+        : p === "hojo80"
+          ? "本地 Hojo 80M"
+          : p === "system"
+            ? "系统 TTS（Android）"
+            : "在线 MiMo v2.5";
+    return settings.ttsVoice ? `${name} · ${settings.ttsVoice}` : name;
+  })();
+  const powerSummary = (() => {
+    const rs = settings.readPowerSecs ?? 0;
+    const ts = settings.ttsPowerSecs ?? 0;
+    if (rs < 30 || ts < 30) {
+      return "朗读与只看文字各积累满 30 秒后，这里会给出平均功耗差值。需要 Android 真机，桌面端没有电池电流读数。";
+    }
+    const rMw = (settings.readPowerMwh * 3600) / rs;
+    const tMw = (settings.ttsPowerMwh * 3600) / ts;
+    const diff = tMw - rMw;
+    const pct = rMw > 0 ? (diff / rMw) * 100 : 0;
+    const sign = (n: number) => `${n >= 0 ? "+" : ""}${n.toFixed(0)}`;
+    return `朗读平均 ${tMw.toFixed(0)} mW，只看文字 ${rMw.toFixed(0)} mW，差 ${sign(diff)} mW（${sign(pct)}%）。整机口径，同一亮度下比才准。`;
+  })();
 
   const scheduleSave = (patch: Partial<AppSettings>, delay = 420) => {
     updateSettingsLocal(patch);
@@ -362,6 +448,75 @@ export function SettingsPage() {
           </div>
         </SectionCard>
 
+        {/* 站点验证检测 */}
+        <SectionCard className="p-5 md:p-6 lg:col-span-2">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="grid h-9 w-9 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+                <ShieldCheck className="h-4 w-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-[var(--ux-ink)]">站点验证检测</h2>
+                <p className="text-xs text-[var(--ux-ink-2)]">
+                  检测方法清单。这里的开关是全局的：关掉的检测器不会出现在书源的规则选择里
+                </p>
+              </div>
+            </div>
+            <Button variant="glass" size="sm" onClick={() => setAddOpen(true)}>
+              <Plus className="h-3.5 w-3.5" />
+              添加检测规则
+            </Button>
+          </div>
+
+          {detectors.length === 0 ? (
+            <p className="text-xs text-[var(--ux-ink-3)]">正在读取检测器列表…</p>
+          ) : (
+            <div className="grid gap-2.5 md:grid-cols-2">
+              {detectors.map((d) => (
+                <div
+                  key={d.id}
+                  className="flex items-start justify-between gap-3 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-4 py-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-[var(--ux-ink)]">{d.name}</span>
+                      {d.builtin ? (
+                        <Badge tone="neutral">内置</Badge>
+                      ) : (
+                        <Badge tone="accent">自定义</Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                      {d.desc}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {!d.builtin && (
+                      <IconButton
+                        label={`删除检测器 ${d.name}`}
+                        className="h-7 w-7 rounded-lg text-[var(--ux-ink-2)] hover:text-[var(--ux-danger)]"
+                        onClick={() => void removeCustom(d.id, d.name)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </IconButton>
+                    )}
+                    <Switch
+                      checked={enabledDetectors.includes(d.id)}
+                      onCheckedChange={(v) => toggleDetector(d.id, v)}
+                      aria-label={`启用或关闭检测器 ${d.name}`}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-4 flex items-start gap-2 rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3.5 py-3 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
+            全局开关决定「可用清单」；具体某个网站用哪几条，在书源卡片打开「有验证」时弹出的规则选择里勾选，按网站单独保存。命中任一勾选的规则就会弹出验证窗口。
+          </div>
+        </SectionCard>
+
         {/* 礼貌抓取与自动预取 */}
         <SectionCard className="p-5 md:p-6 lg:col-span-2">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -535,6 +690,114 @@ export function SettingsPage() {
         </SectionCard>
       </div>
 
+        {/* 朗读 */}
+        <SectionCard className="mt-4 p-5 md:p-6">
+          <div className="mb-5 flex items-center gap-2.5">
+            <div className="grid h-9 w-9 place-items-center rounded-xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+              <Volume2 className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--ux-ink)]">朗读</h2>
+              <p className="text-xs text-[var(--ux-ink-2)]">
+                离线模型、Android 系统 TTS 与在线 MiMo，含语速与整机耗电对比
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--ux-line)] px-3.5 py-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-[var(--ux-ink)]">朗读方式</p>
+                <p className="mt-1 truncate text-[11px] text-[var(--ux-ink-2)]">{ttsLabel}</p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={() => setTtsOpen(true)}
+              >
+                管理模型
+              </Button>
+            </div>
+
+            <div className="rounded-2xl border border-[var(--ux-line)] px-3.5 py-3">
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="font-medium text-[var(--ux-ink)]">语速</span>
+                <span className="tabular-nums text-[var(--ux-ink-2)]">
+                  {ttsSpeed.toFixed(2)}×
+                </span>
+              </div>
+              <Slider
+                min={0.5}
+                max={2}
+                step={0.05}
+                value={[ttsSpeed]}
+                onValueChange={(v) => {
+                  const next = v[0];
+                  if (next === undefined) return;
+                  scheduleSave({ ttsSpeed: next }, 260);
+                }}
+              />
+              <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                0.5× 慢读 – 2.0× 快读。改动在下一次朗读时生效。
+              </p>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--ux-line)] px-3.5 py-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-[var(--ux-ink)]">朗读高亮</p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+                  把正在读的段落淡色标出来
+                </p>
+              </div>
+              <Switch
+                checked={settings.ttsHighlight ?? true}
+                onCheckedChange={(v) => void saveNow({ ttsHighlight: v })}
+              />
+            </div>
+
+            <div className="rounded-2xl border border-[var(--ux-line)] px-3.5 py-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Gauge className="h-3.5 w-3.5 text-[var(--ux-ink-2)]" />
+                  <p className="text-xs font-medium text-[var(--ux-ink)]">整机耗电对比</p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() =>
+                    void saveNow({
+                      ttsPowerMwh: 0,
+                      ttsPowerSecs: 0,
+                      readPowerMwh: 0,
+                      readPowerSecs: 0,
+                      powerUpdatedAt: Date.now(),
+                    })
+                  }
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重新计数
+                </Button>
+              </div>
+              <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+                <PowerTile
+                  label="朗读"
+                  secs={settings.ttsPowerSecs ?? 0}
+                  mwh={settings.ttsPowerMwh ?? 0}
+                />
+                <PowerTile
+                  label="只看文字"
+                  secs={settings.readPowerSecs ?? 0}
+                  mwh={settings.readPowerMwh ?? 0}
+                />
+              </div>
+              <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                {powerSummary}
+              </p>
+            </div>
+          </div>
+        </SectionCard>
+
       {/* 关于 */}
       <SectionCard className="mt-4 p-5 md:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -574,6 +837,27 @@ export function SettingsPage() {
         loading={clearing}
         onConfirm={clearCache}
       />
+
+      <AddDetectorDialog open={addOpen} onOpenChange={setAddOpen} onSubmit={addCustom} />
+
+      <TtsSetupDialog open={ttsOpen} onOpenChange={setTtsOpen} />
+    </div>
+  );
+}
+
+function PowerTile({ label, secs, mwh }: { label: string; secs: number; mwh: number }) {
+  const mw = secs > 0 ? (mwh * 3600) / secs : 0;
+  return (
+    <div className="rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3 py-2.5">
+      <p className="text-[11px] text-[var(--ux-ink-2)]">{label}</p>
+      <p className="mt-1 text-lg font-semibold tabular-nums tracking-tight text-[var(--ux-ink)]">
+        {mw > 0 ? mw.toFixed(0) : "—"}
+        <span className="ml-0.5 text-[10px] font-normal text-[var(--ux-ink-2)]">mW</span>
+      </p>
+      <p className="mt-0.5 text-[10.5px] tabular-nums text-[var(--ux-ink-3)]">
+        {secs < 60 ? `${secs.toFixed(0)} 秒` : `${(secs / 60).toFixed(1)} 分钟`} ·{" "}
+        {mwh.toFixed(1)} mWh
+      </p>
     </div>
   );
 }

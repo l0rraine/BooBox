@@ -87,6 +87,8 @@ impl Db {
                 total_chapters INTEGER NOT NULL DEFAULT 0,
                 current_chapter_idx INTEGER NOT NULL DEFAULT -1,
                 current_chapter_title TEXT NOT NULL DEFAULT '',
+                current_page_idx INTEGER NOT NULL DEFAULT 0,
+                current_scroll_pct REAL NOT NULL DEFAULT 0,
                 toc_synced_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
@@ -140,28 +142,27 @@ impl Db {
             "#,
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
-        // 旧库迁移：补充 toc_synced_at 列
-        let has_toc_synced = {
+        // 旧库迁移：补充缺失的列（toc_synced_at / 页内进度）
+        let existing_cols: Vec<String> = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(books)")
                 .map_err(|e| format!("检查数据库结构失败: {}", e))?;
             let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-            let mut found = false;
+            let mut names = Vec::new();
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                let name: String = row.get(1).map_err(|e| e.to_string())?;
-                if name == "toc_synced_at" {
-                    found = true;
-                    break;
-                }
+                names.push(row.get::<_, String>(1).map_err(|e| e.to_string())?);
             }
-            found
+            names
         };
-        if !has_toc_synced {
-            conn.execute(
-                "ALTER TABLE books ADD COLUMN toc_synced_at INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .map_err(|e| format!("升级数据库结构失败: {}", e))?;
+        for (col, ddl) in [
+            ("toc_synced_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("current_page_idx", "INTEGER NOT NULL DEFAULT 0"),
+            ("current_scroll_pct", "REAL NOT NULL DEFAULT 0"),
+        ] {
+            if !existing_cols.iter().any(|c| c == col) {
+                conn.execute(&format!("ALTER TABLE books ADD COLUMN {} {}", col, ddl), [])
+                    .map_err(|e| format!("升级数据库结构失败: {}", e))?;
+            }
         }
         Ok(())
     }
@@ -224,6 +225,7 @@ impl Db {
                 front_guard: None,
                 login_url: None,
                 cookies: Vec::new(),
+                needs_guard: false,
             }),
             report: serde_json::from_str(&report_json).unwrap_or_default(),
             raw: serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null),
@@ -320,6 +322,7 @@ impl Db {
         SELECT b.id, b.source_id, COALESCE(s.name, ''), b.url, b.name, b.author, b.cover, b.intro,
                b.kind, b.word_count, b.last_chapter, b.toc_url, b.total_chapters,
                b.current_chapter_idx, b.current_chapter_title,
+               b.current_page_idx, b.current_scroll_pct,
                CASE WHEN b.total_chapters > 0 THEN
                    CASE WHEN b.current_chapter_idx < 0 THEN b.total_chapters
                         ELSE MAX(b.total_chapters - (b.current_chapter_idx + 1), 0) END
@@ -346,10 +349,12 @@ impl Db {
             total_chapters: row.get(12)?,
             current_chapter_idx: row.get(13)?,
             current_chapter_title: row.get(14)?,
-            unread: row.get(15)?,
-            toc_synced_at: row.get(16)?,
-            created_at: row.get(17)?,
-            updated_at: row.get(18)?,
+            current_page_idx: row.get(15)?,
+            current_scroll_pct: row.get(16)?,
+            unread: row.get(17)?,
+            toc_synced_at: row.get(18)?,
+            created_at: row.get(19)?,
+            updated_at: row.get(20)?,
         })
     }
 
@@ -587,11 +592,21 @@ impl Db {
         Ok(())
     }
 
-    pub fn update_progress(&self, book_id: &str, idx: i64, title: &str) -> Result<(), String> {
+    pub fn update_progress(
+        &self,
+        book_id: &str,
+        idx: i64,
+        title: &str,
+        page_idx: Option<i64>,
+        scroll_pct: Option<f64>,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute(
-            "UPDATE books SET current_chapter_idx = ?2, current_chapter_title = ?3, updated_at = ?4 WHERE id = ?1",
-            params![book_id, idx, title, now_ms()],
+            "UPDATE books SET current_chapter_idx = ?2, current_chapter_title = ?3,
+                 current_page_idx = COALESCE(?4, current_page_idx),
+                 current_scroll_pct = COALESCE(?5, current_scroll_pct),
+                 updated_at = ?6 WHERE id = ?1",
+            params![book_id, idx, title, page_idx, scroll_pct, now_ms()],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -853,6 +868,7 @@ mod tests {
             front_guard: None,
             login_url: None,
             cookies: Vec::new(),
+            needs_guard: false,
         };
         db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
         let input = AddBookInput {
@@ -875,12 +891,19 @@ mod tests {
         let book = db.get_book(&book.id).unwrap().unwrap();
         assert_eq!(book.total_chapters, 1000);
         assert_eq!(book.unread, 1000);
-        db.update_progress(&book.id, 997, "第998章").unwrap();
+        db.update_progress(&book.id, 997, "第998章", None, None).unwrap();
         let book = db.get_book(&book.id).unwrap().unwrap();
         assert_eq!(book.unread, 2);
-        db.update_progress(&book.id, 999, "第1000章").unwrap();
+        db.update_progress(&book.id, 999, "第1000章", Some(4), Some(0.25)).unwrap();
         let book = db.get_book(&book.id).unwrap().unwrap();
         assert_eq!(book.unread, 0);
+        assert_eq!(book.current_page_idx, 4);
+        assert!((book.current_scroll_pct - 0.25).abs() < 1e-9);
+        // 只更新章时不能把已保存的页进度清零
+        db.update_progress(&book.id, 999, "第1000章", None, None).unwrap();
+        let book = db.get_book(&book.id).unwrap().unwrap();
+        assert_eq!(book.current_page_idx, 4);
+        assert!((book.current_scroll_pct - 0.25).abs() < 1e-9);
     }
 
     #[test]
@@ -902,6 +925,7 @@ mod tests {
             front_guard: None,
             login_url: None,
             cookies: Vec::new(),
+            needs_guard: false,
         };
         db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
         let input = AddBookInput {

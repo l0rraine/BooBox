@@ -765,6 +765,11 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         title: parse_field_rule(&req_str(&content_val, "title"), "ruleContent.title", &mut report),
         content: parse_field_rule(&req_str(&content_val, "content"), "ruleContent.content", &mut report)
             .unwrap_or_default(),
+        next_url: parse_field_rule(
+            &req_str(&content_val, "nextContentUrl"),
+            "ruleContent.nextContentUrl",
+            &mut report,
+        ),
     };
     // Legado ruleContent.replaceRegex：整章正文的全局替换，格式 ##pattern##replacement
     let replace_raw = req_str(&content_val, "replaceRegex");
@@ -802,6 +807,9 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
             _ => true,
         };
         if non_empty {
+            report
+                .warnings
+                .push(format!("发现页字段 `{}` 暂不支持，配置仅保留在原始书源中", key));
             report.summary.push(format!("发现页字段 `{}` 已保留在原始书源中，第一版暂不启用发现页", key));
             report.field_mappings.push(FieldMapping {
                 field: key.into(),
@@ -909,6 +917,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 regex: None,
                 replacement: None,
             },
+            next_url: None,
         };
         front_guard = Some(FrontGuardConfig {
             base_url: base.clone(),
@@ -950,6 +959,8 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         front_guard,
         login_url,
         cookies: Vec::new(),
+        // 站点是否带验证由用户在书源卡片上标记，导入时不猜测
+        needs_guard: false,
     };
 
     if report.field_mappings.is_empty() {
@@ -1039,5 +1050,18 @@ mod tests {
         assert_eq!(source.header.get("Referer").map(|s| s.as_str()), Some("https://www.69shuba.com/"));
         assert_eq!(source.login_url.as_deref(), Some("https://www.69shuba.com/login.php?jumpurl=https://www.69shuba.com/"));
         assert!(report.warnings.iter().all(|w| !w.contains("无法识别")));
+    }
+
+    #[test]
+    fn converts_ixdzs_source() {
+        let raw = r##"[{"bookSourceGroup":"繁体","bookSourceName":"愛下電子書","bookSourceType":0,"bookSourceUrl":"https://ixdzs.tw","bookUrlPattern":"https://ixdzs\\.tw/read/\\d+/?","customButton":false,"customOrder":0,"enabled":true,"enabledCookieJar":true,"enabledExplore":true,"eventListener":false,"exploreUrl":"[{\"title\": \"熱門總榜\", \"url\": \"https://ixdzs.tw/hot/?page={{page}}\"}]","header":"{\"User-Agent\": \"Mozilla/5.0 (Linux; Android 13; M2102J2SC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\", \"Accept-Language\": \"zh-TW,zh;q=0.9,en;q=0.8\"}","lastUpdateTime":1797684734240,"loginCheckJs":"(function(){\ntry{\nvar b=String(result.body()||'');\n}catch(e){}\nreturn result;\n})()","respondTime":180000,"ruleBookInfo":{"author":"class.bauthor.0@text","coverUrl":"class.n-img@tag.img@src","intro":"id.intro@text","kind":"class.nsort@text","lastChapter":"<js>(function(){var m=String(result).match(/最新：\\s*<a[^>]*>([\\s\\S]*?)<\\/a>/);return m?m[1].trim():'';})()</js>","name":"tag.h1@text","wordCount":"class.nsize@text"},"ruleContent":{"content":"class.page-content@tag.section@html"},"ruleExplore":{"author":"class.bauthor@tag.a@text","bookList":"@css:ul.u-list li.burl","bookUrl":"class.bname@tag.a@href","coverUrl":"class.l-img@tag.img@src","intro":"class.l-p2@text","kind":"class.lz@text","lastChapter":"class.l-chapter@text","name":"class.bname@tag.a@text","wordCount":"class.size@text"},"ruleSearch":{"author":"class.bauthor@tag.a@text","bookList":"@css:ul.u-list li.burl","bookUrl":"class.bname@tag.a@href","checkKeyWord":"斗破","coverUrl":"class.l-img@tag.img@src","intro":"class.l-p2@text","kind":"class.lz@text","lastChapter":"class.l-chapter@text","name":"class.bname@tag.a@text","wordCount":"class.size@text"},"ruleToc":{"chapterList":"<js>(function(){\nvar base=String(baseUrl||'');\nvar m=base.match(/\\/read\\/(\\d+)/);\nvar bid=m?m[1]:'';\nif(!bid)return [];\nreturn [];\n})()</js>","chapterName":"tag.a@text","chapterUrl":"tag.a@href"},"searchUrl":"https://ixdzs.tw/bsearch?q={{key}}&page={{page}}","weight":0}]"##;
+        let list: serde_json::Value = serde_json::from_str(raw).expect("json");
+        let first = &list.as_array().unwrap()[0];
+        let (source, report) = convert_legado(first).expect("convert");
+        println!("id={} name={} url={}", source.id, source.name, source.url);
+        println!("toc.list={:?}", source.toc.list);
+        println!("content={:?}", source.content.content.expr);
+        println!("warnings={:#?}", report.warnings);
+        assert_eq!(source.url, "https://ixdzs.tw");
     }
 }
