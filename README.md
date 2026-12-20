@@ -1,4 +1,4 @@
-# book-box
+# BooBox（书巢）
 
 一款从第一天就支持 Windows 与 Android 的本地阅读器。拥有自己的书源规则格式 `book-box/v1`，支持把 Legado 书源导入并转换为 book-box 规则。
 

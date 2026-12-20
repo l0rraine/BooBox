@@ -65,10 +65,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div>
             <p className="text-[15px] font-semibold leading-none tracking-tight text-[var(--ux-ink)]">
-              book-box
+              BooBox
             </p>
             <p className="mt-1.5 text-[10px] uppercase tracking-[0.2em] text-[var(--ux-ink-3)]">
-              reader · v1
+              书巢 · reader
             </p>
           </div>
         </div>

@@ -807,7 +807,7 @@ export function SettingsPage() {
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-[var(--ux-ink)]">book-box 书匣</h2>
+                <h2 className="text-sm font-semibold text-[var(--ux-ink)]">BooBox 书巢</h2>
                 <Badge tone="neutral">v0.1.0</Badge>
                 <Badge tone="accent">Tauri 2 · Windows + Android</Badge>
               </div>
