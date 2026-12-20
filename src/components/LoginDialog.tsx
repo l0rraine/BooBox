@@ -113,7 +113,7 @@ export function LoginDialog({
               {rule?.loginUrl
                 ? "已从书源 loginUrl 自动带入，可修改。"
                 : "该书源没有提供网页登录地址，请手动填写站点登录页地址。"}
-              书源的 loginUrl 若是 Legado JS 登录脚本（配合 loginUi 账号密码表单），book-box 不执行 JS，需要在这里填写该站点的普通网页登录地址。
+              书源的 loginUrl 若是 Legado JS 登录脚本（配合 loginUi 账号密码表单），BooBox 不执行 JS，需要在这里填写该站点的普通网页登录地址。
             </p>
           </div>
 
@@ -122,7 +122,7 @@ export function LoginDialog({
               <>
                 点击后将临时打开登录页：请在页面里完成登录，然后
                 <b className="text-[var(--ux-ink)]">按系统返回键</b>
-                回到 book-box，登录状态会自动保存。
+                回到 BooBox，登录状态会自动保存。
               </>
             ) : (
               <>

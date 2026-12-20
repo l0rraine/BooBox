@@ -819,12 +819,12 @@ pub async fn run_guard(
         // 定时注入浮动提示条（页面跳转后会丢失，所以循环注入）
         if last_banner.map(|t| t.elapsed() > Duration::from_millis(1400)).unwrap_or(true) {
             let msg = match kind {
-                GuardKind::Login => "请在当前页面完成登录，然后按系统返回键回到 book-box，登录状态会自动保存",
+                GuardKind::Login => "请在当前页面完成登录，然后按系统返回键回到 BooBox，登录状态会自动保存",
                 GuardKind::Cloudflare => {
-                    "正在等待 Cloudflare 验证通过，通过后会自动返回 book-box；如出现验证框请点一下"
+                    "正在等待 Cloudflare 验证通过，通过后会自动返回 BooBox；如出现验证框请点一下"
                 }
                 GuardKind::Site => {
-                    "请在当前页面完成站点验证（拖动滑块 / 勾选复选框），通过后会自动返回 book-box"
+                    "请在当前页面完成站点验证（拖动滑块 / 勾选复选框），通过后会自动返回 BooBox"
                 }
             };
             let _ = view.eval(format!("{}", banner_script(msg)));
@@ -1108,7 +1108,7 @@ async fn browser_fetch_impl(
     }
 
     let mut fetch_builder = tauri::WebviewWindowBuilder::new(app, FETCH_LABEL, WebviewUrl::External(origin.parse().unwrap()))
-        .title("book-box · 数据通道")
+        .title("BooBox · 数据通道")
         .inner_size(520.0, 360.0)
         .skip_taskbar(true)
         .initialization_script(PROBE_SCRIPT);
@@ -1226,7 +1226,7 @@ async fn browser_fetch_impl(
                             }
                         }
                         let _ = win.hide();
-                        let _ = win.set_title("book-box · 数据通道");
+                        let _ = win.set_title("BooBox · 数据通道");
                         if let Ok(mut p) = rt.probe.lock() {
                             *p = None;
                         }

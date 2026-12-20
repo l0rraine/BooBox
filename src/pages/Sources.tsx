@@ -198,7 +198,7 @@ export function SourcesPage() {
         title="书源"
         subtitle={
           sourcesLoaded
-            ? `共 ${sources.length} 个书源 · 使用自有 book-box/v1 规则，支持转换 Legado 书源`
+            ? `共 ${sources.length} 个书源 · 使用自有 boobox/v1 规则，支持转换 Legado 书源`
             : "管理阅读器的书源规则"
         }
         actions={
@@ -220,7 +220,7 @@ export function SourcesPage() {
           <span className="font-medium text-[var(--ux-ink)]">自有规则格式 </span>
           运行时不兼容 Legado 规则；导入 Legado JSON 后会转换为{" "}
           <code className="rounded bg-[var(--ux-surface-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ux-accent)]">
-            book-box/v1
+            boobox/v1
           </code>
           （CSS / JSON / 正则提取，Rust 原生解析，不依赖 WebView）。转换结果与无法转换的字段会完整记录在转换报告中。
         </div>
@@ -236,7 +236,7 @@ export function SourcesPage() {
         <EmptyState
           icon={<BookMarked className="h-7 w-7" />}
           title="还没有书源"
-          description="导入 Legado JSON 书源文件或填写书源网址，系统会自动转换为 book-box 自有规则并生成转换报告。转换完成后可立即测试、搜索。"
+          description="导入 Legado JSON 书源文件或填写书源网址，系统会自动转换为 BooBox 自有规则并生成转换报告。转换完成后可立即测试、搜索。"
           action={
             <Button onClick={() => setImportOpen(true)}>
               <Upload className="h-4 w-4" />
@@ -304,7 +304,7 @@ export function SourcesPage() {
                         <p className="mt-1 truncate text-xs text-[var(--ux-ink-3)]">{source.url}</p>
                         <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ux-ink-2)]">
                           <span className="rounded-md bg-[var(--ux-surface-3)] px-1.5 py-0.5 font-mono text-[10px]">
-                            {source.rule?.format || "book-box/v1"}
+                            {source.rule?.format || "boobox/v1"}
                           </span>
                           <span>{mappings} 项字段映射</span>
                           {warnings > 0 && (

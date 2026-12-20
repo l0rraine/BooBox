@@ -210,7 +210,7 @@ impl Db {
             url: row.get(2)?,
             enabled: enabled != 0,
             rule: serde_json::from_str(&rule_json).unwrap_or_else(|_| BookSource {
-                format: "book-box/v1".into(),
+                format: "boobox/v1".into(),
                 id: String::new(),
                 name: String::new(),
                 url: String::new(),
@@ -853,7 +853,7 @@ mod tests {
     fn book_unread_computation() {
         let db = Db::open_memory().unwrap();
         let src = BookSource {
-            format: "book-box/v1".into(),
+            format: "boobox/v1".into(),
             id: "src_test".into(),
             name: "测试源".into(),
             url: "https://example.com".into(),
@@ -910,7 +910,7 @@ mod tests {
     fn save_chapters_keeps_cache_on_append_and_clears_on_reorder() {
         let db = Db::open_memory().unwrap();
         let src = BookSource {
-            format: "book-box/v1".into(),
+            format: "boobox/v1".into(),
             id: "src_test".into(),
             name: "测试源".into(),
             url: "https://example.com".into(),

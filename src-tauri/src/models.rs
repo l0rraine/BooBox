@@ -204,7 +204,7 @@ pub struct BookSource {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_guard: bool,
 }
-fn default_format() -> String { "book-box/v1".into() }
+fn default_format() -> String { "boobox/v1".into() }
 fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

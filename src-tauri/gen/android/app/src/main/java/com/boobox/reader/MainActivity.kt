@@ -1,4 +1,4 @@
-package com.bookbox.reader
+package com.boobox.reader
 
 import android.content.Context
 import android.os.Build
@@ -65,9 +65,9 @@ class MainActivity : TauriActivity() {
       val t0 = System.currentTimeMillis()
       try {
         System.loadLibrary("onnxruntime")
-        Log.i("BookBoxTts", "onnxruntime preloaded in ${System.currentTimeMillis() - t0}ms")
+        Log.i("BooBoxTts", "onnxruntime preloaded in ${System.currentTimeMillis() - t0}ms")
       } catch (t: Throwable) {
-        Log.w("BookBoxTts", "onnxruntime preload failed after ${System.currentTimeMillis() - t0}ms: $t")
+        Log.w("BooBoxTts", "onnxruntime preload failed after ${System.currentTimeMillis() - t0}ms: $t")
       }
     }, "onnx-preload").start()
   }
@@ -124,7 +124,7 @@ class MainActivity : TauriActivity() {
     try {
       if (ttsWakeLock?.isHeld == true) return
       val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BookBox:tts")
+      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BooBox:tts")
       lock.setReferenceCounted(false)
       lock.acquire()
       ttsWakeLock = lock
@@ -206,7 +206,7 @@ class MainActivity : TauriActivity() {
     }
     val id = resources.getIdentifier("status_bar_height", "dimen", "android")
     val fallback = if (id > 0) resources.getDimensionPixelSize(id) else 0
-    Log.i("BookBoxUi", "statusBarHeight=$fallback (res id=$id)")
+    Log.i("BooBoxUi", "statusBarHeight=$fallback (res id=$id)")
     return fallback
   }
 

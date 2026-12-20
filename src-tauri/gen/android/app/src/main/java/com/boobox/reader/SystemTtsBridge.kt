@@ -1,4 +1,4 @@
-package com.bookbox.reader
+package com.boobox.reader
 
 import android.content.Intent
 import android.os.Bundle
@@ -153,7 +153,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
     }
 
     private fun onInitResult(status: Int) {
-        Log.i("BookBoxTts", "system tts onInit status=$status")
+        Log.i("BooBoxTts", "system tts onInit status=$status")
         if (status == TextToSpeech.SUCCESS && tts != null) {
             ready = true
             initError = null
@@ -246,7 +246,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
                     activity.startActivity(intent)
                     return@post
                 } catch (e: Throwable) {
-                    Log.w("BookBoxTts", "openSettings failed for ${intent.action}: $e")
+                    Log.w("BooBoxTts", "openSettings failed for ${intent.action}: $e")
                 }
             }
         }
@@ -393,7 +393,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
             } catch (_: Throwable) {
                 TextToSpeech.ERROR
             }
-            Log.i("BookBoxTts", "setVoice(${v.name}, ${v.locale.toLanguageTag()}) -> $r")
+            Log.i("BooBoxTts", "setVoice(${v.name}, ${v.locale.toLanguageTag()}) -> $r")
             if (r == TextToSpeech.SUCCESS) return null
         }
 
@@ -407,7 +407,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
             } catch (_: Throwable) {
                 TextToSpeech.ERROR
             }
-            Log.i("BookBoxTts", "setLanguage($tag) -> $r")
+            Log.i("BooBoxTts", "setLanguage($tag) -> $r")
             if (r >= TextToSpeech.LANG_AVAILABLE) return null
             last = "$tag=$r"
         }
@@ -436,7 +436,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
                 emptyList()
             }
             val zh = all.filter { isChinese(it.locale) }
-            Log.i("BookBoxTts", "voices total=${all.size} zh=${zh.size} engine=$pkg")
+            Log.i("BooBoxTts", "voices total=${all.size} zh=${zh.size} engine=$pkg")
             val primary = when {
                 zh.isNotEmpty() -> zh
                 else -> all
@@ -449,7 +449,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
                     { it.name },
                 ),
             )
-            Log.i("BookBoxTts", "voices order: " + sorted.joinToString { "${it.name}@${it.locale.toLanguageTag()}#${chineseRank(it.locale)}" })
+            Log.i("BooBoxTts", "voices order: " + sorted.joinToString { "${it.name}@${it.locale.toLanguageTag()}#${chineseRank(it.locale)}" })
             val arr = JSONArray()
             for (v in sorted) {
                 val o = JSONObject()

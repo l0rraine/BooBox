@@ -109,7 +109,7 @@ fn split_index_exclusion(part: &str) -> (&str, Option<usize>) {
 fn selector_warnings(selector: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     if selector.contains(":contains(") {
-        warnings.push("包含 :contains() 伪类（book-box 引擎已支持）".to_string());
+        warnings.push("包含 :contains() 伪类（BooBox 引擎已支持）".to_string());
     }
     let _ = legacy_selector_to_css(selector);
     warnings
@@ -215,7 +215,7 @@ fn normalize_legado_body(raw: &str) -> String {
     re.replace_all(&s, "{{key}}").to_string()
 }
 
-/// 解析单个 Legado 字段规则为 book-box FieldRule。
+/// 解析单个 Legado 字段规则为 BooBox FieldRule。
 pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionReport) -> Option<FieldRule> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -248,7 +248,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             return Some(rule);
         }
         report.warnings.push(format!(
-            "{} 使用了 JavaScript 规则，book-box 不执行 Legado JS，已跳过该字段",
+            "{} 使用了 JavaScript 规则，BooBox 不执行 Legado JS，已跳过该字段",
             field_path
         ));
         report.field_mappings.push(FieldMapping {
@@ -279,7 +279,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
         kind = ExtractKind::Json;
     } else if lower.len() >= 7 && lower[..7].eq_ignore_ascii_case("@xpath:") {
         report.warnings.push(format!(
-            "{} 使用了 XPath 规则 `{}`，book-box 第一版暂不支持 XPath",
+            "{} 使用了 XPath 规则 `{}`，BooBox 第一版暂不支持 XPath",
             field_path, raw
         ));
         report.field_mappings.push(FieldMapping {
@@ -298,7 +298,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
         });
     } else if lower.starts_with("//") {
         report.warnings.push(format!(
-            "{} 疑似 XPath 规则 `{}`，book-box 第一版暂不支持 XPath",
+            "{} 疑似 XPath 规则 `{}`，BooBox 第一版暂不支持 XPath",
             field_path, raw
         ));
         report.field_mappings.push(FieldMapping {
@@ -631,7 +631,7 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
     s
 }
 
-/// 把 Legado JSON 书源对象转换为 book-box 规则。
+/// 把 Legado JSON 书源对象转换为 BooBox 规则。
 pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), String> {
     let name = req_str(value, "bookSourceName");
     let url = req_str(value, "bookSourceUrl");
@@ -642,7 +642,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let id = make_source_id(&name, &url);
     let mut report = ConversionReport {
         source_name: name.clone(),
-        engine: "book-box/v1".into(),
+        engine: "boobox/v1".into(),
         summary: Vec::new(),
         warnings: Vec::new(),
         field_mappings: Vec::new(),
@@ -861,7 +861,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
             });
         } else {
             report.warnings.push(
-                "书源的 loginUrl 是 JavaScript 登录脚本（通常配合 loginUi 账号密码表单），book-box 不执行 Legado JS，无法直接使用；若站点支持网页登录，可在书源详情页手动填写登录页地址并点「登录」".into(),
+                "书源的 loginUrl 是 JavaScript 登录脚本（通常配合 loginUi 账号密码表单），BooBox 不执行 Legado JS，无法直接使用；若站点支持网页登录，可在书源详情页手动填写登录页地址并点「登录」".into(),
             );
             report.field_mappings.push(FieldMapping {
                 field: "loginUrl".into(),
@@ -873,10 +873,10 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         }
     }
     if !req_str(value, "loginUi").is_empty() {
-        report.warnings.push("书源包含 loginUi（Legado 自定义登录表单），book-box 不渲染该表单".into());
+        report.warnings.push("书源包含 loginUi（Legado 自定义登录表单），BooBox 不渲染该表单".into());
     }
     if !req_str(value, "loginCheckJs").is_empty() {
-        report.warnings.push("书源包含 loginCheckJs（登录态检测脚本），book-box 不执行".into());
+        report.warnings.push("书源包含 loginCheckJs（登录态检测脚本），BooBox 不执行".into());
     }
     if !req_str(value, "jsLib").is_empty() {
         report.warnings.push("书源包含 jsLib，第一版规则引擎不执行通用 JavaScript".into());
@@ -889,7 +889,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                     original: s.clone(),
                     converted: "—".into(),
                     status: "ignored".into(),
-                    note: "运行参数由 book-box 设置页统一管理".into(),
+                    note: "运行参数由 BooBox 设置页统一管理".into(),
                 });
             }
         }
@@ -941,7 +941,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     }
 
     let source = BookSource {
-        format: "book-box/v1".into(),
+        format: "boobox/v1".into(),
         id,
         name,
         url: base,

@@ -814,7 +814,7 @@ export function SettingsPage() {
               <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-[var(--ux-ink-2)]">
                 本地优先的双端阅读器。自有书源规则格式{" "}
                 <code className="rounded bg-[var(--ux-surface-3)] px-1 font-mono text-[10.5px] text-[var(--ux-accent)]">
-                  book-box/v1
+                  boobox/v1
                 </code>
                 ，支持导入 Legado 书源并转换为自有规则；Rust 原生解析引擎负责搜索、详情、目录与正文抓取。
               </p>

@@ -1,4 +1,4 @@
-package com.bookbox.reader
+package com.boobox.reader
 
 import android.annotation.SuppressLint
 import android.graphics.Color

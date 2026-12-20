@@ -1,4 +1,4 @@
-package com.bookbox.reader
+package com.boobox.reader
 
 import android.content.Context
 import android.content.Intent

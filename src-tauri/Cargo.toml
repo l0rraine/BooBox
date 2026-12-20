@@ -1,12 +1,12 @@
 [package]
-name = "book-box"
+name = "boobox"
 version = "0.1.0"
 description = "A calm, dual-platform reader with its own rule engine"
-authors = ["book-box"]
+authors = ["boobox"]
 edition = "2021"
 
 [lib]
-name = "book_box_lib"
+name = "boobox_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

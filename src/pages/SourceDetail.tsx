@@ -319,7 +319,7 @@ export function SourceDetailPage() {
               {record.testOk === null && <Badge tone="neutral">未测试</Badge>}
               <Badge tone="accent">
                 <ShieldCheck className="h-3 w-3" />
-                {rule.format || "book-box/v1"}
+                {rule.format || "boobox/v1"}
               </Badge>
               {rule.frontGuard && <Badge tone="warn">FrontGuard 浏览器证明</Badge>}
             </div>
@@ -547,7 +547,7 @@ export function SourceDetailPage() {
                   </div>
                 </div>
               )}
-              <CodeBlock code={ruleJson} label="book-box/v1 规则 JSON" />
+              <CodeBlock code={ruleJson} label="boobox/v1 规则 JSON" />
               {record.report?.summary?.length > 0 && (
                 <div className="mt-4 rounded-2xl border border-[var(--ux-line)] p-4">
                   <p className="mb-2 text-xs font-semibold text-[var(--ux-ink)]">规则说明</p>
@@ -607,7 +607,7 @@ export function SourceDetailPage() {
                         <th className="w-32 px-3 py-2.5 font-medium">字段</th>
                         <th className="w-24 px-3 py-2.5 font-medium">状态</th>
                         <th className="px-3 py-2.5 font-medium">Legado 原始规则</th>
-                        <th className="px-3 py-2.5 font-medium">book-box 规则</th>
+                        <th className="px-3 py-2.5 font-medium">BooBox 规则</th>
                         <th className="w-52 px-3 py-2.5 font-medium">说明</th>
                       </tr>
                     </thead>

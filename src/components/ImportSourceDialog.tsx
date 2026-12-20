@@ -137,7 +137,7 @@ export function ImportSourceDialog({
             导入书源
           </DialogTitle>
           <DialogDescription className="text-xs leading-relaxed md:text-sm">
-            支持 Legado 书源与 book-box/v1 自有规则：可选 JSON 文件、填网址拉取（网址里是书源 JSON）、或直接粘贴。
+            支持 Legado 书源与 boobox/v1 自有规则：可选 JSON 文件、填网址拉取（网址里是书源 JSON）、或直接粘贴。
           </DialogDescription>
         </DialogHeader>
 
@@ -184,7 +184,7 @@ export function ImportSourceDialog({
 
           <div className="space-y-1.5">
             <p className="text-xs text-[var(--ux-ink-3)]">
-              或直接粘贴书源 JSON（Legado 书源或 book-box/v1 自有规则均可）：
+              或直接粘贴书源 JSON（Legado 书源或 boobox/v1 自有规则均可）：
             </p>
             <Textarea
               value={payload}

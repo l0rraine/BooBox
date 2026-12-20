@@ -300,7 +300,7 @@ fn get_source(state: State<'_, AppState>, id: String) -> Result<SourceRecord, St
         .ok_or_else(|| "书源不存在".to_string())
 }
 
-/// 新建一个空的 book-box/v1 书源骨架（选择器留给用户在详情页里填）
+/// 新建一个空的 boobox/v1 书源骨架（选择器留给用户在详情页里填）
 #[tauri::command]
 fn create_source(state: State<'_, AppState>, name: String, url: String) -> Result<SourceRecord, String> {
     let name = name.trim().to_string();
@@ -316,7 +316,7 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
         return Err("同名同网址的书源已存在，直接编辑原书源即可".into());
     }
     let source = models::BookSource {
-        format: "book-box/v1".into(),
+        format: "boobox/v1".into(),
         id,
         name: name.clone(),
         url,
@@ -336,22 +336,22 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
     let raw = serde_json::to_value(&source).map_err(|e| e.to_string())?;
     let report = models::ConversionReport {
         source_name: name,
-        engine: "book-box/v1".into(),
+        engine: "boobox/v1".into(),
         summary: vec!["新建的空书源，请补全搜索 / 目录 / 正文选择器".into()],
         ..Default::default()
     };
     state.db.save_source(&source, &report, &raw)
 }
 
-/// 判断一个 JSON 对象是不是 book-box 自有规则（而不是 Legado 书源）
-fn is_book_box_source(v: &serde_json::Value) -> bool {
+/// 判断一个 JSON 对象是不是 BooBox 自有规则（而不是 Legado 书源）
+fn is_boobox_source(v: &serde_json::Value) -> bool {
     if !v.is_object() {
         return false;
     }
     let declared = v
         .get("format")
         .and_then(|f| f.as_str())
-        .map(|f| f.trim().eq_ignore_ascii_case("book-box/v1"))
+        .map(|f| f.trim().eq_ignore_ascii_case("boobox/v1"))
         .unwrap_or(false);
     if declared {
         return true;
@@ -385,7 +385,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
     let list: Vec<(usize, serde_json::Value)> = match value {
         serde_json::Value::Array(items) => items.into_iter().enumerate().collect(),
         serde_json::Value::Object(ref map) => {
-            // 常见导出包装：{"format":"book-box/v1","sources":[...]} / {"rule":{...}} /
+            // 常见导出包装：{"format":"boobox/v1","sources":[...]} / {"rule":{...}} /
             // {"bookSource":{...}} / 数据库 SourceRecord 形状（id/name/url/rule/report）。
             // 这些都要能认出来，否则用户从详情页复制的 JSON 会报"无法识别"。
             let unwrapped = map
@@ -399,18 +399,18 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                 items.iter().cloned().enumerate().collect()
             } else if let Some(inner) = unwrapped {
                 vec![(0, inner.clone())]
-            } else if is_book_box_source(&value) {
+            } else if is_boobox_source(&value) {
                 vec![(0, value.clone())]
             } else {
                 return Err(
-                    "无法识别的书源格式：需要 Legado 书源对象 / 书源数组，或 book-box/v1 自有规则"
+                    "无法识别的书源格式：需要 Legado 书源对象 / 书源数组，或 boobox/v1 自有规则"
                         .into(),
                 );
             }
         }
         _ => {
             return Err(
-                "无法识别的书源格式：需要 JSON 对象或 JSON 数组（Legado 书源或 book-box/v1 自有规则）"
+                "无法识别的书源格式：需要 JSON 对象或 JSON 数组（Legado 书源或 boobox/v1 自有规则）"
                     .into(),
             )
         }
@@ -426,8 +426,8 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
             result.skipped.push(format!("第 {} 项不是对象，已跳过", idx + 1));
             continue;
         }
-        // 自有 book-box/v1 规则：原样反序列化直接入库，不做 Legado 转换
-        if is_book_box_source(&item) {
+        // 自有 boobox/v1 规则：原样反序列化直接入库，不做 Legado 转换
+        if is_boobox_source(&item) {
             match serde_json::from_value::<models::BookSource>(item.clone()) {
                 Ok(mut source) => {
                     if source.name.trim().is_empty() || source.url.trim().is_empty() {
@@ -442,12 +442,12 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                     let name = source.name.clone();
                     let mut report = models::ConversionReport {
                         source_name: name.clone(),
-                        engine: "book-box/v1".into(),
+                        engine: "boobox/v1".into(),
                         ..Default::default()
                     };
                     report
                         .summary
-                        .push("自有 book-box/v1 规则，未做转换，原样导入".into());
+                        .push("自有 boobox/v1 规则，未做转换，原样导入".into());
                     if let Ok(Some(existing)) = state.db.get_source(&source.id) {
                         if source.cookies.is_empty() {
                             source.cookies = existing.rule.cookies;
@@ -464,7 +464,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                     }
                 }
                 Err(e) => result.errors.push(format!(
-                    "第 {} 项自有 book-box/v1 规则解析失败: {}（缺字段请对照导出样例检查）",
+                    "第 {} 项自有 boobox/v1 规则解析失败: {}（缺字段请对照导出样例检查）",
                     idx + 1,
                     e
                 )),
@@ -2012,7 +2012,7 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             std::fs::create_dir_all(&data_dir).ok();
-            let db = Db::open(&data_dir.join("bookbox.db"))
+            let db = Db::open(&data_dir.join("boobox.db"))
                 .map_err(|e| format!("无法初始化数据库: {}", e))?;
             repair_outdated_sources(&db);
             let settings = db.get_settings();
@@ -2093,7 +2093,7 @@ pub fn run() {
             tts::tts_synth
         ])
         .run(tauri::generate_context!())
-        .expect("error while running book-box");
+        .expect("error while running BooBox");
 }
 
 #[cfg(test)]
@@ -2102,12 +2102,12 @@ mod integration_tests {
     use crate::rules::engine::{run_source_test, EngineContext};
     use crate::rules::legado::convert_legado;
 
-    /// 自有 book-box/v1 规则必须能被导入入口识别并原样反序列化
+    /// 自有 boobox/v1 规则必须能被导入入口识别并原样反序列化
     #[test]
-    fn book_box_native_source_is_recognized() {
+    fn boobox_native_source_is_recognized() {
         let cases = [
             serde_json::json!({
-                "format": "book-box/v1",
+                "format": "boobox/v1",
                 "id": "src_c65a12ac03995888",
                 "name": "书海阁（book.washai.net）",
                 "url": "https://book.washai.net",
@@ -2135,7 +2135,7 @@ mod integration_tests {
             }),
         ];
         for item in cases {
-            assert!(is_book_box_source(&item), "应识别为自有格式: {}", item);
+            assert!(is_boobox_source(&item), "应识别为自有格式: {}", item);
             let source: models::BookSource =
                 serde_json::from_value(item.clone()).expect("反序列化自有书源");
             assert!(!source.name.is_empty() && !source.url.is_empty());

@@ -38,7 +38,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const api = {
   listSources: () => call<SourceRecord[]>("list_sources"),
   getSource: (id: string) => call<SourceRecord>("get_source", { id }),
-  /** 新建一个空的 book-box/v1 书源，之后在详情页补选择器 */
+  /** 新建一个空的 boobox/v1 书源，之后在详情页补选择器 */
   createSource: (name: string, url: string) =>
     call<SourceRecord>("create_source", { name, url }),
   importLegadoSource: (payload: string) =>

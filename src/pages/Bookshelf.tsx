@@ -33,7 +33,7 @@ const GRID_CLASS: Record<string, string> = {
 };
 
 function readColumns(): ShelfColumns {
-  const saved = localStorage.getItem("bookbox:columns");
+  const saved = localStorage.getItem("boobox:columns");
   if (saved === "3" || saved === "4" || saved === "5") return Number(saved) as 3 | 4 | 5;
   return "auto";
 }
@@ -46,7 +46,7 @@ export function BookshelfPage() {
   const refreshSources = useAppStore((s) => s.refreshSources);
   const sources = useAppStore((s) => s.sources);
   const [view, setView] = useState<ViewMode>(() => {
-    const saved = localStorage.getItem("bookbox:view");
+    const saved = localStorage.getItem("boobox:view");
     return saved === "list" ? "list" : "grid";
   });
   const [columns, setColumns] = useState<ShelfColumns>(readColumns);
@@ -185,12 +185,12 @@ export function BookshelfPage() {
   const toggleView = () => {
     const next: ViewMode = view === "grid" ? "list" : "grid";
     setView(next);
-    localStorage.setItem("bookbox:view", next);
+    localStorage.setItem("boobox:view", next);
   };
 
   const changeColumns = (value: ShelfColumns) => {
     setColumns(value);
-    localStorage.setItem("bookbox:columns", String(value));
+    localStorage.setItem("boobox:columns", String(value));
   };
 
   const hasSources = sources.length > 0;

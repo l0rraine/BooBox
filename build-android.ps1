@@ -1,4 +1,4 @@
-﻿# book-box Android 打包助手：绕开 tauri CLI 在 Windows 上创建符号链接失败的问题。
+﻿# BooBox 书巢 Android 打包助手：绕开 tauri CLI 在 Windows 上创建符号链接失败的问题。
 # 用法：powershell -File build-android.ps1 -Abi x86_64
 param(
   [ValidateSet('x86_64','arm64-v8a')]
@@ -39,9 +39,9 @@ $log = Get-Content "$root\build-tauri-$Abi.log" -Raw
 if (-not (Select-String -LiteralPath "$root\build-tauri-$Abi.log" -Pattern 'Finished' -Quiet)) { throw "cargo build 未完成，见 build-tauri-$Abi.log" }
 
 # 2) strip + 放进 jniLibs（tauri 的 symlink 在 Windows 上会报 os error 6）
-$src = "$root\src-tauri\target\$target\debug\libbook_box_lib.so"
-$dst = "$root\src-tauri\gen\android\app\src\main\jniLibs\$Abi\libbook_box_lib.so"
-$tmp = Join-Path $env:TEMP "book_box_lib_$Abi.stripped.so"
+$src = "$root\src-tauri\target\$target\debug\libboobox_lib.so"
+$dst = "$root\src-tauri\gen\android\app\src\main\jniLibs\$Abi\libboobox_lib.so"
+$tmp = Join-Path $env:TEMP "boobox_lib_$Abi.stripped.so"
 if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
 if (Test-Path $tmp) { Remove-Item $tmp -Force }
 & $strip --strip-debug -o $tmp $src

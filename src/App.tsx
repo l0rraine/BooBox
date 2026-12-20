@@ -52,7 +52,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("book-box UI error:", error, info.componentStack);
+    console.error("BooBox UI error:", error, info.componentStack);
   }
 
   render() {
