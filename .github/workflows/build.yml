@@ -17,8 +17,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
@@ -45,7 +45,7 @@ jobs:
           Copy-Item "runtime/$ort/lib/onnxruntime.dll" portable/
           Copy-Item "runtime/$ort/LICENSE" portable/ONNX-LICENSE.txt
           Copy-Item "runtime/$ort/ThirdPartyNotices.txt" portable/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: BooBox-Windows-x64
           path: portable/
@@ -56,12 +56,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
@@ -75,7 +75,7 @@ jobs:
       - run: npm ci --replace-registry-host=always
       - name: Prepare Android SDK and Gradle
         run: |
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;26.1.10909125"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;26.1.10909125"
           echo "NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
           chmod +x src-tauri/gen/android/gradlew
           # The checked-in Gradle task calls cargo tauri. Use the CLI from package-lock.json.
@@ -108,7 +108,7 @@ jobs:
           grep -Fx 'lib/arm64-v8a/libboobox_lib.so' "$RUNNER_TEMP/apk-files"
           grep -Fx 'lib/arm64-v8a/libonnxruntime.so' "$RUNNER_TEMP/apk-files"
           cp "$apk" BooBox-Android-arm64.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: BooBox-Android-arm64
           path: BooBox-Android-arm64.apk
