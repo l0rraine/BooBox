@@ -114,6 +114,7 @@ export default function App() {
             <Route path="/sources" element={<SourcesPage />} />
             <Route path="/sources/:id" element={<SourceDetailPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings/:section" element={<SettingsPage />} />
             <Route path="*" element={<NotFound />} />
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />

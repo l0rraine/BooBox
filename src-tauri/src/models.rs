@@ -203,6 +203,9 @@ pub struct BookSource {
     /// 该书源可能带站点人机验证：内容为空时启用验证检测，命中则弹出验证窗口兜底
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_guard: bool,
+    /// 站点验证策略：inherit（继承全局）| auto（自动识别）| ask（询问）| off（关闭）；缺省 inherit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_mode: Option<String>,
 }
 fn default_format() -> String { "boobox/v1".into() }
 fn default_true() -> bool { true }
@@ -309,6 +312,9 @@ pub struct Book {
     pub unread: i64,
     /// 最近一次成功同步目录的时间（毫秒时间戳）
     pub toc_synced_at: i64,
+    /// 自定义书架分组名（空字符串 = 未分组）
+    #[serde(default)]
+    pub group: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -452,7 +458,7 @@ pub struct AppSettings {
     pub custom_fonts: Vec<CustomFont>,
     pub timeout_ms: u64,
     pub max_retries: u32,
-    /// 阅读时自动预取后 N 章（0–5，默认 3）
+    /// 阅读时自动预取后 N 章（0–10，默认 3）
     #[serde(default = "default_prefetch_chapters")]
     pub prefetch_chapters: i64,
     /// 正文字重（400 / 500 / 600）
@@ -525,6 +531,50 @@ pub struct AppSettings {
     /// 上次采样的时间戳（毫秒）
     #[serde(default)]
     pub power_updated_at: i64,
+
+    // ---- 书架 / 站点守卫 / 朗读扩展 / 备份 ----
+    /// 自定义书架分组（不含「全部」；「未分组」以空字符串表示，不在此列表里）
+    #[serde(default)]
+    pub shelf_groups: Vec<String>,
+    /// 全局站点验证策略：auto | ask | off
+    #[serde(default = "default_guard_mode")]
+    pub global_guard_mode: String,
+    /// 系统 TTS 音调 0.5–2.0
+    #[serde(default = "default_tts_pitch")]
+    pub tts_pitch: f64,
+    /// 朗读时保持后台运行（Android 保活）
+    #[serde(default = "default_true")]
+    pub tts_keep_alive: bool,
+    /// 按引擎独立记住音色选择（provider → voice）
+    #[serde(default)]
+    pub tts_voices: std::collections::BTreeMap<String, String>,
+    /// 仅 Wi-Fi 下自动预取后续章节
+    #[serde(default = "default_true")]
+    pub prefetch_wifi_only: bool,
+    /// 上次备份时间（毫秒时间戳，0 = 从未备份）
+    #[serde(default)]
+    pub last_backup_at: i64,
+    /// 默认本地备份目录（供下次直接使用）
+    #[serde(default)]
+    pub backup_dir: String,
+    /// 退出时自动上传备份到 WebDAV
+    #[serde(default)]
+    pub webdav_auto_backup: bool,
+    /// WebDAV 备份配置
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_user: String,
+    #[serde(default)]
+    pub webdav_pass: String,
+}
+
+fn default_guard_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_tts_pitch() -> f64 {
+    1.0
 }
 
 fn default_tts_speed() -> f64 {
@@ -570,7 +620,7 @@ fn default_paper_texture() -> String {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "dark".into(),
+            theme: "light".into(),
             reader_theme: "paper".into(),
             font_family: "serif".into(),
             font_size: 19.0,
@@ -605,6 +655,18 @@ impl Default for AppSettings {
             read_power_mwh: 0.0,
             read_power_secs: 0.0,
             power_updated_at: 0,
+            shelf_groups: Vec::new(),
+            global_guard_mode: "auto".into(),
+            tts_pitch: 1.0,
+            tts_keep_alive: true,
+            tts_voices: Default::default(),
+            prefetch_wifi_only: true,
+            last_backup_at: 0,
+            backup_dir: String::new(),
+            webdav_auto_backup: false,
+            webdav_url: String::new(),
+            webdav_user: String::new(),
+            webdav_pass: String::new(),
         }
     }
 }
@@ -702,4 +764,25 @@ pub struct AppOverview {
     pub sources: i64,
     pub chapters: i64,
     pub cached_chapters: i64,
+    /// 正文缓存占用（字节）
+    #[serde(default)]
+    pub cache_text_bytes: i64,
+    /// 封面缓存占用（字节）与文件数
+    #[serde(default)]
+    pub cover_bytes: i64,
+    #[serde(default)]
+    pub cover_files: i64,
+}
+
+/// 备份文件信息
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupInfo {
+    pub name: String,
+    pub path: String,
+    pub size: i64,
+    pub created_at: i64,
+    /// 远端（WebDAV）备份的地址
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
 }

@@ -16,7 +16,7 @@ use rules::siteguard::{self, GuardKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -252,7 +252,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
     s.max_retries = s.max_retries.min(5);
-    s.prefetch_chapters = s.prefetch_chapters.clamp(0, 5);
+    s.prefetch_chapters = s.prefetch_chapters.clamp(0, 10);
     // 丢弃已不存在的检测器 id（升级后检测器被移除时避免残留），全空则恢复默认全开。
     // 自定义检测器先清洗：id 非法、重复、校验不过的一律丢掉。
     let mut seen_custom = std::collections::HashSet::new();
@@ -284,6 +284,37 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         cleaned_rules.insert(h, kept);
     }
     s.guard_site_rules = cleaned_rules;
+    // 新增字段的取值约束
+    if !["auto", "ask", "off"].contains(&s.global_guard_mode.as_str()) {
+        s.global_guard_mode = "auto".into();
+    }
+    s.tts_pitch = s.tts_pitch.clamp(0.5, 2.0);
+    s.tts_speed = s.tts_speed.clamp(0.5, 2.0);
+    // 按引擎记住的音色：只保留非空键值
+    s.tts_voices.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+    s.last_backup_at = s.last_backup_at.max(0);
+    if s.last_backup_at > 0 && s.last_backup_at > db::now_ms() + 60_000 {
+        s.last_backup_at = 0;
+    }
+    // 默认备份目录：只保留绝对路径形态的目录，避免非法值残留
+    let bd = s.backup_dir.trim().to_string();
+    s.backup_dir = if bd.is_empty() || bd.len() > 512 {
+        String::new()
+    } else {
+        bd
+    };
+    // 书架分组：去首尾空白、去空、去重，限长
+    let mut groups: Vec<String> = Vec::new();
+    for g in s.shelf_groups.drain(..) {
+        let t = g.trim().chars().take(20).collect::<String>();
+        if !t.is_empty() && t != "全部" && t != "未分组" && !groups.contains(&t) {
+            groups.push(t);
+        }
+        if groups.len() >= 40 {
+            break;
+        }
+    }
+    s.shelf_groups = groups;
     s
 }
 
@@ -331,7 +362,7 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
         front_guard: None,
         login_url: None,
         cookies: Vec::new(),
-        needs_guard: false,
+        needs_guard: false, guard_mode: None,
     };
     let raw = serde_json::to_value(&source).map_err(|e| e.to_string())?;
     let report = models::ConversionReport {
@@ -540,6 +571,113 @@ fn set_source_needs_guard(
         .db
         .get_source(&id)?
         .ok_or_else(|| "读取书源失败".to_string())
+}
+
+/// 设置书源的站点验证策略：inherit（继承全局）| auto | ask | off
+#[tauri::command]
+fn set_source_guard_mode(
+    state: State<'_, AppState>,
+    id: String,
+    mode: String,
+) -> Result<SourceRecord, String> {
+    if !matches!(mode.as_str(), "inherit" | "auto" | "ask" | "off") {
+        return Err("未知的验证策略".into());
+    }
+    let rec = state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let mut rule = rec.rule.clone();
+    match mode.as_str() {
+        "inherit" => rule.guard_mode = None,
+        "auto" | "ask" => {
+            rule.guard_mode = Some(mode.clone());
+            rule.needs_guard = true;
+        }
+        "off" => {
+            rule.guard_mode = Some("off".into());
+            rule.needs_guard = false;
+        }
+        _ => {}
+    }
+    state.db.update_source_rule(&id, &rule)?;
+    state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
+/// 修改单本书的自定义分组（空字符串 = 未分组）
+#[tauri::command]
+fn set_book_group(state: State<'_, AppState>, book_id: String, group: String) -> Result<Book, String> {
+    let g = group.trim().to_string();
+    state.db.set_book_group(&book_id, &g)?;
+    state
+        .db
+        .get_book(&book_id)?
+        .ok_or_else(|| "书籍不存在".to_string())
+}
+
+/// 换源（缓存换源）：把书迁到目标书源的新地址并清空旧目录/进度，由前端随后调用 refresh_book 重新拉目录
+#[tauri::command]
+fn switch_book_source(
+    state: State<'_, AppState>,
+    book_id: String,
+    source_id: String,
+    book_url: String,
+) -> Result<Book, String> {
+    if state.db.get_source(&source_id)?.is_none() {
+        return Err("目标书源不存在".into());
+    }
+    state.db.switch_book_source(&book_id, &source_id, &book_url)?;
+    state
+        .db
+        .get_book(&book_id)?
+        .ok_or_else(|| "书籍不存在".to_string())
+}
+
+/// 批量更换书籍归属书源：只更新归属字段，不重新搜索、不刷新目录、不改变阅读进度
+#[tauri::command]
+fn batch_change_book_source(
+    state: State<'_, AppState>,
+    book_ids: Vec<String>,
+    source_id: String,
+) -> Result<usize, String> {
+    if state.db.get_source(&source_id)?.is_none() {
+        return Err("目标书源不存在".into());
+    }
+    state.db.batch_set_book_source(&book_ids, &source_id)
+}
+
+fn covers_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    app.path().app_data_dir().ok().map(|d| d.join("covers"))
+}
+
+fn dir_stats(dir: &std::path::Path) -> (i64, i64) {
+    let mut bytes = 0i64;
+    let mut files = 0i64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    bytes += meta.len() as i64;
+                    files += 1;
+                }
+            }
+        }
+    }
+    (bytes, files)
+}
+
+fn overview_with_covers(app: &AppHandle, state: &AppState) -> Result<AppOverview, String> {
+    let mut ov = state.db.overview()?;
+    if let Some(dir) = covers_dir(app) {
+        let (bytes, files) = dir_stats(&dir);
+        ov.cover_bytes = bytes;
+        ov.cover_files = files;
+    }
+    Ok(ov)
 }
 
 /// 站点验证检测器清单（设置页与书源规则选择弹窗渲染用）。
@@ -1054,8 +1192,8 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<Ap
 }
 
 #[tauri::command]
-fn get_overview(state: State<'_, AppState>) -> Result<AppOverview, String> {
-    state.db.overview()
+fn get_overview(app: AppHandle, state: State<'_, AppState>) -> Result<AppOverview, String> {
+    overview_with_covers(&app, &state)
 }
 
 /// 书架下拉刷新：按域名分组、同站顺序、单本只刷目录页（1 个请求）。
@@ -1344,7 +1482,7 @@ fn prefetch_chapters(
 ) -> Result<(), String> {
     let n = count
         .unwrap_or_else(|| state.settings().prefetch_chapters)
-        .clamp(0, 5) as usize;
+        .clamp(0, 10) as usize;
     if n == 0 {
         return Ok(());
     }
@@ -1717,12 +1855,220 @@ fn delete_custom_font(app: tauri::AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 清理缓存。kind：None/"all" 清正文 + 封面；"text" 只清正文；"covers" 只清封面。
 #[tauri::command]
-fn clear_cache(state: State<'_, AppState>) -> Result<AppOverview, String> {
-    state.cache.cancel_all();
-    cache::invalidate_all(&state, "缓存已清空");
-    state.db.clear_cache()?;
-    state.db.overview()
+fn clear_cache(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<AppOverview, String> {
+    let k = kind.as_deref().unwrap_or("all");
+    if k == "all" || k == "text" {
+        state.cache.cancel_all();
+        cache::invalidate_all(&state, "缓存已清空");
+        state.db.clear_text_cache()?;
+    }
+    if k == "all" || k == "covers" {
+        if let Some(dir) = covers_dir(&app) {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    if entry.path().is_file() {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    overview_with_covers(&app, &state)
+}
+
+// ---------- 备份 / 恢复（本地 + WebDAV） ----------
+
+fn backup_file_name() -> String {
+    format!("boobox-backup-{}.db", db::now_ms())
+}
+
+fn write_temp_backup(state: &AppState) -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join("boobox-backup");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
+    let name = format!("boobox-backup-{}.db", db::now_ms());
+    let path = dir.join(name);
+    state.db.export_to(&path)?;
+    Ok(path)
+}
+
+fn read_backup_into_app(state: &AppState, path: &std::path::Path) -> Result<AppSettings, String> {
+    state.db.import_from(path)?;
+    let next = state.db.get_settings();
+    if let Ok(mut g) = state.settings.lock() {
+        *g = next.clone();
+    }
+    Ok(next)
+}
+
+/// 导出备份到指定目录，返回备份文件信息
+#[tauri::command]
+fn export_backup(app: AppHandle, state: State<'_, AppState>, dir: String) -> Result<BackupInfo, String> {
+    let d = dir.trim();
+    if d.is_empty() {
+        return Err("请选择备份目录".into());
+    }
+    let _ = app;
+    let dir_path = std::path::PathBuf::from(d);
+    std::fs::create_dir_all(&dir_path).map_err(|e| format!("无法访问备份目录: {}", e))?;
+    let name = backup_file_name();
+    let path = dir_path.join(&name);
+    state.db.export_to(&path)?;
+    let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+    let created_at = db::now_ms();
+    // 记住目录与上次备份时间，供下次直接沿用与界面展示
+    let mut s = state.settings();
+    s.backup_dir = dir_path.to_string_lossy().to_string();
+    s.last_backup_at = created_at;
+    let _ = save_and_apply_settings(&state, s);
+    Ok(BackupInfo {
+        name,
+        path: path.to_string_lossy().to_string(),
+        size,
+        created_at,
+        remote_url: None,
+    })
+}
+
+/// 从本地备份文件恢复（会覆盖当前书源、书架与设置；封面缓存保留）
+#[tauri::command]
+fn restore_backup(state: State<'_, AppState>, path: String) -> Result<AppSettings, String> {
+    let p = std::path::PathBuf::from(path.trim().trim_start_matches("file://"));
+    if !p.is_file() {
+        return Err("备份文件不存在".into());
+    }
+    read_backup_into_app(&state, &p)
+}
+
+fn webdav_base(url: &str) -> Result<String, String> {
+    let u = url.trim().trim_end_matches('/');
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return Err("WebDAV 地址需以 http:// 或 https:// 开头".into());
+    }
+    Ok(u.to_string())
+}
+
+/// 测试 WebDAV 连通性（PROPFIND Depth:0；200/207 表示目录可用）
+#[tauri::command]
+async fn webdav_test(state: State<'_, AppState>, url: String, user: String, pass: String) -> Result<String, String> {
+    let base = webdav_base(&url)?;
+    let resp = state
+        .client
+        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &base)
+        .basic_auth(user.trim(), if pass.is_empty() { None } else { Some(pass.as_str()) })
+        .header("Depth", "0")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("连接失败: {}", e))?;
+    let code = resp.status().as_u16();
+    match code {
+        200 | 207 | 204 | 301 | 302 => Ok("连接成功".into()),
+        401 | 403 => Err("认证失败：请检查用户名与密码".into()),
+        404 => Err("目标目录不存在（404）".into()),
+        _ => Err(format!("服务器返回 HTTP {}", code)),
+    }
+}
+
+/// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件
+async fn upload_backup_to_webdav(
+    state: &AppState,
+    url: &str,
+    user: &str,
+    pass: &str,
+) -> Result<BackupInfo, String> {
+    let base = webdav_base(url)?;
+    let temp = write_temp_backup(state)?;
+    let bytes = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {}", e))?;
+    let _ = std::fs::remove_file(&temp);
+    let name = backup_file_name();
+    let latest = format!("{}/boobox-backup-latest.db", base);
+    let remote = format!("{}/{}", base, name);
+    for target in [&remote, &latest] {
+        let resp = state
+            .client
+            .put(target.as_str())
+            .basic_auth(user.trim(), if pass.is_empty() { None } else { Some(pass) })
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .timeout(std::time::Duration::from_secs(120))
+            .body(bytes.clone())
+            .send()
+            .await
+            .map_err(|e| format!("上传失败: {}", e))?;
+        let code = resp.status().as_u16();
+        if !(200..300).contains(&code) {
+            return Err(match code {
+                401 | 403 => "认证失败：请检查用户名与密码".into(),
+                404 => "目标目录不存在（404）".into(),
+                413 => "备份文件超过服务器允许的大小".into(),
+                _ => format!("上传失败：HTTP {}", code),
+            });
+        }
+    }
+    Ok(BackupInfo {
+        name: name.clone(),
+        path: remote.clone(),
+        size: bytes.len() as i64,
+        created_at: db::now_ms(),
+        remote_url: Some(remote),
+    })
+}
+
+#[tauri::command]
+async fn webdav_backup(
+    state: State<'_, AppState>,
+    url: String,
+    user: String,
+    pass: String,
+) -> Result<BackupInfo, String> {
+    let info = upload_backup_to_webdav(&state, &url, &user, &pass).await?;
+    let mut s = state.settings();
+    s.last_backup_at = info.created_at;
+    let _ = save_and_apply_settings(&state, s);
+    Ok(info)
+}
+
+/// 从 WebDAV 拉取 latest 备份并恢复
+#[tauri::command]
+async fn webdav_restore(
+    state: State<'_, AppState>,
+    url: String,
+    user: String,
+    pass: String,
+) -> Result<AppSettings, String> {
+    let base = webdav_base(&url)?;
+    let target = format!("{}/boobox-backup-latest.db", base);
+    let resp = state
+        .client
+        .get(&target)
+        .basic_auth(user.trim(), if pass.is_empty() { None } else { Some(pass.as_str()) })
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| format!("连接失败: {}", e))?;
+    let code = resp.status().as_u16();
+    if code == 404 {
+        return Err("云端还没有备份（找不到 boobox-backup-latest.db）".into());
+    }
+    if code == 401 || code == 403 {
+        return Err("认证失败：请检查用户名与密码".into());
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!("下载失败：HTTP {}", code));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {}", e))?;
+    let dir = std::env::temp_dir().join("boobox-backup");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("restore-{}.db", db::now_ms()));
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    let result = read_backup_into_app(&state, &path);
+    let _ = std::fs::remove_file(&path);
+    result
 }
 
 #[tauri::command]
@@ -2006,7 +2352,6 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            use tauri::Manager;
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -2050,6 +2395,15 @@ pub fn run() {
             delete_source,
             set_source_enabled,
             set_source_needs_guard,
+            set_source_guard_mode,
+            set_book_group,
+            batch_change_book_source,
+            switch_book_source,
+            export_backup,
+            restore_backup,
+            webdav_test,
+            webdav_backup,
+            webdav_restore,
             list_guard_detectors,
             add_custom_detector,
             remove_custom_detector,
@@ -2092,8 +2446,38 @@ pub fn run() {
             tts::tts_model_delete,
             tts::tts_synth
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BooBox");
+        .build(tauri::generate_context!())
+        .expect("error while building BooBox")
+        .run(|app, event| {
+            // 退出时自动备份到 WebDAV：拦一次退出，上传完成（或失败）后再真正退出
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_some() {
+                    return;
+                }
+                let state = app.state::<AppState>();
+                let s = state.settings();
+                if !s.webdav_auto_backup || s.webdav_url.trim().is_empty() {
+                    return;
+                }
+                api.prevent_exit();
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    let s = st.settings();
+                    match upload_backup_to_webdav(&st, &s.webdav_url, &s.webdav_user, &s.webdav_pass)
+                        .await
+                    {
+                        Ok(info) => {
+                            let mut next = st.settings();
+                            next.last_backup_at = info.created_at;
+                            let _ = save_and_apply_settings(&st, next);
+                        }
+                        Err(e) => eprintln!("退出自动备份失败: {}", e),
+                    }
+                    handle.exit(0);
+                });
+            }
+        });
 }
 
 #[cfg(test)]

@@ -119,6 +119,15 @@ const PAGE_WIDTH_OPTIONS = [
 ];
 const PAGE_WIDTH_MIN = Math.min(...PAGE_WIDTH_OPTIONS.map((o) => o.value));
 
+/** 仅在明确处于移动网络（cellular 等）时返回 false；拿不到连接类型时按 Wi-Fi 处理 */
+function isWifiConnection(): boolean {
+  if (typeof navigator === "undefined") return true;
+  const conn = (navigator as Navigator & { connection?: { type?: string } }).connection;
+  const type = conn?.type;
+  if (!type) return true;
+  return type === "wifi" || type === "ethernet" || type === "unknown";
+}
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>();
   const [searchParams] = useSearchParams();
@@ -306,8 +315,10 @@ export function ReaderPage() {
           })
           .catch(() => {});
         // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
-        const prefetchCount = useAppStore.getState().settings.prefetchChapters ?? 3;
-        if (prefetchCount > 0 && target + 1 < list.length) {
+        const st = useAppStore.getState().settings;
+        const prefetchCount = st.prefetchChapters ?? 3;
+        const wifiOk = !(st.prefetchWifiOnly ?? true) || isWifiConnection();
+        if (prefetchCount > 0 && wifiOk && target + 1 < list.length) {
           void api.prefetchChapters(bookId, target + 1, prefetchCount).catch(() => {});
         }
       } catch (e) {
@@ -987,6 +998,7 @@ export function ReaderPage() {
       provider: s.ttsProvider,
       voice: s.ttsVoice,
       speed: s.ttsSpeed ?? 1,
+      pitch: s.ttsPitch ?? 1,
       apiKey: s.ttsMimoKey,
       style: s.ttsStyle,
       params: s.ttsModelParams?.[s.ttsProvider],
@@ -1102,6 +1114,16 @@ export function ReaderPage() {
     else playerRef.current?.pause();
   }, [ttsOn, ttsPhase, startSpeak]);
 
+  // 从书架「听书」/ 详情页进入（?tts=1）：正文就绪后自动开始朗读
+  const autoTtsParam = searchParams.get("tts") === "1";
+  const autoTtsFiredRef = useRef(false);
+  useEffect(() => {
+    if (!autoTtsParam || autoTtsFiredRef.current) return;
+    if (!booted || contentLoading || !content || paragraphs.length === 0) return;
+    autoTtsFiredRef.current = true;
+    startSpeak(0);
+  }, [autoTtsParam, booted, contentLoading, content, paragraphs, startSpeak]);
+
   // 自动跨章续读由下面的「换章续读」统一处理，这里不再单独起播
 
   // 换章（手动翻章或朗读接下一章）不打断朗读：新章内容到位后直接接着念。
@@ -1122,12 +1144,13 @@ export function ReaderPage() {
   }, [content, contentLoading, currentIdx, paragraphs, ttsOn, ensurePlayer]);
 
   // 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏后当前段播完还能继续下一段
+  const keepAliveAllowed = useAppStore((s) => s.settings.ttsKeepAlive ?? true);
   useEffect(() => {
-    setTtsKeepAlive(isAndroid() && ttsOn);
+    setTtsKeepAlive(isAndroid() && ttsOn && keepAliveAllowed);
     return () => {
       setTtsKeepAlive(false);
     };
-  }, [ttsOn]);
+  }, [ttsOn, keepAliveAllowed]);
 
   // 朗读「准备中」计时：模型首次加载可能要几十秒，必须让用户看到时间在走
   const [ttsBusySec, setTtsBusySec] = useState(0);

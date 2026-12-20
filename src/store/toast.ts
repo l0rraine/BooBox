@@ -36,7 +36,7 @@ export const toast = {
 };
 
 export const defaultSettings: AppSettings = {
-  theme: "dark",
+  theme: "light",
   readerTheme: "paper",
   fontFamily: "serif",
   fontSize: 19,
@@ -70,4 +70,16 @@ export const defaultSettings: AppSettings = {
   readPowerMwh: 0,
   readPowerSecs: 0,
   powerUpdatedAt: 0,
+  shelfGroups: [],
+  globalGuardMode: "auto",
+  ttsPitch: 1,
+  ttsKeepAlive: true,
+  ttsVoices: {},
+  prefetchWifiOnly: true,
+  lastBackupAt: 0,
+  backupDir: "",
+  webdavAutoBackup: false,
+  webdavUrl: "",
+  webdavUser: "",
+  webdavPass: "",
 };

@@ -158,6 +158,7 @@ impl Db {
             ("toc_synced_at", "INTEGER NOT NULL DEFAULT 0"),
             ("current_page_idx", "INTEGER NOT NULL DEFAULT 0"),
             ("current_scroll_pct", "REAL NOT NULL DEFAULT 0"),
+            ("group_name", "TEXT NOT NULL DEFAULT ''"),
         ] {
             if !existing_cols.iter().any(|c| c == col) {
                 conn.execute(&format!("ALTER TABLE books ADD COLUMN {} {}", col, ddl), [])
@@ -226,6 +227,7 @@ impl Db {
                 login_url: None,
                 cookies: Vec::new(),
                 needs_guard: false,
+                guard_mode: None,
             }),
             report: serde_json::from_str(&report_json).unwrap_or_default(),
             raw: serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null),
@@ -328,7 +330,7 @@ impl Db {
                         ELSE MAX(b.total_chapters - (b.current_chapter_idx + 1), 0) END
                ELSE 0 END AS unread,
                b.toc_synced_at,
-               b.created_at, b.updated_at
+               b.created_at, b.updated_at, b.group_name
         FROM books b LEFT JOIN sources s ON s.id = b.source_id
     "#;
 
@@ -355,6 +357,7 @@ impl Db {
             toc_synced_at: row.get(18)?,
             created_at: row.get(19)?,
             updated_at: row.get(20)?,
+            group: row.get::<_, String>(21).unwrap_or_default(),
         })
     }
 
@@ -393,6 +396,56 @@ impl Db {
         }
         self.get_book(&id)?
             .ok_or_else(|| "加入书架后读取失败".to_string())
+    }
+
+    /// 设置书籍的自定义分组（空字符串 = 未分组）
+    pub fn set_book_group(&self, book_id: &str, group: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            "UPDATE books SET group_name = ?1 WHERE id = ?2",
+            params![group, book_id],
+        )
+        .map_err(|e| format!("更新分组失败: {}", e))?;
+        Ok(())
+    }
+
+    /// 批量改归属书源：只改归属字段，不重新搜索、不刷新目录、不动进度。
+    pub fn batch_set_book_source(&self, book_ids: &[String], source_id: &str) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut changed = 0usize;
+        for id in book_ids {
+            changed += conn
+                .execute(
+                    "UPDATE books SET source_id = ?1 WHERE id = ?2",
+                    params![source_id, id],
+                )
+                .map_err(|e| format!("切换书源失败: {}", e))?;
+        }
+        Ok(changed)
+    }
+
+    /// 换源并指定新源里的书籍地址（缓存换源用）：清空旧目录/缓存/进度，之后重新拉取目录。
+    pub fn switch_book_source(
+        &self,
+        book_id: &str,
+        source_id: &str,
+        book_url: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE books SET source_id = ?1, url = ?2, toc_url = '', total_chapters = 0,
+                 current_chapter_idx = -1, current_chapter_title = '', current_page_idx = 0,
+                 current_scroll_pct = 0, toc_synced_at = 0, updated_at = ?3 WHERE id = ?4",
+            params![source_id, book_url, now_ms(), book_id],
+        )
+        .map_err(|e| format!("换源失败: {}", e))?;
+        tx.execute("DELETE FROM chapters WHERE book_id = ?1", params![book_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn get_book(&self, id: &str) -> Result<Option<Book>, String> {
@@ -836,12 +889,132 @@ impl Db {
     pub fn overview(&self) -> Result<AppOverview, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+        let text_bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB)) + LENGTH(CAST(title AS BLOB))), 0) FROM chapter_cache",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         Ok(AppOverview {
             books: count("SELECT COUNT(*) FROM books"),
             sources: count("SELECT COUNT(*) FROM sources"),
             chapters: count("SELECT COUNT(*) FROM chapters"),
             cached_chapters: count("SELECT COUNT(*) FROM chapter_cache"),
+            cache_text_bytes: text_bytes,
+            cover_bytes: 0,
+            cover_files: 0,
         })
+    }
+
+    /// 只清正文缓存（保留封面缓存与任务记录）
+    pub fn clear_text_cache(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute("DELETE FROM chapter_cache", [])
+            .map_err(|e| format!("清理缓存失败: {}", e))?;
+        conn.execute(
+            "UPDATE cache_jobs SET status = 'cancelled', wait_reason = NULL, last_error = '缓存已清空', updated_at = ?1
+             WHERE status IN ('running', 'paused', 'error')",
+            params![now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- 备份 / 恢复 ----------
+    /// 用 SQLite `VACUUM INTO` 导出整库快照（一致、独立文件）
+    pub fn export_to(&self, path: &Path) -> Result<(), String> {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("覆盖旧备份失败: {}", e))?;
+        }
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let p = path.to_string_lossy().replace('\'', "''");
+        conn.execute_batch(&format!("VACUUM INTO '{}'", p))
+            .map_err(|e| format!("导出备份失败: {}", e))?;
+        Ok(())
+    }
+
+    /// 从备份文件恢复：逐表覆盖当前库（备份缺列时按默认值补齐）。
+    pub fn import_from(&self, path: &Path) -> Result<(), String> {
+        let p = path.to_string_lossy().to_string();
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        // 先校验备份是否包含核心表
+        {
+            let mut attached = false;
+            let check = (|| -> Result<(), String> {
+                conn.execute("ATTACH DATABASE ?1 AS bak", params![p])
+                    .map_err(|e| format!("无法打开备份文件: {}", e))?;
+                attached = true;
+                for table in ["sources", "books"] {
+                    let exists: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM bak.sqlite_master WHERE type='table' AND name=?1",
+                            params![table],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| format!("校验备份失败: {}", e))?;
+                    if exists == 0 {
+                        return Err(format!("备份文件缺少数据表 {}，不是有效的 BooBox 备份", table));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = check {
+                if attached {
+                    let _ = conn.execute_batch("DETACH DATABASE bak");
+                }
+                return Err(e);
+            }
+        }
+        let backup_books_cols: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA bak.table_info(books)")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r.map_err(|e| e.to_string())?);
+            }
+            v
+        };
+        let group_expr = if backup_books_cols.iter().any(|c| c == "group_name") {
+            "COALESCE(group_name, '')"
+        } else {
+            "''"
+        };
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let script = format!(
+            r#"
+            DELETE FROM chapters;
+            DELETE FROM chapter_cache;
+            DELETE FROM cache_jobs;
+            DELETE FROM books;
+            DELETE FROM sources;
+            INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)
+                SELECT id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg FROM bak.sources;
+            INSERT INTO books (id, source_id, url, name, author, cover, intro, kind, word_count, last_chapter, toc_url,
+                               total_chapters, current_chapter_idx, current_chapter_title, current_page_idx, current_scroll_pct,
+                               toc_synced_at, created_at, updated_at, group_name)
+                SELECT id, source_id, url, COALESCE(name,''), COALESCE(author,''), COALESCE(cover,''), COALESCE(intro,''),
+                       COALESCE(kind,''), COALESCE(word_count,''), COALESCE(last_chapter,''), COALESCE(toc_url,''),
+                       COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
+                       COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
+                       created_at, updated_at, {group_expr} FROM bak.books;
+            INSERT INTO chapters (book_id, idx, title, url) SELECT book_id, idx, title, url FROM bak.chapters;
+            INSERT INTO chapter_cache (book_id, idx, title, content, updated_at) SELECT book_id, idx, title, content, updated_at FROM bak.chapter_cache;
+            INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at)
+                SELECT book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at FROM bak.cache_jobs;
+            INSERT INTO settings (key, value) SELECT key, value FROM bak.settings;
+            INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', (SELECT value FROM bak.settings WHERE key = 'app_settings'));
+            "#
+        );
+        tx.execute_batch(&script)
+            .map_err(|e| format!("恢复备份失败: {}", e))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("DETACH DATABASE bak");
+        Ok(())
     }
 }
 
@@ -868,7 +1041,7 @@ mod tests {
             front_guard: None,
             login_url: None,
             cookies: Vec::new(),
-            needs_guard: false,
+            needs_guard: false, guard_mode: None,
         };
         db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
         let input = AddBookInput {
@@ -925,7 +1098,7 @@ mod tests {
             front_guard: None,
             login_url: None,
             cookies: Vec::new(),
-            needs_guard: false,
+            needs_guard: false, guard_mode: None,
         };
         db.save_source(&src, &ConversionReport::default(), &serde_json::Value::Null).unwrap();
         let input = AddBookInput {

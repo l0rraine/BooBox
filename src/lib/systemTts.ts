@@ -38,7 +38,7 @@ export interface SystemTtsInfo {
 interface NativeTtsBridge {
   info(): string;
   retry?(): void;
-  speak(id: string, text: string, voice: string, rate: number, offset: number): void;
+  speak(id: string, text: string, voice: string, rate: number, offset: number, pitch?: number): void;
   stop(): void;
   offsetOf(id: string): number;
   openSettings?(): void;
@@ -349,7 +349,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     this.onIndex?.(item);
     this.armWatchdog(my);
     try {
-      b.speak(id, item.text, this.cfg.voice || "", this.cfg.speed || 1, this.offset);
+      b.speak(id, item.text, this.cfg.voice || "", this.cfg.speed || 1, this.offset, this.cfg.pitch ?? 1);
     } catch (e) {
       this.fail(my, `调用系统 TTS 失败：${e instanceof Error ? e.message : String(e)}`);
     }

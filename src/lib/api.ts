@@ -51,6 +51,30 @@ export const api = {
   /** 切换书源「有验证」标记：打开后内容为空时会检测站点验证并可能弹出验证窗口 */
   setSourceNeedsGuard: (id: string, needsGuard: boolean) =>
     call<SourceRecord>("set_source_needs_guard", { id, needsGuard }),
+  /** 设置书源验证策略：inherit / auto / ask / off */
+  setSourceGuardMode: (id: string, mode: "inherit" | "auto" | "ask" | "off") =>
+    call<SourceRecord>("set_source_guard_mode", { id, mode }),
+  /** 修改单本书的自定义分组（空字符串 = 未分组） */
+  setBookGroup: (bookId: string, group: string) =>
+    call<Book>("set_book_group", { bookId, group }),
+  /** 批量更换书籍归属书源（只改归属字段） */
+  batchChangeBookSource: (bookIds: string[], sourceId: string) =>
+    call<number>("batch_change_book_source", { bookIds, sourceId }),
+  /** 缓存换源：迁移到目标书源的新地址（清空旧目录/进度，之后需 refreshBook） */
+  switchBookSource: (bookId: string, sourceId: string, bookUrl: string) =>
+    call<Book>("switch_book_source", { bookId, sourceId, bookUrl }),
+  /** 导出备份到目录 */
+  exportBackup: (dir: string) =>
+    call<import("./types").BackupInfo>("export_backup", { dir }),
+  /** 从本地备份文件恢复，返回恢复后的设置 */
+  restoreBackup: (path: string) =>
+    call<AppSettings>("restore_backup", { path }),
+  webdavTest: (url: string, user: string, pass: string) =>
+    call<string>("webdav_test", { url, user, pass }),
+  webdavBackup: (url: string, user: string, pass: string) =>
+    call<import("./types").BackupInfo>("webdav_backup", { url, user, pass }),
+  webdavRestore: (url: string, user: string, pass: string) =>
+    call<AppSettings>("webdav_restore", { url, user, pass }),
   /** 站点验证检测器清单（内置 + 自定义） */
   listGuardDetectors: () => call<GuardDetector[]>("list_guard_detectors"),
   /** 设置页新增一个自定义检测器 */
@@ -92,7 +116,9 @@ export const api = {
   saveSettings: (settings: AppSettings) =>
     call<AppSettings>("save_settings", { settings }),
   getOverview: () => call<AppOverview>("get_overview"),
-  clearCache: () => call<AppOverview>("clear_cache"),
+  /** 清理缓存：all（默认）| text | covers */
+  clearCache: (kind?: "all" | "text" | "covers") =>
+    call<AppOverview>("clear_cache", { kind: kind ?? null }),
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
   /** 书架下拉刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
   refreshShelf: (force = false) => call<ShelfRefreshResult>("refresh_shelf", { force }),

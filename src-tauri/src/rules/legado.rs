@@ -960,7 +960,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         login_url,
         cookies: Vec::new(),
         // 站点是否带验证由用户在书源卡片上标记，导入时不猜测
-        needs_guard: false,
+        needs_guard: false, guard_mode: None,
     };
 
     if report.field_mappings.is_empty() {

@@ -78,6 +78,19 @@ export interface BookSource {
   cookies?: SavedCookie[];
   /** 该书源可能带站点人机验证：内容为空时跑验证检测，命中则弹出验证窗口 */
   needsGuard?: boolean;
+  /** 站点验证策略：inherit（继承全局）| auto | ask | off；缺省 inherit */
+  guardMode?: "inherit" | "auto" | "ask" | "off";
+}
+
+export type GuardMode = "inherit" | "auto" | "ask" | "off";
+export type GlobalGuardMode = "auto" | "ask" | "off";
+
+export interface BackupInfo {
+  name: string;
+  path: string;
+  size: number;
+  createdAt: number;
+  remoteUrl?: string;
 }
 
 /** 自定义检测器的匹配方式 */
@@ -208,6 +221,8 @@ export interface Book {
   unread: number;
   /** 最近一次成功同步目录的时间（毫秒时间戳） */
   tocSyncedAt: number;
+  /** 自定义分组名（空字符串 = 未分组） */
+  group: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -362,6 +377,27 @@ export interface AppSettings {
   readPowerSecs: number;
   /** 上次采样时间戳（毫秒） */
   powerUpdatedAt: number;
+  /** 自定义书架分组 */
+  shelfGroups: string[];
+  /** 全局站点验证策略 */
+  globalGuardMode: GlobalGuardMode;
+  /** 系统 TTS 音调 0.5–2.0 */
+  ttsPitch: number;
+  /** 朗读时保持后台运行（Android 保活） */
+  ttsKeepAlive: boolean;
+  /** 按引擎独立记住的音色选择（provider → voice） */
+  ttsVoices?: Record<string, string>;
+  /** 仅 Wi-Fi 下自动预取后续章节 */
+  prefetchWifiOnly?: boolean;
+  /** 上次备份时间（毫秒时间戳） */
+  lastBackupAt?: number;
+  /** 默认本地备份目录 */
+  backupDir?: string;
+  /** 退出时自动备份到 WebDAV */
+  webdavAutoBackup?: boolean;
+  webdavUrl: string;
+  webdavUser: string;
+  webdavPass: string;
 }
 
 /** 整本批量缓存任务 */
@@ -438,4 +474,9 @@ export interface AppOverview {
   sources: number;
   chapters: number;
   cachedChapters: number;
+  /** 正文缓存占用（字节） */
+  cacheTextBytes: number;
+  /** 封面缓存占用（字节）与文件数 */
+  coverBytes: number;
+  coverFiles: number;
 }

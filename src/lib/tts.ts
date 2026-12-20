@@ -7,6 +7,8 @@ export interface TtsConfig {
   provider: string;
   voice: string;
   speed: number;
+  /** 系统 TTS 音调（0.5–2.0），其他引擎忽略 */
+  pitch?: number;
   apiKey: string;
   style: string;
   /** 本地模型的采样参数，缺省由 Rust 侧取官方默认 */

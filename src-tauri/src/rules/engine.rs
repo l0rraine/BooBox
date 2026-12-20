@@ -168,7 +168,14 @@ fn guard_verdict(
     url: &str,
     page: &FetchedPage,
 ) -> Option<String> {
-    if !source.needs_guard {
+    // 生效策略：书源单独配置（auto / ask → 开启；off → 关闭）优先；
+    // inherit 或缺省时继承全局策略（全局 off 才关闭），同时兼容旧数据的 needs_guard 标记。
+    let effective = match source.guard_mode.as_deref() {
+        Some("auto") | Some("ask") => true,
+        Some("off") => false,
+        _ => source.needs_guard || ctx.settings.global_guard_mode != "off",
+    };
+    if !effective {
         return None;
     }
     let host = siteguard::host_of(&source.url);

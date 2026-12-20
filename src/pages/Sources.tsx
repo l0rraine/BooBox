@@ -1,93 +1,108 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { motion } from "motion/react";
 import {
   AlertCircle,
-  BookMarked,
+  ChevronDown,
   CheckCircle2,
-  FlaskConical,
+  ClipboardPaste,
   Globe,
-  Info,
+  ImageUp,
+  Link2,
   Loader2,
-  LogIn,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-  Upload,
+  Plus,
+  QrCode,
   XCircle,
 } from "lucide-react";
-import { PageHeader, EmptyState, IconButton } from "@/components/PageHeader";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { GuardRuleDialog } from "@/components/GuardRuleDialog";
-import { ImportSourceDialog } from "@/components/ImportSourceDialog";
-import { LoginDialog } from "@/components/LoginDialog";
-import { Badge, SectionCard, Skeleton } from "@/components/ui/misc";
+import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/controls";
-import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-import { hostOf } from "@/lib/android";
-import { cleanError, formatRelativeTime } from "@/lib/utils";
+import { cleanError, cn } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { GuardDetector, SourceRecord } from "@/lib/types";
+import type { ImportResult, SourceRecord } from "@/lib/types";
+
+type ImportMode = "paste" | "url" | "qr";
+
+const IMPORT_TITLES: Record<ImportMode, string> = {
+  paste: "粘贴 JSON 导入",
+  url: "读取 URL 导入",
+  qr: "扫码导入书源",
+};
+
+const IMPORT_DESCS: Record<ImportMode, string> = {
+  paste: "支持 BooBox 原生规则与 Legado 书源 JSON，导入后自动转换。",
+  url: "从远程地址拉取 JSON 文本后导入，适合书源合集订阅链接。",
+  qr: "选择二维码图片识别书源链接，或直接粘贴二维码里的内容。",
+};
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url.replace(/^https?:\/\//, "").split("/")[0] || url;
+  }
+}
+
+function guardModeOf(s: SourceRecord): "inherit" | "auto" | "ask" | "off" {
+  return s.rule.guardMode ?? "inherit";
+}
 
 export function SourcesPage() {
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
   const sourcesLoaded = useAppStore((s) => s.sourcesLoaded);
-  const settings = useAppStore((s) => s.settings);
-  const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
   const refreshSources = useAppStore((s) => s.refreshSources);
-  const refreshOverview = useAppStore((s) => s.refreshOverview);
-  const refreshBookshelf = useAppStore((s) => s.refreshBookshelf);
 
+  const [filter, setFilter] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const [mode, setMode] = useState<ImportMode>("paste");
+  const [pasteText, setPasteText] = useState("");
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ImportResult | null>(null);
+  const [qrText, setQrText] = useState("");
+  const [qrNote, setQrNote] = useState("");
   const [togglingId, setTogglingId] = useState<string | null>(null);
-  const [guardTogglingId, setGuardTogglingId] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<SourceRecord | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loginSource, setLoginSource] = useState<SourceRecord | null>(null);
-  const [detectors, setDetectors] = useState<GuardDetector[]>([]);
-  /** 正在选择验证规则的书源（打开「有验证」时弹出） */
-  const [ruleTarget, setRuleTarget] = useState<SourceRecord | null>(null);
+  const qrInputRef = useRef<HTMLInputElement>(null);
 
+  const enabledCount = sources.filter((s) => s.enabled).length;
+  const okCount = sources.filter((s) => s.enabled && s.testOk === true).length;
+
+  const visible = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return sources;
+    return sources.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.url.toLowerCase().includes(q) ||
+        (s.rule.format || "").toLowerCase().includes(q),
+    );
+  }, [sources, filter]);
+
+  // 点击页面其他位置时关闭下拉
   useEffect(() => {
-    void refreshSources();
-  }, [refreshSources]);
+    if (!menuOpen) return;
+    const close = () => setMenuOpen(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [menuOpen]);
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        setDetectors(await api.listGuardDetectors());
-      } catch {
-        // 非 Tauri 环境忽略
-      }
-    })();
-  }, []);
-
-  /** 设置页全局启用的检测器 = 书源规则选择的候选清单 */
-  const enabledDetectors = useMemo(() => {
-    const on = settings.guardDetectors ?? [];
-    return detectors.filter((d) => on.length === 0 || on.includes(d.id));
-  }, [detectors, settings.guardDetectors]);
-
-  const manualRefresh = async () => {
-    setRefreshing(true);
-    try {
-      await Promise.all([refreshSources(), refreshOverview()]);
-    } finally {
-      setRefreshing(false);
-    }
+  const openImport = (m: ImportMode) => {
+    setMenuOpen(false);
+    setMode(m);
+    setResult(null);
+    setQrNote("");
+    setQrText("");
+    setImportOpen(true);
   };
 
-  const toggleEnabled = async (source: SourceRecord, enabled: boolean) => {
-    setTogglingId(source.id);
+  const toggleEnabled = async (s: SourceRecord, enabled: boolean) => {
+    setTogglingId(s.id);
     try {
-      await api.setSourceEnabled(source.id, enabled);
+      await api.setSourceEnabled(s.id, enabled);
       await refreshSources();
-      toast.success(enabled ? "已启用书源" : "已停用书源", source.name);
+      toast.success(`${s.name} 已${enabled ? "启用" : "停用"}`);
     } catch (e) {
       toast.error("操作失败", cleanError(e));
     } finally {
@@ -95,363 +110,382 @@ export function SourcesPage() {
     }
   };
 
-  /** 关闭「有验证」：直接取消标记，站点已保存的规则选择保留，下次打开可直接沿用 */
-  const toggleNeedsGuard = async (source: SourceRecord, needsGuard: boolean) => {
-    if (needsGuard) {
-      // 打开时先弹规则选择，保存后再落 needs_guard；取消则不生效
-      setRuleTarget(source);
+  const doImportPayload = async (payload: string, closeAfter = false) => {
+    const text = payload.trim();
+    if (!text) {
+      toast.error("内容为空", "请先粘贴书源 JSON 或地址");
       return;
     }
-    setGuardTogglingId(source.id);
+    setBusy(true);
+    setResult(null);
     try {
-      await api.setSourceNeedsGuard(source.id, false);
-      await refreshSources();
-      toast.success("已取消验证标记", source.name);
-    } catch (e) {
-      toast.error("操作失败", cleanError(e));
-    } finally {
-      setGuardTogglingId(null);
-    }
-  };
-
-  /** 规则选择保存后：同步内存设置、打开该书源的「有验证」标记 */
-  const applyGuardRule = async () => {
-    const target = ruleTarget;
-    if (!target) return;
-    const alreadyOn = target.rule?.needsGuard === true;
-    try {
-      const saved = await api.getSettings();
-      updateSettingsLocal(saved);
-    } catch {
-      // 忽略：设置快照不同步不影响本次保存
-    }
-    setGuardTogglingId(target.id);
-    try {
-      await api.setSourceNeedsGuard(target.id, true);
-      await refreshSources();
-      if (!alreadyOn) {
-        toast.success("已标记为有验证", "内容为空时会检测站点验证，可能会弹出验证窗口");
+      let body = text;
+      // 智能识别：纯网址 → 先抓取远程书源文本
+      if (/^https?:\/\/\S+$/i.test(text)) {
+        body = await api.fetchSourceText(text);
       }
-    } catch (e) {
-      toast.error("操作失败", cleanError(e));
-    } finally {
-      setGuardTogglingId(null);
-    }
-  };
-
-  const runTest = async (source: SourceRecord) => {
-    setTestingId(source.id);
-    let verdict: { ok: boolean; summary: string; keyword: string; totalMs: number } | null = null;
-    try {
-      const result = await api.testSource(source.id);
-      verdict = {
-        ok: result.ok,
-        summary: result.summary,
-        keyword: result.keyword,
-        totalMs: result.totalMs,
-      };
-    } catch (e) {
-      toast.error("测试失败", cleanError(e));
-    } finally {
-      // 先把卡片从「测试中」恢复，再弹结果，避免按钮还转着就报成功
-      setTestingId(null);
-    }
-    if (verdict) {
-      if (verdict.ok) {
-        toast.success(`测试通过 · ${verdict.summary}`, `关键词：${verdict.keyword} · 总耗时 ${verdict.totalMs} ms`);
+      const res = await api.importLegadoSource(body);
+      setResult(res);
+      await refreshSources();
+      if (res.imported.length > 0) {
+        toast.success(`已导入 ${res.imported.length} 个书源`, res.errors.length > 0 ? `${res.errors.length} 项失败` : undefined);
+        if (closeAfter) setImportOpen(false);
+      } else if (res.errors.length > 0) {
+        toast.error("导入失败", res.errors[0]);
       } else {
-        toast.error("测试未通过", verdict.summary);
+        toast.info("没有可导入的书源", res.skipped[0] ?? "内容已存在或被跳过");
       }
-    }
-    // 列表刷新放到 toast 之后且不阻塞按钮状态
-    void refreshSources();
-  };
-
-  /** 书源卡片上显示的规则摘要：未单独配置 → 沿用全局；空数组 → 不检测 */
-  const ruleSummary = (source: SourceRecord): string => {
-    const host = hostOf(source.url);
-    const rule = settings.guardSiteRules?.[host];
-    if (rule === undefined) return `规则：沿用全局（${enabledDetectors.length} 条）`;
-    if (rule.length === 0) return "规则：不检测";
-    return `规则：${rule.length} 条 · 修改`;
-  };
-
-  const confirmDelete = async () => {
-    if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      await api.deleteSource(deleteTarget.id);
-      await Promise.all([refreshSources(), refreshOverview(), refreshBookshelf()]);
-      toast.success("已删除书源", deleteTarget.name);
-      setDeleteTarget(null);
     } catch (e) {
-      toast.error("删除失败", cleanError(e));
+      toast.error("导入失败", cleanError(e));
     } finally {
-      setDeleting(false);
+      setBusy(false);
+    }
+  };
+
+  const doImportUrl = async () => {
+    const u = url.trim();
+    if (!u) return;
+    setBusy(true);
+    setResult(null);
+    try {
+      const text = await api.fetchSourceText(u);
+      const res = await api.importLegadoSource(text);
+      setResult(res);
+      await refreshSources();
+      if (res.imported.length > 0) toast.success(`已导入 ${res.imported.length} 个书源`);
+      else if (res.errors.length > 0) toast.error("导入失败", res.errors[0]);
+      else toast.info("没有可导入的书源", res.skipped[0] ?? "内容已存在");
+    } catch (e) {
+      toast.error("网址导入失败", cleanError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 扫码导入：优先用浏览器内置 BarcodeDetector 识别二维码图片；不支持时引导粘贴二维码内容 */
+  const decodeQrFile = async (file: File) => {
+    setQrNote("");
+    const BD = (window as unknown as {
+      BarcodeDetector?: new (o?: { formats: string[] }) => { detect: (src: ImageBitmapSource) => Promise<{ rawValue: string }[]> };
+    }).BarcodeDetector;
+    if (!BD) {
+      setQrNote("当前系统不支持图片识码，请在扫码后把二维码里的链接或文本粘贴到下方直接导入。");
+      return;
+    }
+    setBusy(true);
+    try {
+      const bitmap = await createImageBitmap(file);
+      const detector = new BD({ formats: ["qr_code"] });
+      const codes = await detector.detect(bitmap);
+      bitmap.close?.();
+      if (codes.length === 0) {
+        setQrNote("图片里没有识别到二维码，请换一张更清晰的图片。");
+        return;
+      }
+      const raw = codes[0].rawValue.trim();
+      setQrText(raw);
+      await doImportPayload(raw, false);
+    } catch (e) {
+      setQrNote(`识别失败：${cleanError(e)}`);
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <div className="page-enter">
-      <PageHeader
-        eyebrow="Sources"
-        title="书源"
-        subtitle={
-          sourcesLoaded
-            ? `共 ${sources.length} 个书源 · 使用自有 boobox/v1 规则，支持转换 Legado 书源`
-            : "管理阅读器的书源规则"
-        }
-        actions={
-          <>
-            <IconButton label="刷新列表" onClick={() => void manualRefresh()} disabled={refreshing}>
-              <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-            </IconButton>
-            <Button onClick={() => setImportOpen(true)}>
-              <Upload className="h-4 w-4" />
-              导入书源
-            </Button>
-          </>
-        }
-      />
-
-      <div className="mb-6 flex items-start gap-3 rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-accent-rgb)_/_0.07)] px-4 py-3.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-        <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ux-accent)]" />
+      <header className="mb-5 flex items-start justify-between gap-3 md:mb-8">
         <div>
-          <span className="font-medium text-[var(--ux-ink)]">自有规则格式 </span>
-          运行时不兼容 Legado 规则；导入 Legado JSON 后会转换为{" "}
-          <code className="rounded bg-[var(--ux-surface-3)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ux-accent)]">
-            boobox/v1
-          </code>
-          （CSS / JSON / 正则提取，Rust 原生解析，不依赖 WebView）。转换结果与无法转换的字段会完整记录在转换报告中。
+          <p className="mb-1 text-[11px] font-medium tracking-[0.18em] text-[var(--ux-ink-3)] md:hidden">
+            书巢 · BooBox
+          </p>
+          <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
+          <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">
+            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个已验证可用
+          </p>
         </div>
-      </div>
+        <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[var(--ux-accent)] px-4 text-sm font-medium text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
+          >
+            <Plus className="h-4 w-4" />
+            导入
+            <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", menuOpen && "rotate-180")} />
+          </button>
+          {menuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 top-full z-40 mt-2 w-44 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
+            >
+              {(
+                [
+                  ["paste", "粘贴 JSON", ClipboardPaste],
+                  ["url", "读取 URL", Link2],
+                  ["qr", "扫码导入", QrCode],
+                ] as const
+              ).map(([k, label, Icon]) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => openImport(k)}
+                  className="flex w-full items-center gap-2.5 rounded-[13px] px-3 py-2.5 text-left text-[13px] font-medium text-[var(--ux-ink)] transition-colors hover:bg-[var(--ux-surface-2)]"
+                >
+                  <Icon className="h-4 w-4 text-[var(--ux-accent)]" />
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </header>
 
+      {/* 筛选 */}
+      {sources.length > 0 && (
+        <div className="mb-3.5">
+          <input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="筛选书源名称或域名"
+            className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] md:max-w-sm"
+          />
+        </div>
+      )}
+
+      {/* 列表 */}
       {!sourcesLoaded ? (
-        <div className="flex flex-col gap-3">
-          {Array.from({ length: 2 }).map((_, i) => (
-            <Skeleton key={i} className="h-[116px] w-full rounded-3xl" />
+        <div className="grid gap-2.5 md:grid-cols-2">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div key={i} className="h-[76px] animate-pulse rounded-[20px] bg-[var(--ux-surface-3)]" />
           ))}
         </div>
       ) : sources.length === 0 ? (
-        <EmptyState
-          icon={<BookMarked className="h-7 w-7" />}
-          title="还没有书源"
-          description="导入 Legado JSON 书源文件或填写书源网址，系统会自动转换为 BooBox 自有规则并生成转换报告。转换完成后可立即测试、搜索。"
-          action={
-            <Button onClick={() => setImportOpen(true)}>
-              <Upload className="h-4 w-4" />
-              导入书源
-            </Button>
-          }
-        />
+        <div className="paper-card flex flex-col items-center px-6 py-12 text-center">
+          <div className="grid h-14 w-14 place-items-center rounded-[20px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+            <Globe className="h-6 w-6" />
+          </div>
+          <h3 className="mt-4 text-[15px] font-semibold text-[var(--ux-ink)]">还没有书源</h3>
+          <p className="mt-1.5 max-w-xs text-[13px] leading-relaxed text-[var(--ux-ink-2)]">
+            粘贴 Legado / BooBox 书源 JSON，或从网址订阅导入，导入后就能搜索与阅读。
+          </p>
+          <button
+            type="button"
+            onClick={() => openImport("paste")}
+            className="mt-5 h-10 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-medium text-[var(--ux-on-accent)]"
+          >
+            导入第一个书源
+          </button>
+        </div>
+      ) : visible.length === 0 ? (
+        <div className="paper-card px-6 py-10 text-center text-sm text-[var(--ux-ink-2)]">没有匹配「{filter}」的书源</div>
       ) : (
-        <motion.div layout className="flex flex-col gap-3">
-          {sources.map((source, index) => {
-            const isTesting = testingId === source.id;
-            const warnings = source.report?.warnings?.length ?? 0;
-            const mappings = source.report?.fieldMappings?.length ?? 0;
+        <div className="grid gap-2.5 md:grid-cols-2">
+          {visible.map((s) => {
+            const mode = guardModeOf(s);
             return (
-              <motion.div
-                key={source.id}
-                layout
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: Math.min(index * 0.04, 0.2) }}
+              <div
+                key={s.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => navigate(`/sources/${s.id}`)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") navigate(`/sources/${s.id}`);
+                }}
+                className={cn(
+                  "flex cursor-pointer items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3.5 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]",
+                  !s.enabled && "opacity-60",
+                )}
               >
-                <SectionCard className="p-4 transition-colors hover:border-[var(--ux-line-2)] md:p-5">
-                  <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
-                    <button
-                      type="button"
-                      onClick={() => navigate(`/sources/${source.id}`)}
-                      className="flex min-w-0 flex-1 items-start gap-3.5 text-left focus-visible:outline-none"
-                    >
-                      <div className="relative grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-2xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
-                        <div className="absolute inset-0 grad-bg opacity-20" />
-                        <Globe className="relative h-5 w-5" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="truncate text-[15px] font-semibold text-[var(--ux-ink)] transition-colors hover:text-[var(--ux-accent)]">
-                            {source.name}
-                          </h3>
-                          {source.testOk === true && (
-                            <Badge tone="mint">
-                              <CheckCircle2 className="h-3 w-3" />
-                              可用
-                            </Badge>
-                          )}
-                          {source.testOk === false && (
-                            <Badge tone="danger">
-                              <XCircle className="h-3 w-3" />
-                              异常
-                            </Badge>
-                          )}
-                          {source.testOk === null && <Badge tone="neutral">未测试</Badge>}
-                          {!source.enabled && <Badge tone="warn">已停用</Badge>}
-                          {(source.rule?.cookies ?? []).some((c) => c.origin === "login") && (
-                            <Badge tone="mint">
-                              <ShieldCheck className="h-3 w-3" />
-                              已登录
-                            </Badge>
-                          )}
-                          {(source.rule?.cookies ?? []).some((c) => c.origin === "cloudflare") && (
-                            <Badge tone="accent">
-                              <ShieldCheck className="h-3 w-3" />
-                              CF 已放行
-                            </Badge>
-                          )}
-                        </div>
-                        <p className="mt-1 truncate text-xs text-[var(--ux-ink-3)]">{source.url}</p>
-                        <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--ux-ink-2)]">
-                          <span className="rounded-md bg-[var(--ux-surface-3)] px-1.5 py-0.5 font-mono text-[10px]">
-                            {source.rule?.format || "boobox/v1"}
-                          </span>
-                          <span>{mappings} 项字段映射</span>
-                          {warnings > 0 && (
-                            <span className="inline-flex items-center gap-1 text-[var(--ux-warn)]">
-                              <AlertCircle className="h-3 w-3" />
-                              {warnings} 条警告
-                            </span>
-                          )}
-                          <span className="text-[var(--ux-ink-3)]">
-                            更新于 {formatRelativeTime(source.updatedAt)}
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-
-                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 sm:flex-col sm:items-end sm:justify-start">
-                      <div className="flex flex-col items-end gap-1.5">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[11px] text-[var(--ux-ink-2)]">
-                            {source.enabled ? "已启用" : "已停用"}
-                          </span>
-                          <Switch
-                            checked={source.enabled}
-                            disabled={togglingId === source.id}
-                            onCheckedChange={(v) => void toggleEnabled(source, v)}
-                            aria-label={`启用或停用 ${source.name}`}
-                          />
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="text-[11px] text-[var(--ux-ink-2)]"
-                            title="打开后，内容为空时会检测站点验证，可能会弹出验证窗口"
-                          >
-                            有验证
-                          </span>
-                          <Switch
-                            checked={source.rule?.needsGuard ?? false}
-                            disabled={guardTogglingId === source.id}
-                            onCheckedChange={(v) => void toggleNeedsGuard(source, v)}
-                            aria-label={`标记 ${source.name} 为有站点验证`}
-                          />
-                        </div>
-                        {source.rule?.needsGuard && (
-                          <button
-                            type="button"
-                            onClick={() => setRuleTarget(source)}
-                            className="text-[11px] text-[var(--ux-accent)] underline-offset-2 hover:underline"
-                          >
-                            {ruleSummary(source)}
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          variant="glass"
-                          size="sm"
-                          onClick={() => void runTest(source)}
-                          disabled={isTesting}
-                        >
-                          {isTesting ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <FlaskConical className="h-3.5 w-3.5" />
-                          )}
-                          {isTesting ? "测试中…" : "测试"}
-                        </Button>
-                        <Button
-                          variant="glass"
-                          size="sm"
-                          onClick={() => setLoginSource(source)}
-                        >
-                          <LogIn className="h-3.5 w-3.5" />
-                          登录
-                        </Button>
-                        <Button
-                          variant="default"
-                          size="sm"
-                          onClick={() => navigate(`/sources/${source.id}`)}
-                        >
-                          详情与报告
-                        </Button>
-                        <IconButton
-                          label="删除书源"
-                          className="h-8 w-8 rounded-lg text-[var(--ux-ink-2)] hover:text-[var(--ux-danger)]"
-                          onClick={() => setDeleteTarget(source)}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </IconButton>
-                      </div>
-                    </div>
+                <span className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[15px] font-semibold text-[var(--ux-accent)]">
+                  {s.name.trim().charAt(0) || <Globe className="h-[19px] w-[19px]" />}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-[14px] font-semibold text-[var(--ux-ink)]">{s.name}</span>
+                    {s.enabled &&
+                      (s.testOk === true ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-mint)]">
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          可用
+                        </span>
+                      ) : s.testOk === false ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-danger)]">
+                          <XCircle className="h-2.5 w-2.5" />
+                          异常
+                        </span>
+                      ) : null)}
+                    {mode !== "inherit" && (
+                      <span className="rounded-full bg-[var(--ux-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-accent)]">
+                        {mode === "auto" ? "自动验证" : mode === "ask" ? "询问验证" : "禁用验证"}
+                      </span>
+                    )}
                   </div>
-                  {source.testMsg && source.testOk === false && (
-                    <div className="mt-3 rounded-xl border border-[rgb(var(--ux-danger-rgb)_/_0.28)] bg-[rgb(var(--ux-danger-rgb)_/_0.08)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ux-danger)]">
-                      上次测试：{source.testMsg}
-                    </div>
-                  )}
-                </SectionCard>
-              </motion.div>
+                  <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">{hostOf(s.url)}</p>
+                </div>
+                <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                  <Switch
+                    checked={s.enabled}
+                    disabled={togglingId === s.id}
+                    onCheckedChange={(v) => void toggleEnabled(s, v)}
+                  />
+                </div>
+              </div>
             );
           })}
-        </motion.div>
+        </div>
       )}
 
-      <ImportSourceDialog open={importOpen} onOpenChange={setImportOpen} />
+      {/* 导入弹层 */}
+      <Sheet
+        open={importOpen}
+        onClose={() => {
+          if (!busy) setImportOpen(false);
+        }}
+        title={IMPORT_TITLES[mode]}
+        description={IMPORT_DESCS[mode]}
+      >
+        {mode === "paste" && (
+          <div>
+            <textarea
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              rows={8}
+              placeholder="粘贴书源 JSON（单个对象或数组），也可以直接粘贴一个 http(s) 书源订阅地址"
+              className="w-full resize-none rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3.5 font-mono text-xs leading-relaxed text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+            <button
+              type="button"
+              disabled={busy || !pasteText.trim()}
+              onClick={() => void doImportPayload(pasteText)}
+              className="mt-3 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+            >
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+              {busy ? "正在解析导入…" : "解析并导入"}
+            </button>
+          </div>
+        )}
 
-      <GuardRuleDialog
-        open={ruleTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setRuleTarget(null);
-        }}
-        host={ruleTarget ? hostOf(ruleTarget.url) : ""}
-        sourceName={ruleTarget?.name ?? ""}
-        detectors={enabledDetectors}
-        currentRule={
-          ruleTarget ? settings.guardSiteRules?.[hostOf(ruleTarget.url)] : undefined
-        }
-        onSaved={applyGuardRule}
-      />
+        {mode === "url" && (
+          <div>
+            <input
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && url.trim() && !busy) void doImportUrl();
+              }}
+              placeholder="https://example.com/sources.json"
+              className="h-12 w-full rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-4 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+              从远程地址拉取 JSON 文本后导入，适合书源合集订阅链接。
+            </p>
+            <button
+              type="button"
+              disabled={busy || !url.trim()}
+              onClick={() => void doImportUrl()}
+              className="mt-3 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+            >
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+              {busy ? "正在获取并导入…" : "读取并导入"}
+            </button>
+          </div>
+        )}
 
-      <LoginDialog
-        open={loginSource !== null}
-        record={loginSource ?? sources[0]}
-        onOpenChange={(open) => {
-          if (!open) setLoginSource(null);
-        }}
-        onUpdated={(next) => {
-          setLoginSource(next);
-          void refreshSources();
-        }}
-      />
+        {mode === "qr" && (
+          <div>
+            <input
+              ref={qrInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void decodeQrFile(f);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => qrInputRef.current?.click()}
+              className="flex w-full flex-col items-center justify-center gap-2 rounded-[20px] border border-dashed border-[var(--ux-line-2)] bg-[var(--ux-surface-2)] py-8 text-[var(--ux-ink-2)]"
+            >
+              {busy ? <Loader2 className="h-6 w-6 animate-spin text-[var(--ux-accent)]" /> : <ImageUp className="h-6 w-6 text-[var(--ux-accent)]" />}
+              <span className="text-xs font-medium">{busy ? "正在识别二维码…" : "选择二维码图片识别"}</span>
+            </button>
+            {qrNote && (
+              <p className="mt-2 flex items-start gap-1.5 rounded-[14px] bg-[rgb(var(--ux-warn-rgb)/0.1)] px-3 py-2 text-[11px] leading-relaxed text-[var(--ux-warn)]">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                {qrNote}
+              </p>
+            )}
+            <div className="mt-3">
+              <p className="mb-1.5 text-[11px] text-[var(--ux-ink-3)]">也可以把二维码里的书源链接 / 文本粘贴到这里：</p>
+              <div className="flex gap-2">
+                <input
+                  value={qrText}
+                  onChange={(e) => setQrText(e.target.value)}
+                  placeholder="二维码内容或订阅地址"
+                  className="h-10 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3 text-xs outline-none focus:border-[var(--ux-accent)]"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !qrText.trim()}
+                  onClick={() => void doImportPayload(qrText)}
+                  className="h-10 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
+                >
+                  导入
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
-        }}
-        title="删除书源？"
-        description={
-          deleteTarget
-            ? `将删除书源「${deleteTarget.name}」及其规则与转换报告。使用该书源的书籍将无法继续刷新目录与正文。此操作不可撤销。`
-            : ""
-        }
-        confirmLabel="删除书源"
-        danger
-        loading={deleting}
-        onConfirm={confirmDelete}
-      />
+        {result && (
+          <div className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-3.5">
+            <p className="text-xs font-semibold text-[var(--ux-ink)]">
+              导入结果：成功 {result.imported.length} · 跳过 {result.skipped.length} · 失败 {result.errors.length}
+            </p>
+            {result.imported.length > 0 && (
+              <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--ux-mint)]">
+                {result.imported.map((r) => r.name).join("、")}
+              </p>
+            )}
+            {result.skipped.length > 0 && (
+              <ul className="mt-1.5 space-y-0.5 text-[11px] text-[var(--ux-ink-2)]">
+                {result.skipped.slice(0, 3).map((s, i) => (
+                  <li key={i}>跳过：{s}</li>
+                ))}
+              </ul>
+            )}
+            {result.errors.length > 0 && (
+              <ul className="mt-1.5 space-y-0.5 text-[11px] text-[var(--ux-danger)]">
+                {result.errors.slice(0, 3).map((s, i) => (
+                  <li key={i} className="break-words">{s}</li>
+                ))}
+              </ul>
+            )}
+            {result.imported.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setImportOpen(false);
+                  setPasteText("");
+                  setUrl("");
+                  setResult(null);
+                }}
+                className="mt-3 h-9 w-full rounded-full bg-[var(--ux-accent)] text-xs font-medium text-[var(--ux-on-accent)]"
+              >
+                完成
+              </button>
+            )}
+          </div>
+        )}
+      </Sheet>
     </div>
   );
 }

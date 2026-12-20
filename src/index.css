@@ -1,83 +1,87 @@
 @import "tailwindcss";
 
-:root {
-  --ux-page: #07080D;
-  --ux-surface: #13141C;
-  --ux-surface-2: #1A1B25;
-  --ux-surface-3: #252632;
-  --ux-ink: #F4F0E8;
-  --ux-ink-2: rgba(244, 240, 232, 0.68);
-  --ux-ink-3: rgba(244, 240, 232, 0.42);
-  --ux-line: rgba(255, 255, 255, 0.08);
-  --ux-line-2: rgba(255, 255, 255, 0.16);
-  --ux-accent: #B7A4FF;
-  --ux-accent-2: #7DB4FF;
-  --ux-accent-soft: rgba(183, 164, 255, 0.14);
-  --ux-mint: #7EE8C0;
-  --ux-warn: #FFB26B;
-  --ux-danger: #FF7D8C;
-  --ux-grad: linear-gradient(120deg, #B7A4FF, #7DB4FF 55%, #A5F2D3);
-  --ux-on-accent: #0B0B14;
+/* BooBox v2 设计语言：纸感、暖陶主色，去掉玻璃拟态与光斑 */
+:root,
+html[data-theme="light"] {
+  --ux-page: #F6F4EF;
+  --ux-surface: #FFFFFF;
+  --ux-surface-2: #EFEAE0;
+  --ux-surface-3: #E7E0D2;
+  --ux-ink: #1E1C19;
+  --ux-ink-2: #6B655B;
+  --ux-ink-3: #9C9488;
+  --ux-line: #E9E4DA;
+  --ux-line-2: #D9D2C5;
+  --ux-accent: #B85D3B;
+  --ux-accent-2: #8A4A33;
+  --ux-accent-soft: #F3E1D8;
+  --ux-mint: #3B7A57;
+  --ux-mint-rgb: 59 122 87;
+  --ux-warn: #B7791F;
+  --ux-warn-rgb: 183 121 31;
+  --ux-danger: #C0473B;
+  --ux-danger-rgb: 192 71 59;
+  --ux-grad: linear-gradient(120deg, #B85D3B, #D98A62);
+  --ux-on-accent: #FFFFFF;
+  --ux-on-accent-rgb: 255 255 255;
   --ux-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ux-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --ux-shadow: 0 1px 2px rgba(32, 24, 12, 0.04), 0 12px 32px -18px rgba(32, 24, 12, 0.16);
+  --ux-shadow-float: 0 18px 48px -18px rgba(32, 24, 12, 0.28), 0 2px 8px rgba(32, 24, 12, 0.06);
   --font-reading-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
   --font-reading-sans: "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
   --font-reading-kai: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif;
 
-  /* RGB 通道：供 rgb(var(--x-rgb) / a) 使用。
-     不用 color-mix()，因为 Android WebView < 111（Chromium 110 及以下）不支持，
-     会被编译成不透明实色，导致浅色按钮上的文字与底同色而“看不见”。 */
-  --ux-page-rgb: 7 8 13;
-  --ux-surface-rgb: 19 20 28;
-  --ux-surface-2-rgb: 26 27 37;
-  --ux-surface-3-rgb: 37 38 50;
-  --ux-ink-rgb: 244 240 232;
-  --ux-ink-2-rgb: 244 240 232;
-  --ux-ink-3-rgb: 244 240 232;
-  --ux-line-rgb: 255 255 255;
-  --ux-line-2-rgb: 255 255 255;
-  --ux-accent-rgb: 183 164 255;
-  --ux-accent-2-rgb: 125 180 255;
-  --ux-mint-rgb: 126 232 192;
-  --ux-warn-rgb: 255 178 107;
-  --ux-danger-rgb: 255 125 140;
-  --ux-on-accent-rgb: 11 11 20;
+  /* RGB 通道：供 rgb(var(--x-rgb) / a) 使用（兼容 Android WebView < 111） */
+  --ux-page-rgb: 246 244 239;
+  --ux-surface-rgb: 255 255 255;
+  --ux-surface-2-rgb: 239 234 224;
+  --ux-surface-3-rgb: 231 224 210;
+  --ux-ink-rgb: 30 28 25;
+  --ux-ink-2-rgb: 107 101 91;
+  --ux-ink-3-rgb: 156 148 136;
+  --ux-line-rgb: 233 228 218;
+  --ux-line-2-rgb: 217 210 197;
+  --ux-accent-rgb: 184 93 59;
+  --ux-accent-2-rgb: 138 74 51;
 }
 
-html[data-theme="light"] {
-  --ux-page: #F4F2EE;
-  --ux-surface: #FFFFFF;
-  --ux-surface-2: #F5F3EF;
-  --ux-surface-3: #EAE7E1;
-  --ux-ink: #16151B;
-  --ux-ink-2: #57535F;
-  --ux-ink-3: #8E8A97;
-  --ux-line: rgba(22, 21, 27, 0.09);
-  --ux-line-2: rgba(22, 21, 27, 0.17);
-  --ux-accent: #6A57F2;
-  --ux-accent-2: #2F8FE0;
-  --ux-accent-soft: rgba(106, 87, 242, 0.12);
-  --ux-mint: #119C72;
-  --ux-warn: #D6731E;
-  --ux-danger: #D93A55;
-  --ux-grad: linear-gradient(120deg, #7B61FF, #3D8BFF 55%, #1FB89A);
-  --ux-on-accent: #FFFFFF;
+html[data-theme="dark"] {
+  --ux-page: #0F1012;
+  --ux-surface: #17181B;
+  --ux-surface-2: #1F2023;
+  --ux-surface-3: #2A2B2F;
+  --ux-ink: #ECE8DF;
+  --ux-ink-2: #A7A297;
+  --ux-ink-3: #6F6B63;
+  --ux-line: #26272B;
+  --ux-line-2: #34353A;
+  --ux-accent: #DD8260;
+  --ux-accent-2: #E9A184;
+  --ux-accent-soft: #33221B;
+  --ux-mint: #7DBE97;
+  --ux-mint-rgb: 125 190 151;
+  --ux-warn: #E0A95A;
+  --ux-warn-rgb: 224 169 90;
+  --ux-danger: #E4776A;
+  --ux-danger-rgb: 228 119 106;
+  --ux-grad: linear-gradient(120deg, #DD8260, #B85D3B);
+  --ux-on-accent: #1B0F0A;
+  --ux-on-accent-rgb: 27 15 10;
+  --ux-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 14px 34px -18px rgba(0, 0, 0, 0.6);
+  --ux-shadow-float: 0 20px 50px -18px rgba(0, 0, 0, 0.7), 0 2px 8px rgba(0, 0, 0, 0.4);
 
-  --ux-page-rgb: 244 242 238;
-  --ux-surface-rgb: 255 255 255;
-  --ux-surface-2-rgb: 245 243 239;
-  --ux-surface-3-rgb: 234 231 225;
-  --ux-ink-rgb: 22 21 27;
-  --ux-ink-2-rgb: 87 83 95;
-  --ux-ink-3-rgb: 142 138 151;
-  --ux-line-rgb: 22 21 27;
-  --ux-line-2-rgb: 22 21 27;
-  --ux-accent-rgb: 106 87 242;
-  --ux-accent-2-rgb: 47 143 224;
-  --ux-mint-rgb: 17 156 114;
-  --ux-warn-rgb: 214 115 30;
-  --ux-danger-rgb: 217 58 85;
-  --ux-on-accent-rgb: 255 255 255;
+  --ux-page-rgb: 15 16 18;
+  --ux-surface-rgb: 23 24 27;
+  --ux-surface-2-rgb: 31 32 35;
+  --ux-surface-3-rgb: 42 43 47;
+  --ux-ink-rgb: 236 232 223;
+  --ux-ink-2-rgb: 167 162 151;
+  --ux-ink-3-rgb: 111 107 99;
+  --ux-line-rgb: 38 39 43;
+  --ux-line-2-rgb: 52 53 58;
+  --ux-accent-rgb: 221 130 96;
+  --ux-accent-2-rgb: 233 161 132;
 }
 
 * {
@@ -139,26 +143,49 @@ button {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* ---------- 玻璃与微光 ---------- */
+/* ---------- 表面与卡片（兼容旧类名，玻璃拟态降级为纸面卡片） ---------- */
 .glass {
-  background: rgb(var(--ux-surface-rgb) / 0.72);
-  backdrop-filter: blur(22px) saturate(1.25);
-  -webkit-backdrop-filter: blur(22px) saturate(1.25);
+  background: var(--ux-surface);
   border: 1px solid var(--ux-line);
+  box-shadow: var(--ux-shadow);
 }
 
 .glass-strong {
-  background: rgb(var(--ux-surface-rgb) / 0.88);
-  backdrop-filter: blur(28px) saturate(1.3);
-  -webkit-backdrop-filter: blur(28px) saturate(1.3);
+  background: var(--ux-surface);
   border: 1px solid var(--ux-line);
+  box-shadow: var(--ux-shadow-float);
 }
 
 .glass-subtle {
-  background: rgb(var(--ux-surface-rgb) / 0.48);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--ux-surface);
   border: 1px solid var(--ux-line);
+}
+
+.paper-card {
+  background: var(--ux-surface);
+  border: 1px solid var(--ux-line);
+  border-radius: 22px;
+  box-shadow: var(--ux-shadow);
+}
+
+.paper-ink {
+  background: var(--ux-ink);
+  color: var(--ux-page);
+  border-radius: 18px;
+}
+
+.cover-frame {
+  border-radius: 6px 10px 10px 6px;
+  box-shadow: 0 1px 2px rgba(20, 14, 8, 0.12), 0 10px 22px -12px rgba(20, 14, 8, 0.45);
+}
+
+.cover-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 3px 0 0 rgba(0, 0, 0, 0.14), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .grad-text {
@@ -177,123 +204,78 @@ button {
   outline-offset: 2px;
 }
 
-/* ---------- 环境光斑 ---------- */
+/* ---------- 环境光斑（已停用：新设计为纯纸面，无光斑） ---------- */
 .ambient {
-  position: fixed;
-  inset: 0;
-  overflow: hidden;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.ambient::before,
-.ambient::after {
-  content: "";
-  position: absolute;
-  border-radius: 9999px;
-  filter: blur(110px);
-  opacity: 0.5;
-  animation: blobFloat 18s var(--ux-ease) infinite alternate;
-}
-
-.ambient::before {
-  width: 520px;
-  height: 520px;
-  top: -180px;
-  right: -120px;
-  background: radial-gradient(circle at 30% 30%, rgb(var(--ux-accent-rgb) / 0.55), transparent 68%);
-}
-
-.ambient::after {
-  width: 480px;
-  height: 480px;
-  bottom: -200px;
-  left: -140px;
-  background: radial-gradient(circle at 60% 40%, rgb(var(--ux-accent-2-rgb) / 0.45), transparent 70%);
-  animation-delay: -8s;
-}
-
-html[data-theme="light"] .ambient::before,
-html[data-theme="light"] .ambient::after {
-  opacity: 0.32;
-}
-
-@keyframes blobFloat {
-  from {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  to {
-    transform: translate3d(-40px, 50px, 0) scale(1.12);
-  }
+  display: none;
 }
 
 /* ---------- 阅读器主题 ---------- */
 .reader-paper {
-  --rd-bg: #F7F3EA;
-  --rd-bg-2: #EFE9DB;
-  --rd-ink: #2A2620;
-  --rd-muted: #7A7163;
-  --rd-surface: rgba(255, 252, 245, 0.86);
-  --rd-line: rgba(42, 38, 32, 0.1);
-  --rd-accent: #7A5C36;
-  --rd-accent-rgb: 122 92 54;
-  --rd-ink-rgb: 42 38 32;
-  --rd-bg-rgb: 247 243 234;
-  --rd-bg-2-rgb: 239 233 219;
-  --rd-paper: #FCF9F2;
-  --rd-desk: #E8E0CF;
-  --rd-desk-2: #D9CEB9;
+  --rd-bg: #F5EFE2;
+  --rd-bg-2: #EDE5D2;
+  --rd-ink: #2B2620;
+  --rd-muted: #7C7262;
+  --rd-surface: #FBF7EE;
+  --rd-line: rgba(43, 38, 32, 0.10);
+  --rd-accent: #B85D3B;
+  --rd-accent-rgb: 184 93 59;
+  --rd-ink-rgb: 43 38 32;
+  --rd-bg-rgb: 245 239 226;
+  --rd-bg-2-rgb: 237 229 210;
+  --rd-paper: #FAF4E7;
+  --rd-desk: #E6DCC8;
+  --rd-desk-2: #D8CBB2;
 }
 
 .reader-sepia {
-  --rd-bg: #EDE2CB;
-  --rd-bg-2: #E3D5B8;
-  --rd-ink: #3A2E1E;
+  --rd-bg: #E9DAC0;
+  --rd-bg-2: #DFCEAE;
+  --rd-ink: #382C1C;
   --rd-muted: #7E6A4D;
-  --rd-surface: rgba(248, 241, 226, 0.88);
-  --rd-line: rgba(58, 46, 30, 0.12);
-  --rd-accent: #8B5E2A;
-  --rd-accent-rgb: 139 94 42;
-  --rd-ink-rgb: 58 46 30;
-  --rd-bg-rgb: 237 226 203;
-  --rd-bg-2-rgb: 227 213 184;
-  --rd-paper: #F3E7CE;
-  --rd-desk: #DDCDAA;
-  --rd-desk-2: #CAB68F;
+  --rd-surface: #F1E6D0;
+  --rd-line: rgba(56, 44, 28, 0.12);
+  --rd-accent: #9A5B2E;
+  --rd-accent-rgb: 154 91 46;
+  --rd-ink-rgb: 56 44 28;
+  --rd-bg-rgb: 233 218 192;
+  --rd-bg-2-rgb: 223 206 174;
+  --rd-paper: #EFE2C7;
+  --rd-desk: #D8C6A2;
+  --rd-desk-2: #C7B289;
 }
 
 .reader-green {
-  --rd-bg: #DCE8DC;
-  --rd-bg-2: #CEDDCE;
+  --rd-bg: #DEE8DD;
+  --rd-bg-2: #D0DECF;
   --rd-ink: #1F3225;
   --rd-muted: #5C7563;
-  --rd-surface: rgba(240, 247, 240, 0.86);
+  --rd-surface: #EDF4EC;
   --rd-line: rgba(31, 50, 37, 0.12);
-  --rd-accent: #2E6E4C;
-  --rd-accent-rgb: 46 110 76;
+  --rd-accent: #3F7A58;
+  --rd-accent-rgb: 63 122 88;
   --rd-ink-rgb: 31 50 37;
-  --rd-bg-rgb: 220 232 220;
-  --rd-bg-2-rgb: 206 221 206;
-  --rd-paper: #E8F1E7;
-  --rd-desk: #C9D9C9;
-  --rd-desk-2: #B7CCB8;
+  --rd-bg-rgb: 222 232 221;
+  --rd-bg-2-rgb: 208 222 207;
+  --rd-paper: #E6F0E4;
+  --rd-desk: #C8D8C8;
+  --rd-desk-2: #B5C9B6;
 }
 
 .reader-night {
-  --rd-bg: #111218;
-  --rd-bg-2: #171923;
-  --rd-ink: #D8D4CA;
-  --rd-muted: #86868F;
-  --rd-surface: rgba(24, 26, 36, 0.88);
-  --rd-line: rgba(255, 255, 255, 0.09);
-  --rd-accent: #B7A4FF;
-  --rd-accent-rgb: 183 164 255;
-  --rd-ink-rgb: 216 212 202;
-  --rd-bg-rgb: 17 18 24;
-  --rd-bg-2-rgb: 23 25 35;
-  --rd-paper: #171922;
-  --rd-desk: #07080D;
-  --rd-desk-2: #0D0F17;
+  --rd-bg: #101113;
+  --rd-bg-2: #16171A;
+  --rd-ink: #D6D1C7;
+  --rd-muted: #86827A;
+  --rd-surface: #191A1D;
+  --rd-line: rgba(255, 255, 255, 0.08);
+  --rd-accent: #DD8260;
+  --rd-accent-rgb: 221 130 96;
+  --rd-ink-rgb: 214 209 199;
+  --rd-bg-rgb: 16 17 19;
+  --rd-bg-2-rgb: 22 23 26;
+  --rd-paper: #17181B;
+  --rd-desk: #08090A;
+  --rd-desk-2: #0E0F11;
 }
 
 .reader-shell {
@@ -339,9 +321,8 @@ html[data-theme="light"] .ambient::after {
 /* 正在朗读的段落：底色 + 左侧竖线。只动背景与内阴影，不加 padding/边框，
    避免朗读推进时行高变化导致重新分页、页面自己跳动。 */
 .reader-article p.tts-speaking {
-  background-color: rgb(var(--rd-accent-rgb) / 0.12);
-  box-shadow: inset 2px 0 0 rgb(var(--rd-accent-rgb) / 0.9);
-  border-radius: 3px;
+  background-color: rgb(var(--rd-accent-rgb) / 0.14);
+  border-radius: 4px;
 }
 
 /* ---------- 纸张、书边与书脊 ---------- */
@@ -634,9 +615,9 @@ html[data-theme="light"] .ambient::after {
   position: fixed;
   inset: 0;
   z-index: 60;
-  background: rgba(4, 5, 10, 0.58);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(20, 16, 10, 0.42);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
   animation: overlayIn 0.22s var(--ux-ease) both;
 }
 
@@ -724,16 +705,13 @@ html[data-theme="light"] .ambient::after {
 
 /* 书封 fallback */
 .book-cover-fallback {
-  background:
-    radial-gradient(120% 90% at 20% 0%, rgba(183, 164, 255, 0.55), transparent 55%),
-    radial-gradient(120% 100% at 90% 100%, rgba(47, 143, 224, 0.45), transparent 55%),
-    linear-gradient(150deg, #23243A, #12131D);
+  background-color: var(--ux-surface-3);
+  background-image: linear-gradient(150deg, rgba(184, 93, 59, 0.22), rgba(30, 28, 25, 0.06));
 }
 
 .reader-shell .book-cover-fallback {
-  background:
-    radial-gradient(120% 90% at 20% 0%, rgb(var(--rd-accent-rgb) / 0.45), transparent 55%),
-    linear-gradient(150deg, var(--rd-bg-2), var(--rd-bg));
+  background-color: var(--ux-surface-3);
+  background-image: linear-gradient(150deg, rgba(184, 93, 59, 0.22), rgba(30, 28, 25, 0.06));
 }
 
 .line-clamp-2 {

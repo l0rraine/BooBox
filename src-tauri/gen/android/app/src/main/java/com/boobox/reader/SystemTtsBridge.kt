@@ -214,8 +214,8 @@ class SystemTtsBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
-    fun speak(id: String, text: String, voice: String, rate: Float, offset: Int) {
-        main.post { doSpeak(id, text, voice, rate, offset) }
+    fun speak(id: String, text: String, voice: String, rate: Float, offset: Int, pitch: Float) {
+        main.post { doSpeak(id, text, voice, rate, offset, pitch) }
     }
 
     @JavascriptInterface
@@ -268,7 +268,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
 
     // ------------------------------------------------------------ 朗读
 
-    private fun doSpeak(id: String, text: String, voice: String, rate: Float, offset: Int) {
+    private fun doSpeak(id: String, text: String, voice: String, rate: Float, offset: Int, pitch: Float) {
         val t = tts
         if (!ready || t == null) {
             if (initError != null) {
@@ -281,7 +281,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
             ensureInit { ok ->
                 if (speakingId != id) return@ensureInit
                 if (ok) {
-                    doSpeak(id, text, voice, rate, offset)
+                    doSpeak(id, text, voice, rate, offset, pitch)
                 } else {
                     speakingId = null
                     emitEvent("error", id, initError ?: "系统 TTS 引擎初始化失败")
@@ -305,6 +305,10 @@ class SystemTtsBridge(private val activity: MainActivity) {
 
         try {
             t.setSpeechRate(rate.coerceIn(0.3f, 3.0f))
+        } catch (_: Throwable) {
+        }
+        try {
+            t.setPitch(pitch.coerceIn(0.3f, 2.5f))
         } catch (_: Throwable) {
         }
 

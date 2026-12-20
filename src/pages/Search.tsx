@@ -1,94 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { AnimatePresence, motion } from "motion/react";
-import {
-  AlertCircle,
-  ChevronDown,
-  History,
-  Loader2,
-  Search as SearchIcon,
-  Sparkles,
-  Trash2,
-  X,
-} from "lucide-react";
-import { PageHeader } from "@/components/PageHeader";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
-import { Badge, Skeleton } from "@/components/ui/misc";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
-import { cleanError, formatMs } from "@/lib/utils";
+import { cleanError } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import type { SearchItem, SearchResponse } from "@/lib/types";
+import { toast } from "@/store/toast";
+import type { Book, SearchItem } from "@/lib/types";
 
-const suggestions = ["灵植", "诡秘之主", "赤心巡天", "斗破苍穹"];
-const PENDING_SEARCH_KEY = "bb_pending_search";
-const SESSION_KEY = "bb_search_session_v2";
-const HISTORY_KEY = "bb_search_history_v2";
-const HISTORY_LIMIT = 12;
+const HISTORY_KEY = "bb_search_history_v1";
+const HISTORY_LIMIT = 30;
+const HISTORY_FOLD = 8;
+const UNGROUPED = "未分组";
 
-type SearchSession = {
-  keyword: string;
-  sourceId: string;
-  response: SearchResponse | null;
-  error: string | null;
-  scrollTop: number;
-};
-
-// 模块级缓存：Search -> 详情 -> 后退时组件会卸载重挂，内存缓存保证结果零延迟恢复；
-// sessionStorage 再兜一层页面重载。
-let sessionCache: SearchSession | null = null;
-
-function loadSearchSession(): SearchSession | null {
-  if (sessionCache) return sessionCache;
-  try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return null;
-    const obj = JSON.parse(raw) as Partial<SearchSession> | null;
-    if (!obj || typeof obj !== "object") return null;
-    const response =
-      obj.response && typeof obj.response === "object" && Array.isArray(obj.response.items)
-        ? obj.response
-        : null;
-    sessionCache = {
-      keyword: typeof obj.keyword === "string" ? obj.keyword : "",
-      sourceId: typeof obj.sourceId === "string" ? obj.sourceId : "",
-      response,
-      error: typeof obj.error === "string" ? obj.error : null,
-      scrollTop: typeof obj.scrollTop === "number" && Number.isFinite(obj.scrollTop) ? obj.scrollTop : 0,
-    };
-    return sessionCache;
-  } catch {
-    return null;
-  }
-}
-
-function persistSearchSession(patch: Partial<SearchSession>) {
-  const base: SearchSession =
-    sessionCache ?? { keyword: "", sourceId: "", response: null, error: null, scrollTop: 0 };
-  sessionCache = { ...base, ...patch };
-  try {
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(sessionCache));
-  } catch {
-    // 忽略存储失败（超大结果仅保留内存缓存）
-  }
-}
-
-function loadSearchHistory(): string[] {
+function loadHistory(): string[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    return arr.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, HISTORY_LIMIT);
+    const list = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(list)
+      ? list.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, HISTORY_LIMIT)
+      : [];
   } catch {
     return [];
   }
 }
 
-function persistSearchHistory(history: string[]) {
+function saveHistory(list: string[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, HISTORY_LIMIT)));
   } catch {
     // 忽略存储失败
   }
@@ -96,454 +36,537 @@ function persistSearchHistory(history: string[]) {
 
 export function SearchPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const books = useAppStore((s) => s.books);
   const sources = useAppStore((s) => s.sources);
-  const refreshSources = useAppStore((s) => s.refreshSources);
+  const settings = useAppStore((s) => s.settings);
+  const refreshBookshelf = useAppStore((s) => s.refreshBookshelf);
+  const persistSettings = useAppStore((s) => s.persistSettings);
 
-  const [initialSession] = useState<SearchSession | null>(() => loadSearchSession());
-  const [keyword, setKeyword] = useState(initialSession?.keyword ?? "");
-  const [sourceId, setSourceId] = useState(initialSession?.sourceId ?? "");
-  const [response, setResponse] = useState<SearchResponse | null>(initialSession?.response ?? null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(initialSession?.error ?? null);
-  const [elapsed, setElapsed] = useState(0);
-  const [history, setHistory] = useState<string[]>(() => loadSearchHistory());
   const inputRef = useRef<HTMLInputElement>(null);
-  const timerRef = useRef<number | null>(null);
-  const restoredScrollRef = useRef(false);
-
-  // 每次状态变化后落盘，卸载时兜底再保存一次
-  const stateRef = useRef({ keyword, sourceId, response, error });
-  stateRef.current = { keyword, sourceId, response, error };
-  useEffect(() => {
-    const t = window.setTimeout(() => persistSearchSession(stateRef.current), 120);
-    return () => window.clearTimeout(t);
-  }, [keyword, sourceId, response, error]);
-  useEffect(
-    () => () => {
-      persistSearchSession(stateRef.current);
-    },
-    [],
-  );
-
-  // 从详情页返回/切换标签回来时恢复之前滚动到的位置
-  useEffect(() => {
-    if (restoredScrollRef.current) return;
-    restoredScrollRef.current = true;
-    const top = initialSession?.scrollTop ?? 0;
-    if (top <= 0 || !initialSession?.response) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = requestAnimationFrame(() => {
-      raf2 = requestAnimationFrame(() => {
-        const el = document.querySelector<HTMLElement>(".scroll-area");
-        if (el) el.scrollTo({ top, behavior: "auto" });
-      });
-    });
-    return () => {
-      cancelAnimationFrame(raf1);
-      cancelAnimationFrame(raf2);
-    };
-  }, [initialSession]);
-
-  const rememberSearch = (query: string) => {
-    const q = query.trim();
-    if (!q) return;
-    setHistory((prev) => {
-      const next = [q, ...prev.filter((item) => item !== q)].slice(0, HISTORY_LIMIT);
-      persistSearchHistory(next);
-      return next;
-    });
-  };
-
-  const clearHistory = () => {
-    setHistory([]);
-    persistSearchHistory([]);
-  };
-
-  useEffect(() => {
-    void refreshSources();
-  }, [refreshSources]);
-
-  useEffect(() => {
-    if (!loading) {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-      timerRef.current = null;
-      return;
-    }
-    const start = Date.now();
-    setElapsed(0);
-    timerRef.current = window.setInterval(() => {
-      setElapsed((Date.now() - start) / 1000);
-    }, 100);
-    return () => {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-    };
-  }, [loading]);
+  const [keyword, setKeyword] = useState("");
+  const [history, setHistory] = useState<string[]>(() => loadHistory());
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [historyManaging, setHistoryManaging] = useState(false);
+  const [forced, setForced] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [lastQuery, setLastQuery] = useState("");
+  const [items, setItems] = useState<SearchItem[]>([]);
+  const [adding, setAdding] = useState<string | null>(null);
+  const [addTarget, setAddTarget] = useState<SearchItem | null>(null);
+  const [newGroup, setNewGroup] = useState("");
+  const runSeq = useRef(0);
 
   const enabledSources = useMemo(() => sources.filter((s) => s.enabled), [sources]);
+  const shelfByUrl = useMemo(() => {
+    const m = new Map<string, Book>();
+    for (const b of books) m.set(`${b.sourceId}|${b.url}`, b);
+    return m;
+  }, [books]);
 
-  const runSearch = async (kw?: string, srcOverride?: string) => {
-    const query = (kw ?? keyword).trim();
-    const chosenSource = srcOverride !== undefined ? srcOverride : sourceId;
-    if (!query) {
-      setError("请输入要搜索的书名或作者");
-      inputRef.current?.focus();
-      return;
-    }
-    if (kw !== undefined) setKeyword(kw);
-    if (srcOverride !== undefined) setSourceId(srcOverride);
-    rememberSearch(query);
-    setLoading(true);
-    setError(null);
-    setResponse(null);
-    // Android 端遇到 Cloudflare 验证时会临时跳转到验证页再返回，应用会重新加载；
-    // 记下待搜索关键词，返回后自动续跑这次搜索（此时放行 Cookie 已保存，可直接成功）。
-    try {
-      sessionStorage.setItem(
-        PENDING_SEARCH_KEY,
-        JSON.stringify({ kw: query, sourceId: chosenSource, at: Date.now() }),
-      );
-    } catch {
-      // 忽略存储失败
-    }
-    try {
-      const res = await api.searchBooks(query, chosenSource || null);
-      setResponse(res);
-      if (res.items.length === 0) {
-        const failed = res.timings.filter((t) => t.error);
-        if (failed.length > 0 && failed.length === res.timings.length) {
-          setError(failed[0].error ?? "所有书源请求失败");
-        }
-      }
-    } catch (e) {
-      const msg = cleanError(e);
-      setError(msg);
-      setResponse(null);
-    } finally {
-      setLoading(false);
-      try {
-        sessionStorage.removeItem(PENDING_SEARCH_KEY);
-      } catch {
-        // 忽略
-      }
-    }
-  };
+  const pushHistory = useCallback((q: string) => {
+    setHistory((prev) => {
+      const next = [q, ...prev.filter((x) => x !== q)].slice(0, HISTORY_LIMIT);
+      saveHistory(next);
+      return next;
+    });
+  }, []);
 
-  // 应用重新加载后（如 Android 端完成 Cloudflare 验证返回）自动续跑上次被打断的搜索
-  const resumedRef = useRef(false);
-  useEffect(() => {
-    if (resumedRef.current) return;
-    resumedRef.current = true;
-    try {
-      const raw = sessionStorage.getItem(PENDING_SEARCH_KEY);
-      if (!raw) return;
-      const pending = JSON.parse(raw) as { kw?: string; sourceId?: string; at?: number };
-      if (!pending.kw || !pending.at) return;
-      if (Date.now() - pending.at > 5 * 60 * 1000) {
-        sessionStorage.removeItem(PENDING_SEARCH_KEY);
+  const forceSearch = useCallback(
+    async (raw?: string) => {
+      const q = (raw ?? keyword).trim();
+      if (!q) return;
+      setKeyword(q);
+      pushHistory(q);
+      setLastQuery(q);
+      setForced(true);
+      if (enabledSources.length === 0) {
+        toast.info("还没有可用书源", "先到「书源」页导入并启用一个书源");
+        setItems([]);
         return;
       }
-      void runSearch(pending.kw, pending.sourceId ?? "");
-    } catch {
-      // 忽略
+      const seq = ++runSeq.current;
+      setLoading(true);
+      setItems([]);
+      try {
+        const res = await api.searchBooks(q);
+        if (seq !== runSeq.current) return;
+        setItems(res.items);
+      } catch (e) {
+        if (seq !== runSeq.current) return;
+        toast.error("搜索失败", cleanError(e));
+        setItems([]);
+      } finally {
+        if (seq === runSeq.current) setLoading(false);
+      }
+    },
+    [keyword, enabledSources.length, pushHistory],
+  );
+
+  // 从换源/详情跳转：?q=xxx&run=1 自动强制搜索
+  const initialQ = searchParams.get("q") ?? "";
+  const initialRun = searchParams.get("run") === "1";
+  const bootedRef = useRef(false);
+  useEffect(() => {
+    if (bootedRef.current) return;
+    bootedRef.current = true;
+    if (initialQ) {
+      setKeyword(initialQ);
+      if (initialRun) {
+        void forceSearch(initialQ);
+      }
+    } else {
+      inputRef.current?.focus();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const previewItem = (item: SearchItem) => {
-    const scrollEl = document.querySelector<HTMLElement>(".scroll-area");
-    persistSearchSession({
-      keyword,
-      sourceId,
-      response,
-      error,
-      scrollTop: scrollEl?.scrollTop ?? 0,
-    });
-    navigate("/preview", { state: { item } });
+  const q = keyword.trim().toLowerCase();
+
+  const matchedHistory = useMemo(() => {
+    if (!q) return [];
+    return history.filter((h) => h.toLowerCase().includes(q) && h.toLowerCase() !== q).slice(0, 5);
+  }, [history, q]);
+
+  const shelfMatches = useMemo(() => {
+    if (!q) return [];
+    return books.filter((b) => b.name.toLowerCase().includes(q));
+  }, [books, q]);
+
+  const addToShelf = async (item: SearchItem, group: string) => {
+    setAdding(`${item.sourceId}|${item.bookUrl}`);
+    try {
+      const book = await api.addBook({
+        sourceId: item.sourceId,
+        bookUrl: item.bookUrl,
+        name: item.name,
+        author: item.author,
+        cover: item.cover,
+        intro: item.intro,
+        kind: item.kind,
+        wordCount: item.wordCount,
+        lastChapter: item.lastChapter,
+      });
+      if (group) await api.setBookGroup(book.id, group === UNGROUPED ? "" : group);
+      await refreshBookshelf();
+      toast.success("已加入书架", group && group !== UNGROUPED ? `已放入「${group}」` : item.name);
+      setAddTarget(null);
+      setNewGroup("");
+    } catch (e) {
+      toast.error("加入书架失败", cleanError(e));
+    } finally {
+      setAdding(null);
+    }
   };
+
+  const removeFromShelf = async (item: SearchItem) => {
+    const book = shelfByUrl.get(`${item.sourceId}|${item.bookUrl}`);
+    if (!book) return;
+    setAdding(`${item.sourceId}|${item.bookUrl}`);
+    try {
+      await api.removeBook(book.id);
+      await refreshBookshelf();
+      toast.info("已移出书架", `《${item.name}》`);
+    } catch (e) {
+      toast.error("移出书架失败", cleanError(e));
+    } finally {
+      setAdding(null);
+    }
+  };
+
+  const removeHistory = (name: string) => {
+    setHistory((prev) => {
+      const next = prev.filter((x) => x !== name);
+      saveHistory(next);
+      return next;
+    });
+  };
+
+  const createdGroups = settings.shelfGroups ?? [];
+
+  const onInputChange = (v: string) => {
+    setKeyword(v);
+    if (forced) {
+      setForced(false);
+      setItems([]);
+      setLastQuery("");
+      setLoading(false);
+      runSeq.current += 1;
+    }
+  };
+
+  const clearInput = () => {
+    setKeyword("");
+    setForced(false);
+    setItems([]);
+    setLastQuery("");
+    setLoading(false);
+    runSeq.current += 1;
+    inputRef.current?.focus();
+  };
+
+  const shownHistory = historyExpanded ? history : history.slice(0, HISTORY_FOLD);
 
   return (
     <div className="page-enter">
-      <PageHeader
-        eyebrow="Discover"
-        title="搜索"
-        subtitle="输入书名或作者，在已启用的书源中查找书籍"
-      />
-
-      <div className="glass rounded-3xl p-3 shadow-[0_18px_50px_-30px_rgba(0,0,0,0.6)] md:p-3.5">
-        <div className="flex flex-col gap-2.5 md:flex-row md:items-center">
-          <div className="relative flex-1">
-            <SearchIcon className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--ux-ink-3)]" />
-            <Input
-              ref={inputRef}
-              value={keyword}
-              onChange={(e) => {
-                setKeyword(e.target.value);
-                setError(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void runSearch();
-              }}
-              placeholder="搜索书名、作者，例如：灵植"
-              className="h-12 rounded-2xl border-transparent bg-[rgb(var(--ux-surface-2-rgb)_/_0.80)] pl-11 pr-10 text-[15px]"
-            />
-            {keyword && (
-              <button
-                type="button"
-                aria-label="清空关键词"
-                onClick={() => {
-                  setKeyword("");
-                  setResponse(null);
-                  setError(null);
-                  inputRef.current?.focus();
-                }}
-                className="absolute right-3 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-full bg-[var(--ux-surface-3)] text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)]"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <div className="relative min-w-0 flex-1 md:w-[190px] md:flex-none">
-              <select
-                aria-label="选择书源"
-                value={sourceId}
-                onChange={(e) => setSourceId(e.target.value)}
-                className="h-12 w-full appearance-none truncate rounded-2xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.80)] pl-3.5 pr-9 text-sm text-[var(--ux-ink)] outline-none transition-colors focus:border-[var(--ux-accent)]"
-              >
-                <option value="">全部启用书源（{enabledSources.length}）</option>
-                {sources.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                    {s.enabled ? "" : "（已停用）"}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--ux-ink-3)]" />
-            </div>
-            <Button
-              size="lg"
-              className="h-12 shrink-0 rounded-2xl px-5"
-              onClick={() => void runSearch()}
-              disabled={loading}
-            >
-              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />}
-              搜索
-            </Button>
-          </div>
+      {/* 标题 + 搜索框 */}
+      <div className="sticky top-0 z-20 -mx-4 mb-4 bg-[var(--ux-page)]/95 px-4 pb-3 pt-1 backdrop-blur sm:-mx-6 sm:px-6 md:static md:mx-0 md:mb-5 md:bg-transparent md:p-0 md:backdrop-blur-none">
+        <div className="mb-4 hidden md:block">
+          <h1 className="text-[26px] font-semibold tracking-tight text-[var(--ux-ink)]">搜索</h1>
+          <p className="mt-1 text-[13px] text-[var(--ux-ink-2)]">并发检索已启用的书源</p>
         </div>
-
-        {response && response.timings.length > 0 && (
-          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--ux-line)] px-1 pt-3">
-            {response.timings.map((t) => (
-              <span
-                key={t.sourceId}
-                className={
-                  t.error
-                    ? "inline-flex items-center gap-1.5 rounded-full bg-[rgb(var(--ux-danger-rgb)_/_0.12)] px-2.5 py-1 text-[11px] text-[var(--ux-danger)]"
-                    : "inline-flex items-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]"
-                }
-                title={t.error ?? undefined}
-              >
-                {t.error ? <AlertCircle className="h-3 w-3" /> : <span className="h-1.5 w-1.5 rounded-full bg-[var(--ux-mint)]" />}
-                {t.sourceName} · {formatMs(t.ms)} · {t.error ? "请求失败" : `${t.count} 条`}
-              </span>
-            ))}
-          </div>
-        )}
+        <div className="flex h-12 items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-4 pr-1.5 transition-colors focus-within:border-[var(--ux-accent)]">
+          <input
+            ref={inputRef}
+            value={keyword}
+            onChange={(e) => onInputChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void forceSearch();
+            }}
+            placeholder="输入书名、作者或关键词…"
+            className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)]"
+          />
+          {keyword && (
+            <button
+              type="button"
+              aria-label="清空输入"
+              onClick={clearInput}
+              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="在已启用书源中强制搜索"
+            title="在已启用书源中强制搜索"
+            onClick={() => void forceSearch()}
+            disabled={loading || !keyword.trim()}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-[11px] bg-[var(--ux-accent)] text-[var(--ux-on-accent)] transition-transform active:scale-95 disabled:opacity-40"
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-[17px] w-[17px]" />}
+          </button>
+        </div>
       </div>
 
-      <div className="mt-6">
-        {loading ? (
-          <div className="glass flex flex-col items-center rounded-3xl px-6 py-12 text-center">
-            <div className="relative mb-4 grid h-14 w-14 place-items-center">
-              <div className="absolute inset-0 animate-ping rounded-2xl bg-[var(--ux-accent)] opacity-15" />
-              <div className="relative grid h-14 w-14 place-items-center rounded-2xl bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
-                <Sparkles className="h-6 w-6" />
+      {/* 输入为空：搜索历史 */}
+      {!q && (
+        <div>
+          {history.length === 0 ? (
+            <div className="paper-card flex flex-col items-center px-6 py-12 text-center">
+              <div className="grid h-14 w-14 place-items-center rounded-[20px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+                <SearchIcon className="h-6 w-6" />
               </div>
+              <h3 className="mt-4 text-[15px] font-semibold text-[var(--ux-ink)]">想看点什么？</h3>
+              <p className="mt-1.5 max-w-xs text-[13px] leading-relaxed text-[var(--ux-ink-2)]">
+                输入书名或作者，先查书架；点右侧放大镜，再并发检索所有已启用的书源。
+              </p>
             </div>
-            <p className="text-sm font-medium text-[var(--ux-ink)]">正在搜索书源…</p>
-            <p className="mt-1 tabular-nums text-xs text-[var(--ux-ink-3)]">
-              已用时 {elapsed.toFixed(1)} s
-            </p>
-            <div className="mt-6 w-full max-w-md space-y-2.5">
-              {Array.from({ length: 3 }).map((_, i) => (
-                <div key={i} className="flex gap-3 rounded-2xl border border-[var(--ux-line)] p-3">
-                  <Skeleton className="h-[78px] w-14 shrink-0 rounded-lg" />
-                  <div className="flex-1 space-y-2 py-1">
-                    <Skeleton className="h-4 w-2/3 rounded-md" />
-                    <Skeleton className="h-3 w-1/3 rounded-md" />
-                    <Skeleton className="h-3 w-full rounded-md" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : error ? (
-          <div className="glass flex flex-col items-center rounded-3xl px-6 py-12 text-center">
-            <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[rgb(var(--ux-danger-rgb)_/_0.14)] text-[var(--ux-danger)]">
-              <AlertCircle className="h-6 w-6" />
-            </div>
-            <p className="text-sm font-medium text-[var(--ux-ink)]">搜索没有完成</p>
-            <p className="mt-2 max-w-lg break-words text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              {error}
-            </p>
-            <div className="mt-5 flex gap-2">
-              <Button variant="glass" onClick={() => void runSearch()}>
-                重试
-              </Button>
-              <Button variant="ghost" onClick={() => navigate("/sources")}>
-                检查书源
-              </Button>
-            </div>
-          </div>
-        ) : !response ? (
-          <div className="space-y-6">
-            {history.length > 0 && (
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ux-ink-3)]">
-                    <History className="h-3.5 w-3.5" />
-                    最近搜索
-                  </span>
+          ) : (
+            <section>
+              <div className="mb-2.5 flex items-center justify-between">
+                <p className="text-xs font-semibold text-[var(--ux-ink-2)]">搜索历史（{history.length}）</p>
+                <div className="flex items-center gap-3">
+                  {historyManaging && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHistory([]);
+                        saveHistory([]);
+                        setHistoryManaging(false);
+                        setHistoryExpanded(false);
+                        toast.info("搜索历史已清空");
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ux-danger)]"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      清空
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={clearHistory}
-                    className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] text-[var(--ux-ink-3)] transition-colors hover:text-[var(--ux-danger)]"
+                    onClick={() => {
+                      setHistoryManaging((v) => !v);
+                      if (historyManaging) setHistoryExpanded(false);
+                    }}
+                    className="text-xs font-medium text-[var(--ux-accent)]"
                   >
-                    <Trash2 className="h-3 w-3" />
-                    清空
+                    {historyManaging ? "完成" : "管理"}
                   </button>
                 </div>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {history.map((h) => (
-                    <button
-                      key={h}
-                      type="button"
-                      onClick={() => void runSearch(h)}
-                      className="max-w-full truncate rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.65)] px-3 py-1.5 text-xs text-[var(--ux-ink-2)] transition-all hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
-                    >
-                      {h}
-                    </button>
-                  ))}
-                </div>
               </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs text-[var(--ux-ink-3)]">试试搜索：</span>
-              {suggestions.map((s) => (
+              <div className="flex flex-wrap gap-2">
+                {shownHistory.map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => {
+                      if (historyManaging) {
+                        removeHistory(h);
+                        return;
+                      }
+                      void forceSearch(h);
+                    }}
+                    className="inline-flex h-9 max-w-[220px] items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-3.5 pr-2 text-[13px] text-[var(--ux-ink)]"
+                  >
+                    {!historyManaging && <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--ux-ink-3)]" />}
+                    <span className="truncate">{h}</span>
+                    {historyManaging && (
+                      <span
+                        role="button"
+                        aria-label={`删除历史 ${h}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeHistory(h);
+                        }}
+                        className="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[var(--ux-danger)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+              {history.length > HISTORY_FOLD && (
                 <button
-                  key={s}
                   type="button"
-                  onClick={() => void runSearch(s)}
-                  className="rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.65)] px-3 py-1.5 text-xs text-[var(--ux-ink-2)] transition-all hover:border-[var(--ux-line-2)] hover:text-[var(--ux-ink)]"
+                  onClick={() => setHistoryExpanded((v) => !v)}
+                  className="mt-3 inline-flex items-center text-xs font-medium text-[var(--ux-accent)]"
                 >
-                  {s}
+                  {historyExpanded ? "收起历史" : `展开全部（还有 ${history.length - HISTORY_FOLD} 条）`}
+                </button>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* 输入中：实时过滤书架 + 匹配历史 */}
+      {q && !forced && (
+        <div>
+          {matchedHistory.length > 0 && (
+            <div className="mb-5">
+              <p className="mb-2.5 text-xs font-semibold text-[var(--ux-ink-2)]">匹配的历史记录</p>
+              <div className="flex flex-wrap gap-2">
+                {matchedHistory.map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => void forceSearch(h)}
+                    className="inline-flex h-9 max-w-[220px] items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-[13px] text-[var(--ux-ink)]"
+                  >
+                    <Clock className="mr-1.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-ink-3)]" />
+                    <span className="truncate">{h}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="mb-2.5 flex items-baseline gap-2">
+            <p className="text-xs font-semibold text-[var(--ux-ink-2)]">书架中匹配 · {shelfMatches.length} 本</p>
+            <span className="text-[11px] text-[var(--ux-ink-3)]">（点右侧放大镜查书源）</span>
+          </div>
+
+          {shelfMatches.length === 0 ? (
+            <div className="paper-card px-6 py-10 text-center">
+              <p className="text-sm text-[var(--ux-ink)]">书架中未找到《{keyword.trim()}》</p>
+              <button
+                type="button"
+                onClick={() => void forceSearch()}
+                className="mt-2.5 inline-flex items-center gap-1 text-[13px] font-medium text-[var(--ux-accent)]"
+              >
+                前往书源强制搜索 ›
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              {shelfMatches.map((b) => (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => navigate(`/book/${b.id}`)}
+                  className="flex items-center gap-3.5 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]"
+                >
+                  <BookCover cover={b.cover} name={b.name} className="cover-frame h-[76px] w-[57px] shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[15px] font-semibold leading-snug text-[var(--ux-ink)]">{b.name}</p>
+                    <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">
+                      {b.author || "未知作者"} · {b.group || "未分组"}
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-full bg-[var(--ux-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--ux-accent)]">
+                        {b.sourceName || "未知书源"}
+                      </span>
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">详情 ›</span>
                 </button>
               ))}
             </div>
-            {sources.length === 0 && (
-              <div className="glass rounded-3xl p-6 text-center">
-                <p className="text-sm text-[var(--ux-ink-2)]">
-                  还没有书源。先导入 Legado 书源，转换后即可搜索。
-                </p>
-                <Button className="mt-4" onClick={() => navigate("/sources")}>
-                  去导入书源
-                </Button>
-              </div>
-            )}
-            {sources.length > 0 && enabledSources.length === 0 && (
-              <div className="glass rounded-3xl p-6 text-center">
-                <p className="text-sm text-[var(--ux-warn)]">
-                  所有书源都已停用，请到书源页启用至少一个书源。
-                </p>
-              </div>
-            )}
-          </div>
-        ) : response.items.length === 0 ? (
-          <div className="glass flex flex-col items-center rounded-3xl px-6 py-12 text-center">
-            <div className="mb-4 grid h-14 w-14 place-items-center rounded-2xl bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]">
-              <SearchIcon className="h-6 w-6" />
-            </div>
-            <p className="text-sm font-medium text-[var(--ux-ink)]">
-              未找到「{keyword}」相关的书籍
-            </p>
-            <p className="mt-2 max-w-md text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              书源请求已完成，但没有解析到结果。可以尝试更换关键词、切换书源，或检查书源规则是否匹配当前页面。
-            </p>
-            <div className="mt-5 flex gap-2">
-              <Button variant="glass" onClick={() => navigate("/sources")}>
-                查看书源
-              </Button>
-              <Button variant="ghost" onClick={() => inputRef.current?.focus()}>
-                换个关键词
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <div>
-            <div className="mb-3 flex items-center justify-between px-1">
-              <p className="text-xs text-[var(--ux-ink-2)]">
-                找到 <span className="font-semibold text-[var(--ux-ink)]">{response.items.length}</span> 条结果
+          )}
+        </div>
+      )}
+
+      {/* 强制书源检索 */}
+      {q && forced && (
+        <div>
+          {loading && (
+            <div className="mb-4 flex items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-3.5">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--ux-accent)]" />
+              <p className="text-[13px] font-medium text-[var(--ux-ink)]">
+                正在检索 {enabledSources.length} 个已启用书源…
               </p>
-              <p className="text-[11px] text-[var(--ux-ink-3)]">点击结果查看详情</p>
             </div>
-            <motion.div layout className="flex flex-col gap-3">
-              <AnimatePresence initial={false}>
-                {response.items.map((item, index) => {
-                  const key = `${item.sourceId}|${item.bookUrl}`;
-                  return (
-                    <motion.div
-                      key={key}
-                      layout
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`查看《${item.name}》详情`}
-                      initial={{ opacity: 0, y: 12 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.3, delay: Math.min(index * 0.04, 0.25) }}
-                      onClick={() => previewItem(item)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          previewItem(item);
-                        }
-                      }}
-                      className="glass group flex cursor-pointer items-stretch gap-3.5 rounded-3xl p-3.5 text-left transition-colors hover:border-[var(--ux-line-2)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ux-accent)] md:gap-4 md:p-4"
-                    >
-                      {/* 封面列不设固定高度，由右侧文字区决定整行高度，封面自动铺满同高 */}
-                      <div className="relative w-[78px] shrink-0 overflow-hidden rounded-xl border border-[var(--ux-line)] shadow-lg md:w-[88px]">
-                        <BookCover
-                          cover={item.cover}
-                          name={item.name}
-                          className="absolute inset-0 transition-transform duration-500 group-hover:scale-[1.03]"
-                        />
-                      </div>
-                      <div className="flex min-h-[104px] min-w-0 flex-1 flex-col justify-center md:min-h-[118px]">
-                        <h3 className="line-clamp-2 text-[15px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)] transition-colors group-hover:text-[var(--ux-accent)] md:text-base">
-                          {item.name}
-                        </h3>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--ux-ink-2)]">
-                          <span>{item.author || "未知作者"}</span>
-                          {item.kind && <Badge tone="accent">{item.kind}</Badge>}
-                          {item.wordCount && <span>{item.wordCount}</span>}
-                          <Badge tone="neutral">{item.sourceName}</Badge>
-                        </div>
-                        {item.lastChapter && (
-                          <p className="mt-1.5 truncate text-[11px] text-[var(--ux-ink-3)]">
-                            最新：{item.lastChapter}
+          )}
+
+          {!loading && (
+            <>
+              <p className="mb-2.5 text-xs font-semibold text-[var(--ux-ink-2)]">
+                {items.length > 0
+                  ? `来自 ${enabledSources.length} 个启用书源 · ${items.length} 条结果`
+                  : `在已启用书源中未找到“${lastQuery}”`}
+              </p>
+
+              {items.length === 0 ? (
+                <div className="paper-card px-6 py-10 text-center">
+                  <p className="text-sm text-[var(--ux-ink)]">没有找到「{lastQuery}」</p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                    换个关键词再试，或者到「书源」页检查书源是否启用。
+                  </p>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {items.map((it) => {
+                    const key = `${it.sourceId}|${it.bookUrl}`;
+                    const inShelf = shelfByUrl.has(key);
+                    return (
+                      <div
+                        key={key}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => navigate("/preview", { state: { item: it } })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") navigate("/preview", { state: { item: it } });
+                        }}
+                        className="flex cursor-pointer items-center gap-3.5 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]"
+                      >
+                        <BookCover cover={it.cover} name={it.name} className="cover-frame h-[76px] w-[57px] shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-[15px] font-semibold leading-snug text-[var(--ux-ink)]">{it.name}</p>
+                          <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">
+                            {it.author || "未知作者"}
+                            {it.wordCount ? ` · ${it.wordCount}` : ""}
                           </p>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-full bg-[var(--ux-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--ux-accent)]">
+                              {it.sourceName}
+                            </span>
+                            {it.kind && (
+                              <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[10px] text-[var(--ux-ink-2)]">
+                                {it.kind}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {inShelf ? (
+                          <button
+                            type="button"
+                            disabled={adding === key}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void removeFromShelf(it);
+                            }}
+                            className="h-8 shrink-0 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.1)] px-3 text-xs font-medium text-[var(--ux-danger)] disabled:opacity-50"
+                          >
+                            {adding === key ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "移除书架"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={adding === key}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAddTarget(it);
+                              setNewGroup("");
+                            }}
+                            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--ux-accent)] px-3.5 text-xs font-medium text-[var(--ux-on-accent)] disabled:opacity-50"
+                          >
+                            {adding === key ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+                            加书架
+                          </button>
                         )}
                       </div>
-                    </motion.div>
-                  );
-                })}
-              </AnimatePresence>
-            </motion.div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 加入书架：选择分组 */}
+      <Sheet
+        open={addTarget !== null}
+        onClose={() => {
+          if (adding === null) setAddTarget(null);
+        }}
+        title={addTarget ? `将《${addTarget.name}》加入分组` : "加入书架"}
+        description={addTarget ? addTarget.sourceName : undefined}
+      >
+        {addTarget && (
+          <div className="flex flex-col gap-2">
+            <button
+              type="button"
+              disabled={adding !== null}
+              onClick={() => void addToShelf(addTarget, UNGROUPED)}
+              className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
+            >
+              {UNGROUPED}
+              <Plus className="h-4 w-4 text-[var(--ux-ink-3)]" />
+            </button>
+            {createdGroups.map((gr) => (
+              <button
+                key={gr}
+                type="button"
+                disabled={adding !== null}
+                onClick={() => void addToShelf(addTarget, gr)}
+                className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
+              >
+                {gr}
+                <Plus className="h-4 w-4 text-[var(--ux-ink-3)]" />
+              </button>
+            ))}
+            <div className="mt-1 flex items-center gap-2">
+              <input
+                value={newGroup}
+                onChange={(e) => setNewGroup(e.target.value)}
+                maxLength={20}
+                placeholder="新建分组并加入"
+                className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+              />
+              <button
+                type="button"
+                disabled={!newGroup.trim() || adding !== null}
+                onClick={async () => {
+                  const name = newGroup.trim();
+                  if (!name) return;
+                  if (name === "全部" || name === "未分组" || createdGroups.includes(name)) {
+                    toast.error("分组名不可用", name === "全部" || name === "未分组" ? "保留名称" : "分组已存在");
+                    return;
+                  }
+                  await persistSettings({ shelfGroups: [...createdGroups, name] });
+                  await addToShelf(addTarget, name);
+                }}
+                className="h-11 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
+              >
+                新建并加入
+              </button>
+            </div>
           </div>
         )}
-      </div>
+      </Sheet>
     </div>
   );
 }

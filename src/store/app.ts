@@ -18,7 +18,7 @@ function applyTheme(theme: ThemeSetting) {
   document.documentElement.style.colorScheme = resolved;
   document
     .querySelector('meta[name="theme-color"]')
-    ?.setAttribute("content", resolved === "dark" ? "#07080D" : "#F4F2EE");
+    ?.setAttribute("content", resolved === "dark" ? "#0F1012" : "#F6F4EF");
 }
 
 interface AppStore {
@@ -45,7 +45,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   booksLoaded: false,
   sources: [],
   sourcesLoaded: false,
-  overview: { books: 0, sources: 0, chapters: 0, cachedChapters: 0 },
+  overview: {
+    books: 0,
+    sources: 0,
+    chapters: 0,
+    cachedChapters: 0,
+    cacheTextBytes: 0,
+    coverBytes: 0,
+    coverFiles: 0,
+  },
 
   loadSettings: async () => {
     try {
