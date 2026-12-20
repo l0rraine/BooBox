@@ -194,11 +194,8 @@ export function SourcesPage() {
 
   return (
     <div className="page-enter">
-      <header className="mb-5 flex items-start justify-between gap-3 md:mb-8">
+      <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
         <div>
-          <p className="mb-1 text-[11px] font-medium tracking-[0.18em] text-[var(--ux-ink-3)] md:hidden">
-            书巢 · BooBox
-          </p>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
           <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">
             <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个已验证可用

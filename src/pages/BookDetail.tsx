@@ -9,17 +9,14 @@ import {
   Check,
   ChevronDown,
   Copy,
-  FolderPlus,
   HardDriveDownload,
   Headphones,
   List,
   Loader2,
-  MoreHorizontal,
   Pause,
   Play,
   RefreshCw,
   Repeat2,
-  Trash2,
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -79,9 +76,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [introOpen, setIntroOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
-  const [chapterLimit, setChapterLimit] = useState(200);
+  const [chapterLimit, setChapterLimit] = useState(4);
 
-  const [menuOpen, setMenuOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [sourceResults, setSourceResults] = useState<{ sourceId: string; sourceName: string; items: SearchItem[] } | null>(null);
@@ -229,7 +225,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       setBook(next);
       await refreshBookshelf();
       setGroupOpen(false);
-      setMenuOpen(false);
       toast.success(g === UNGROUPED ? "已移出分组" : `已加入「${g}」`, book.name);
     } catch (e) {
       toast.error("修改分组失败", cleanError(e));
@@ -243,7 +238,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       await api.switchBookSource(book.id, sourceId, bookUrl);
       setSourceOpen(false);
       setSourceResults(null);
-      setMenuOpen(false);
       toast.success("已切换到新书源", `正在从「${label}」重新拉取目录…`);
       await load();
       try {
@@ -355,7 +349,26 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     const it = previewItem;
     return (
       <div className="page-enter mx-auto max-w-2xl">
-        <BackBar onBack={() => navigate(-1)} label="返回搜索" />
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <BackBar onBack={() => navigate(-1)} label="返回搜索" bare />
+          <button
+            type="button"
+            aria-label={existing ? "移出书架" : "加入书架"}
+            title={existing ? "已在书架 · 点击查看或移出" : "未在书架 · 点击加入书架"}
+            onClick={() => {
+              if (existing) navigate(`/book/${existing.id}`);
+              else setAddOpen(true);
+            }}
+            className={cn(
+              "grid h-9 w-9 place-items-center rounded-full border transition-all active:scale-95",
+              existing
+                ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]",
+            )}
+          >
+            {existing ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
+          </button>
+        </div>
         <div className="paper-card overflow-hidden p-5 md:p-7">
           <div className="flex gap-5">
             <BookCover cover={it.cover} name={it.name} className="cover-frame h-[144px] w-[108px] shrink-0" />
@@ -368,7 +381,18 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                   title="复制书名"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(it.name);
+                      if (navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(it.name);
+                      } else {
+                        const ta = document.createElement("textarea");
+                        ta.value = it.name;
+                        ta.style.position = "fixed";
+                        ta.style.opacity = "0";
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand("copy");
+                        document.body.removeChild(ta);
+                      }
                       toast.success("已复制书名", it.name);
                     } catch {
                       toast.error("复制失败", "请手动长按选择文字");
@@ -516,154 +540,154 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const groups = settings.shelfGroups ?? [];
 
   return (
-    <div className="page-enter mx-auto max-w-3xl">
-      <div className="mb-4 flex items-center justify-between gap-2">
+    <div className="mx-auto max-w-3xl pb-24">
+      <div className="mb-3 flex items-center justify-between gap-2">
         <BackBar onBack={() => (window.history.length > 1 ? navigate(-1) : navigate("/"))} label="返回" bare />
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            aria-label="移出书架"
-            title="已在书架 · 点击移出"
-            onClick={() => setRemoveOpen(true)}
-            className="grid h-9 w-9 place-items-center rounded-full border border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)] transition-transform active:scale-95"
-          >
-            <BookmarkCheck className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            aria-label="更多操作"
-            onClick={() => setMenuOpen(true)}
-            className="grid h-9 w-9 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]"
-          >
-            <MoreHorizontal className="h-4 w-4" />
-          </button>
-        </div>
+        <button
+          type="button"
+          aria-label="移出书架"
+          title="已在书架 · 点击移出"
+          onClick={() => setRemoveOpen(true)}
+          className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-accent)] transition-transform active:scale-95"
+        >
+          <BookmarkCheck className="h-[18px] w-[18px]" />
+        </button>
       </div>
 
-      {/* 书籍信息 */}
-      <section className="paper-card p-5 md:p-7">
-        <div className="flex gap-5">
-          <BookCover cover={book.cover} name={book.name} className="cover-frame h-[148px] w-[111px] shrink-0 md:h-[180px] md:w-[135px]" />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-start gap-1.5">
-              <h1 className="min-w-0 text-[22px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">{book.name}</h1>
-              <button
-                type="button"
-                aria-label="复制书名"
-                title="复制书名"
-                onClick={() => void copyTitle()}
-                className="mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
-              >
-                <Copy className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-sm text-[var(--ux-ink-2)]">
-              <span>{book.author || "未知作者"}</span>
-              <span className="opacity-40">·</span>
-              <button
-                type="button"
-                onClick={() => navigate(`/sources/${book.sourceId}`)}
-                className="font-medium text-[var(--ux-ink-2)] underline-offset-2 hover:text-[var(--ux-accent)] hover:underline"
-              >
-                {book.sourceName || "未知书源"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setSourceOpen(true)}
-                className="inline-flex items-center gap-1 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ux-accent)] transition-colors hover:border-[var(--ux-accent)]"
-              >
-                <Repeat2 className="h-3 w-3" />
-                换源
-              </button>
-            </p>
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => setGroupOpen(true)}
-                className="rounded-full bg-[var(--ux-accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--ux-accent)]"
-              >
-                分组：{book.group || UNGROUPED} ▾
-              </button>
-              {book.kind && <span className="rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]">{book.kind}</span>}
-              {book.wordCount && <span className="rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]">{book.wordCount}</span>}
-            </div>
-            <p className="mt-3 line-clamp-2 text-xs leading-relaxed text-[var(--ux-ink-3)]">
-              {book.lastChapter ? `最新：${book.lastChapter}` : "尚未获取最新章节"}
-              {" · "}
-              {book.totalChapters > 0 ? `共 ${book.totalChapters} 章` : "目录未同步"}
-              {book.tocSyncedAt > 0 ? ` · 同步于 ${formatRelativeTime(book.tocSyncedAt)}` : ""}
-            </p>
+      {/* 书籍信息 Hero（移动端居中，桌面端左右排） */}
+      <section className="flex flex-col items-center py-3 text-center md:paper-card md:flex-row md:items-start md:gap-6 md:p-7 md:text-left">
+        <BookCover
+          cover={book.cover}
+          name={book.name}
+          className="h-[190px] w-[142px] shrink-0 rounded-[14px] shadow-[0_16px_36px_rgba(0,0,0,0.18)] md:h-[180px] md:w-[135px]"
+        />
+        <div className="mt-4 w-full min-w-0 flex-1 md:mt-0">
+          <div className="flex items-center justify-center gap-1.5 md:justify-start">
+            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">
+              {book.name}
+            </h1>
+            <button
+              type="button"
+              aria-label="复制书名"
+              title="复制书名"
+              onClick={() => void copyTitle()}
+              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+            >
+              <Copy className="h-3.5 w-3.5" />
+            </button>
           </div>
-        </div>
-
-        {book.intro && (
-          <div className="mt-5 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
-            <p className={cn("whitespace-pre-wrap text-[13px] leading-6 text-[var(--ux-ink-2)]", !introOpen && "line-clamp-3")}>
-              {book.intro}
-            </p>
-            {book.intro.length > 90 && (
-              <button
-                type="button"
-                onClick={() => setIntroOpen((v) => !v)}
-                className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-[var(--ux-accent)]"
-              >
-                {introOpen ? "收起" : "展开简介"}
-                <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", introOpen && "rotate-180")} />
-              </button>
-            )}
-          </div>
-        )}
-
-        <div className="mt-5 flex flex-wrap gap-2.5">
-          <button
-            type="button"
-            onClick={() => navigate(`/read/${book.id}`)}
-            className="inline-flex h-12 min-w-[160px] flex-1 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] px-6 text-[15px] font-medium text-[var(--ux-on-accent)] shadow-[0_12px_26px_-14px_rgb(var(--ux-accent-rgb)/0.9)]"
-          >
-            {hasStarted ? "继续阅读" : "开始阅读"}
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate(`/read/${book.id}?tts=1`)}
-            className="inline-flex h-12 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line-2)] bg-[var(--ux-surface)] px-5 text-sm font-medium text-[var(--ux-ink)]"
-          >
-            <Headphones className="h-4 w-4" />
-            听书
-          </button>
-          <button
-            type="button"
-            onClick={toggleBookmark}
-            aria-pressed={bookmark !== null}
-            className={cn(
-              "inline-flex h-12 items-center gap-1.5 rounded-full border px-5 text-sm font-medium",
-              bookmark
-                ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]"
-                : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink)]",
-            )}
-          >
-            {bookmark ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
-            {bookmark ? "已加书签" : "书签"}
-          </button>
-        </div>
-        {hasStarted && (
-          <p className="mt-3 text-xs text-[var(--ux-ink-2)]">
-            读到 第 {book.currentChapterIdx + 1}/{book.totalChapters || "?"} 章
-            {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
+          <p className="mt-1.5 text-[13.5px] text-[var(--ux-ink-2)]">
+            {book.author || "未知作者"}
+            {" · "}
+            <button
+              type="button"
+              onClick={() => navigate(`/sources/${book.sourceId}`)}
+              className="transition-colors hover:text-[var(--ux-accent)]"
+            >
+              {book.sourceName || "未知书源"}
+            </button>
           </p>
-        )}
+          <div className="mt-3 flex items-center justify-center gap-1 md:justify-start">
+            {book.kind && (
+              <span className="min-w-0 truncate rounded-[6px] bg-[var(--ux-surface-2)] px-1.5 py-[5.5px] text-[11px] font-medium leading-none text-[var(--ux-ink-2)]">
+                {book.kind}
+              </span>
+            )}
+            {book.wordCount && (
+              <span className="min-w-0 truncate rounded-[6px] bg-[var(--ux-surface-2)] px-1.5 py-[5.5px] text-[11px] font-medium leading-none text-[var(--ux-ink-2)]">
+                {book.wordCount}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setGroupOpen(true)}
+              className="inline-flex h-[22px] min-w-0 items-center whitespace-nowrap rounded-[6px] bg-[var(--ux-accent-soft)] px-2 text-[11px] font-medium leading-none text-[var(--ux-accent)] transition-opacity hover:opacity-85"
+            >
+              <span className="truncate">分组：{book.group || UNGROUPED}</span>▾
+            </button>
+            <button
+              type="button"
+              onClick={() => setSourceOpen(true)}
+              className="inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 text-[11px] font-medium leading-none text-[var(--ux-accent)] transition-colors hover:border-[var(--ux-accent)]"
+            >
+              <Repeat2 className="h-3 w-3 shrink-0" />
+              换源
+            </button>
+          </div>
+          {hasStarted && (
+            <p className="mt-2.5 text-[12px] text-[var(--ux-ink-3)]">
+              读到 第 {book.currentChapterIdx + 1}/{book.totalChapters || "?"} 章
+              {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
+            </p>
+          )}
+        </div>
       </section>
 
-      {/* 离线缓存 */}
-      <section className="paper-card mt-4 p-5 md:p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-              <HardDriveDownload className="h-4 w-4 text-[var(--ux-accent)]" />
-              离线缓存
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              {job
-                ? job.status === "running"
+      {/* 3 列快捷操作 */}
+      <section className="mt-4 grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          disabled={refreshing}
+          onClick={() => void refresh()}
+          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96] disabled:opacity-50"
+        >
+          <RefreshCw className={cn("h-[17px] w-[17px]", refreshing && "animate-spin")} />
+          {refreshing ? "同步中…" : "刷新目录"}
+        </button>
+        <button
+          type="button"
+          disabled={cacheBusy || chapters.length === 0 || Boolean(cacheActive)}
+          onClick={() =>
+            void cacheAction(
+              () => api.startBulkCache(book.id, hasStarted ? book.currentChapterIdx + 1 : 0, null),
+              "已加入后台缓存队列",
+            )
+          }
+          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96] disabled:opacity-50"
+        >
+          <HardDriveDownload className="h-[17px] w-[17px]" />
+          {cacheActive ? `缓存中 ${cachePct}%` : hasStarted ? "缓存后续" : "缓存整本"}
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate(`/read/${book.id}?toc=1`)}
+          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96]"
+        >
+          <List className="h-[17px] w-[17px]" />
+          全部章节
+        </button>
+      </section>
+
+      {/* 简介 */}
+      {book.intro && (
+        <section className="paper-card mt-3.5 rounded-[18px] p-4">
+          <p className={cn("whitespace-pre-wrap text-[13.5px] leading-[1.7] text-[var(--ux-ink-2)]", !introOpen && "line-clamp-3")}>
+            {book.intro}
+          </p>
+          {book.intro.length > 80 && (
+            <button
+              type="button"
+              onClick={() => setIntroOpen((v) => !v)}
+              className="mt-1.5 inline-flex items-center gap-1 text-[12.5px] font-semibold text-[var(--ux-accent)]"
+            >
+              {introOpen ? "收起简介" : "展开简介"}
+              <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", introOpen && "rotate-180")} />
+            </button>
+          )}
+        </section>
+      )}
+
+      {/* 离线缓存状态（仅当有缓存任务或需要精细控制时展示） */}
+      {job && (
+        <section className="paper-card mt-3.5 rounded-[18px] p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-[14px] font-semibold text-[var(--ux-ink)]">
+                <HardDriveDownload className="h-4 w-4 text-[var(--ux-accent)]" />
+                离线缓存
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                {job.status === "running"
                   ? `正在缓存 ${job.done}/${job.total} 章${job.waitReason === "cooldown" ? " · 站点冷却中" : ""}`
                   : job.status === "paused"
                     ? `已暂停 · 完成 ${job.done}/${job.total} 章`
@@ -671,86 +695,59 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                       ? `全部缓存完成 · ${job.done}/${job.total} 章`
                       : job.status === "error"
                         ? `缓存中断：${job.lastError || "未知错误"}`
-                        : `已缓存 ${job.done}/${job.total} 章`
-                : chapters.length > 0
-                  ? `共 ${chapters.length} 章 · 阅读时自动保留已读章节`
-                  : "目录同步后可缓存整本正文"}
+                        : `已缓存 ${job.done}/${job.total} 章`}
+              </p>
+            </div>
+            {(job.status === "running" || job.status === "paused") && (
+              <span className="shrink-0 text-sm font-semibold tabular-nums text-[var(--ux-accent)]">{cachePct}%</span>
+            )}
+          </div>
+          {totalForCache > 0 && (
+            <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
+              <div className="h-full rounded-full bg-[var(--ux-accent)] transition-[width]" style={{ width: `${cachePct}%` }} />
+            </div>
+          )}
+          <div className="mt-3 flex flex-wrap gap-2">
+            {job.status === "running" && (
+              <button
+                type="button"
+                disabled={cacheBusy}
+                onClick={() => void cacheAction(() => api.pauseBulkCache(book.id), "已暂停缓存")}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-3.5 text-xs font-medium text-[var(--ux-ink)]"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                暂停
+              </button>
+            )}
+            {job.status === "paused" && (
+              <button
+                type="button"
+                disabled={cacheBusy}
+                onClick={() => void cacheAction(() => api.resumeBulkCache(book.id), "继续缓存")}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-3.5 text-xs font-medium text-[var(--ux-ink)]"
+              >
+                <Play className="h-3.5 w-3.5" />
+                继续
+              </button>
+            )}
+            {cacheActive && (
+              <button
+                type="button"
+                disabled={cacheBusy}
+                onClick={() => void cacheAction(() => api.cancelBulkCache(book.id), "已取消缓存任务")}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--ux-danger)]"
+              >
+                取消任务
+              </button>
+            )}
+          </div>
+          {job.failed > 0 && (
+            <p className="mt-2 text-[11px] text-[var(--ux-ink-3)]">
+              失败 {job.failed} 章 · 已缓存 {cachedChapters} 章
             </p>
-          </div>
-          {job && (job.status === "running" || job.status === "paused") && (
-            <span className="shrink-0 text-sm font-semibold tabular-nums text-[var(--ux-accent)]">{cachePct}%</span>
           )}
-        </div>
-        {job && (job.status === "running" || job.status === "paused" || job.status === "done") && totalForCache > 0 && (
-          <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-[var(--ux-surface-3)]">
-            <div className="h-full rounded-full bg-[var(--ux-accent)] transition-[width]" style={{ width: `${cachePct}%` }} />
-          </div>
-        )}
-        <div className="mt-4 flex flex-wrap gap-2">
-          {!cacheActive && (
-            <button
-              type="button"
-              disabled={cacheBusy || chapters.length === 0}
-              onClick={() =>
-                void cacheAction(
-                  () => api.startBulkCache(book.id, hasStarted ? book.currentChapterIdx + 1 : 0, null),
-                  "已开始缓存",
-                )
-              }
-              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
-            >
-              <HardDriveDownload className="h-3.5 w-3.5" />
-              {hasStarted ? "缓存后续章节" : "缓存全书"}
-            </button>
-          )}
-          {job?.status === "running" && (
-            <button
-              type="button"
-              disabled={cacheBusy}
-              onClick={() => void cacheAction(() => api.pauseBulkCache(book.id), "已暂停缓存")}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-4 text-xs font-medium text-[var(--ux-ink)]"
-            >
-              <Pause className="h-3.5 w-3.5" />
-              暂停
-            </button>
-          )}
-          {job?.status === "paused" && (
-            <button
-              type="button"
-              disabled={cacheBusy}
-              onClick={() => void cacheAction(() => api.resumeBulkCache(book.id), "继续缓存")}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-4 text-xs font-medium text-[var(--ux-ink)]"
-            >
-              <Play className="h-3.5 w-3.5" />
-              继续
-            </button>
-          )}
-          {cacheActive && (
-            <button
-              type="button"
-              disabled={cacheBusy}
-              onClick={() => void cacheAction(() => api.cancelBulkCache(book.id), "已取消缓存任务")}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-medium text-[var(--ux-danger)]"
-            >
-              取消任务
-            </button>
-          )}
-          <button
-            type="button"
-            disabled={refreshing}
-            onClick={() => void refresh()}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-4 text-xs font-medium text-[var(--ux-ink)] disabled:opacity-50"
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
-            {refreshing ? "同步中…" : "刷新目录"}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] text-[var(--ux-ink-3)]">
-          {job && job.failed > 0 ? `失败 ${job.failed} 章 · ` : ""}
-          {job ? `任务状态：${{ running: "进行中", paused: "已暂停", cancelled: "已取消", done: "已完成", error: "出错" }[job.status as string] ?? job.status}` : "已缓存章节会随任务进度实时更新"}
-          {job && job.done > 0 ? ` · 已缓存 ${cachedChapters} 章` : ""}
-        </p>
-      </section>
+        </section>
+      )}
 
       {/* 书签 */}
       {bookmarks.length > 0 && (
@@ -777,17 +774,14 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </section>
       )}
 
-      {/* 目录 */}
-      <section className="paper-card mt-4 overflow-hidden">
-        <div className="flex items-center justify-between px-5 pb-3 pt-5 md:px-6">
-          <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-            <List className="h-4 w-4 text-[var(--ux-accent)]" />
-            目录
-          </p>
+      {/* 目录预览 */}
+      <section className="paper-card mt-3.5 overflow-hidden rounded-[18px]">
+        <div className="flex items-center justify-between px-4 pb-2 pt-4 md:px-5">
+          <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
           <span className="text-xs text-[var(--ux-ink-3)]">{chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}</span>
         </div>
         {chapters.length === 0 ? (
-          <div className="px-5 pb-6 text-sm text-[var(--ux-ink-2)] md:px-6">
+          <div className="px-4 pb-5 text-sm text-[var(--ux-ink-2)] md:px-5">
             这本书还没有目录。
             <button type="button" onClick={() => void refresh()} className="ml-1 font-medium text-[var(--ux-accent)]">
               立即同步
@@ -795,51 +789,72 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           </div>
         ) : (
           <>
-            <div className="max-h-[520px] overflow-y-auto border-t border-[var(--ux-line)]">
+            <div className="max-h-[520px] overflow-y-auto px-4 pb-2 md:px-5">
               {shownChapters.map((ch) => {
                 const active = ch.idx === book.currentChapterIdx;
+                const read = hasStarted && ch.idx <= book.currentChapterIdx;
                 return (
                   <button
                     key={ch.idx}
                     type="button"
                     onClick={() => navigate(`/read/${book.id}?chapter=${ch.idx}`)}
                     className={cn(
-                      "flex w-full items-center gap-3 border-b border-[var(--ux-line)] px-5 py-3 text-left text-[13px] last:border-0 md:px-6",
-                      active ? "bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]" : "text-[var(--ux-ink)] hover:bg-[var(--ux-surface-2)]",
+                      "flex w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-[13.5px] last:border-0",
+                      active ? "font-semibold text-[var(--ux-accent)]" : "text-[var(--ux-ink)] hover:text-[var(--ux-accent)]",
                     )}
                   >
-                    <span className={cn("w-10 shrink-0 text-right text-[11px] tabular-nums", active ? "font-semibold" : "text-[var(--ux-ink-3)]")}>
-                      {ch.idx + 1}
-                    </span>
                     <span className="min-w-0 flex-1 truncate">{ch.title}</span>
-                    {active && <span className="shrink-0 text-[10px] font-medium">当前</span>}
+                    <span className={cn("shrink-0 text-[11.5px]", active ? "text-[var(--ux-accent)]" : "text-[var(--ux-ink-3)]")}>
+                      {active ? "当前" : read ? "已读" : ""}
+                    </span>
                   </button>
                 );
               })}
             </div>
             {chapters.length > chapterLimit && (
-              <button
-                type="button"
-                onClick={() => setChapterLimit((n) => n + 300)}
-                className="w-full border-t border-[var(--ux-line)] py-3 text-xs font-medium text-[var(--ux-accent)]"
-              >
-                显示更多章节（还有 {chapters.length - chapterLimit} 章）
-              </button>
+              <div className="grid grid-cols-2 divide-x divide-[var(--ux-line)] border-t border-[var(--ux-line)]">
+                <button
+                  type="button"
+                  onClick={() => setChapterLimit((n) => n + 50)}
+                  className="py-3 text-xs font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)]"
+                >
+                  展开更多（余 {chapters.length - chapterLimit} 章）
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/read/${book.id}?toc=1`)}
+                  className="py-3 text-xs font-semibold text-[var(--ux-accent)] hover:bg-[var(--ux-surface-2)]"
+                >
+                  打开完整目录
+                </button>
+              </div>
             )}
           </>
         )}
       </section>
 
-      {/* ---- 弹层：更多 ---- */}
-      <Sheet open={menuOpen} onClose={() => setMenuOpen(false)} title={book.name} description={`${book.author || "未知作者"} · ${book.sourceName || "未知书源"}`}>
-        <div className="flex flex-col gap-1.5">
-          <MenuRow icon={<Copy className="h-4 w-4" />} label="复制书名" onClick={() => void copyTitle()} />
-          <MenuRow icon={<FolderPlus className="h-4 w-4" />} label={`修改分组：${book.group || UNGROUPED}`} onClick={() => { setMenuOpen(false); setGroupOpen(true); }} />
-          <MenuRow icon={<Repeat2 className="h-4 w-4" />} label="切换书源" onClick={() => { setMenuOpen(false); setSourceOpen(true); }} />
-          <MenuRow icon={<RefreshCw className="h-4 w-4" />} label="刷新目录" onClick={() => { setMenuOpen(false); void refresh(); }} />
-          <MenuRow icon={<Trash2 className="h-4 w-4" />} label="移出书架" danger onClick={() => { setMenuOpen(false); setRemoveOpen(true); }} />
+      {/* 浮动操作按钮：听书 + 继续阅读 */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(18px,env(safe-area-inset-bottom))] md:left-[236px]">
+        <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.94)] p-1.5 shadow-[var(--ux-shadow-float)] backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => navigate(`/read/${book.id}?tts=1`)}
+            className="inline-flex h-[46px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--ux-surface-2)] px-5 text-[14px] font-semibold text-[var(--ux-ink)] transition-transform active:scale-[0.97]"
+          >
+            <Headphones className="h-4 w-4" />
+            听书
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate(`/read/${book.id}`)}
+            className="inline-flex h-[46px] flex-1 items-center justify-center whitespace-nowrap rounded-full bg-[var(--ux-accent)] text-[14.5px] font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
+          >
+            {hasStarted ? "继续阅读" : "开始阅读"}
+          </button>
         </div>
-      </Sheet>
+      </div>
+
+      {/* ---- 弹层：分组 / 换源 ---- */}
 
       <Sheet open={groupOpen} onClose={() => setGroupOpen(false)} title="修改分组" description={`为《${book.name}》选择分组`}>
         <div className="flex flex-col gap-2">
@@ -975,7 +990,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               className="mt-2 inline-flex h-11 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] text-sm font-medium text-[var(--ux-accent)]"
             >
               <RefreshCw className="h-4 w-4" />
-              重新搜索（到搜索页查全部书源）
+              重新搜索
             </button>
           </div>
         )}
@@ -1006,22 +1021,6 @@ function BackBar({ onBack, label, bare }: { onBack: () => void; label: string; b
       )}
     >
       <ArrowLeft className="h-4 w-4" />
-      {label}
-    </button>
-  );
-}
-
-function MenuRow({ icon, label, onClick, danger }: { icon: React.ReactNode; label: string; onClick: () => void; danger?: boolean }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "flex w-full items-center gap-3 rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium",
-        danger ? "text-[var(--ux-danger)]" : "text-[var(--ux-ink)]",
-      )}
-    >
-      <span className={danger ? "text-[var(--ux-danger)]" : "text-[var(--ux-ink-2)]"}>{icon}</span>
       {label}
     </button>
   );

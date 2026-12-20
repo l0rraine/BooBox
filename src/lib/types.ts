@@ -347,6 +347,11 @@ export interface AppSettings {
   bookEdges: boolean;
   /** 纸张质感：none | subtle | paper | linen */
   paperTexture: "none" | "subtle" | "paper" | "linen";
+  /** 页面边距（px，0–64）：上 / 下 / 左 / 右 */
+  pageMarginTop: number;
+  pageMarginBottom: number;
+  pageMarginLeft: number;
+  pageMarginRight: number;
   /** 启用的站点验证检测器 id 列表（空表示全部启用） */
   guardDetectors: string[];
   /** 用户在设置页手动添加的检测器 */

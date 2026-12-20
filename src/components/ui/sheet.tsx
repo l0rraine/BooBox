@@ -33,7 +33,7 @@ export function Sheet({
           transition={{ duration: 0.18 }}
         >
           <div
-            className="absolute inset-0 bg-[rgba(20,16,10,0.42)] backdrop-blur-[3px]"
+            className="absolute inset-0 bg-[rgba(20,16,10,0.45)]"
             onClick={onClose}
             aria-hidden
           />

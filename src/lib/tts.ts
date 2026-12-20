@@ -1,3 +1,4 @@
+import { correctReading, loadReadings } from "./pronunciation";
 import { invoke } from "@tauri-apps/api/core";
 import type { TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
@@ -116,29 +117,20 @@ export interface SpeakItem {
   text: string;
   /** 这一段在 paragraphs 里的下标，用于翻页对齐 */
   para: number;
+  offset?: number;
 }
 
-/**
- * 把正文切成适合逐条合成的片段。
- *
- * 不按真实段落直接成条：小说里大量 3、5 个字的短段落（对话、动作）如果单独合成，
- * 会又碎又难听。改为先按标点切成句子，再把相邻句子跨段落拼到 64 字左右；
- * 仍保留「para」下标（片段起始段落），播到哪一段就知道该翻到哪一页。
- */
+/** 按句末标点分段，记录原文位置，便于跨页时从可见字符续读。 */
 export function buildSpeakItems(
   paragraphs: string[],
-  opts?: { maxChars?: number; fromPara?: number },
+  opts?: { maxChars?: number; fromPara?: number; offset?: number },
 ): SpeakItem[] {
-  const max = Math.max(16, opts?.maxChars ?? 64);
-  // 当前片段很短时，允许略微超出 max 把下一整句带上，避免又生成一条只有几个字的碎片
-  const carryMax = max + 24;
+  const max = Math.max(16, opts?.maxChars ?? 42);
   const out: SpeakItem[] = [];
   const start = Math.max(0, opts?.fromPara ?? 0);
-
   const terminal = new Set(Array.from("。！？；!?;…"));
   const closers = new Set(Array.from("”’」』）)】》〉\"'"));
   const softBreak = /[，,、：:—]/;
-  const endsWithPunct = /[。！？；!?;…，,、：:—]["'”’」』）)】》〉]*$/;
 
   // 1) 一个段落按句末标点切成句子（连续标点与收尾引号跟在前句后面）
   const splitSentences = (raw: string): string[] => {
@@ -183,6 +175,7 @@ export function buildSpeakItems(
         }
       }
       if (cut <= 0) cut = max;
+      if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
       const head = rest.slice(0, cut).trim();
       if (head) chunks.push(head);
       rest = rest.slice(cut).trim();
@@ -191,31 +184,17 @@ export function buildSpeakItems(
     return chunks;
   };
 
-  // 3) 按标点句子顺序装箱：相邻句子（即使来自不同段落）拼到 max 左右
-  let cur = "";
-  let curPara = -1;
-  const flush = () => {
-    const t = cur.trim();
-    if (t) out.push({ text: t, para: curPara });
-    cur = "";
-    curPara = -1;
-  };
-  for (let pi = start; pi < paragraphs.length; pi += 1) {
-    const raw = (paragraphs[pi] ?? "").trim();
-    if (!raw) continue;
-    for (const sentence of splitSentences(raw)) {
-      for (const seg of splitLong(sentence)) {
-        if (!seg) continue;
-        const sep = cur && !endsWithPunct.test(cur) ? "，" : "";
-        const candidate = cur.length + sep.length + seg.length;
-        const allowCarry = cur.length > 0 && cur.length < 16 && candidate <= carryMax;
-        if (cur && candidate > max && !allowCarry) flush();
-        if (!cur) curPara = pi;
-        cur += (cur ? sep : "") + seg;
+  for (let para = start; para < paragraphs.length; para++) {
+    const raw = paragraphs[para];
+    let cursor = para === start ? opts?.offset ?? 0 : 0;
+    for (const sentence of splitSentences(raw.slice(cursor))) {
+      for (const text of splitLong(sentence)) {
+        const offset = raw.indexOf(text, cursor);
+        out.push({ text, para, offset });
+        cursor = offset + text.length;
       }
     }
   }
-  flush();
   return out;
 }
 
@@ -252,193 +231,175 @@ export function createTtsPlayer(cfg: TtsConfig): TtsPlayerLike {
   return new TtsPlayer(cfg);
 }
 
-/**
- * 逐条合成 + 播放的队列。
- *
- * 一次只播一条，播完立刻续下一条；播放当前条时后台预取后一条，避免每句之间
- * 都干等一次推理。暂停保留音频播放位置，停止则整体作废。
- */
+/** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
-  private audio: HTMLAudioElement | null = null;
-  private cache = new Map<string, string>();
-  private items: SpeakItem[] = [];
-  private idx = 0;
-  private token = 0;
-  private cfg: TtsConfig;
-  private prefetching = new Set<string>();
-
+  readonly isSystem = false;
+  state: PlayerState = "idle";
   onIndex?: (item: SpeakItem) => void;
   onState?: (state: PlayerState) => void;
   onEnd?: () => void;
   onError?: (msg: string) => void;
-  /** 本队剩余不足 2 段时通知一次，便于提前合成下一章开头 */
   onNearEnd?: () => void;
+
+  private audio: HTMLAudioElement | null = null;
+  private cache = new Map<string, Promise<SynthOut>>();
+  private readings = loadReadings();
+  private items: SpeakItem[] = [];
+  private idx = 0;
+  private token = 0;
+  private cfg: TtsConfig;
+  private synthMs = 3000;
+  private audioToken = -1;
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
   }
 
-  get state(): PlayerState {
-    if (!this.audio || !this.audio.src) return "idle";
-    if (this.audio.paused) return "paused";
-    return "playing";
-  }
-
-  readonly isSystem = false;
-
   setConfig(cfg: TtsConfig) {
-    const changed =
-      cfg.provider !== this.cfg.provider ||
-      cfg.voice !== this.cfg.voice ||
-      cfg.speed !== this.cfg.speed ||
-      cfg.apiKey !== this.cfg.apiKey ||
-      cfg.style !== this.cfg.style ||
-      this.fp(cfg) !== this.fp(this.cfg);
+    const readings = loadReadings();
+    if (JSON.stringify([cfg, readings]) !== JSON.stringify([this.cfg, this.readings])) {
+      this.cache.clear();
+      this.readings = readings;
+    }
     this.cfg = cfg;
-    // 只有配置真变了才丢缓存，否则每次起播都要重新合成一遍
-    if (changed) this.cache.clear();
   }
 
-  /** 采样参数指纹：参数变了必须重合成，否则会命中旧参数下的音频 */
-  private fp(cfg: TtsConfig) {
-    const p = cfg.params;
-    return p
-      ? `${p.temperature},${p.topP},${p.repetitionPenalty},${p.maxNewTokens},${p.seed}`
-      : "default";
+  private phase(value: PlayerState) {
+    this.state = value;
+    this.onState?.(value);
+  }
+
+  private synth(text: string) {
+    const hit = this.cache.get(text);
+    if (hit) {
+      this.cache.delete(text);
+      this.cache.set(text, hit);
+      return hit;
+    }
+    const spoken = this.cfg.provider === "hojo40" ? correctReading(text, this.readings) : text;
+    const request = ttsSynth(spoken, this.cfg).then(out => {
+      this.synthMs = 0.7 * this.synthMs + 0.3 * out.synthMs;
+      return out;
+    }).catch(error => {
+      if (this.cache.get(text) === request) this.cache.delete(text);
+      throw error;
+    });
+    this.cache.set(text, request);
+    if (this.cache.size > 24) this.cache.delete(this.cache.keys().next().value!);
+    return request;
+  }
+
+  async warm(texts: string[]) {
+    if (texts[0]) await this.synth(texts[0]).catch(() => {});
+  }
+
+  private async prefetch(token: number) {
+    // 按实际合成耗时维持 8–24 秒的待播音频，短句最多提前 8 条。
+    const target = Math.min(24000, Math.max(8000, this.synthMs * 3));
+    let buffered = 0;
+    for (const item of this.items.slice(this.idx + 1, this.idx + 9)) {
+      if (token !== this.token || buffered >= target || this.state === "paused") return;
+      try {
+        const out = await this.synth(item.text);
+        buffered += out.audioMs || item.text.length * 200;
+      } catch {
+        return; // 播到该句时再试
+      }
+    }
+    if (token === this.token && this.items.length - this.idx <= 2) this.onNearEnd?.();
   }
 
   start(items: SpeakItem[], from = 0) {
     this.stop();
     this.items = items;
     this.idx = Math.max(0, from);
-    this.playCurrent();
+    document.addEventListener("visibilitychange", this.recover);
+    window.addEventListener("pageshow", this.recover);
+    window.addEventListener("focus", this.recover);
+    void this.playCurrent();
   }
 
-  /** 只换队列内容，不打断正在播的那条（跨章时用）。缓存不清：上一章的预热音频
-   *  正是靠它留着，清了就又要「准备中」。上限定 400 条防内存涨上去。 */
-  replaceQueue(items: SpeakItem[]) {
-    this.items = items;
-    this.idx = 0;
-    if (this.cache.size > 400) {
-      const keep = [...this.cache.entries()].slice(-200);
-      this.cache = new Map(keep);
-    }
-  }
-
-  /**
-   * 预合成下一章开头，结果直接进缓存，不改变当前播放队列。
-   * 只预热 1 段：t_synth 在 Rust 侧是同一把引擎锁串行跑，塞 2-3 段进去反而会把
-   * 真正要播的那一条堵在队列后面，「准备中」不但没省还会变长。
-   */
-  async warm(texts: string[]) {
-    const list = texts.filter((t) => t.trim()).slice(0, 1);
-    await Promise.all(
-      list.map(async (text) => {
-        const k = this.key(text);
-        if (this.cache.has(k) || this.prefetching.has(k)) return;
-        this.prefetching.add(k);
-        try {
-          const out = await ttsSynth(text, this.cfg);
-          this.cache.set(k, out.dataUrl);
-        } catch {
-          // 预取失败不打扰用户
-        } finally {
-          this.prefetching.delete(k);
-        }
-      }),
-    );
-  }
+  private recover = () => {
+    const audio = this.audio;
+    if (document.hidden || this.state === "paused" || !audio || this.audioToken !== this.token) return;
+    if (audio.ended) this.next(this.token);
+    else if (audio.paused || this.state === "buffering") this.resume();
+  };
 
   pause() {
+    this.phase("paused");
     this.audio?.pause();
-    this.onState?.("paused");
   }
 
   resume() {
-    if (this.audio && this.audio.src) {
-      void this.audio.play().then(
-        () => this.onState?.("playing"),
-        (e) => this.onError?.(`继续播放失败：${String(e)}`),
-      );
+    if (this.audioToken === this.token && this.audio?.src && !this.audio.ended) {
+      void this.playAudio(this.audio, this.token);
     } else {
-      this.playCurrent();
+      void this.playCurrent();
     }
   }
 
   stop() {
-    this.token += 1;
+    this.token++;
+    document.removeEventListener("visibilitychange", this.recover);
+    window.removeEventListener("pageshow", this.recover);
+    window.removeEventListener("focus", this.recover);
     if (this.audio) {
-      this.audio.pause();
       this.audio.onended = null;
+      this.audio.pause();
       this.audio.removeAttribute("src");
     }
     this.items = [];
     this.idx = 0;
-    this.onState?.("idle");
+    this.phase("idle");
   }
 
-  private key(text: string) {
-    return `${this.cfg.provider}|${this.cfg.voice}|${this.cfg.speed}|${this.fp(this.cfg)}|${text}`;
+  private next(token: number) {
+    if (token !== this.token || this.state === "paused") return;
+    this.idx++;
+    void this.playCurrent();
   }
 
   private async playCurrent() {
-    const my = this.token;
-    if (this.idx >= this.items.length) {
+    const token = ++this.token;
+    const item = this.items[this.idx];
+    if (!item) {
+      this.stop();
       this.onEnd?.();
       return;
     }
-    const item = this.items[this.idx];
-    this.onState?.("buffering");
-    let src = this.cache.get(this.key(item.text));
-    if (!src) {
-      try {
-        const out = await ttsSynth(item.text, this.cfg);
-        src = out.dataUrl;
-      } catch (e) {
-        if (my !== this.token) return;
-        this.onError?.(e instanceof Error ? e.message : String(e));
-        this.stop();
-        return;
-      }
-      if (my !== this.token) return;
-      this.cache.set(this.key(item.text), src);
-    }
-    const audio = this.audio ?? (this.audio = new Audio());
-    audio.onended = null;
-    audio.src = src;
-    audio.onended = () => {
-      if (my !== this.token) return;
-      this.idx += 1;
-      void this.playCurrent();
-    };
-    this.onIndex?.(item);
+    this.phase("buffering");
     try {
-      await audio.play();
+      const out = await this.synth(item.text);
+      if (token !== this.token || this.state === "paused") return;
+      const audio = this.audio ?? (this.audio = new Audio());
+      this.audioToken = token;
+      audio.src = out.dataUrl;
+      audio.onended = () => { if (audio.ended) this.next(token); };
+      this.onIndex?.(item);
+      await this.playAudio(audio, token);
     } catch (e) {
-      if (my !== this.token) return;
-      this.onError?.(`播放被系统拦下了：${String(e)}`);
+      if (token !== this.token) return;
       this.stop();
-      return;
+      this.onError?.(String(e));
     }
-    if (my !== this.token) return;
-    this.onState?.("playing");
-    if (this.items.length - this.idx <= 2) this.onNearEnd?.();
-    void this.prefetch(this.idx + 1);
   }
 
-  private async prefetch(next: number) {
-    if (next >= this.items.length) return;
-    const item = this.items[next];
-    const k = this.key(item.text);
-    if (this.cache.has(k) || this.prefetching.has(k)) return;
-    this.prefetching.add(k);
+  private async playAudio(audio: HTMLAudioElement, token: number) {
+    this.phase("buffering");
     try {
-      const out = await ttsSynth(item.text, this.cfg);
-      this.cache.set(k, out.dataUrl);
-    } catch {
-      // 预取失败不打扰用户，真正播到时会再试
-    } finally {
-      this.prefetching.delete(k);
+      await audio.play();
+      if (token !== this.token || this.state === "paused") return;
+      this.phase("playing");
+      void this.prefetch(token);
+    } catch (e) {
+      if (token !== this.token || this.state === "paused") return;
+      if (document.hidden) {
+        this.phase("buffering"); // WebView 恢复可见时重试
+        return;
+      }
+      this.stop();
+      this.onError?.(`播放失败：${String(e)}`);
     }
   }
 }

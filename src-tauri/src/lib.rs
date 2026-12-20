@@ -247,6 +247,10 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     s.line_height = s.line_height.clamp(1.2, 3.0);
     s.page_width = s.page_width.clamp(520, 1400);
     s.paragraph_gap = s.paragraph_gap.clamp(0.2, 2.0);
+    s.page_margin_top = s.page_margin_top.clamp(0, 64);
+    s.page_margin_bottom = s.page_margin_bottom.clamp(0, 64);
+    s.page_margin_left = s.page_margin_left.clamp(0, 64);
+    s.page_margin_right = s.page_margin_right.clamp(0, 64);
     if !["slide", "curl", "scroll", "none"].contains(&s.page_turn.as_str()) {
         s.page_turn = "slide".into();
     }

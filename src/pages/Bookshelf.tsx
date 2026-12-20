@@ -9,10 +9,8 @@ import {
   Headphones,
   LayoutGrid,
   List,
-  Moon,
   RefreshCw,
   Search,
-  Sun,
   Trash2,
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
@@ -159,17 +157,6 @@ export function BookshelfPage() {
 
   const { pull, handlers } = usePullToRefresh(() => doRefresh(false));
 
-  const toggleTheme = () => {
-    const resolved =
-      settings.theme === "system"
-        ? window.matchMedia("(prefers-color-scheme: dark)").matches
-          ? "dark"
-          : "light"
-        : settings.theme;
-    void persistSettings({ theme: resolved === "dark" ? "light" : "dark" }).catch((e) =>
-      toast.error("切换主题失败", cleanError(e)),
-    );
-  };
 
   const createGroup = async () => {
     const name = newGroup.trim();
@@ -260,12 +247,8 @@ export function BookshelfPage() {
     }
   };
 
-  const themeIsDark =
-    settings.theme === "dark" ||
-    (settings.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-
   const started = books.filter((b) => b.currentChapterIdx >= 0).length;
-  const enabledSources = sources.filter((s) => s.enabled).length;
+  const unreadBooksCount = books.filter((b) => b.unread > 0).length;
 
   return (
     <div className="page-enter" {...handlers}>
@@ -279,29 +262,20 @@ export function BookshelfPage() {
       </div>
 
       {/* 顶栏 */}
-      <header className="mb-5 flex items-start justify-between gap-3 md:mb-8">
+      <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
         <div className="min-w-0">
-          <p className="mb-1 text-[11px] font-medium tracking-[0.18em] text-[var(--ux-ink-3)] md:hidden">
-            书巢 · BooBox
-          </p>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">
             书架
           </h1>
           <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--ux-ink-2)]">
             {books.length === 0
               ? "书架还空着，去搜索一本想读的书吧"
-              : `${books.length} 本藏书 · ${started} 本在读 · ${enabledSources} 个书源可用`}
+              : unreadBooksCount > 0
+                ? `${books.length} 本藏书 · ${unreadBooksCount} 本有更新`
+                : `${books.length} 本藏书 · ${started} 本在读`}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            aria-label="切换主题"
-            onClick={toggleTheme}
-            className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)]"
-          >
-            {themeIsDark ? <Sun className="h-[17px] w-[17px]" /> : <Moon className="h-[17px] w-[17px]" />}
-          </button>
           <button
             type="button"
             aria-label="刷新全部目录"
@@ -349,37 +323,41 @@ export function BookshelfPage() {
             onKeyDown={(e) => {
               if (e.key === "Enter") navigate(`/read/${hero.id}`);
             }}
-            className="group relative flex w-full cursor-pointer items-center gap-4 overflow-hidden rounded-[26px] bg-[var(--ux-ink)] p-4 text-left text-[var(--ux-page)] shadow-[var(--ux-shadow)] transition-transform active:scale-[0.99] md:gap-6 md:p-6"
+            className="paper-card group relative flex w-full cursor-pointer items-center gap-3.5 overflow-hidden rounded-[22px] p-3.5 text-left transition-transform active:scale-[0.99] sm:gap-4 sm:p-4 md:gap-6 md:p-6"
           >
-            <div className="relative h-[118px] w-[86px] shrink-0 md:h-[148px] md:w-[108px]">
-              <BookCover cover={hero.cover} name={hero.name} className="cover-frame h-full w-full" />
+            <div className="relative h-[104px] w-[78px] shrink-0 md:h-[144px] md:w-[108px]">
+              <BookCover cover={hero.cover} name={hero.name} className="cover-frame h-full w-full shadow-[0_10px_24px_-12px_rgb(var(--ux-ink-rgb)/0.4)]" />
             </div>
             <div className="min-w-0 flex-1">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.18em] opacity-55">
-                {hero.currentChapterIdx >= 0 ? "正在阅读" : "开始阅读"} · {hero.sourceName || "未知书源"}
-              </p>
-              <h2 className="mt-1.5 line-clamp-2 text-[18px] font-semibold leading-snug tracking-tight md:text-[22px]">
+              <div className="flex items-center gap-1.5">
+                <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--ux-accent)]" />
+                <p className="truncate text-[11px] font-semibold tracking-[0.04em] text-[var(--ux-accent)]">
+                  {hero.currentChapterIdx >= 0 ? "正在阅读" : "开始阅读"}
+                  {hero.sourceName ? ` · ${hero.sourceName}` : ""}
+                </p>
+              </div>
+              <h2 className="mt-1 truncate text-[17px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[22px]">
                 {hero.name}
               </h2>
-              <p className="mt-1 line-clamp-1 text-xs opacity-60">
+              <p className="mt-0.5 truncate text-[12px] text-[var(--ux-ink-2)]">
                 {hero.currentChapterIdx >= 0
                   ? hero.currentChapterTitle || hero.lastChapter || `第 ${hero.currentChapterIdx + 1} 章`
                   : hero.author || "尚未开始"}
               </p>
-              <div className="mt-3 h-1 overflow-hidden rounded-full bg-[rgb(var(--ux-page-rgb)/0.18)]">
+              <div className="mt-2.5 h-1 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
                 <div
-                  className="h-full rounded-full bg-[var(--ux-accent)]"
-                  style={{ width: `${Math.max(3, progressPct(hero))}%` }}
+                  className="h-full rounded-full bg-[var(--ux-accent)] transition-[width]"
+                  style={{ width: `${Math.max(hero.currentChapterIdx >= 0 ? 4 : 0, progressPct(hero))}%` }}
                 />
               </div>
-              <div className="mt-3.5 flex flex-wrap items-center gap-2">
+              <div className="mt-2.5 flex flex-nowrap items-center gap-2">
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     navigate(`/read/${hero.id}`);
                   }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--ux-accent)] px-4 text-[13px] font-medium text-[var(--ux-on-accent)] transition-transform active:scale-95"
+                  className="inline-flex h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--ux-accent)] px-3.5 text-[12.5px] font-medium text-[var(--ux-on-accent)] transition-transform active:scale-95"
                 >
                   {hero.currentChapterIdx >= 0 ? "继续阅读" : "开始阅读"}
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -390,7 +368,7 @@ export function BookshelfPage() {
                     e.stopPropagation();
                     navigate(`/read/${hero.id}?tts=1`);
                   }}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[rgb(var(--ux-page-rgb)/0.12)] px-4 text-[13px] font-medium text-[var(--ux-page)] transition-colors hover:bg-[rgb(var(--ux-page-rgb)/0.2)]"
+                  className="inline-flex h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-[12.5px] font-medium text-[var(--ux-ink)] transition-colors hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]"
                 >
                   <Headphones className="h-3.5 w-3.5" />
                   听书
@@ -404,11 +382,18 @@ export function BookshelfPage() {
       {/* 自定义分组：单行横向滚动 + 右侧管理按钮 */}
       <div className="mb-4 flex items-center gap-2 md:mb-5">
         <div
-          className="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 pl-0.5 pr-8"
-          style={{
-            maskImage: "linear-gradient(to right, black 86%, transparent 100%)",
-            WebkitMaskImage: "linear-gradient(to right, black 86%, transparent 100%)",
-          }}
+          className={cn(
+            "no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 pl-0.5",
+            groups.length > 4 && "pr-6",
+          )}
+          style={
+            groups.length > 4
+              ? {
+                  maskImage: "linear-gradient(to right, black 88%, transparent 100%)",
+                  WebkitMaskImage: "linear-gradient(to right, black 88%, transparent 100%)",
+                }
+              : undefined
+          }
         >
           {groups.map((g) => {
             const active = group === g;
@@ -424,14 +409,14 @@ export function BookshelfPage() {
                 type="button"
                 onClick={() => setGroup(g)}
                 className={cn(
-                  "inline-flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3.5 text-[13px] font-medium transition-colors",
+                  "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 text-[13px] transition-colors",
                   active
-                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
-                    : "border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
+                    ? "bg-[var(--ux-ink)] font-semibold text-[var(--ux-page)]"
+                    : "bg-transparent font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
                 )}
               >
                 {g}
-                <span className={cn("text-[11px] tabular-nums", active ? "opacity-75" : "text-[var(--ux-ink-3)]")}>
+                <span className={cn("text-[11px] tabular-nums", active ? "opacity-65" : "opacity-55")}>
                   {count}
                 </span>
               </button>
@@ -443,9 +428,9 @@ export function BookshelfPage() {
           aria-label="管理分组"
           title="新建 / 管理分组"
           onClick={() => setManageOpen(true)}
-          className="grid h-[34px] w-[34px] shrink-0 place-items-center rounded-[10px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] transition-colors hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]"
+          className="inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-full bg-[var(--ux-surface-2)] px-2.5 text-[12px] font-semibold text-[var(--ux-ink)] transition-colors hover:bg-[var(--ux-surface-3)]"
         >
-          <LayoutGrid className="h-[15px] w-[15px]" />
+          + 分组
         </button>
       </div>
 
@@ -491,7 +476,7 @@ export function BookshelfPage() {
           <p className="mt-1 text-xs text-[var(--ux-ink-3)]">长按或右键任意一本书，把它加入这个分组。</p>
         </div>
       ) : view === "grid" ? (
-        <div className="grid grid-cols-3 gap-x-3 gap-y-6 sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
+        <div className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
             return (
@@ -517,15 +502,15 @@ export function BookshelfPage() {
                 }}
                 className="group relative text-left transition-transform active:scale-[0.98]"
               >
-                <div className="relative aspect-[3/4] w-full">
-                  <BookCover cover={b.cover} name={b.name} className="cover-frame h-full w-full" />
+                <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
+                  <BookCover cover={b.cover} name={b.name} className="h-full w-full rounded-[11px]" />
                   {badge && (
-                    <span className="absolute -right-1.5 -top-1.5 z-10 grid min-w-[22px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--ux-on-accent)] shadow-md">
+                    <span className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
                       {badge}
                     </span>
                   )}
                 </div>
-                <p className="mt-2 line-clamp-1 text-[13px] font-medium leading-snug text-[var(--ux-ink)]">
+                <p className="mt-2 line-clamp-1 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
                   {b.name || "未命名"}
                 </p>
                 <p className="mt-0.5 line-clamp-1 text-[11px] text-[var(--ux-ink-3)]">
@@ -536,9 +521,10 @@ export function BookshelfPage() {
           })}
         </div>
       ) : (
-        <div className="divide-y divide-[var(--ux-line)] overflow-hidden rounded-[22px] border border-[var(--ux-line)] bg-[var(--ux-surface)]">
+        <div className="flex flex-col gap-2.5">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
+            const pct = progressPct(b);
             return (
               <button
                 key={b.id}
@@ -548,26 +534,28 @@ export function BookshelfPage() {
                   e.preventDefault();
                   setActionBook(b);
                 }}
-                className="flex w-full items-center gap-4 px-4 py-3.5 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
+                className="flex w-full items-center gap-3.5 rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-transform active:scale-[0.985]"
               >
-                <BookCover cover={b.cover} name={b.name} className="cover-frame h-[64px] w-[48px] shrink-0" />
+                <BookCover cover={b.cover} name={b.name} className="h-[70px] w-[52px] shrink-0 rounded-[8px] shadow-[var(--ux-shadow)]" />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium text-[var(--ux-ink)]">{b.name || "未命名"}</p>
-                  <p className="mt-0.5 truncate text-xs text-[var(--ux-ink-2)]">
-                    {b.author || "未知作者"} · {b.sourceName || "未知书源"}
-                    {b.group ? ` · ${b.group}` : ""}
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="truncate text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
+                    {badge && (
+                      <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
+                        +{badge} 章
+                      </span>
+                    )}
+                  </div>
+                  <p className="mb-2 mt-1 truncate text-[12px] text-[var(--ux-ink-2)]">
+                    {b.author || "未知作者"} · {b.lastChapter || b.sourceName || "未知书源"}
                   </p>
-                  <p className="mt-1 truncate text-[11px] text-[var(--ux-ink-3)]">
-                    {b.currentChapterIdx >= 0
-                      ? `读到 第 ${b.currentChapterIdx + 1}/${b.totalChapters} 章 · ${progressPct(b)}%`
-                      : `未开始 · ${b.totalChapters || 0} 章`}
-                  </p>
+                  <div className="h-1 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--ux-accent)] transition-[width]"
+                      style={{ width: `${Math.max(b.currentChapterIdx >= 0 ? 4 : 0, pct)}%` }}
+                    />
+                  </div>
                 </div>
-                {badge && (
-                  <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-accent)]">
-                    {badge} 章未读
-                  </span>
-                )}
               </button>
             );
           })}
@@ -791,15 +779,7 @@ export function BookshelfPage() {
         onConfirm={confirmRemove}
       />
 
-      {/* 移动端悬浮搜索按钮 */}
-      <button
-        type="button"
-        aria-label="搜索"
-        onClick={() => navigate("/search")}
-        className="fixed bottom-[92px] right-5 z-30 grid h-12 w-12 place-items-center rounded-full bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_14px_30px_-10px_rgb(var(--ux-accent-rgb)/0.8)] md:hidden"
-      >
-        <Search className="h-5 w-5" />
-      </button>
+
     </div>
   );
 }

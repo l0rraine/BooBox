@@ -1,3 +1,4 @@
+import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -349,6 +350,7 @@ export function TtsSetupDialog({
                   )}
                 </div>
 
+                {editing === "hojo40" && <ReadingRules />}
                 {editing === "mimo" ? (
                   <textarea
                     value={draftStyle}
@@ -495,6 +497,7 @@ export function TtsSetupDialog({
                     </div>
                   </div>
 
+                  {active && (
                   <div className="mt-2.5 flex flex-wrap items-center justify-end gap-1.5">
                     {!isSystem && (
                       <Button
@@ -563,6 +566,7 @@ export function TtsSetupDialog({
                         </Button>
                       ))}
                   </div>
+                  )}
 
                   {active && ((m.voices.length > 0 && !isSystem) || isMimo) && (
                     <div className="mt-3 border-t border-[var(--ux-line)] pt-3">

@@ -7,7 +7,7 @@ edition = "2021"
 
 [lib]
 name = "boobox_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -57,6 +57,13 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# 日常出包保留发布版的优化级别，跳过跨库 LTO，复用本地增量编译结果。
+[profile.fast]
+inherits = "release"
+codegen-units = 16
+lto = "off"
+incremental = true
 
 # 本地 TTS 的语音前处理（重采样、mel、ISTFT）是纯 Rust 循环，debug 包里必须开优化，
 # 否则手机上会慢到没法用。

@@ -28,7 +28,7 @@ export const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "dialog-content glass-strong text-[var(--ux-ink)] shadow-2xl focus:outline-none",
+        "dialog-content rounded-[24px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] focus:outline-none",
         variant === "drawer-left" && "drawer-left",
         variant === "drawer-right" && "drawer-right",
         className,

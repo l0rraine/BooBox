@@ -1,3 +1,4 @@
+import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -32,7 +33,6 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Sheet } from "@/components/ui/sheet";
 import { Slider, Switch } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { fontLabel } from "@/lib/customFonts";
 import { systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type BackupInfo, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
@@ -168,8 +168,7 @@ function SettingsHome() {
 
   return (
     <div className="page-enter mx-auto max-w-2xl">
-      <header className="mb-6 md:mb-8">
-        <p className="mb-1 text-[11px] font-medium tracking-[0.18em] text-[var(--ux-ink-3)] md:hidden">书巢 · BooBox</p>
+      <header className="mb-4 md:mb-8">
         <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">设置</h1>
         <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">外观、阅读默认、朗读与缓存</p>
       </header>
@@ -177,12 +176,16 @@ function SettingsHome() {
       {/* 外观与阅读 */}
       <p className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">外观与阅读</p>
       <section className="paper-card mb-5 divide-y divide-[var(--ux-line)] p-5">
-        <div>
-          <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-            <Sun className="h-4 w-4 text-[var(--ux-accent)]" />
-            外观模式
-          </p>
-          <p className="mt-1 text-xs text-[var(--ux-ink-2)]">支持跟随系统自动切换深浅色</p>
+        <div className="pt-0">
+          <div className="flex items-center gap-3">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+              <Sun className="h-4 w-4" />
+            </span>
+            <div>
+              <p className="text-[14.5px] font-medium text-[var(--ux-ink)]">外观模式</p>
+              <p className="mt-0.5 text-xs text-[var(--ux-ink-3)]">支持跟随系统自动切换深浅色</p>
+            </div>
+          </div>
           <div className="mt-3">
             <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
               {(
@@ -215,11 +218,15 @@ function SettingsHome() {
         </div>
 
         <div className="pt-4">
-          <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-            <BookText className="h-4 w-4 text-[var(--ux-accent)]" />
-            默认阅读纸色
-          </p>
-          <p className="mt-1 text-xs text-[var(--ux-ink-2)]">进入阅读器时使用的默认纸色，可随时在阅读器内切换</p>
+          <div className="flex items-center gap-3">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+              <BookText className="h-4 w-4" />
+            </span>
+            <div>
+              <p className="text-[14.5px] font-medium text-[var(--ux-ink)]">默认阅读纸色</p>
+              <p className="mt-0.5 text-xs text-[var(--ux-ink-3)]">进入阅读器时使用的默认纸色，可随时切换</p>
+            </div>
+          </div>
           <div className="mt-3 grid grid-cols-4 gap-2">
             {PAPER_THEMES.map((t) => {
               const active = (settings.readerTheme ?? "paper") === t.value;
@@ -248,15 +255,6 @@ function SettingsHome() {
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-3 pt-4">
-          <div className="min-w-0">
-            <p className="text-[13px] font-medium text-[var(--ux-ink)]">阅读排版</p>
-            <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-2)]">
-              字体 {fontLabel(settings.fontFamily, settings.customFonts ?? [])} · 字号 {settings.fontSize}px · 行距 {(settings.lineHeight ?? 1.8).toFixed(1)}
-            </p>
-          </div>
-          <span className="shrink-0 text-[11px] text-[var(--ux-ink-3)]">阅读器内调整</span>
-        </div>
       </section>
 
       {/* 语音朗读 */}
@@ -267,25 +265,26 @@ function SettingsHome() {
           onClick={() => navigate("/settings/tts")}
           className="flex w-full items-center gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
         >
-          <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
-            <Volume2 className="h-[18px] w-[18px]" />
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+            <Volume2 className="h-4 w-4" />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">朗读引擎与参数</span>
-            <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">
-              {providerLabel(settings.ttsProvider)} · 语速 {(settings.ttsSpeed ?? 1).toFixed(2)}×
-              {settings.ttsVoice ? ` · ${settings.ttsVoice}` : ""}
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">朗读引擎与参数</span>
+            <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-3)]">
+              Hojo 本地模型、MiMo 在线与系统语音
             </span>
           </span>
-          <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ux-ink-3)]" />
+          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">
+            {providerLabel(settings.ttsProvider)} ›
+          </span>
         </button>
         <div className="flex items-center gap-3 border-t border-[var(--ux-line)] px-5 py-3.5">
-          <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
-            <Smartphone className="h-[18px] w-[18px]" />
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+            <Smartphone className="h-4 w-4" />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[14px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
-            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-2)]">Android 前台服务常驻，锁屏后继续朗读</span>
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
+            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">Android 前台服务常驻，锁屏后继续朗读</span>
           </span>
           <Switch
             checked={settings.ttsKeepAlive ?? true}
@@ -350,12 +349,12 @@ function SettingsLinkRow({
       onClick={onClick}
       className="flex w-full items-center gap-3 border-b border-[var(--ux-line)] px-5 py-4 text-left transition-colors last:border-b-0 hover:bg-[var(--ux-surface-2)]"
     >
-      <span className="grid h-10 w-10 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">{icon}</span>
+      <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">{icon}</span>
       <span className="min-w-0 flex-1">
-        <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">{title}</span>
-        <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">{sub}</span>
+        <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">{title}</span>
+        <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-3)]">{sub}</span>
       </span>
-      {value && <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">{value}</span>}
+      {value && <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{value}</span>}
       {!value && <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ux-ink-3)]" />}
     </button>
   );
@@ -727,6 +726,8 @@ function TtsSection() {
         )}
       </section>
 
+      {provider === "hojo40" && <ReadingRules />}
+
       {/* 本地推理参数 */}
       {isLocal && (
         <>
@@ -1015,7 +1016,7 @@ function StorageSection() {
       {/* 请求策略 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">请求策略</p>
       <section className="paper-card mb-5 divide-y divide-[var(--ux-line)]">
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5">
+        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div className="min-w-0">
             <p className="text-[14px] font-medium text-[var(--ux-ink)]">请求超时时间</p>
             <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">单次抓取等待上限</p>
@@ -1038,7 +1039,7 @@ function StorageSection() {
             onChange={(v) => save({ timeoutMs: v })}
           />
         </div>
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5">
+        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div className="min-w-0">
             <p className="text-[14px] font-medium text-[var(--ux-ink)]">最大重试次数</p>
             <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">网络抖动时自动重试</p>
@@ -1054,7 +1055,7 @@ function StorageSection() {
             onChange={(v) => save({ maxRetries: v })}
           />
         </div>
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5">
+        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div className="min-w-0">
             <p className="text-[14px] font-medium text-[var(--ux-ink)]">自动预取后续章节</p>
             <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">阅读时静默缓存后续正文</p>

@@ -4,9 +4,12 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpDown,
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Headphones,
+  Download,
   List,
   ListTree,
   Loader2,
@@ -18,6 +21,7 @@ import {
   Search,
   Settings2,
   Square,
+  Type,
   Volume2,
   X,
 } from "lucide-react";
@@ -42,10 +46,6 @@ import {
 } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
 
-const serifStack = "var(--font-reading-serif)";
-const sansStack = "var(--font-reading-sans)";
-const kaiStack = "var(--font-reading-kai)";
-
 const themeOptions: { value: AppSettings["readerTheme"]; label: string; swatch: string }[] = [
   { value: "paper", label: "日间", swatch: "#F7F3EA" },
   { value: "sepia", label: "羊皮纸", swatch: "#EDE2CB" },
@@ -53,10 +53,10 @@ const themeOptions: { value: AppSettings["readerTheme"]; label: string; swatch: 
   { value: "night", label: "夜间", swatch: "#111218" },
 ];
 
-const fontOptions: { value: AppSettings["fontFamily"]; label: string; sample: string }[] = [
-  { value: "serif", label: "宋体", sample: "书" },
-  { value: "sans", label: "黑体", sample: "书" },
-  { value: "kai", label: "楷体", sample: "书" },
+const fontOptions: { value: AppSettings["fontFamily"]; label: string }[] = [
+  { value: "serif", label: "宋体" },
+  { value: "sans", label: "黑体" },
+  { value: "kai", label: "楷体" },
 ];
 
 const pageTurnOptions: {
@@ -111,11 +111,12 @@ const BOOK_EDGE_SPREAD_MIN_WIDTH = 960;
  * 手机竖屏可用宽度只有 500 多 px，四档全部被裁到同一个值，设置项毫无意义——
  * 这时不该把选项摆给用户看。
  */
+const FULL_WIDTH = 1200;
 const PAGE_WIDTH_OPTIONS = [
   { value: 640, label: "窄版 · 舒适" },
   { value: 760, label: "标准" },
   { value: 920, label: "宽版" },
-  { value: 1200, label: "铺满 · 大屏" },
+  { value: FULL_WIDTH, label: "铺满" },
 ];
 const PAGE_WIDTH_MIN = Math.min(...PAGE_WIDTH_OPTIONS.map((o) => o.value));
 
@@ -153,28 +154,7 @@ export function ReaderPage() {
   const [contentElapsed, setContentElapsed] = useState(0);
 
   const [tocOpen, setTocOpen] = useState(false);
-  // 阅读设置是独立的整页（?settings=1），不再是从右侧滑出的浮层抽屉。
-  // 打开时往历史栈压一条记录：Android 返回键 / 手势返回会先关掉设置回到阅读页，
-  // 再按一次才退出到书籍详情。
-  const settingsOpen = searchParams.get("settings") === "1";
-  const setSettingsOpen = useCallback(
-    (next: boolean) => {
-      const cur = new URLSearchParams(location.search);
-      const isOpen = cur.get("settings") === "1";
-      if (next === isOpen) return;
-      if (next) {
-        cur.set("settings", "1");
-        navigate({ pathname: location.pathname, search: `?${cur.toString()}` });
-      } else if (location.key !== "default") {
-        navigate(-1);
-      } else {
-        cur.delete("settings");
-        const s = cur.toString();
-        navigate({ pathname: location.pathname, search: s ? `?${s}` : "" }, { replace: true });
-      }
-    },
-    [location.pathname, location.search, location.key, navigate],
-  );
+  const [settingsOpen, setSettingsOpen] = useState(() => searchParams.get("settings") === "1");
   // 自定义字体加载完成后 +1，触发一次重新分页（字体度量变了，页数要重算）
   const [fontEpoch, setFontEpoch] = useState(0);
 
@@ -206,6 +186,7 @@ export function ReaderPage() {
   const restoreProgressRef = useRef<{ page: number; scrollPct: number } | null>(null);
   // 正文排版/恢复完成前不回写页号，避免加载瞬间的 0 覆盖已保存进度
   const progressReadyRef = useRef(false);
+  const [waitingForPosition, setWaitingForPosition] = useState(false);
   const progressTimerRef = useRef<number | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
   const pageIdxRef = useRef(0);
@@ -226,6 +207,9 @@ export function ReaderPage() {
   // 当前正在读的段落下标，用来画高亮 + 对齐翻页
   const [speakPara, setSpeakPara] = useState(-1);
   const [ttsSetupOpen, setTtsSetupOpen] = useState(false);
+  const manualSeek = useRef(false);
+  const scrollSeek = useRef(false);
+  const restartTimer = useRef<number | undefined>(undefined);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   // 本章读完、要自动接下一章时置位；等新章节内容到了再起播
   const autoNextRef = useRef<number | null>(null);
@@ -271,6 +255,14 @@ export function ReaderPage() {
         window.clearTimeout(progressTimerRef.current);
         progressTimerRef.current = null;
       }
+      window.clearTimeout(restartTimer.current);
+      scrollSeek.current = false;
+      manualSeek.current = false;
+      if (playerRef.current?.state === "paused") setTtsOn(false);
+      playerRef.current?.stop();
+      speakChapterRef.current = null;
+      setSpeakPara(-1);
+      setWaitingForPosition(landAtEnd || !!restore);
       landAtEndRef.current = landAtEnd;
       restoreProgressRef.current = restore;
       progressReadyRef.current = false;
@@ -323,6 +315,7 @@ export function ReaderPage() {
         }
       } catch (e) {
         if (token !== requestTokenRef.current) return;
+        setTtsOn(false);
         setContentError(cleanError(e));
         setContentLoading(false);
       }
@@ -537,33 +530,17 @@ export function ReaderPage() {
   const spread = paged && spreadWanted;
   const colsPerView = spread ? 2 : 1;
   const edgeW = paged && settings.bookEdges ? BOOK_EDGE_WIDTH : 0;
-  const outerPad = size.w >= 768 ? 28 : 10;
-  const innerPadX = size.w >= 768 ? 40 : 20;
-  const paperPadY = 22;
-  // 系统状态栏已在原生侧（MainActivity.hideStatusBar）隐藏，这里两端统一留白
-  const padYTop = 26;
-  const padYBottom = 26;
-  const usableW = Math.max(260, size.w - (outerPad + edgeW + innerPadX) * 2);
-  const pageGap = Math.max(44, innerPadX * 2);
-  const columnGap = spread ? BOOK_EDGE_SPREAD_GUTTER : pageGap;
-  const singleW = spread
-    ? Math.max(220, Math.min((usableW - columnGap) / 2, settings.pageWidth))
-    : Math.max(220, Math.min(usableW, settings.pageWidth));
+  const { pageMarginTop, pageMarginBottom, pageMarginLeft, pageMarginRight } = settings;
+  const usableW = Math.max(1, size.w - edgeW * 2 - pageMarginLeft - pageMarginRight);
+  const columnGap = spread ? BOOK_EDGE_SPREAD_GUTTER : 44;
+  const availableColumn = spread ? (usableW - columnGap) / 2 : usableW;
+  const pageWidthMatters = availableColumn > PAGE_WIDTH_MIN;
+  const widthLimit = settings.pageWidth >= FULL_WIDTH ? Infinity : settings.pageWidth;
+  const singleW = Math.max(1, Math.min(availableColumn, widthLimit));
   const contentW = spread ? singleW * 2 + columnGap : singleW;
-  // 版心宽度设置项只有在各档位真能产生差异时才有意义，否则等于给用户一个无效开关。
-  // 分页模式栏宽 = min(可用宽度, pageWidth)；滚动模式是 maxWidth = pageWidth + 80
-  // 配 w-[calc(100%-24px)]，即 min(视口宽 - 24, pageWidth + 80)。手机竖屏下四档全被裁到同一值。
-  const pageWidthMatters = paged
-    ? spread
-      ? (usableW - columnGap) / 2 > PAGE_WIDTH_MIN
-      : usableW > PAGE_WIDTH_MIN
-    : size.w - 24 > PAGE_WIDTH_MIN + 80;
-  // 单页宽度 = 单栏宽度 + 栏间距，CSS 多栏的每一栏是一页
   const stride = singleW + columnGap;
-  const pageH = Math.max(160, size.h - padYTop - padYBottom);
-  const paperW = contentW + (edgeW + innerPadX) * 2;
-  const paperLeft = Math.max(outerPad, (size.w - paperW) / 2);
-  const offsetLeft = paperLeft + edgeW + innerPadX;
+  const pageH = Math.max(1, size.h - pageMarginTop - pageMarginBottom);
+  const offsetLeft = edgeW + pageMarginLeft + (usableW - contentW) / 2;
   const viewCount = Math.max(1, Math.ceil(pageCount / colsPerView));
   const viewIdx = Math.floor(pageIdx / colsPerView);
   const pageLabel =
@@ -644,6 +621,7 @@ export function ReaderPage() {
       if (landAtEndRef.current) {
         // 从下一章切回上一章：直接停到最后一屏（双栏时是最后一屏的起始列）
         landAtEndRef.current = false;
+        setWaitingForPosition(false);
         setPageIdx(maxStart);
         pageIdxRef.current = maxStart;
         persistProgress(maxStart, 0);
@@ -658,6 +636,7 @@ export function ReaderPage() {
         restoreProgressRef.current = null;
         const clamped = Math.max(0, Math.min(Math.round(restore.page), n - 1));
         const aligned = Math.min(maxStart, clamped - (clamped % colsPerView));
+        setWaitingForPosition(false);
         setPageIdx(aligned);
         pageIdxRef.current = aligned;
         persistProgress(aligned, 0);
@@ -720,6 +699,7 @@ export function ReaderPage() {
     const jump = () => {
       const max = Math.max(0, el.scrollHeight - el.clientHeight);
       el.scrollTop = targetPct * max;
+      setWaitingForPosition(false);
       setScrollProgress(targetPct);
       scrollProgressRef.current = targetPct;
       progressReadyRef.current = true;
@@ -831,6 +811,21 @@ export function ReaderPage() {
     });
   }, [pageIdx, stride, paged, settings.pageTurn]);
 
+  const restartRef = useRef<() => void>(() => {});
+  const scheduleRestart = useCallback((delay: number) => {
+    window.clearTimeout(restartTimer.current);
+    if (playerRef.current?.state === "playing" || playerRef.current?.state === "buffering") {
+      playerRef.current.stop();
+      setSpeakPara(-1);
+    }
+    restartTimer.current = window.setTimeout(() => {
+      restartTimer.current = undefined;
+      scrollSeek.current = false;
+      restartRef.current();
+    }, delay);
+  }, []);
+  useEffect(() => () => window.clearTimeout(restartTimer.current), []);
+
   const turnPage = useCallback(
     (dir: number) => {
       if (contentLoading) return;
@@ -844,6 +839,7 @@ export function ReaderPage() {
         if (hasNext) goRelative(1);
         return;
       }
+      manualSeek.current = true;
       setPageIdx(next);
     },
     [contentLoading, paged, pageIdx, pageCount, colsPerView, hasPrev, hasNext, goRelative],
@@ -862,12 +858,14 @@ export function ReaderPage() {
           if (hasNext) goRelative(1);
           return;
         }
+        scrollSeek.current = true;
         el.scrollBy({ top: Math.min(step, remain), behavior: "smooth" });
       } else {
         if (el.scrollTop <= 12) {
           if (hasPrev) goRelative(-1);
           return;
         }
+        scrollSeek.current = true;
         el.scrollBy({ top: -Math.min(step, el.scrollTop), behavior: "smooth" });
       }
     },
@@ -922,12 +920,15 @@ export function ReaderPage() {
     if (paged) {
       const views = Math.max(1, Math.ceil(pageCount / colsPerView));
       const targetView = views > 1 ? Math.round((clamped / 100) * (views - 1)) : 0;
+      if (targetView * colsPerView !== pageIdx) manualSeek.current = true;
       setPageIdx(targetView * colsPerView);
       return;
     }
     const el = scrollRef.current;
     if (!el) return;
     const max = el.scrollHeight - el.clientHeight;
+    scrollSeek.current = true;
+    scheduleRestart(220);
     el.scrollTop = (clamped / 100) * Math.max(0, max);
   };
 
@@ -941,55 +942,52 @@ export function ReaderPage() {
     return pagerRef.current?.querySelector<HTMLElement>(`[data-para="${i}"]`) ?? null;
   }, []);
 
-  // 当前视口第一段的段号：从这一页/这一屏开始读，而不是每次都跳回章首
-  const firstVisiblePara = useCallback(() => {
+  // 多栏布局中同一段可跨多页。按字符位置二分查找当前页的起点。
+  const firstVisible = useCallback(() => {
     const pager = pagerRef.current;
-    const nodes = pager ? Array.from(pager.querySelectorAll<HTMLElement>("[data-para]")) : [];
-    if (nodes.length === 0) return 0;
-    if (paged && pager) {
-      const pr = pager.getBoundingClientRect();
-      const edge = pageIdx * stride - 2;
-      for (const n of nodes) {
-        if (n.getBoundingClientRect().left - pr.left >= edge) {
-          return Number(n.dataset.para ?? 0);
-        }
-      }
-      return 0;
-    }
     const sc = scrollRef.current;
-    if (!sc) return 0;
-    const top = sc.getBoundingClientRect().top + 4;
-    for (const n of nodes) {
-      if (n.getBoundingClientRect().bottom > top) return Number(n.dataset.para ?? 0);
-    }
-    return 0;
-  }, [paged, pageIdx, stride]);
-
-  // 把某一段翻/滚进视野。分页模式下按段落左边缘落在第几栏来算页码。
-  const revealPara = useCallback(
-    (i: number) => {
-      const el = locatePara(i);
-      if (!el) return;
-      if (paged) {
-        const pager = pagerRef.current;
-        if (!pager) return;
-        const pr = pager.getBoundingClientRect();
-        // pager 与段落都被同一个 transform 平移到当前页，差值就是内容坐标系里的 x
-        const col = Math.round((el.getBoundingClientRect().left - pr.left) / stride);
-        const clamped = Math.max(0, Math.min(pageCount - 1, col));
-        const target = clamped - (clamped % colsPerView);
-        setPageIdx((cur) => (cur === target ? cur : target));
-        return;
+    if (!pager || !sc) return { fromPara: 0 };
+    const edge = paged ? pager.getBoundingClientRect().left + pageIdx * stride - 2
+      : sc.getBoundingClientRect().top + 2;
+    const before = (r: DOMRect) => paged ? r.left < edge : r.bottom <= edge;
+    const range = document.createRange();
+    for (const p of pager.querySelectorAll<HTMLElement>("[data-para]")) {
+      const node = p.firstChild;
+      if (!node?.textContent || !Array.from(p.getClientRects()).some(r => !before(r))) continue;
+      let lo = 0;
+      let hi = node.textContent.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        range.setStart(node, mid);
+        range.setEnd(node, mid + 1);
+        if (before(range.getBoundingClientRect())) lo = mid + 1;
+        else hi = mid;
       }
-      const sc = scrollRef.current;
-      if (!sc) return;
-      const r = el.getBoundingClientRect();
-      const sr = sc.getBoundingClientRect();
-      if (r.top >= sr.top - 2 && r.bottom <= sr.bottom) return;
-      sc.scrollTo({ top: sc.scrollTop + (r.top - sr.top) - 12, behavior: "smooth" });
-    },
-    [paged, stride, pageCount, colsPerView, locatePara],
-  );
+      if (lo < node.textContent.length) return { fromPara: Number(p.dataset.para), offset: lo };
+    }
+    return { fromPara: paragraphs.length };
+  }, [paged, pageIdx, stride, paragraphs]);
+
+  const revealRef = useRef<(para: number, offset: number) => void>(() => {});
+  revealRef.current = (i, offset) => {
+    const node = locatePara(i)?.firstChild;
+    const pager = pagerRef.current;
+    const sc = scrollRef.current;
+    if (!node?.textContent || !pager || !sc || offset >= node.textContent.length) return;
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, offset + 1);
+    const r = range.getBoundingClientRect();
+    if (paged) {
+      const column = Math.floor((r.left - pager.getBoundingClientRect().left + 1) / stride);
+      setPageIdx(Math.max(0, Math.floor(column / colsPerView) * colsPerView));
+    } else {
+      const view = sc.getBoundingClientRect();
+      if (r.top < view.top - 2 || r.bottom > view.bottom) {
+        sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
+      }
+    }
+  };
 
   const ensurePlayer = useCallback(() => {
     // 每次都从 store 取最新配置：刚在弹窗里选完模型时组件还没重渲染
@@ -1014,7 +1012,7 @@ export function ReaderPage() {
       p = createTtsPlayer(cfg);
       p.onIndex = (item) => {
         setSpeakPara(item.para);
-        revealPara(item.para);
+        revealRef.current(item.para, item.offset ?? 0);
       };
       p.onState = (s) => setTtsPhase(s);
       p.onError = (msg) => {
@@ -1040,32 +1038,53 @@ export function ReaderPage() {
       p.setConfig(cfg);
     }
     return p;
-  }, [revealPara]);
+  }, []);
 
   const startSpeak = useCallback(
-    (fromPara?: number) => {
+    () => {
       if (!useAppStore.getState().settings.ttsProvider) {
         setTtsSetupOpen(true);
         return;
       }
       autoNextRef.current = null;
       speakChapterRef.current = currentIdxRef.current;
-      const items = buildSpeakItems(paragraphs, { fromPara: fromPara ?? firstVisiblePara() });
+      window.clearTimeout(restartTimer.current);
+      scrollSeek.current = false;
+      const items = buildSpeakItems(paragraphs, firstVisible());
       if (items.length === 0) {
-        toast.info("本章没有可朗读的正文");
+        playerRef.current?.stop();
+        setTtsOn(false);
+        setSpeakPara(-1);
+        toast.info("当前页之后没有可朗读的正文");
         return;
       }
-      if (!hintedLoadRef.current) {
+      if (!hintedLoadRef.current && settings.ttsProvider.startsWith("hojo")) {
         hintedLoadRef.current = true;
         toast.info("开始朗读", "本地模型首次加载要十几秒，之后这句接一句就快了");
       }
       setTtsOn(true);
       ensurePlayer().start(items, 0);
     },
-    [paragraphs, firstVisiblePara, ensurePlayer],
+    [paragraphs, firstVisible, ensurePlayer, settings.ttsProvider],
   );
 
+  restartRef.current = () => {
+    if (!ttsOn || contentLoading || !content) return;
+    if (ttsPhase === "paused") {
+      stopSpeak();
+      return;
+    }
+    startSpeak();
+  };
+  useEffect(() => {
+    if (!manualSeek.current) return;
+    manualSeek.current = false;
+    scheduleRestart(settings.pageTurn === "curl" ? 440 : 100);
+  }, [pageIdx, scheduleRestart, settings.pageTurn]);
+
   const stopSpeak = useCallback(() => {
+    window.clearTimeout(restartTimer.current);
+    scrollSeek.current = false;
     playerRef.current?.stop();
     autoNextRef.current = null;
     speakChapterRef.current = null;
@@ -1094,7 +1113,7 @@ export function ReaderPage() {
                 .map((s) => s.trim())
                 .filter(Boolean);
         const texts = buildSpeakItems(paras)
-          .slice(0, 3)
+          .slice(0, 1)
           .map((it) => it.text);
         if (texts.length > 0) await p.warm(texts);
       } catch {
@@ -1118,39 +1137,34 @@ export function ReaderPage() {
   const autoTtsParam = searchParams.get("tts") === "1";
   const autoTtsFiredRef = useRef(false);
   useEffect(() => {
-    if (!autoTtsParam || autoTtsFiredRef.current) return;
+    if (waitingForPosition || !autoTtsParam || autoTtsFiredRef.current) return;
     if (!booted || contentLoading || !content || paragraphs.length === 0) return;
     autoTtsFiredRef.current = true;
-    startSpeak(0);
-  }, [autoTtsParam, booted, contentLoading, content, paragraphs, startSpeak]);
+    startSpeak();
+  }, [waitingForPosition, autoTtsParam, booted, contentLoading, content, paragraphs, startSpeak]);
 
   // 自动跨章续读由下面的「换章续读」统一处理，这里不再单独起播
 
   // 换章（手动翻章或朗读接下一章）不打断朗读：新章内容到位后直接接着念。
   // 上一章快读完时已经 warm 过新章开头，所以这里通常秒起播。
   useEffect(() => {
-    if (!ttsOn) return;
-    if (contentLoading || !content) return;
+    if (!ttsOn || waitingForPosition || contentLoading || !content) return;
     if (speakChapterRef.current === currentIdx) return;
-    speakChapterRef.current = currentIdx;
-    const items = buildSpeakItems(paragraphs);
-    if (items.length === 0) {
+    if (!paragraphs.length) {
       setTtsOn(false);
-      setTtsPhase("idle");
       return;
     }
-    setTtsOn(true);
-    ensurePlayer().start(items, 0);
-  }, [content, contentLoading, currentIdx, paragraphs, ttsOn, ensurePlayer]);
+    startSpeak();
+  }, [content, contentLoading, currentIdx, paragraphs, ttsOn, waitingForPosition, startSpeak]);
 
   // 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏后当前段播完还能继续下一段
-  const keepAliveAllowed = useAppStore((s) => s.settings.ttsKeepAlive ?? true);
+  const keepAlive = ttsOn && ttsPhase !== "paused" && (settings.ttsKeepAlive ?? true);
   useEffect(() => {
-    setTtsKeepAlive(isAndroid() && ttsOn && keepAliveAllowed);
+    setTtsKeepAlive(isAndroid() && keepAlive);
     return () => {
       setTtsKeepAlive(false);
     };
-  }, [ttsOn, keepAliveAllowed]);
+  }, [keepAlive]);
 
   // 朗读「准备中」计时：模型首次加载可能要几十秒，必须让用户看到时间在走
   const [ttsBusySec, setTtsBusySec] = useState(0);
@@ -1205,24 +1219,34 @@ export function ReaderPage() {
     };
   }, []);
 
-  // 九宫格：正中格切换工具栏，其余八格点击向后翻一页
+  // 点击热区：左侧 25% 上一页，右侧 25% 下一页，中间 50% 唤出/收起工具栏
   const handleTap = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (target?.closest("button, a, input, textarea, select, [role='slider']")) return;
     // 刚结束一次滑动手势，忽略浏览器可能补发的 click
     if (Date.now() - suppressTapRef.current < 400) return;
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (barsVisible) {
+      setBarsVisible(false);
+      return;
+    }
     const el = viewportRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-    const col = Math.floor(((e.clientX - rect.left) / rect.width) * 3);
-    const row = Math.floor(((e.clientY - rect.top) / rect.height) * 3);
-    if (col === 1 && row === 1) {
-      setBarsVisible((v) => !v);
+    const ratio = (e.clientX - rect.left) / rect.width;
+    if (ratio < 0.25) {
+      if (!contentLoading && !contentError) advancePage(-1);
       return;
     }
-    if (contentLoading || contentError) return;
-    advancePage(1);
+    if (ratio > 0.75) {
+      if (!contentLoading && !contentError) advancePage(1);
+      return;
+    }
+    setBarsVisible(true);
   };
 
   useEffect(() => {
@@ -1293,8 +1317,6 @@ export function ReaderPage() {
           bookName={book?.name ?? "阅读"}
           chapterTitle=""
           onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
-          onOpenToc={() => {}}
-          onOpenSettings={() => {}}
           onReload={() => {}}
           disableTools
         />
@@ -1333,6 +1355,7 @@ export function ReaderPage() {
     <div className={`reader-shell ${readerThemeClass} relative h-full overflow-hidden`}>
       <motion.div
         className={`absolute inset-x-0 top-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
+        inert={!barsVisible}
         initial={false}
         animate={{ y: barsVisible ? 0 : "-108%" }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
@@ -1341,8 +1364,15 @@ export function ReaderPage() {
           bookName={book?.name ?? "阅读"}
           chapterTitle={currentChapter?.title ?? ""}
           onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
-          onOpenToc={() => setTocOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onDownload={async () => {
+            if (!bookId || currentIdx < 0) return;
+            try {
+              await api.startBulkCache(bookId, currentIdx, null);
+              toast.success("已加入下载队列", "从当前章缓存到末章，可在书籍详情查看进度");
+            } catch (e) {
+              toast.error("下载失败", cleanError(e));
+            }
+          }}
           onReload={() => reloadChapter(true)}
           loading={contentLoading}
         />
@@ -1396,44 +1426,35 @@ export function ReaderPage() {
           className={paged ? "absolute inset-0 overflow-hidden" : "h-full"}
           style={paged ? { perspective: "1600px" } : undefined}
         >
-          {paged && (
-            <div className="pointer-events-none absolute inset-0 z-0" aria-hidden>
+          <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
+            <div className="reader-paper-texture" />
+            <div className="reader-vignette" />
+            {paged && settings.bookEdges && (
+              <>
+                <BookEdge side="left" width={edgeW} />
+                <BookEdge side="right" width={edgeW} />
+              </>
+            )}
+            {spread && (
               <div
-                className={`reader-paper-surface ${paperTextureClass}`}
+                className="reader-spine"
                 style={{
-                  left: `${paperLeft}px`,
-                  top: `${padYTop - paperPadY}px`,
-                  width: `${paperW}px`,
-                  height: `${pageH + paperPadY * 2}px`,
+                  left: `${offsetLeft + singleW + columnGap / 2 - 22}px`,
+                  width: "44px",
                 }}
-              >
-                <div className="reader-paper-texture" />
-                <div className="reader-vignette" />
-                {settings.bookEdges && (
-                  <>
-                    <BookEdge side="left" width={edgeW} />
-                    <BookEdge side="right" width={edgeW} />
-                  </>
-                )}
-                {spread && (
-                  <div
-                    className="reader-spine"
-                    style={{
-                      left: `${edgeW + innerPadX + singleW + columnGap / 2 - 22}px`,
-                      width: "44px",
-                    }}
-                  />
-                )}
-              </div>
-            </div>
-          )}
+              />
+            )}
+          </div>
           <main
             ref={scrollRef}
             className={
               paged
                 ? "relative z-10 h-full overflow-hidden"
-                : "scroll-area relative h-full overflow-y-auto"
+                : "scroll-area absolute inset-x-0 overflow-y-auto"
             }
+            style={paged ? undefined : { top: pageMarginTop, bottom: pageMarginBottom }}
+            onWheel={() => { if (!paged) scrollSeek.current = true; }}
+            onTouchMove={() => { if (!paged) scrollSeek.current = true; }}
             onScroll={
               paged
                 ? undefined
@@ -1442,6 +1463,7 @@ export function ReaderPage() {
                     if (!el) return;
                     const max = el.scrollHeight - el.clientHeight;
                     const pct = max > 0 ? el.scrollTop / max : 0;
+                    if (scrollSeek.current) scheduleRestart(180);
                     setScrollProgress(pct);
                     scrollProgressRef.current = pct;
                     if (!bookId || !progressReadyRef.current || currentIdxRef.current < 0) return;
@@ -1461,7 +1483,7 @@ export function ReaderPage() {
                 paged
                   ? {
                       left: `${offsetLeft}px`,
-                      top: `${padYTop}px`,
+                      top: pageMarginTop,
                       width: `${contentW}px`,
                       height: `${pageH}px`,
                     }
@@ -1473,7 +1495,7 @@ export function ReaderPage() {
               className={
                 paged
                   ? "absolute overflow-visible"
-                  : `reader-paper-sheet ${paperTextureClass} relative mx-auto my-4 w-[calc(100%-24px)] overflow-hidden px-6 py-9 md:my-6 md:px-10 md:py-12`
+                  : "relative mx-auto overflow-hidden"
               }
               style={
                 paged
@@ -1492,13 +1514,14 @@ export function ReaderPage() {
                       backfaceVisibility: "hidden",
                     }
                   : {
-                      maxWidth: `${settings.pageWidth + 80}px`,
+                      maxWidth: Number.isFinite(widthLimit) ? widthLimit + pageMarginLeft + pageMarginRight : undefined,
+                      paddingLeft: pageMarginLeft,
+                      paddingRight: pageMarginRight,
                       ...typographyStyle,
                       ...readerArticleVars,
                     }
               }
             >
-              {!paged && <div className="reader-paper-texture" aria-hidden />}
           {contentLoading || !content ? (
             contentLoading ? (
               <div>
@@ -1629,8 +1652,86 @@ export function ReaderPage() {
         </div>
       </div>
 
+      {/* 独立悬浮朗读控制条（菜单隐藏时常驻） */}
+      <AnimatePresence>
+        {ttsOn && !barsVisible && !settingsOpen && (
+          <motion.div
+            key="floating-tts-bar"
+            initial={{ y: 20, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 20, opacity: 0 }}
+            transition={{ duration: 0.2 }}
+            className="absolute inset-x-4 bottom-[max(26px,env(safe-area-inset-bottom))] z-30 mx-auto flex max-w-md items-center gap-2.5 rounded-[18px] border border-[var(--rd-line)] bg-[var(--rd-surface)] px-3.5 py-2.5 shadow-[0_8px_26px_rgba(0,0,0,0.18)]"
+          >
+            <div className={`tts-wave shrink-0 ${ttsPhase === "playing" ? "" : "paused"}`}>
+              <span />
+              <span />
+              <span />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[12.5px] font-semibold leading-tight text-[var(--rd-ink)]">
+                {ttsPhase === "paused"
+                  ? "已暂停"
+                  : ttsPhase === "buffering"
+                    ? ttsBusySec > 0
+                      ? `正在准备语音 ${ttsBusySec}s`
+                      : "正在准备语音"
+                    : "正在朗读"}
+                {speakPara >= 0 ? ` · 第 ${speakPara + 1} 段` : ""}
+              </p>
+              <p className="mt-0.5 truncate text-[11px] text-[var(--rd-muted)]">
+                {settings.ttsProvider === "hojo40"
+                  ? "Hojo 40M 本地"
+                  : settings.ttsProvider === "hojo80"
+                    ? "Hojo 80M 本地"
+                    : settings.ttsProvider === "mimo"
+                      ? "MiMo 在线"
+                      : settings.ttsProvider === "system"
+                        ? "系统 TTS"
+                        : "本地朗读"}
+                {" · "}
+                {(settings.ttsSpeed ?? 1).toFixed(2)}×
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTtsSetupOpen(true)}
+              aria-label="朗读设置"
+              title="朗读设置"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
+            >
+              <Settings2 className="h-[17px] w-[17px]" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleSpeak}
+              aria-label={ttsPhase === "playing" ? "暂停朗读" : "继续朗读"}
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
+            >
+              {ttsPhase === "buffering" ? (
+                <Loader2 className="h-[17px] w-[17px] animate-spin text-[var(--rd-accent)]" />
+              ) : ttsPhase === "playing" ? (
+                <Pause className="h-[18px] w-[18px]" />
+              ) : (
+                <Play className="h-[18px] w-[18px]" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={stopSpeak}
+              aria-label="关闭朗读"
+              title="关闭朗读"
+              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
+            >
+              <X className="h-[17px] w-[17px]" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <motion.div
         className={`absolute inset-x-0 bottom-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
+        inert={!barsVisible}
         initial={false}
         animate={{ y: barsVisible ? 0 : "118%" }}
         transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
@@ -1647,7 +1748,14 @@ export function ReaderPage() {
           loading={contentLoading}
           onPrev={() => goRelative(-1)}
           onNext={() => goRelative(1)}
-          onOpenToc={() => setTocOpen(true)}
+          onOpenToc={() => {
+            setBarsVisible(false);
+            setTocOpen(true);
+          }}
+          onOpenSettings={() => {
+            setBarsVisible(false);
+            setSettingsOpen(true);
+          }}
           ttsOn={ttsOn}
           ttsPhase={ttsPhase}
           onToggleTts={toggleSpeak}
@@ -1666,7 +1774,7 @@ export function ReaderPage() {
         onSelect={selectChapter}
       />
 
-      <ReaderSettingsPage
+      <ReaderSettingsSheet
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         settings={settings}
@@ -1780,6 +1888,7 @@ function ReaderBottomBar({
   onPrev,
   onNext,
   onOpenToc,
+  onOpenSettings,
   ttsOn,
   ttsPhase,
   onToggleTts,
@@ -1799,6 +1908,7 @@ function ReaderBottomBar({
   onPrev: () => void;
   onNext: () => void;
   onOpenToc: () => void;
+  onOpenSettings: () => void;
   ttsOn: boolean;
   ttsPhase: "idle" | "buffering" | "playing" | "paused";
   onToggleTts: () => void;
@@ -1806,19 +1916,65 @@ function ReaderBottomBar({
   onOpenTtsSetup: () => void;
   ttsBusySec?: number;
 }) {
-  const navClass =
-    "inline-flex h-9 shrink-0 items-center gap-1 rounded-xl px-2.5 text-xs font-medium text-[var(--rd-ink)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] disabled:pointer-events-none disabled:opacity-35";
   return (
-    <div className="border-t border-[var(--rd-line)] bg-[var(--rd-surface)] px-3 pb-[max(10px,env(safe-area-inset-bottom))] pt-2.5 backdrop-blur-xl">
-      <div className="flex items-center gap-2">
-        <button type="button" disabled={!hasPrev || loading} onClick={onPrev} className={navClass}>
-          <ChevronLeft className="h-4 w-4" />
+    <div className="box-border mx-auto w-full max-w-2xl overflow-hidden rounded-t-[24px] border-t border-[var(--rd-line)] bg-[var(--rd-surface)] px-4 pb-[max(18px,env(safe-area-inset-bottom))] pt-3.5 shadow-[0_-10px_30px_rgba(0,0,0,0.16)] sm:px-5 md:mb-4 md:rounded-[24px] md:border md:px-6 md:pb-5">
+      {/* 朗读状态迷你条（菜单展开且正在朗读时显示） */}
+      {ttsOn && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-full border border-[var(--rd-line)] bg-[rgb(var(--rd-ink-rgb)_/_0.05)] px-3 py-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {ttsPhase === "buffering" ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--rd-accent)]" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5 shrink-0 text-[var(--rd-accent)]" />
+            )}
+            <span className="truncate text-[12px] font-medium">
+              {ttsPhase === "paused"
+                ? "朗读已暂停"
+                : ttsPhase === "buffering"
+                  ? ttsBusySec > 0
+                    ? `正在准备语音 ${ttsBusySec}s`
+                    : "正在准备语音…"
+                  : "正在朗读"}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={onOpenTtsSetup}
+              aria-label="朗读设置"
+              title="朗读设置"
+              className="grid h-7 w-7 place-items-center rounded-full text-[var(--rd-muted)] hover:bg-[rgb(var(--rd-ink-rgb)_/_0.1)] hover:text-[var(--rd-ink)]"
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onStopTts}
+              aria-label="停止朗读"
+              title="停止朗读"
+              className="grid h-7 w-7 place-items-center rounded-full text-[var(--rd-muted)] hover:bg-[rgb(var(--rd-ink-rgb)_/_0.1)] hover:text-[var(--rd-ink)]"
+            >
+              <Square className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 章节进度行 */}
+      <div className="mb-3 flex w-full min-w-0 items-center gap-1.5">
+        <button
+          type="button"
+          disabled={!hasPrev || loading}
+          onClick={onPrev}
+          className="inline-flex h-8 shrink-0 items-center whitespace-nowrap pr-1 text-[12px] font-semibold text-[var(--rd-ink)] disabled:pointer-events-none disabled:opacity-35"
+        >
+          <ChevronLeft className="h-4 w-4 shrink-0" />
           上一章
         </button>
-        <div className="min-w-0 flex-1">
-          <div className="mb-0.5 flex items-center justify-between text-[10px] tabular-nums text-[var(--rd-muted)]">
-            <span>{paged ? pageLabel : "本章进度"}</span>
-            <span>{pct}%</span>
+        <div className="min-w-0 flex-1 px-1.5">
+          <div className="mb-1 flex items-center justify-between text-[10px] tabular-nums text-[var(--rd-muted)]">
+            <span className="truncate">{paged ? pageLabel : `第 ${chapterIdx + 1}/${chapterTotal} 章`}</span>
+            <span className="ml-1 shrink-0">{pct}%</span>
           </div>
           <Slider
             min={0}
@@ -1828,79 +1984,56 @@ function ReaderBottomBar({
             onValueChange={(v) => v[0] !== undefined && onSeek(v[0])}
           />
         </div>
-        <button type="button" disabled={!hasNext || loading} onClick={onNext} className={navClass}>
+        <button
+          type="button"
+          disabled={!hasNext || loading}
+          onClick={onNext}
+          className="inline-flex h-8 shrink-0 items-center whitespace-nowrap pl-1 text-[12px] font-semibold text-[var(--rd-ink)] disabled:pointer-events-none disabled:opacity-35"
+        >
           下一章
-          <ChevronRight className="h-4 w-4" />
+          <ChevronRight className="h-4 w-4 shrink-0" />
         </button>
       </div>
-      <div className="mt-1.5 flex min-w-0 items-center gap-1 px-0.5">
+
+      {/* 目录 / 朗读 / 排版 */}
+      <div className="grid grid-cols-3 gap-1.5">
         <button
           type="button"
           onClick={onOpenToc}
-          className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11px] font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
+          className="flex flex-col items-center justify-center gap-1 rounded-[12px] py-2 text-[11px] font-medium text-[var(--rd-ink)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)]"
         >
-          <List className="h-3.5 w-3.5 shrink-0" />
+          <List className="h-[19px] w-[19px]" />
           目录
         </button>
-
-        {/* 中部：朗读控制（不换行，窄屏只压缩文字不挤乱图标） */}
-        <div className="flex min-w-0 flex-1 items-center justify-center gap-0.5">
-          <button
-            type="button"
-            onClick={onToggleTts}
-            disabled={loading}
-            aria-label={ttsOn ? (ttsPhase === "paused" ? "继续朗读" : "暂停朗读") : "朗读本页"}
-            className={`inline-flex h-8 min-w-0 shrink items-center justify-center gap-1 whitespace-nowrap rounded-xl px-2.5 text-[12px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-40 ${
-              ttsOn
-                ? "bg-[rgb(var(--rd-accent-rgb)_/_0.16)] text-[var(--rd-accent)]"
-                : "border border-[var(--rd-line)] text-[var(--rd-ink)] hover:border-[var(--rd-accent)]/60"
-            }`}
-          >
-            {ttsPhase === "buffering" ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            ) : ttsOn && ttsPhase === "playing" ? (
-              <Pause className="h-3.5 w-3.5 shrink-0" />
-            ) : ttsOn && ttsPhase === "paused" ? (
-              <Play className="h-3.5 w-3.5 shrink-0" />
-            ) : (
-              <Volume2 className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="truncate">
-              {!ttsOn
-                ? "朗读"
-                : ttsPhase === "paused"
-                  ? "继续"
-                  : ttsPhase === "buffering"
-                    ? ttsBusySec > 0
-                      ? `准备中 ${ttsBusySec}s`
-                      : "准备中"
-                    : "暂停"}
-            </span>
-          </button>
-          {/* 朗读配置按钮常驻：未开始朗读时也能直接打开朗读方式/模型配置 */}
-          <button
-            type="button"
-            onClick={onOpenTtsSetup}
-            aria-label="朗读设置"
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-xl text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
-          >
-            <Settings2 className="h-3.5 w-3.5" />
-          </button>
-          {ttsOn && (
-            <button
-              type="button"
-              onClick={onStopTts}
-              aria-label="停止朗读"
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-xl text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.08)] hover:text-[var(--rd-ink)]"
-            >
-              <Square className="h-3 w-3" />
-            </button>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={onToggleTts}
+          className={`flex flex-col items-center justify-center gap-1 rounded-[12px] py-2 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+            ttsOn
+              ? "bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]"
+              : "text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)]"
+          }`}
+        >
+          {ttsPhase === "buffering" ? (
+            <Loader2 className="h-[19px] w-[19px] animate-spin" />
+          ) : ttsOn && ttsPhase === "playing" ? (
+            <Pause className="h-[19px] w-[19px]" />
+          ) : ttsOn && ttsPhase === "paused" ? (
+            <Play className="h-[19px] w-[19px]" />
+          ) : (
+            <Headphones className="h-[19px] w-[19px]" />
           )}
-        </div>
-
-        <span className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-[var(--rd-muted)]">
-          第 {chapterIdx + 1}/{chapterTotal} 章
-        </span>
+          {!ttsOn ? "朗读" : ttsPhase === "paused" ? "继续" : "暂停"}
+        </button>
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="flex flex-col items-center justify-center gap-1 rounded-[12px] py-2 text-[11px] font-medium text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)]"
+        >
+          <Type className="h-[19px] w-[19px]" />
+          排版
+        </button>
       </div>
     </div>
   );
@@ -1910,8 +2043,7 @@ function ReaderTopBar({
   bookName,
   chapterTitle,
   onBack,
-  onOpenToc,
-  onOpenSettings,
+  onDownload,
   onReload,
   loading,
   disableTools,
@@ -1919,25 +2051,26 @@ function ReaderTopBar({
   bookName: string;
   chapterTitle: string;
   onBack: () => void;
-  onOpenToc: () => void;
-  onOpenSettings: () => void;
+  onDownload?: () => void;
   onReload: () => void;
   loading?: boolean;
   disableTools?: boolean;
 }) {
   return (
-    <header className="z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2.5 pt-[env(safe-area-inset-top)] backdrop-blur-xl md:px-4">
+    <header className="flex h-11 items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
       <button type="button" aria-label="返回书籍详情" title="返回书籍详情" className={iconButtonClass()} onClick={onBack}>
         <ArrowLeft className="h-4.5 w-4.5" />
       </button>
-      <div className="min-w-0 flex-1 px-1">
-        <p className="truncate text-sm font-medium leading-tight">{bookName}</p>
-        {chapterTitle && (
-          <p className="mt-0.5 truncate text-[11px] leading-tight text-[var(--rd-muted)]">
-            {chapterTitle}
-          </p>
-        )}
+      <div className="flex min-w-0 flex-1 items-baseline gap-2 px-1">
+        <span className="max-w-[55%] truncate text-sm font-semibold">{bookName}</span>
+        <span className="truncate text-xs text-[var(--rd-muted)]">{chapterTitle}</span>
       </div>
+      {onDownload && (
+        <button type="button" title="下载当前章及后续章节" aria-label="下载当前章及后续章节"
+          className={iconButtonClass(loading)} disabled={loading} onClick={onDownload}>
+          <Download className="h-4 w-4" />
+        </button>
+      )}
       <button
         type="button"
         aria-label="重新加载当前章节"
@@ -1948,26 +2081,6 @@ function ReaderTopBar({
       >
         <RotateCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
       </button>
-      <button
-        type="button"
-        aria-label="目录"
-        title="目录"
-        className={iconButtonClass(disableTools)}
-        onClick={onOpenToc}
-        disabled={disableTools}
-      >
-        <ListTree className="h-4 w-4" />
-      </button>
-      <button
-        type="button"
-        aria-label="阅读设置"
-        title="阅读设置"
-        className={iconButtonClass(disableTools)}
-        onClick={onOpenSettings}
-        disabled={disableTools}
-      >
-        <Settings2 className="h-4 w-4" />
-      </button>
     </header>
   );
 }
@@ -1977,45 +2090,55 @@ function ReaderDrawer({
   onClose,
   title,
   subtitle,
+  headerAction,
+  side = "left",
   children,
-  widthClass = "w-[min(90vw,400px)]",
+  widthClass = "w-[min(84vw,340px)]",
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   subtitle?: string;
+  headerAction?: React.ReactNode;
+  side?: "left" | "right";
   children: React.ReactNode;
   widthClass?: string;
 }) {
+  const fromLeft = side === "left";
   return (
     <AnimatePresence>
       {open && (
         <motion.div
-          className="fixed inset-0 z-50 flex justify-end"
+          className={`fixed inset-0 z-50 flex ${fromLeft ? "justify-start" : "justify-end"}`}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.2 }}
         >
           <div
-            className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
+            className="absolute inset-0 bg-black/45"
             onClick={onClose}
             aria-hidden
           />
           <motion.aside
-            initial={{ x: "100%" }}
+            initial={{ x: fromLeft ? "-100%" : "100%" }}
             animate={{ x: 0 }}
-            exit={{ x: "100%" }}
+            exit={{ x: fromLeft ? "-100%" : "100%" }}
             transition={{ type: "spring", stiffness: 380, damping: 36 }}
-            className={`relative flex h-full ${widthClass} flex-col border-l border-[var(--rd-line)] bg-[var(--rd-bg)] text-[var(--rd-ink)] shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.6)]`}
+            className={`relative flex h-full ${widthClass} flex-col ${
+              fromLeft
+                ? "border-r shadow-[24px_0_60px_-30px_rgba(0,0,0,0.5)]"
+                : "border-l shadow-[-24px_0_60px_-30px_rgba(0,0,0,0.6)]"
+            } border-[var(--rd-line)] bg-[var(--rd-bg)] pt-[var(--android-status-bar,0px)] text-[var(--rd-ink)]`}
           >
-            <div className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--rd-line)] px-4">
-              <div className="min-w-0">
+            <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--rd-line)] px-4">
+              <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">{title}</p>
                 {subtitle && (
                   <p className="mt-0.5 truncate text-[11px] text-[var(--rd-muted)]">{subtitle}</p>
                 )}
               </div>
+              {headerAction}
               <button
                 type="button"
                 aria-label="关闭"
@@ -2049,6 +2172,7 @@ function TocDrawer({
   onSelect: (idx: number) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const [reverse, setReverse] = useState(false);
   const activeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -2060,22 +2184,35 @@ function TocDrawer({
       activeRef.current?.scrollIntoView({ block: "center" });
     });
     return () => cancelAnimationFrame(raf);
-  }, [open]);
+  }, [open, reverse]);
 
   const kw = filter.trim().toLowerCase();
   const filtered = useMemo(() => {
-    if (!kw) return chapters;
-    return chapters.filter(
+    const base = reverse ? [...chapters].reverse() : chapters;
+    if (!kw) return base;
+    return base.filter(
       (ch) => ch.title.toLowerCase().includes(kw) || String(ch.idx + 1) === kw,
     );
-  }, [chapters, kw]);
+  }, [chapters, kw, reverse]);
 
   return (
     <ReaderDrawer
       open={open}
       onClose={onClose}
-      title="目录"
-      subtitle={`${bookName ? `${bookName} · ` : ""}共 ${chapters.length} 章`}
+      side="left"
+      title={bookName || "目录"}
+      subtitle={`共 ${chapters.length} 章 · ${reverse ? "倒序" : "正序"}`}
+      headerAction={
+        <button
+          type="button"
+          onClick={() => setReverse((v) => !v)}
+          aria-label={reverse ? "切换为正序" : "切换为倒序"}
+          title={reverse ? "切换为正序" : "切换为倒序"}
+          className={iconButtonClass()}
+        >
+          <ArrowUpDown className={`h-4 w-4 transition-transform ${reverse ? "text-[var(--rd-accent)]" : ""}`} />
+        </button>
+      }
     >
       <div className="shrink-0 border-b border-[var(--rd-line)] p-3">
         <div className="relative">
@@ -2178,7 +2315,21 @@ function BookEdge({ side, width }: { side: "left" | "right"; width: number }) {
   );
 }
 
-function ReaderSettingsPage({
+const readingControls = [
+  ["fontSize", "字号", 14, 28, 1],
+  ["lineHeight", "行距", 1.4, 2.4, 0.05],
+  ["paragraphGap", "段间距", 0.2, 2, 0.05],
+  ["letterSpacing", "字间距", 0, 0.12, 0.01],
+] as const;
+
+const marginControls = [
+  ["pageMarginTop", "上边距", 0, 64, 2],
+  ["pageMarginBottom", "下边距", 0, 64, 2],
+  ["pageMarginLeft", "左边距", 0, 64, 2],
+  ["pageMarginRight", "右边距", 0, 64, 2],
+] as const;
+
+function ReaderSettingsSheet({
   open,
   onClose,
   settings,
@@ -2199,39 +2350,65 @@ function ReaderSettingsPage({
   const [fontOpen, setFontOpen] = useState(false);
   // 状态栏开关只在 Android 端有意义，PC 上不显示这一组
   const android = useMemo(() => isAndroid(), []);
-  // 页面一关就把字体库状态清掉，避免下次打开阅读设置时字体选择弹窗"自己冒出来"
+  // 关闭排版时同步关闭字体库。
   useEffect(() => {
     if (!open) setFontOpen(false);
   }, [open]);
+  const fonts = [
+    ...fontOptions,
+    ...(settings.customFonts ?? []).map((font) => ({
+      value: `custom:${font.id}` as const,
+      label: font.name,
+    })),
+  ];
+
+  function renderControl([key, label, min, max, step]:
+    (typeof readingControls)[number] | (typeof marginControls)[number]) {
+    const value = settings[key];
+    const change = (delta: number) => {
+      const next = Math.round((value + delta) * 100) / 100;
+      onPatch({ [key]: Math.min(max, Math.max(min, next)) });
+    };
+    const button = "grid h-9 flex-1 place-items-center rounded-lg font-semibold active:bg-[var(--rd-bg)] disabled:opacity-30";
+    return (
+      <div key={key} className="flex items-center gap-2 text-[13px]">
+        <span className="w-12 shrink-0 text-xs text-[var(--rd-muted)]">{label}</span>
+        <div className="flex flex-1 items-center rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-[3px]">
+          <button type="button" className={button} aria-label={`减小${label}`}
+            disabled={value <= min} onClick={() => change(-step)}>
+            {key === "fontSize" ? "A−" : <Minus className="h-4 w-4" />}
+          </button>
+          <output aria-label={label} className="w-16 text-center font-semibold tabular-nums">
+            {step < 1 ? value.toFixed(2) : value}
+          </output>
+          <button type="button" className={button} aria-label={`增大${label}`}
+            disabled={value >= max} onClick={() => change(step)}>
+            {key === "fontSize" ? "A+" : <Plus className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
     <AnimatePresence>
       {open && (
-        /* 整页切换（占满阅读页区域、顶部不再被状态栏遮住），不再是右侧浮动抽屉 */
         <motion.div
-          key="reader-settings-page"
-          className="absolute inset-0 z-50 flex flex-col bg-[var(--rd-bg)] text-[var(--rd-ink)]"
-          initial={{ x: "100%" }}
-          animate={{ x: 0 }}
-          exit={{ x: "100%" }}
-          transition={{ duration: 0.26, ease: [0.22, 1, 0.36, 1] }}
+          className="absolute inset-x-0 bottom-0 z-50 mx-auto flex h-[min(50dvh,440px)] max-w-2xl flex-col overflow-hidden rounded-t-3xl border-t border-[var(--rd-line)] bg-[var(--rd-surface)] shadow-[0_-8px_30px_rgba(0,0,0,0.14)]"
+          initial={{ y: "100%" }}
+          animate={{ y: 0 }}
+          exit={{ y: "100%" }}
+          transition={{ duration: 0.2 }}
         >
-          <header className="flex h-14 shrink-0 items-center gap-1 border-b border-[var(--rd-line)] pl-2 pr-4">
-            <button
-              type="button"
-              aria-label="返回阅读"
-              onClick={onClose}
-              className={iconButtonClass()}
-            >
-              <ArrowLeft className="h-5 w-5" />
+          <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--rd-line)] pl-5 pr-2">
+            <h2 className="text-sm font-semibold">排版</h2>
+            <button type="button" aria-label="关闭排版" onClick={onClose} className={iconButtonClass()}>
+              <X className="h-4 w-4" />
             </button>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[15px] font-semibold">阅读设置</p>
-              <p className="mt-0.5 truncate text-[11px] text-[var(--rd-muted)]">字体、版心与主题</p>
-            </div>
           </header>
-          <div className="scroll-area flex-1 overflow-y-auto overscroll-contain">
-            <div className="mx-auto w-full max-w-2xl space-y-7 px-4 pb-[max(28px,env(safe-area-inset-bottom))] pt-5 md:px-8">
+          <div className="scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            <div className="space-y-5 px-4 pb-[max(24px,env(safe-area-inset-bottom))] pt-4 md:px-6">
         {/* 主题 */}
         <section>
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">背景主题</p>
@@ -2265,142 +2442,35 @@ function ReaderSettingsPage({
           </div>
         </section>
 
-        {/* 字体 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">阅读字体</p>
-          <div className="grid grid-cols-3 gap-2">
-            {fontOptions.map((opt) => {
-              const active = settings.fontFamily === opt.value;
-              const stack =
-                opt.value === "serif" ? serifStack : opt.value === "sans" ? sansStack : kaiStack;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onPatch({ fontFamily: opt.value })}
-                  className={`flex flex-col items-center gap-1 rounded-2xl border py-3 transition-all ${
-                    active
-                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                  }`}
-                >
-                  <span className="text-xl leading-none" style={{ fontFamily: stack }}>
-                    {opt.sample}
-                  </span>
-                  <span className="text-[11px] font-medium">{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          {(() => {
-            const customActive = isCustomFamily(settings.fontFamily);
-            const currentId = customFontIdOf(settings.fontFamily);
-            const currentName =
-              settings.customFonts?.find((f) => f.id === currentId)?.name ?? "未选择";
-            return (
+        <div className="flex items-center gap-2 text-xs">
+          <span className="w-12 shrink-0 text-[var(--rd-muted)]">字体</span>
+          <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto overscroll-x-contain rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-1 [scrollbar-width:none]">
+            {fonts.map(({ value, label }) => (
               <button
                 type="button"
-                onClick={() => setFontOpen(true)}
-                className={`mt-2 flex w-full items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition-all ${
-                  customActive
-                    ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                    : "border-dashed border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                }`}
+                key={value}
+                aria-pressed={settings.fontFamily === value}
+                onClick={() => onPatch({ fontFamily: value })}
+                style={{ fontFamily: cssFamilyOf(value, settings.customFonts) }}
+                className="h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-[13px] aria-pressed:bg-[var(--rd-bg)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm"
               >
-                <span
-                  className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-lg leading-none"
-                  style={{
-                    fontFamily: customActive
-                      ? cssFamilyOf(settings.fontFamily, settings.customFonts)
-                      : undefined,
-                  }}
-                >
-                  书
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-medium">自定义字体</span>
-                  <span className="block truncate text-[11px] text-[var(--rd-muted)]">
-                    {customActive ? `当前：${currentName}` : "从本地导入 ttf / otf 字体文件"}
-                  </span>
-                </span>
-                <span className="shrink-0 text-[11px] font-medium text-[var(--rd-accent)]">
-                  {customActive ? "更换" : "选择"}
-                </span>
+                {label}
               </button>
-            );
-          })()}
+            ))}
+          </div>
+          <button type="button" aria-label="更多字体" onClick={() => setFontOpen(true)}
+            className="h-10 shrink-0 px-1 font-medium text-[var(--rd-accent)]">
+            更多
+          </button>
+        </div>
+
+        <section className="space-y-2">{readingControls.map(renderControl)}</section>
+        <section className="space-y-2">
+          <h3 className="pb-1 text-xs font-semibold text-[var(--rd-muted)]">页面边距（像素）</h3>
+          {marginControls.map(renderControl)}
         </section>
 
-        {/* 字号 */}
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-xs font-semibold tracking-wide text-[var(--rd-muted)]">字号</p>
-            <span className="text-xs font-medium tabular-nums">{settings.fontSize} px</span>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              aria-label="减小字号"
-              onClick={() => onPatch({ fontSize: Math.max(14, settings.fontSize - 1) })}
-              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] transition-colors hover:border-[var(--rd-accent)]"
-            >
-              <Minus className="h-4 w-4" />
-            </button>
-            <div className="flex-1">
-              <Slider
-                min={14}
-                max={28}
-                step={1}
-                value={[settings.fontSize]}
-                onValueChange={(v) => v[0] !== undefined && onPatch({ fontSize: v[0] })}
-              />
-            </div>
-            <button
-              type="button"
-              aria-label="增大字号"
-              onClick={() => onPatch({ fontSize: Math.min(28, settings.fontSize + 1) })}
-              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] transition-colors hover:border-[var(--rd-accent)]"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-          </div>
-        </section>
-
-        {/* 行距 */}
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-xs font-semibold tracking-wide text-[var(--rd-muted)]">行间距</p>
-            <span className="text-xs font-medium tabular-nums">{settings.lineHeight.toFixed(2)}</span>
-          </div>
-          <Slider
-            min={1.4}
-            max={2.4}
-            step={0.05}
-            value={[settings.lineHeight]}
-            onValueChange={(v) =>
-              v[0] !== undefined && onPatch({ lineHeight: Math.round(v[0] * 100) / 100 })
-            }
-          />
-        </section>
-
-        {/* 段间距 */}
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <p className="text-xs font-semibold tracking-wide text-[var(--rd-muted)]">段间距</p>
-            <span className="text-xs font-medium tabular-nums">{settings.paragraphGap.toFixed(2)}</span>
-          </div>
-          <Slider
-            min={0.2}
-            max={1.8}
-            step={0.05}
-            value={[settings.paragraphGap]}
-            onValueChange={(v) =>
-              v[0] !== undefined && onPatch({ paragraphGap: Math.round(v[0] * 100) / 100 })
-            }
-          />
-        </section>
-
-        {/* TaleTin 第一批：文字细节 */}
+        {/* 文字细节 */}
         <section>
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">文字排版</p>
 
@@ -2431,24 +2501,6 @@ function ReaderSettingsPage({
                 );
               })}
             </div>
-          </div>
-
-          <div className="mb-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] text-[var(--rd-muted)]">字间距</span>
-              <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">
-                {settings.letterSpacing.toFixed(2)} em
-              </span>
-            </div>
-            <Slider
-              min={0}
-              max={0.12}
-              step={0.01}
-              value={[settings.letterSpacing]}
-              onValueChange={(v) =>
-                v[0] !== undefined && onPatch({ letterSpacing: Math.round(v[0] * 100) / 100 })
-              }
-            />
           </div>
 
           <div className="mb-4">
@@ -2639,7 +2691,7 @@ function ReaderSettingsPage({
             <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">版心宽度</p>
             <div className="grid grid-cols-2 gap-2">
               {PAGE_WIDTH_OPTIONS.map((opt) => {
-                const active = settings.pageWidth === opt.value;
+                const active = Math.min(settings.pageWidth, FULL_WIDTH) === opt.value;
                 return (
                   <button
                     key={opt.value}

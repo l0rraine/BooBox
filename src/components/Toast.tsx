@@ -5,7 +5,7 @@ import { useToastStore } from "@/store/toast";
 export function ToastViewport() {
   const { toasts, dismiss } = useToastStore();
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-4 z-[120] flex flex-col items-center gap-2 px-4 md:inset-x-auto md:right-6 md:items-end">
+    <div className="pointer-events-none fixed inset-x-0 top-[max(calc(var(--android-status-bar,0px)+14px),calc(env(safe-area-inset-top,0px)+14px))] z-[10000] flex flex-col items-center gap-2 px-4 md:inset-x-auto md:right-6 md:top-5 md:items-end">
       <AnimatePresence>
         {toasts.map((t) => (
           <motion.div
@@ -14,7 +14,7 @@ export function ToastViewport() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -8, scale: 0.96 }}
             transition={{ duration: 0.25, ease: [0.2, 0.8, 0.2, 1] }}
-            className="pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-2xl glass-strong px-4 py-3 shadow-2xl"
+            className="pointer-events-auto flex w-full max-w-sm items-start gap-3 rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-3 shadow-[var(--ux-shadow-float)]"
           >
             <span className="mt-0.5 shrink-0">
               {t.kind === "success" && (

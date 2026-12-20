@@ -58,15 +58,12 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "glass flex flex-col items-center justify-center rounded-3xl px-6 py-16 text-center",
+        "paper-card flex flex-col items-center justify-center px-6 py-16 text-center",
         className,
       )}
     >
-      <div className="relative mb-5">
-        <div className="absolute inset-0 rounded-2xl bg-[var(--ux-accent)] opacity-25 blur-2xl" />
-        <div className="relative grid h-16 w-16 place-items-center rounded-2xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)] text-[var(--ux-accent)]">
-          {icon ?? <BookOpen className="h-7 w-7" />}
-        </div>
+      <div className="mb-5 grid h-16 w-16 place-items-center rounded-[22px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
+        {icon ?? <BookOpen className="h-7 w-7" />}
       </div>
       <h3 className="text-base font-semibold text-[var(--ux-ink)]">{title}</h3>
       {description && (

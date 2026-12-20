@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { motion } from "motion/react";
-import { BookOpen, Library, LibraryBig, Search, Settings2 } from "lucide-react";
+import { BookOpen, Library, Search, Settings2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
@@ -24,6 +24,8 @@ const navItems = [
     match: (p: string) => p.startsWith("/settings"),
   },
 ];
+
+const bookNest = new URL("../../src-tauri/icons/128x128.png", import.meta.url).href;
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const location = useLocation();
@@ -80,9 +82,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* ---------- 桌面端侧栏（Windows） ---------- */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[236px] flex-col border-r border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-7 md:flex">
         <div className="mb-9 flex items-center gap-3 px-2">
-          <div className="grid h-10 w-10 place-items-center rounded-[14px] bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_10px_24px_-10px_rgb(var(--ux-accent-rgb)/0.75)]">
-            <LibraryBig className="h-[19px] w-[19px]" />
-          </div>
+          <img src={bookNest} alt="" className="h-10 w-10 rounded-[12px] shadow-sm" />
           <div className="min-w-0">
             <p className="text-[16px] font-semibold leading-none tracking-tight text-[var(--ux-ink)]">
               BooBox
@@ -151,7 +151,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <main ref={scrollRef} className="scroll-area relative z-10 h-full md:pl-[236px]">
         <div
           className={cn(
-            "mx-auto w-full max-w-[1200px] px-4 pt-5 sm:px-6 md:px-10 md:pt-9",
+            "mx-auto w-full max-w-[1200px] px-4 pt-3.5 sm:px-6 md:px-10 md:pt-9",
             hideMobileNav ? "pb-10" : "pb-[116px] md:pb-16",
           )}
         >
@@ -161,8 +161,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* ---------- 移动端底部胶囊导航 ---------- */}
       {!hideMobileNav && (
-        <nav className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-[max(14px,env(safe-area-inset-bottom))] md:hidden">
-          <div className="flex w-full max-w-[360px] items-center justify-between rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]">
+        <nav className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-[max(16px,env(safe-area-inset-bottom))] md:hidden">
+          <div className="flex w-full max-w-[380px] items-center justify-between gap-1 rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.94)] p-[5px] shadow-[var(--ux-shadow-float)] backdrop-blur-md">
             {navItems.map((item) => {
               const active = item.match(p);
               const Icon = item.icon;
@@ -171,20 +171,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   key={item.to}
                   to={item.to}
                   className={cn(
-                    "relative flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full text-[12px] font-medium transition-colors",
-                    active ? "text-[var(--ux-on-accent)]" : "text-[var(--ux-ink-3)]",
+                    "relative flex h-[50px] flex-1 flex-col items-center justify-center gap-[2px] rounded-full text-[10.5px] leading-none transition-colors",
+                    active ? "font-semibold text-[var(--ux-accent)]" : "font-medium text-[var(--ux-ink-3)]",
                   )}
                 >
                   {active && (
                     <motion.span
                       layoutId="mobile-nav-active"
-                      className="absolute inset-0 rounded-full bg-[var(--ux-accent)]"
+                      className="absolute inset-0 rounded-full bg-[var(--ux-accent-soft)]"
                       transition={{ type: "spring", stiffness: 420, damping: 34 }}
                     />
                   )}
-                  <Icon className="relative h-[17px] w-[17px]" strokeWidth={active ? 2.2 : 1.8} />
-                  {active && <span className="relative">{item.label}</span>}
-                  {!active && <span className="sr-only">{item.label}</span>}
+                  <Icon className="relative h-[19px] w-[19px]" strokeWidth={active ? 2.2 : 1.8} />
+                  <span className="relative">{item.label}</span>
                 </NavLink>
               );
             })}

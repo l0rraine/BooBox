@@ -269,8 +269,7 @@ export function SourceDetailPage() {
             <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">{hostOf(source.url)}</p>
             <p className="mt-0.5 text-[11px] text-[var(--ux-ink-3)]">
               格式 {rule.format || "未知"}
-              
-              {source.testMsg && ` · ${source.testMsg}`}
+              {source.testMsg ? ` · ${source.testMsg}` : ""}
             </p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
@@ -511,7 +510,7 @@ export function SourceDetailPage() {
               {otherSources.length === 0 ? (
                 <p className="text-xs text-[var(--ux-ink-3)]">暂无其他可选书源</p>
               ) : (
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex max-h-[120px] flex-wrap gap-1.5 overflow-y-auto">
                   {otherSources.map((s) => (
                     <button
                       key={s.id}
@@ -526,6 +525,7 @@ export function SourceDetailPage() {
                       )}
                     >
                       {s.name}
+                      {!s.enabled ? " · 停用" : ""}
                     </button>
                   ))}
                 </div>

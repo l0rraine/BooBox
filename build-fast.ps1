@@ -1,0 +1,65 @@
+param([ValidateSet('both', 'exe', 'arm64')][string]$Target = 'both')
+
+$ErrorActionPreference = 'Stop'
+Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
+Set-Location -LiteralPath $PSScriptRoot
+
+function Invoke-BuildStep([string]$Name, [scriptblock]$Command) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "$Name failed ($LASTEXITCODE)" }
+    Write-Host ("{0}: {1:N1}s" -f $Name, $timer.Elapsed.TotalSeconds)
+}
+
+# Vite recreates dist. Preserve timestamps only for byte-identical assets
+# so Cargo can reuse the embedded frontend on a no-change build.
+$previous = @{}
+if (Test-Path dist) {
+    Get-ChildItem dist -Recurse -File | ForEach-Object {
+        $previous[$_.FullName] = @((Get-FileHash -LiteralPath $_.FullName).Hash, $_.LastWriteTimeUtc)
+    }
+}
+Invoke-BuildStep 'Frontend' { npm.cmd run build }
+Get-ChildItem dist -Recurse -File | ForEach-Object {
+    $old = $previous[$_.FullName]
+    if ($old -and $old[0] -eq (Get-FileHash -LiteralPath $_.FullName).Hash) {
+        $_.LastWriteTimeUtc = $old[1]
+    }
+}
+
+Set-Location src-tauri
+$env:CC_x86_64_pc_windows_msvc = 'cl.exe'
+$env:CXX_x86_64_pc_windows_msvc = 'cl.exe'
+if ($Target -ne 'arm64') {
+    Invoke-BuildStep 'Windows' { cargo build --profile fast --features tauri/custom-protocol --bin boobox --timings }
+    Get-Item target/fast/boobox.exe | Select-Object FullName, Length
+}
+if ($Target -eq 'exe') { return }
+
+$tools = Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+$env:TARGET_CC = Join-Path $tools 'aarch64-linux-android24-clang.cmd'
+$env:TARGET_CXX = Join-Path $tools 'aarch64-linux-android24-clang++.cmd'
+$env:TARGET_AR = Join-Path $tools 'llvm-ar.exe'
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $env:TARGET_CC
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES'
+if (!(Test-Path $env:TARGET_CC)) { throw 'Check NDK_HOME.' }
+if (!(Test-Path 'gen/android/app/src/main/java/com/boobox/reader/generated/Rust.kt')) {
+    throw 'Initialize Android with a normal Tauri Android build first.'
+}
+Invoke-BuildStep 'ARM64' { cargo build --profile fast --features tauri/custom-protocol --lib --target aarch64-linux-android --timings }
+
+$jni = 'gen/android/app/build/fast/jniLibs/arm64-v8a'
+New-Item -ItemType Directory -Force -Path $jni | Out-Null
+foreach ($src in 'target/aarch64-linux-android/fast/libboobox_lib.so',
+                 'gen/android/app/src/main/jniLibs/arm64-v8a/libonnxruntime.so') {
+    $dst = Join-Path $jni (Split-Path $src -Leaf)
+    if (!(Test-Path $dst) -or (Get-FileHash $src).Hash -ne (Get-FileHash $dst).Hash) {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+}
+
+Set-Location gen/android
+Invoke-BuildStep 'APK' {
+    .\gradlew.bat :app:assembleArm64Release -x rustBuildArm64Release -PbooboxFast=true --build-cache --console=plain
+}
+Get-ChildItem app/build/fast/outputs/apk/arm64/release/*.apk | Select-Object FullName, Length

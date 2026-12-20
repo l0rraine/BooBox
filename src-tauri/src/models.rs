@@ -477,11 +477,20 @@ pub struct AppSettings {
     #[serde(default = "default_dual_page")]
     pub dual_page: String,
     /// 书边页叠效果
-    #[serde(default = "default_book_edges")]
+    #[serde(default)]
     pub book_edges: bool,
     /// 纸张质感：none | subtle | paper | linen
     #[serde(default = "default_paper_texture")]
     pub paper_texture: String,
+    /// 页面边距（px，0–64）：上 / 下 / 左 / 右
+    #[serde(default)]
+    pub page_margin_top: i64,
+    #[serde(default)]
+    pub page_margin_bottom: i64,
+    #[serde(default)]
+    pub page_margin_left: i64,
+    #[serde(default)]
+    pub page_margin_right: i64,
     /// 启用的站点验证检测器 id 列表（空表示全部启用）
     #[serde(default)]
     pub guard_detectors: Vec<String>,
@@ -609,10 +618,6 @@ fn default_dual_page() -> String {
     "auto".to_string()
 }
 
-fn default_book_edges() -> bool {
-    true
-}
-
 fn default_paper_texture() -> String {
     "paper".to_string()
 }
@@ -625,7 +630,7 @@ impl Default for AppSettings {
             font_family: "serif".into(),
             font_size: 19.0,
             line_height: 1.85,
-            page_width: 760,
+            page_width: 1200,
             paragraph_gap: 0.95,
             page_turn: "slide".into(),
             custom_fonts: Vec::new(),
@@ -637,8 +642,12 @@ impl Default for AppSettings {
             paragraph_indent: true,
             text_align: "justify".into(),
             dual_page: "auto".into(),
-            book_edges: true,
+            book_edges: false,
             paper_texture: "paper".into(),
+            page_margin_top: 0,
+            page_margin_bottom: 0,
+            page_margin_left: 0,
+            page_margin_right: 0,
             guard_detectors: crate::rules::verify::builtin_ids(),
             custom_detectors: Vec::new(),
             guard_site_rules: Default::default(),

@@ -1,0 +1,115 @@
+name: Build BooBox
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci --replace-registry-host=always
+      - name: Build portable EXE
+        run: npm run tauri -- build --ci --no-bundle --target x86_64-pc-windows-msvc
+      - name: Include ONNX Runtime for offline reading
+        shell: pwsh
+        run: |
+          $ort = 'onnxruntime-win-x64-1.24.3'
+          Invoke-WebRequest "https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/$ort.zip" -OutFile ort.zip
+          if ((Get-FileHash ort.zip).Hash -ne '4fbfb85d0e9de9bb6fb8a9866a7cb477cbad404d889b236931bf3f5d547e5f48') {
+            throw 'Unexpected ONNX Runtime archive'
+          }
+          Expand-Archive ort.zip -DestinationPath runtime
+          New-Item -ItemType Directory -Path portable
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/boobox.exe portable/BooBox.exe
+          Copy-Item "runtime/$ort/lib/onnxruntime.dll" portable/
+          Copy-Item "runtime/$ort/LICENSE" portable/ONNX-LICENSE.txt
+          Copy-Item "runtime/$ort/ThirdPartyNotices.txt" portable/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BooBox-Windows-x64
+          path: portable/
+          if-no-files-found: error
+
+  android:
+    name: Android ARM64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci --replace-registry-host=always
+      - name: Prepare Android SDK and Gradle
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;26.1.10909125"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          chmod +x src-tauri/gen/android/gradlew
+          # The checked-in Gradle task calls cargo tauri. Use the CLI from package-lock.json.
+          cat > "$RUNNER_TEMP/cargo-tauri" <<'EOF'
+          #!/bin/bash
+          shift
+          exec "$GITHUB_WORKSPACE/node_modules/.bin/tauri" "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/cargo-tauri"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Include ARM64 ONNX Runtime
+        run: |
+          curl -fsSL --retry 3 -o ort.aar https://repo.maven.apache.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.24.3/onnxruntime-android-1.24.3.aar
+          echo "67397e4a970e75617f765d2015ceaf911917e1d822276cfb5792744e8085cbce  ort.aar" | sha256sum -c -
+          jni=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$jni"
+          unzip -p ort.aar jni/arm64-v8a/libonnxruntime.so > "$jni/libonnxruntime.so"
+      - name: Create temporary test signing key
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.jks" -storetype JKS -alias ci \
+            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
+            -dname "CN=BooBox CI"
+          printf 'storeFile=%s/ci.jks\nkeyAlias=ci\npassword=android\n' "$RUNNER_TEMP" > src-tauri/gen/android/keystore.properties
+      - name: Build and verify APK
+        run: |
+          npm run tauri -- android build --ci --apk --split-per-abi --target aarch64
+          apk=src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-files"
+          grep -Fx 'lib/arm64-v8a/libboobox_lib.so' "$RUNNER_TEMP/apk-files"
+          grep -Fx 'lib/arm64-v8a/libonnxruntime.so' "$RUNNER_TEMP/apk-files"
+          cp "$apk" BooBox-Android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BooBox-Android-arm64
+          path: BooBox-Android-arm64.apk
+          if-no-files-found: error

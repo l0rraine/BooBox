@@ -26,7 +26,14 @@ val hasKeystore = keystoreProperties.getProperty("storeFile") != null &&
     keystoreProperties.getProperty("keyAlias") != null &&
     keystoreProperties.getProperty("password") != null
 
+// Keep local fast builds separate from Tauri's release JNI files and APKs.
+val fastBuild = providers.gradleProperty("booboxFast").orNull == "true"
+if (fastBuild) layout.buildDirectory.set(file("build/fast"))
+
 android {
+    if (fastBuild) {
+        sourceSets.getByName("main").jniLibs.setSrcDirs(listOf("build/fast/jniLibs"))
+    }
     compileSdk = 36
     namespace = "com.boobox.reader"
     defaultConfig {

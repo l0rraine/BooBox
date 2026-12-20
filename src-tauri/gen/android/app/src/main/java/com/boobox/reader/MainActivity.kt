@@ -1,6 +1,7 @@
 package com.boobox.reader
 
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
@@ -107,7 +108,16 @@ class MainActivity : TauriActivity() {
   }
 
   private fun setTtsKeepAlive(active: Boolean) {
+    if (ttsKeepAlive == active) return
     ttsKeepAlive = active
+    val intent = Intent(this, ReadingService::class.java)
+    try {
+      if (!active) stopService(intent)
+      else if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+      else startService(intent)
+    } catch (e: RuntimeException) {
+      Log.w("BooBox", "无法切换后台朗读服务", e)
+    }
     if (active) {
       acquireTtsWakeLock()
       try {
@@ -245,7 +255,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
-    releaseTtsWakeLock()
+    setTtsKeepAlive(false)
     try {
       ttsBridge?.shutdown()
     } catch (_: Throwable) {
