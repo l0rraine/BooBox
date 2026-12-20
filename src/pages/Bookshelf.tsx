@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useNavigate } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -30,34 +31,60 @@ function progressPct(b: Book): number {
   return Math.min(100, Math.round(((b.currentChapterIdx + 1) / b.totalChapters) * 100));
 }
 
-function usePullToRefresh(onRefresh: () => Promise<void>) {
-  const [pull, setPull] = useState(0);
-  const startY = useRef<number | null>(null);
-  const busyRef = useRef(false);
+const PULL_THRESHOLD = 56;
+
+function usePullToRefresh(onRefresh: () => Promise<void>, disabled: boolean) {
+  // Only animate the floating indicator. The book grid stays out of the gesture loop.
+  const pull = useMotionValue(0);
+  const opacity = useTransform(pull, [0, 24], [0, 1]);
+  const start = useRef<{ x: number; y: number; main: HTMLElement } | null>(null);
+  const label = useRef<HTMLSpanElement>(null);
+  const busy = useRef(false);
+  const reset = useCallback(() => {
+    start.current = null;
+    if (pull.get()) animate(pull, 0, { duration: 0.16 });
+  }, [pull]);
+
+  useEffect(() => {
+    if (disabled) reset();
+  }, [disabled, reset]);
+
   const handlers = {
-    onTouchStart: (e: React.TouchEvent) => {
-      const main = document.querySelector("main");
-      if (main && main.scrollTop > 2) return;
-      startY.current = e.touches[0].clientY;
+    onTouchStart: (e: React.TouchEvent<HTMLDivElement>) => {
+      const main = e.currentTarget.closest("main");
+      if (disabled || busy.current || !main || main.scrollTop > 1 || e.touches.length !== 1) {
+        reset();
+        return;
+      }
+      const touch = e.touches[0];
+      start.current = { x: touch.clientX, y: touch.clientY, main };
+      pull.jump(0);
+      if (label.current) label.current.textContent = "下拉刷新";
     },
     onTouchMove: (e: React.TouchEvent) => {
-      if (startY.current === null) return;
-      const dy = e.touches[0].clientY - startY.current;
-      if (dy > 0) setPull(Math.min(86, dy * 0.5));
+      const origin = start.current;
+      if (!origin) return;
+      if (disabled || e.touches.length !== 1 || origin.main.scrollTop > 1) return reset();
+      const dy = e.touches[0].clientY - origin.y;
+      const dx = Math.abs(e.touches[0].clientX - origin.x);
+      if (dy < -6 || (dx > 8 && dx > dy)) return reset();
+      const next = Math.min(86, Math.max(0, dy - 6) * 0.5);
+      if (label.current && (next >= PULL_THRESHOLD) !== (pull.get() >= PULL_THRESHOLD)) {
+        label.current.textContent = next >= PULL_THRESHOLD ? "松开刷新" : "下拉刷新";
+      }
+      pull.set(next);
     },
+    onTouchCancel: reset,
     onTouchEnd: () => {
-      const y = pull;
-      startY.current = null;
-      setPull(0);
-      if (y > 56 && !busyRef.current) {
-        busyRef.current = true;
-        void onRefresh().finally(() => {
-          busyRef.current = false;
-        });
+      const ready = start.current && pull.get() >= PULL_THRESHOLD;
+      reset();
+      if (ready && !disabled && !busy.current) {
+        busy.current = true;
+        void onRefresh().finally(() => { busy.current = false; });
       }
     },
   };
-  return { pull, handlers };
+  return { pull, opacity, label, handlers };
 }
 
 export function BookshelfPage() {
@@ -72,7 +99,7 @@ export function BookshelfPage() {
   const [group, setGroup] = useState<string>(ALL);
   const [view, setView] = useState<"grid" | "list">("grid");
   const [refreshing, setRefreshing] = useState(false);
-  const [progressText, setProgressText] = useState("");
+  const progressText = useMotionValue("");
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [actionBook, setActionBook] = useState<Book | null>(null);
@@ -81,6 +108,12 @@ export function BookshelfPage() {
   const [removeTarget, setRemoveTarget] = useState<Book | null>(null);
   const [removing, setRemoving] = useState(false);
   const longPress = useRef<number | null>(null);
+  const pressOrigin = useRef({ x: 0, y: 0 });
+  const cancelPress = useCallback(() => {
+    if (longPress.current !== null) window.clearTimeout(longPress.current);
+    longPress.current = null;
+  }, []);
+  useEffect(() => cancelPress, [cancelPress]);
 
   const customGroups = settings.shelfGroups ?? [];
   const groups = useMemo(() => {
@@ -103,22 +136,18 @@ export function BookshelfPage() {
   const hero = useMemo(() => books.find((b) => b.currentChapterIdx >= 0) ?? books[0], [books]);
 
   useEffect(() => {
-    let un: (() => void) | undefined;
-    void listen<ShelfRefreshEvent>("shelf-refresh", (ev) => {
+    const subscription = listen<ShelfRefreshEvent>("shelf-refresh", (ev) => {
       const p = ev.payload;
       if (p.phase === "start") {
-        setRefreshing(true);
-        setProgressText(`正在刷新 ${p.total} 本…`);
+        progressText.set(`正在刷新 ${p.total} 本…`);
       } else if (p.phase === "progress") {
-        setProgressText(`刷新中 ${p.done}/${p.total}${p.bookName ? ` · ${p.bookName}` : ""}`);
+        progressText.set(`刷新中 ${p.done}/${p.total}${p.bookName ? ` · ${p.bookName}` : ""}`);
       } else if (p.phase === "done") {
-        setProgressText("");
+        progressText.set("");
       }
-    })
-      .then((fn) => (un = fn))
-      .catch(() => {});
-    return () => un?.();
-  }, []);
+    }).catch(() => undefined);
+    return () => { void subscription.then(unlisten => unlisten?.()); };
+  }, [progressText]);
 
   const doRefresh = useCallback(
     async (force = false) => {
@@ -128,7 +157,7 @@ export function BookshelfPage() {
       }
       if (refreshing) return;
       setRefreshing(true);
-      setProgressText("正在连接书源…");
+      progressText.set("正在连接书源…");
       try {
         const res = await api.refreshShelf(force);
         if (res.failed.length > 0) {
@@ -149,14 +178,24 @@ export function BookshelfPage() {
         toast.error("刷新书架失败", cleanError(e));
       } finally {
         setRefreshing(false);
-        setProgressText("");
+        progressText.set("");
       }
     },
-    [books.length, refreshing, refreshBookshelf],
+    [books.length, refreshing, refreshBookshelf, progressText],
   );
 
-  const { pull, handlers } = usePullToRefresh(() => doRefresh(false));
+  const modalOpen = !!(manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
+  const { pull, opacity, label, handlers } = usePullToRefresh(() => doRefresh(false), modalOpen || refreshing);
+  const shelfRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (!modalOpen) return;
+    const main = shelfRef.current?.closest("main");
+    if (!main) return;
+    const overflow = main.style.overflowY;
+    main.style.overflowY = "hidden";
+    return () => { main.style.overflowY = overflow; };
+  }, [modalOpen]);
 
   const createGroup = async () => {
     const name = newGroup.trim();
@@ -219,7 +258,7 @@ export function BookshelfPage() {
   const refreshOne = async (book: Book) => {
     setActionBook(null);
     setRefreshing(true);
-    setProgressText(`刷新《${book.name}》…`);
+    progressText.set(`刷新《${book.name}》…`);
     try {
       const res = await api.refreshBook(book.id);
       await refreshBookshelf();
@@ -228,7 +267,7 @@ export function BookshelfPage() {
       toast.error("刷新目录失败", cleanError(e));
     } finally {
       setRefreshing(false);
-      setProgressText("");
+      progressText.set("");
     }
   };
 
@@ -251,15 +290,16 @@ export function BookshelfPage() {
   const unreadBooksCount = books.filter((b) => b.unread > 0).length;
 
   return (
-    <div className="page-enter" {...handlers}>
-      {/* 下拉刷新指示 */}
-      <div
-        className="pointer-events-none flex items-center justify-center overflow-hidden text-xs font-medium text-[var(--ux-accent)] transition-[height,opacity] md:hidden"
-        style={{ height: pull > 4 || refreshing ? Math.max(28, pull) : 0, opacity: pull > 4 ? 1 : 0 }}
+    <>
+      <div ref={shelfRef} className="page-enter relative" {...handlers}>
+      <motion.div
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 -top-10 z-20 mx-auto flex w-fit items-center rounded-full bg-[var(--ux-surface)] px-4 py-2 text-xs font-medium text-[var(--ux-accent)] shadow-md"
+        style={{ y: pull, opacity }}
       >
-        <RefreshCw className={cn("mr-1.5 h-3.5 w-3.5", refreshing && "animate-spin")} />
-        {refreshing ? "正在刷新目录…" : pull > 56 ? "松开刷新" : "下拉刷新"}
-      </div>
+        <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+        <span ref={label}>下拉刷新</span>
+      </motion.div>
 
       {/* 顶栏 */}
       <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
@@ -306,10 +346,10 @@ export function BookshelfPage() {
         </div>
       </header>
 
-      {progressText && (
+      {refreshing && (
         <div className="mb-4 flex items-center gap-2 rounded-full bg-[var(--ux-accent-soft)] px-4 py-2 text-xs text-[var(--ux-accent)]">
           <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-          <span className="truncate">{progressText}</span>
+          <motion.span className="truncate">{progressText}</motion.span>
         </div>
       )}
 
@@ -488,18 +528,19 @@ export function BookshelfPage() {
                   e.preventDefault();
                   setActionBook(b);
                 }}
-                onPointerDown={() => {
+                onPointerDown={(e) => {
+                  cancelPress();
+                  pressOrigin.current = { x: e.clientX, y: e.clientY };
                   longPress.current = window.setTimeout(() => setActionBook(b), 480);
                 }}
-                onPointerUp={() => {
-                  if (longPress.current) window.clearTimeout(longPress.current);
+                onPointerMove={(e) => {
+                  if (longPress.current === null) return;
+                  const { x, y } = pressOrigin.current;
+                  if (Math.hypot(e.clientX - x, e.clientY - y) > 8) cancelPress();
                 }}
-                onPointerLeave={() => {
-                  if (longPress.current) window.clearTimeout(longPress.current);
-                }}
-                onPointerCancel={() => {
-                  if (longPress.current) window.clearTimeout(longPress.current);
-                }}
+                onPointerUp={cancelPress}
+                onPointerLeave={cancelPress}
+                onPointerCancel={cancelPress}
                 className="group relative text-left transition-transform active:scale-[0.98]"
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
@@ -561,15 +602,17 @@ export function BookshelfPage() {
           })}
         </div>
       )}
+      </div>
 
-      {/* ---- 弹层：分组管理 ---- */}
+      {/* 弹层独立于书架手势区和入场动画，固定到视口。 */}
       <Sheet
         open={manageOpen}
         onClose={() => setManageOpen(false)}
         title="管理分组"
+        className="h-[min(62dvh,480px)]"
         description="点击分组即可切换；删除分组不会删除书籍，书会回到「未分组」。"
       >
-        <div className="mb-4 flex items-center gap-2">
+        <div className="sticky top-0 z-10 flex items-center gap-2 bg-[var(--ux-surface)] pb-4">
           <input
             value={newGroup}
             onChange={(e) => setNewGroup(e.target.value)}
@@ -778,9 +821,7 @@ export function BookshelfPage() {
         loading={removing}
         onConfirm={confirmRemove}
       />
-
-
-    </div>
+    </>
   );
 }
 

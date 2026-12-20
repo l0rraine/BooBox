@@ -1,4 +1,4 @@
-# BooBox（书巢）
+# BooBox（栖页）
 
 Windows 和 Android 小说阅读器，支持多源搜索、离线缓存、语音朗读和 WebDAV 备份。
 

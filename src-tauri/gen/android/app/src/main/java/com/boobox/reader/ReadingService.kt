@@ -26,7 +26,7 @@ class ReadingService : Service() {
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     startForeground(101, builder
       .setSmallIcon(android.R.drawable.ic_media_play)
-      .setContentTitle("书巢正在朗读")
+      .setContentTitle("栖页正在朗读")
       .setContentText("点击返回阅读页")
       .setContentIntent(open)
       .setOngoing(true)

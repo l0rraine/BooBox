@@ -1,4 +1,4 @@
-﻿# BooBox 书巢 Android 打包助手：绕开 tauri CLI 在 Windows 上创建符号链接失败的问题。
+# BooBox 栖页 Android 打包助手：绕开 tauri CLI 在 Windows 上创建符号链接失败的问题。
 # 用法：powershell -File build-android.ps1 -Abi x86_64
 param(
   [ValidateSet('x86_64','arm64-v8a')]

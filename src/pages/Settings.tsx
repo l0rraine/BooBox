@@ -325,7 +325,7 @@ function SettingsHome() {
         />
       </section>
 
-      <p className="mt-8 text-center text-[11px] text-[var(--ux-ink-3)]">BooBox · 书巢 v0.1.0</p>
+      <p className="mt-8 text-center text-[11px] text-[var(--ux-ink-3)]">BooBox · 栖页 v0.1.0</p>
     </div>
   );
 }

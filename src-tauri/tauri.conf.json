@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "书巢",
+        "title": "栖页",
         "width": 1240,
         "height": 820,
         "minWidth": 860,
@@ -31,7 +31,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "shortDescription": "书巢 本地读书阅读器",
+    "shortDescription": "栖页 本地读书阅读器",
     "longDescription": "支持自有书源规则与 Legado 书源导入转换的双端阅读器",
     "icon": [
       "icons/32x32.png",

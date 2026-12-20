@@ -85,9 +85,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <img src={bookNest} alt="" className="h-10 w-10 rounded-[12px] shadow-sm" />
           <div className="min-w-0">
             <p className="text-[16px] font-semibold leading-none tracking-tight text-[var(--ux-ink)]">
-              BooBox
+              栖页
             </p>
-            <p className="mt-1.5 text-[11px] leading-none text-[var(--ux-ink-3)]">书巢 · 安静地读</p>
+            <p className="mt-1.5 text-[11px] leading-none text-[var(--ux-ink-3)]">BooBox · 安静地读</p>
           </div>
         </div>
 
