@@ -12,8 +12,29 @@ src-tauri/gen/android/.gradle
 src-tauri/gen/android/build
 src-tauri/gen/android/app/build
 src-tauri/gen/android/local.properties
+src-tauri/gen/android/keystore.properties
 *.keystore
 *.jks
 *.log
 *.tsbuildinfo
 src-tauri/gen/android/app/src/main/jniLibs
+
+# ONNX Runtime Android 预编译包（105MB 二进制，不入库，按需重新解压）
+src-tauri/ort-android/
+
+# Android / Gradle 构建产物与缓存
+src-tauri/gen/android/**/build/
+src-tauri/gen/android/.cxx/
+src-tauri/gen/android/buildSrc/.gradle/
+*.apk
+*.aab
+*.hprof
+
+# 编辑器 / 系统
+.idea/
+.vs/
+*.suo
+*.user
+*.swp
+Thumbs.db
+desktop.ini
