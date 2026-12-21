@@ -35,6 +35,7 @@ import { toast } from "@/store/toast";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
+import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { buildSpeakItems, createTtsPlayer, type TtsPlayerLike } from "@/lib/tts";
@@ -239,8 +240,8 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   pagedRef.current = settings.pageTurn !== "scroll";
   const viewportRef = useRef<HTMLDivElement>(null);
   const pagerRef = useRef<HTMLDivElement>(null);
-  const animRef = useRef<Animation | null>(null);
-  const prevXRef = useRef<number | null>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const pageStrip = useRef<PageStrip | null>(null);
 
   // ---------- 朗读 ----------
   const [ttsOn, setTtsOn] = useState(false);
@@ -262,6 +263,10 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   const manualSeek = useRef(false);
   const scrollSeek = useRef(false);
   const restartTimer = useRef<number | undefined>(undefined);
+  const cancelRestart = useCallback(() => {
+    window.clearTimeout(restartTimer.current);
+    restartTimer.current = undefined;
+  }, []);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   // 本章读完、要自动接下一章时置位；等新章节内容到了再起播
   const autoNextRef = useRef<number | null>(null);
@@ -307,7 +312,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         window.clearTimeout(progressTimerRef.current);
         progressTimerRef.current = null;
       }
-      window.clearTimeout(restartTimer.current);
+      cancelRestart();
       scrollSeek.current = false;
       manualSeek.current = false;
       if (playerRef.current?.state === "paused") setTtsOn(false);
@@ -336,7 +341,6 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         pageIdxRef.current = 0;
         setScrollProgress(0);
         scrollProgressRef.current = 0;
-        prevXRef.current = null;
         setContent(res);
         setFetchingChapter(false);
         const title = list[target]?.title ?? res.title;
@@ -768,7 +772,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     progressTimerRef.current = window.setTimeout(() => {
       progressTimerRef.current = null;
       void api.updateReadingProgress(bookId, idx, title, page, 0).catch(() => {});
-    }, 280);
+    }, 400);
     return () => {
       if (progressTimerRef.current) {
         window.clearTimeout(progressTimerRef.current);
@@ -804,71 +808,47 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     };
   }, [bookId]);
 
-  const layoutKey = `${singleW}|${columnGap}|${pageH}|${colsPerView}`;
-  const layoutKeyRef = useRef(layoutKey);
+  // 中间屏始终与视口对齐。整章只排版一次，滑动时不复制正文和选区。
+  const turnMode = visible && viewCount > 1 && (settings.pageTurn === "slide" || settings.pageTurn === "curl")
+    ? settings.pageTurn : "none";
   useLayoutEffect(() => {
-    if (layoutKeyRef.current !== layoutKey) {
-      layoutKeyRef.current = layoutKey;
-      prevXRef.current = null;
-      animRef.current?.cancel();
-      animRef.current = null;
-    }
-  }, [layoutKey]);
+    const layer = stripRef.current;
+    const article = pagerRef.current;
+    if (!layer || !article || !paged || !content || layoutPending || waitingForPosition) return;
+    const strip = new PageStrip(layer, article, stride * colsPerView, turnMode, pageIdxRef.current * stride);
+    pageStrip.current = strip;
+    return () => {
+      strip.destroy();
+      pageStrip.current = null;
+    };
+  }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode]);
 
-  // 翻页位移（只改 transform，交给 GPU 合成）
   useLayoutEffect(() => {
-    if (!paged || contentLoading || waitingForPosition || !content) {
-      prevXRef.current = null;
-      animRef.current?.cancel();
-      animRef.current = null;
-      return;
-    }
-    const el = pagerRef.current;
-    if (!el) return;
-    const x = pageIdx * stride;
-    const from = prevXRef.current;
-    prevXRef.current = x;
-    animRef.current?.cancel();
-    animRef.current = null;
-    if (!visible || document.hidden || from === null || from === x || settings.pageTurn === "none") {
-      el.style.transform = `translate3d(${-x}px, 0, 0)`;
-      return;
-    }
-    const dir = x > from ? 1 : -1;
-    const curl = settings.pageTurn === "curl";
-    const frames: Keyframe[] = curl
-      ? [
-          {
-            transform: `translate3d(${-from}px, 0, 0) rotateY(${dir * 8}deg)`,
-            filter: "brightness(0.94)",
-          },
-          { transform: `translate3d(${-x}px, 0, 0) rotateY(0deg)`, filter: "brightness(1)" },
-        ]
-      : [
-          { transform: `translate3d(${-from}px, 0, 0)` },
-          { transform: `translate3d(${-x}px, 0, 0)` },
-        ];
-    animRef.current = el.animate(frames, {
-      duration: curl ? 420 : 300,
-      easing: "cubic-bezier(.22,1,.36,1)",
-      fill: "forwards",
-    });
-  }, [visible, pageIdx, stride, paged, settings.pageTurn, contentLoading, waitingForPosition, content]);
+    pageStrip.current?.moveTo(pageIdx * stride);
+  }, [pageIdx, stride]);
 
   const restartRef = useRef<() => void>(() => {});
   const scheduleRestart = useCallback((delay: number) => {
-    window.clearTimeout(restartTimer.current);
+    cancelRestart();
     if (playerRef.current?.state === "playing" || playerRef.current?.state === "buffering") {
       playerRef.current.stop();
       setSpeakPara(-1);
     }
-    restartTimer.current = window.setTimeout(() => {
+    const resume = () => {
+      if (restartTimer.current !== ticket) return;
       restartTimer.current = undefined;
       scrollSeek.current = false;
       restartRef.current();
+    };
+    const ticket = window.setTimeout(() => {
+      const animation = pageStrip.current?.animation;
+      // 动画结束后再测量起读字符。转场被新手势取消时仅最新请求可生效。
+      if (animation) void animation.finished.then(resume, resume);
+      else resume();
     }, delay);
-  }, []);
-  useEffect(() => () => window.clearTimeout(restartTimer.current), []);
+    restartTimer.current = ticket;
+  }, [cancelRestart]);
+  useEffect(() => cancelRestart, [cancelRestart]);
 
   const turnPage = useCallback(
     (dir: number) => {
@@ -1120,7 +1100,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
       }
       autoNextRef.current = null;
       speakChapterRef.current = currentIdxRef.current;
-      window.clearTimeout(restartTimer.current);
+      cancelRestart();
       scrollSeek.current = false;
       const items = buildSpeakItems(paragraphs, firstVisible());
       if (items.length === 0) {
@@ -1154,11 +1134,11 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   useEffect(() => {
     if (!manualSeek.current) return;
     manualSeek.current = false;
-    scheduleRestart(settings.pageTurn === "curl" ? 440 : 100);
-  }, [pageIdx, scheduleRestart, settings.pageTurn]);
+    if (ttsOn) scheduleRestart(70);
+  }, [pageIdx, scheduleRestart, ttsOn]);
 
   const stopSpeak = useCallback(() => {
-    window.clearTimeout(restartTimer.current);
+    cancelRestart();
     scrollSeek.current = false;
     playerRef.current?.stop();
     if (currentPlayer === playerRef.current) currentPlayer = null;
@@ -1488,7 +1468,6 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
       >
         <div
           className={paged ? "absolute inset-0 overflow-hidden" : "h-full"}
-          style={paged ? { perspective: "1600px" } : undefined}
         >
           <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
             <div className="reader-paper-texture" />
@@ -1548,7 +1527,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
             }
           >
             <div
-              className={paged ? "absolute z-10 overflow-hidden" : "contents"}
+              className={paged ? "absolute z-10 overflow-clip" : "contents"}
               style={
                 paged
                   ? {
@@ -1560,6 +1539,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
                   : undefined
               }
             >
+            <div ref={stripRef} className={paged ? "absolute top-0 h-full w-full overflow-clip [contain:paint]" : "contents"}>
             <article
               ref={pagerRef as React.RefObject<HTMLElement>}
               className={
@@ -1579,9 +1559,6 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
                       columnFill: "auto" as const,
                       ...typographyStyle,
                       ...readerArticleVars,
-                      willChange: "transform",
-                      transform: `translate3d(${-pageIdx * stride}px, 0, 0)`,
-                      backfaceVisibility: "hidden",
                     }
                   : {
                       maxWidth: Number.isFinite(widthLimit) ? widthLimit + pageMarginLeft + pageMarginRight : undefined,
@@ -1673,6 +1650,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
             </div>
           )}
         </article>
+            </div>
             </div>
           </main>
         </div>
