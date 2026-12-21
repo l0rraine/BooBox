@@ -38,3 +38,5 @@ npm run tauri -- android build --debug --apk --target aarch64
 Windows 安装包位于 `src-tauri/target/release/bundle/`，APK 位于 `src-tauri/gen/android/app/build/outputs/apk/`。
 
 本机快速构建用 `npm run build:fast`，可追加 `-- exe` 或 `-- arm64` 单独构建。Android 需先完成常规构建并备好 ARM64 版 ONNX Runtime。
+
+快速构建按本机最新正式标签自动编号，例如 `v0.1.1` 之后依次生成 `0.1.2-local.1`、`0.1.2-local.2`。同一次构建的两端版本一致，单独构建也占用一个编号。计数保存在本地 Git 目录，清理 target 不影响，失败的构建可能跳号。每两个正式版本之间预留 999 个本地编号。换电脑或重新克隆后请同步标签并保留原 Git 目录中的 `boobox-local-code`，以便继续覆盖安装。

@@ -54,7 +54,9 @@ fn select(release: Release, installed: &str, android: bool) -> Result<Option<Upd
         .strip_prefix('v')
         .and_then(version)
         .context("发布版本号无效")?;
-    if next <= version(installed).context("本机版本号无效")? {
+    let local = installed.split_once("-local.");
+    let current = version(local.map_or(installed, |(v, _)| v)).context("本机版本号无效")?;
+    if next < current || (next == current && local.is_none()) {
         return Ok(None);
     }
     let platform = if android {
@@ -108,7 +110,7 @@ async fn latest() -> Result<Option<Update>> {
     let release = res.error_for_status()?.json().await?;
     select(
         release,
-        env!("CARGO_PKG_VERSION"),
+        option_env!("BOOBOX_VERSION_NAME").unwrap_or(env!("CARGO_PKG_VERSION")),
         cfg!(target_os = "android"),
     )
 }
@@ -208,6 +210,8 @@ mod tests {
     fn release_selection() {
         assert!(select(example(), "0.9.9", true).unwrap().is_some());
         assert!(select(example(), "0.10.0", true).unwrap().is_none());
+        assert!(select(example(), "0.10.0-local.3", true).unwrap().is_some());
+        assert!(select(example(), "0.10.1-local.1", true).unwrap().is_none());
         assert!(select(example(), "1.0.0", true).unwrap().is_none());
         assert!(select(example(), "0.1.0", false).is_err());
         assert!(version("1.0.0/../").is_none());

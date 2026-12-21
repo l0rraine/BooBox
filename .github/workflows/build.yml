@@ -18,14 +18,10 @@ jobs:
       name: ${{ steps.tag.outputs.name }}
       code: ${{ steps.tag.outputs.code }}
     steps:
+      - uses: actions/checkout@v6
+      - run: node --test .github/build-version.test.cjs
       - id: tag
-        shell: bash
-        run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || exit 1
-          code=$((BASH_REMATCH[1]*1000000 + BASH_REMATCH[2]*1000 + BASH_REMATCH[3]))
-          ((code > 0 && code <= 2100000000)) || exit 1
-          echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
+        run: node .github/build-version.cjs
 
   windows:
     needs: version

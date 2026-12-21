@@ -11,6 +11,22 @@ function Invoke-BuildStep([string]$Name, [scriptblock]$Command) {
     Write-Host ("{0}: {1:N1}s" -f $Name, $timer.Elapsed.TotalSeconds)
 }
 
+$gitDir = git rev-parse --git-common-dir
+if ($LASTEXITCODE -ne 0) { throw 'Run inside a Git checkout.' }
+$counter = Join-Path (Resolve-Path -LiteralPath $gitDir).Path 'boobox-local-code'
+$lock = [IO.File]::Open("$counter.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+$previousConfig = $env:TAURI_CONFIG
+$previousName = $env:BOOBOX_VERSION_NAME
+$previousCode = $env:BOOBOX_VERSION_CODE
+try {
+$buildJson = node .github/build-version.cjs --local $counter
+if ($LASTEXITCODE -ne 0) { throw 'Could not reserve local version.' }
+$version = $buildJson | ConvertFrom-Json
+$env:BOOBOX_VERSION_NAME = $version.name
+$env:BOOBOX_VERSION_CODE = [string]$version.code
+$env:TAURI_CONFIG = @{ version = $version.name } | ConvertTo-Json -Compress
+Write-Host "Local build: $($version.name) (Android $($version.code))"
+
 # Vite recreates dist. Preserve timestamps only for byte-identical assets
 # so Cargo can reuse the embedded frontend on a no-change build.
 $previous = @{}
@@ -63,3 +79,11 @@ Invoke-BuildStep 'APK' {
     .\gradlew.bat :app:assembleArm64Release -x rustBuildArm64Release -PbooboxFast=true --build-cache --console=plain
 }
 Get-ChildItem app/build/fast/outputs/apk/arm64/release/*.apk | Select-Object FullName, Length
+
+} finally {
+    $env:TAURI_CONFIG = $previousConfig
+    $env:BOOBOX_VERSION_NAME = $previousName
+    $env:BOOBOX_VERSION_CODE = $previousCode
+    $lock.Dispose()
+    Set-Location -LiteralPath $PSScriptRoot
+}
