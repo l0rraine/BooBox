@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -22,7 +23,7 @@ export function Sheet({
   footer?: React.ReactNode;
   className?: string;
 }) {
-  return (
+  return createPortal(
     <AnimatePresence>
       {open && (
         <motion.div
@@ -45,7 +46,7 @@ export function Sheet({
             exit={{ y: 30, opacity: 0, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 420, damping: 36 }}
             className={cn(
-              "relative z-10 flex max-h-[88vh] w-full flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] md:max-w-[520px] md:rounded-[26px]",
+              "relative z-10 flex min-w-0 max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] md:max-w-[520px] md:rounded-[26px]",
               className,
             )}
           >
@@ -74,7 +75,7 @@ export function Sheet({
                 </button>
               </div>
             )}
-            <div className="scroll-area min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-2 md:px-6">{children}</div>
+            <div className="scroll-area min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain [overflow-wrap:anywhere] px-5 pb-[max(20px,env(safe-area-inset-bottom))] pt-2 md:px-6">{children}</div>
             {footer && (
               <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--ux-line)] px-5 pb-[max(16px,env(safe-area-inset-bottom))] pt-3 md:px-6 md:pb-5">
                 {footer}
@@ -83,7 +84,7 @@ export function Sheet({
           </motion.div>
         </motion.div>
       )}
-    </AnimatePresence>
+    </AnimatePresence>, document.body,
   );
 }
 

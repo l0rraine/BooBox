@@ -25,6 +25,7 @@
     "@tauri-apps/plugin-fs": "^2.4.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.545.0",
     "motion": "^12.23.24",
     "react": "^19.2.0",

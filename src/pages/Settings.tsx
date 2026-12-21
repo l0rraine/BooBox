@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
@@ -89,7 +90,7 @@ function Segmented<T extends string | number>({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex rounded-full bg-[var(--ux-surface-2)] p-1">
+    <div className="flex min-w-0 flex-wrap rounded-2xl bg-[var(--ux-surface-2)] p-1">
       {options.map((o) => {
         const active = value === o.value;
         return (
@@ -99,7 +100,7 @@ function Segmented<T extends string | number>({
             disabled={disabled}
             onClick={() => onChange(o.value)}
             className={cn(
-              "h-8 whitespace-nowrap rounded-full px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
+              "min-h-8 rounded-full px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
               active
                 ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm"
                 : "text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
@@ -143,6 +144,8 @@ export function SettingsPage() {
 /* ============================== 设置主页 ============================== */
 
 function SettingsHome() {
+  const [version, setVersion] = useState("");
+  useEffect(() => { void getVersion().then(setVersion).catch(() => {}); }, []);
   const navigate = useNavigate();
   const settings = useAppStore((s) => s.settings);
   const overview = useAppStore((s) => s.overview);
@@ -167,7 +170,7 @@ function SettingsHome() {
   const overrideCount = sources.filter((s) => s.rule.guardMode && s.rule.guardMode !== "inherit").length;
 
   return (
-    <div className="page-enter mx-auto max-w-2xl">
+    <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere]">
       <header className="mb-4 md:mb-8">
         <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">设置</h1>
         <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">外观、阅读默认、朗读与缓存</p>
@@ -325,7 +328,7 @@ function SettingsHome() {
         />
       </section>
 
-      <p className="mt-8 text-center text-[11px] text-[var(--ux-ink-3)]">BooBox · 栖页 v0.1.0</p>
+      <p className="mt-8 text-center text-[11px] text-[var(--ux-ink-3)]">BooBox · 栖页 {version && `v${version}`}</p>
     </div>
   );
 }
@@ -436,11 +439,11 @@ function TtsSection() {
       });
     }
     if (provider === "mimo") {
-      return [(settings.ttsVoice || "mimo_default")].map((v) => ({
+      return (currentModel?.voices.length ? currentModel.voices : ["mimo_default"]).map((v) => ({
         value: v,
         label: v === "mimo_default" ? "MiMo 默认音色" : v,
         sub: "在线合成 · 音质自然",
-        tag: "旁白" as const,
+        tag: (v === "mimo_default" ? "旁白" : ["冰糖", "茉莉", "Mia", "Chloe"].includes(v) ? "女声" : "男声") as "旁白" | "女声" | "男声",
       }));
     }
     const list = currentModel?.voices ?? [];
@@ -554,7 +557,7 @@ function TtsSection() {
   const KNOWN: Record<string, { name: string; desc: string }> = {
     hojo40: { name: "Hojo 40M 本地", desc: "约 40MB，低功耗快速推理，适合日常手机本地听书" },
     hojo80: { name: "Hojo 80M 本地", desc: "约 80MB，更自然的韵律与停顿，推荐旗舰机型" },
-    mimo: { name: "MiMo 在线", desc: "云端 MiMo 合成服务，填入 API Key 即可使用" },
+    mimo: { name: "MiMo 2.5 在线", desc: "使用预置音色，填入 API Key 后可试听" },
     system: { name: "系统 TTS", desc: "调用系统原生语音引擎，零体积、即开即用" },
   };
 
@@ -579,7 +582,7 @@ function TtsSection() {
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
 
   return (
-    <div className="page-enter mx-auto max-w-2xl pb-4">
+    <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="朗读" desc="选择朗读引擎、音色与语速。朗读时可在阅读器底部悬浮条里随时暂停或调整。" />
 
       {/* 引擎 */}
@@ -587,7 +590,7 @@ function TtsSection() {
       <section className="mb-6 flex flex-col gap-2.5">
         {providerCards.map((p) => {
           const active = provider === p.id;
-          const model = models.find((m) => m.id === p.id);
+          const model = p.id === "mimo" || p.id === SYSTEM_TTS_ID ? undefined : models.find((m) => m.id === p.id);
           return (
             <div
               key={p.id}
@@ -732,6 +735,12 @@ function TtsSection() {
       {isLocal && (
         <>
           <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地推理参数 (ONNX)</p>
+          <div className="mb-3 flex flex-wrap gap-2">
+            {([["平稳", 0.65, 0.88], ["自然", 0.8, 0.95], ["生动", 0.93, 0.97]] as const).map(([label, temperature, topP]) =>
+              <button key={label} className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
+                aria-pressed={currentParams.temperature === temperature && currentParams.topP === topP}
+                onClick={() => void saveParams({ temperature, topP })}>{label}</button>)}
+          </div>
           <section className="paper-card mb-4 space-y-4 p-5">
             <ParamSlider
               label="Temperature"
@@ -852,7 +861,7 @@ function TtsSection() {
             placeholder="搜索音色名称或风格…"
             className="h-10 w-full shrink-0 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
           />
-          <div className="no-scrollbar mb-2 mt-3 flex shrink-0 gap-1.5 overflow-x-auto">
+          <div className="mb-2 mt-3 flex flex-wrap gap-1.5">
             {(
               [
                 ["all", "全部"],
@@ -1010,7 +1019,7 @@ function StorageSection() {
   const coverBytes = overview.coverBytes ?? 0;
 
   return (
-    <div className="page-enter mx-auto max-w-2xl pb-4">
+    <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="正文与缓存" desc="已缓存的正文可离线阅读；封面缩略图会随浏览自动缓存。清理不会影响书架、书源与阅读进度。" />
 
       {/* 请求策略 */}
@@ -1304,7 +1313,7 @@ function GuardSection() {
   };
 
   return (
-    <div className="page-enter mx-auto max-w-2xl pb-4">
+    <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="站点守卫与 Cookie" desc="遇到 Cloudflare 等站点人机验证时，按策略检测并弹出验证窗口；单个书源可在详情页单独覆盖，登录 Cookie 也可在书源详情页管理。" />
 
       {/* 内置检测器 */}
@@ -1538,6 +1547,42 @@ function GuardSection() {
 }
 
 
+function LegadoImport() {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof api.importLegadoBackup>>>();
+  const choose = async () => {
+    setBusy(true);
+    setResult(undefined);
+    try {
+      const file = await open({ multiple: false, title: "选择 Legado 备份", filters: [{ name: "Legado", extensions: ["zip"] }] });
+      if (!file || typeof file !== "string") return;
+      const report = await api.importLegadoBackup(file);
+      setResult(report);
+      await useAppStore.getState().refreshAll();
+    } catch (error) {
+      toast.error("备份导入失败", cleanError(error));
+    } finally { setBusy(false); }
+  };
+  return (
+    <section className="paper-card mb-5 p-5 text-sm">
+      <h3 className="font-semibold">导入 Legado / 阅读 Sigma 备份</h3>
+      <p className="my-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+        合并书源、书架和分组，跳过已有记录。多分组书籍取首个匹配分组。缺失书源的书籍仍会保留，需手动换源。不会复制本地书籍文件。
+      </p>
+      <button type="button" disabled={busy} onClick={choose} className="rounded-xl bg-[var(--ux-accent)] px-4 py-2 text-[var(--ux-on-accent)]">
+        {busy ? "正在导入…" : "选择 ZIP 备份"}
+      </button>
+      {result && <div role="status" className="mt-3 space-y-1 text-xs">
+        <p>新增 {result.books} 本书、{result.groups} 个分组、{result.sources} 个书源。跳过 {result.skipped} 项，待换源 {result.unmatched} 本。</p>
+        {!!result.issues.length && <details>
+          <summary>查看 {result.issues.length} 条兼容提示与失败记录</summary>
+          <ul className="mt-2 max-h-52 space-y-1 overflow-y-auto">{result.issues.map((msg,i) => <li key={i}>{msg}</li>)}</ul>
+        </details>}
+      </div>}
+    </section>
+  );
+}
+
 function BackupSection() {
   const settings = useAppStore((s) => s.settings);
   const persistSettings = useAppStore((s) => s.persistSettings);
@@ -1671,9 +1716,10 @@ function BackupSection() {
   const lastText = lastAt > 0 ? `上次备份：${new Date(lastAt).toLocaleString()}` : "尚未备份";
 
   return (
-    <div className="page-enter mx-auto max-w-2xl pb-4">
+    <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="备份与恢复" desc="备份包含书源、书架、目录缓存与全部设置（不含已下载的朗读模型与自定义字体文件）。恢复会覆盖当前数据。" />
 
+      <LegadoImport />
       {/* 本地备份 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
       <section className="paper-card mb-5 p-5">

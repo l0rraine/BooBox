@@ -706,6 +706,28 @@ pub struct SynthOut {
 }
 
 /// 合成一段文字。本地档位第一次调用会加载模型（20 秒量级），前端应给等待提示。
+fn hojo_phrases(text: &str) -> Vec<(&str, bool)> {
+    static ELLIPSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"(?:…+|[.。．]{3,}|⋯+)").unwrap());
+    let mut result = Vec::new();
+    let mut start = 0;
+    for m in ELLIPSIS.find_iter(text) {
+        result.push((text[start..m.start()].trim(), true));
+        start = m.end();
+    }
+    if start < text.len() {
+        result.push((text[start..].trim(), false));
+    }
+    result
+}
+
+#[test]
+fn hojo_pause_boundaries() {
+    assert_eq!(hojo_phrases("等等……真的？"), vec![("等等",true), ("真的？",false)]);
+    assert_eq!(hojo_phrases("……"), vec![("",true)]);
+    assert_eq!(hojo_phrases("3.14..."), vec![("3.14",true)]);
+}
+
 #[tauri::command]
 pub async fn tts_synth(
     app: AppHandle,
@@ -799,30 +821,42 @@ pub async fn tts_synth(
         }
 
         let t0 = Instant::now();
-        let (samples, first_ms) = match guard.as_mut().expect("just loaded") {
-            Loaded::H40 { model, .. } => {
-                let voice = if voice.is_empty() {
-                    model
-                        .voices()
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| "模型里没有可用音色".to_string())?
-                } else {
-                    voice
+        let mut samples = Vec::new();
+        let mut first_ms = 0;
+        for (phrase, pause) in hojo_phrases(&text) {
+            if phrase.chars().any(char::is_alphanumeric) {
+                let (part, elapsed) = match guard.as_mut().expect("just loaded") {
+                    Loaded::H40 { model, .. } => {
+                        let voice = if voice.is_empty() {
+                            model
+                                .voices()
+                                .first()
+                                .cloned()
+                                .ok_or_else(|| "模型里没有可用音色".to_string())?
+                        } else {
+                            voice.clone()
+                        };
+                        let (samples, stats) = model
+                            .synthesize(phrase, &voice, temperature, top_p, rep_penalty, max_new, seed)
+                            .map_err(|e| format!("合成失败: {e}"))?;
+                        let first = stats.prefill_ms as u64;
+                        (samples, first)
+                    }
+                    Loaded::H80 { model, .. } => {
+                        let (samples, first) = model
+                            .synthesize(phrase, &voice, temperature, top_p, rep_penalty, max_new, seed)
+                            .map_err(|e| format!("合成失败: {e}"))?;
+                        (samples, first)
+                    }
                 };
-                let (samples, stats) = model
-                    .synthesize(&text, &voice, temperature, top_p, rep_penalty, max_new, seed)
-                    .map_err(|e| format!("合成失败: {e}"))?;
-                let first = stats.prefill_ms as u64;
-                (samples, first)
+                if first_ms == 0 { first_ms = elapsed; }
+                samples.extend(part);
             }
-            Loaded::H80 { model, .. } => {
-                let (samples, first) = model
-                    .synthesize(&text, &voice, temperature, top_p, rep_penalty, max_new, seed)
-                    .map_err(|e| format!("合成失败: {e}"))?;
-                (samples, first)
+            if pause {
+                samples.resize(samples.len() + SAMPLE_RATE as usize / 2, 0.0);
             }
-        };
+        }
+        if samples.is_empty() { samples.resize(SAMPLE_RATE as usize / 5, 0.0); }
         let samples = apply_speed(samples, speed);
         let audio_ms = (samples.len() as u64) * 1000 / SAMPLE_RATE as u64;
         Ok(SynthOut {

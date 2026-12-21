@@ -12,6 +12,7 @@ const ENDPOINT: &str = "https://api.xiaomimimo.com/v1/chat/completions";
 
 /// 预置音色（中文四个 + 英文四个）
 pub const VOICES: &[(&str, &str)] = &[
+    ("mimo_default", "默认"),
     ("冰糖", "中文 · 女"),
     ("茉莉", "中文 · 女"),
     ("苏打", "中文 · 男"),

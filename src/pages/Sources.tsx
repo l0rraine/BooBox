@@ -21,6 +21,21 @@ import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import type { ImportResult, SourceRecord } from "@/lib/types";
 
+async function readCode(image: ImageBitmap | HTMLVideoElement) {
+  const { default: decode } = await import("jsqr");
+  const [w, h] = image instanceof HTMLVideoElement
+    ? [image.videoWidth, image.videoHeight] : [image.width, image.height];
+  if (!w || !h) return;
+  const scale = Math.min(1, 960 / Math.max(w, h));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext("2d")!;
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return decode(frame.data, frame.width, frame.height)?.data.trim();
+}
+
 type ImportMode = "paste" | "url" | "qr";
 
 const IMPORT_TITLES: Record<ImportMode, string> = {
@@ -32,8 +47,16 @@ const IMPORT_TITLES: Record<ImportMode, string> = {
 const IMPORT_DESCS: Record<ImportMode, string> = {
   paste: "支持 BooBox 原生规则与 Legado 书源 JSON，导入后自动转换。",
   url: "从远程地址拉取 JSON 文本后导入，适合书源合集订阅链接。",
-  qr: "选择二维码图片识别书源链接，或直接粘贴二维码里的内容。",
+  qr: "扫描二维码、选择图片或粘贴内容，确认后导入。",
 };
+
+const segmenter = typeof Intl.Segmenter === "function"
+  ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+function initial(name: string) {
+  const value = name.trim();
+  return segmenter?.segment(value).containing(0)?.segment ?? Array.from(value)[0];
+}
 
 function hostOf(url: string): string {
   try {
@@ -110,8 +133,11 @@ export function SourcesPage() {
     }
   };
 
-  const doImportPayload = async (payload: string, closeAfter = false) => {
-    const text = payload.trim();
+  const doImportPayload = async (payload: string) => {
+    let text = payload.trim();
+    if (/^legado:\/\/import\/booksource\?/i.test(text)) {
+      text = new URLSearchParams(text.split("?")[1]).get("src") ?? "";
+    };
     if (!text) {
       toast.error("内容为空", "请先粘贴书源 JSON 或地址");
       return;
@@ -125,11 +151,19 @@ export function SourcesPage() {
         body = await api.fetchSourceText(text);
       }
       const res = await api.importLegadoSource(body);
-      setResult(res);
+      setResult(res.imported.length ? null : res);
       await refreshSources();
       if (res.imported.length > 0) {
-        toast.success(`已导入 ${res.imported.length} 个书源`, res.errors.length > 0 ? `${res.errors.length} 项失败` : undefined);
-        if (closeAfter) setImportOpen(false);
+        const notices = [];
+        if (res.errors.length) notices.push(`${res.errors.length} 项失败`);
+        if (res.skipped.length) notices.push(`跳过 ${res.skipped.length} 项`);
+        const disabled = res.imported.filter(item => item.enabled === false).length;
+        if (disabled) notices.push(`${disabled} 个未启用，请查看书源详情`);
+        toast.success(`已导入 ${res.imported.length} 个书源`, notices.join(" · ") || undefined);
+        setImportOpen(false);
+        setPasteText("");
+        setUrl("");
+        setQrText("");
       } else if (res.errors.length > 0) {
         toast.error("导入失败", res.errors[0]);
       } else {
@@ -142,54 +176,56 @@ export function SourcesPage() {
     }
   };
 
-  const doImportUrl = async () => {
-    const u = url.trim();
-    if (!u) return;
-    setBusy(true);
-    setResult(null);
-    try {
-      const text = await api.fetchSourceText(u);
-      const res = await api.importLegadoSource(text);
-      setResult(res);
-      await refreshSources();
-      if (res.imported.length > 0) toast.success(`已导入 ${res.imported.length} 个书源`);
-      else if (res.errors.length > 0) toast.error("导入失败", res.errors[0]);
-      else toast.info("没有可导入的书源", res.skipped[0] ?? "内容已存在");
-    } catch (e) {
-      toast.error("网址导入失败", cleanError(e));
-    } finally {
-      setBusy(false);
+  const doImportUrl = () => doImportPayload(url);
+  const [scanning, setScanning] = useState(false);
+  const preview = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    if (!scanning || !importOpen || mode !== "qr") return;
+    let stopped = false;
+    let stream: MediaStream | undefined;
+    let timer: number | undefined;
+    const stop = () => stream?.getTracks().forEach(track => track.stop());
+    const scan = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } } });
+        if (stopped || !preview.current) return stop();
+        const video = preview.current;
+        video.srcObject = stream;
+        await video.play();
+        const frame = async () => {
+          if (stopped) return;
+          const code = await readCode(video);
+          if (stopped) return;
+          if (code) {
+            setScanning(false);
+            setQrText(code);
+          } else timer = window.setTimeout(() => void frame().catch(fail), 200);
+        };
+        await frame();
+      } catch { fail(); }
+    };
+    function fail() {
+      if (stopped) return;
+      setScanning(false);
+      setQrNote("无法使用相机，请检查相机权限或选择二维码图片。");
     }
-  };
+    void scan();
+    return () => { stopped = true; clearTimeout(timer); stop(); };
+  }, [scanning, mode, importOpen]);
 
-  /** 扫码导入：优先用浏览器内置 BarcodeDetector 识别二维码图片；不支持时引导粘贴二维码内容 */
   const decodeQrFile = async (file: File) => {
     setQrNote("");
-    const BD = (window as unknown as {
-      BarcodeDetector?: new (o?: { formats: string[] }) => { detect: (src: ImageBitmapSource) => Promise<{ rawValue: string }[]> };
-    }).BarcodeDetector;
-    if (!BD) {
-      setQrNote("当前系统不支持图片识码，请在扫码后把二维码里的链接或文本粘贴到下方直接导入。");
-      return;
-    }
     setBusy(true);
     try {
       const bitmap = await createImageBitmap(file);
-      const detector = new BD({ formats: ["qr_code"] });
-      const codes = await detector.detect(bitmap);
-      bitmap.close?.();
-      if (codes.length === 0) {
-        setQrNote("图片里没有识别到二维码，请换一张更清晰的图片。");
-        return;
-      }
-      const raw = codes[0].rawValue.trim();
-      setQrText(raw);
-      await doImportPayload(raw, false);
+      try {
+        const raw = await readCode(bitmap);
+        if (raw) setQrText(raw);
+        else setQrNote("未识别到二维码，请换一张更清晰的图片。");
+      } finally { bitmap.close(); }
     } catch (e) {
-      setQrNote(`识别失败：${cleanError(e)}`);
-    } finally {
-      setBusy(false);
-    }
+      setQrNote(cleanError(e));
+    } finally { setBusy(false); }
   };
 
   return (
@@ -297,8 +333,8 @@ export function SourcesPage() {
                   !s.enabled && "opacity-60",
                 )}
               >
-                <span className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[15px] font-semibold text-[var(--ux-accent)]">
-                  {s.name.trim().charAt(0) || <Globe className="h-[19px] w-[19px]" />}
+                <span style={{ fontFamily: 'system-ui, "Segoe UI Emoji", "Noto Color Emoji"' }} className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[15px] font-semibold text-[var(--ux-accent)]">
+                  {initial(s.name) || <Globe className="h-[19px] w-[19px]" />}
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -322,6 +358,7 @@ export function SourcesPage() {
                     )}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">{hostOf(s.url)}</p>
+                  <p className="mt-0.5 text-[10px] text-[var(--ux-ink-3)]">{new Date(s.createdAt).toLocaleDateString()} 导入</p>
                 </div>
                 <div onClick={(e) => e.stopPropagation()} className="shrink-0">
                   <Switch
@@ -340,7 +377,7 @@ export function SourcesPage() {
       <Sheet
         open={importOpen}
         onClose={() => {
-          if (!busy) setImportOpen(false);
+          if (!busy) { setScanning(false); setImportOpen(false); }
         }}
         title={IMPORT_TITLES[mode]}
         description={IMPORT_DESCS[mode]}
@@ -350,7 +387,7 @@ export function SourcesPage() {
             <textarea
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
-              rows={8}
+              rows={6} style={{ height: "clamp(80px, 26dvh, 200px)" }}
               placeholder="粘贴书源 JSON（单个对象或数组），也可以直接粘贴一个 http(s) 书源订阅地址"
               className="w-full resize-none rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3.5 font-mono text-xs leading-relaxed text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
             />
@@ -394,6 +431,11 @@ export function SourcesPage() {
 
         {mode === "qr" && (
           <div>
+            {scanning && <video ref={preview} muted playsInline autoPlay className="mb-2 h-[28dvh] w-full rounded-2xl bg-black object-contain" />}
+            <button disabled={busy} className="mb-3 h-11 w-full rounded-full bg-[var(--ux-accent)] text-sm text-[var(--ux-on-accent)]"
+              onClick={() => { setQrNote(""); setQrText(""); setScanning(!scanning); }}>
+              {scanning ? "关闭相机" : "打开相机扫码"}
+            </button>
             <input
               ref={qrInputRef}
               type="file"
@@ -407,9 +449,9 @@ export function SourcesPage() {
             />
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || scanning}
               onClick={() => qrInputRef.current?.click()}
-              className="flex w-full flex-col items-center justify-center gap-2 rounded-[20px] border border-dashed border-[var(--ux-line-2)] bg-[var(--ux-surface-2)] py-8 text-[var(--ux-ink-2)]"
+              className="flex w-full flex-col items-center justify-center gap-2 rounded-[20px] border border-dashed border-[var(--ux-line-2)] bg-[var(--ux-surface-2)] py-3 text-[var(--ux-ink-2)]"
             >
               {busy ? <Loader2 className="h-6 w-6 animate-spin text-[var(--ux-accent)]" /> : <ImageUp className="h-6 w-6 text-[var(--ux-accent)]" />}
               <span className="text-xs font-medium">{busy ? "正在识别二维码…" : "选择二维码图片识别"}</span>
@@ -431,7 +473,7 @@ export function SourcesPage() {
                 />
                 <button
                   type="button"
-                  disabled={busy || !qrText.trim()}
+                  disabled={busy || scanning || !qrText.trim()}
                   onClick={() => void doImportPayload(qrText)}
                   className="h-10 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
                 >
@@ -447,11 +489,6 @@ export function SourcesPage() {
             <p className="text-xs font-semibold text-[var(--ux-ink)]">
               导入结果：成功 {result.imported.length} · 跳过 {result.skipped.length} · 失败 {result.errors.length}
             </p>
-            {result.imported.length > 0 && (
-              <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--ux-mint)]">
-                {result.imported.map((r) => r.name).join("、")}
-              </p>
-            )}
             {result.skipped.length > 0 && (
               <ul className="mt-1.5 space-y-0.5 text-[11px] text-[var(--ux-ink-2)]">
                 {result.skipped.slice(0, 3).map((s, i) => (
@@ -465,20 +502,6 @@ export function SourcesPage() {
                   <li key={i} className="break-words">{s}</li>
                 ))}
               </ul>
-            )}
-            {result.imported.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setImportOpen(false);
-                  setPasteText("");
-                  setUrl("");
-                  setResult(null);
-                }}
-                className="mt-3 h-9 w-full rounded-full bg-[var(--ux-accent)] text-xs font-medium text-[var(--ux-on-accent)]"
-              >
-                完成
-              </button>
             )}
           </div>
         )}

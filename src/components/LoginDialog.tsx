@@ -18,6 +18,14 @@ function isAndroid() {
   return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 }
 
+/** 光遇用脚本描述后台入口，只识别已知站点，不运行导入的代码。 */
+export function isGuangyuSource(raw: unknown) {
+  if (!raw || typeof raw !== "object") return false;
+  const { bookSourceUrl, jsLib } = raw as Record<string, unknown>;
+  return bookSourceUrl === "光遇聚合" && typeof jsLib === "string" &&
+    jsLib.includes("https://v1.qingtian618.com");
+}
+
 export function LoginDialog({
   open,
   record,
@@ -30,14 +38,15 @@ export function LoginDialog({
   onUpdated: (next: SourceRecord) => void;
 }) {
   const rule = record?.rule;
-  const savedLoginUrl = rule?.loginUrl ?? "";
+  const guangyu = isGuangyuSource(record?.raw);
+  const savedLoginUrl = rule?.loginUrl || (guangyu ? "https://v1.qingtian618.com/user" : "");
   const [url, setUrl] = useState(savedLoginUrl);
   const [busy, setBusy] = useState(false);
   const [clearing, setClearing] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setUrl(record?.rule?.loginUrl ?? "");
+      setUrl(savedLoginUrl);
       setBusy(false);
       setClearing(false);
     }
@@ -61,7 +70,8 @@ export function LoginDialog({
       const next = await api.startSourceLogin(record.id, target);
       onUpdated(next);
       const saved = (next.rule.cookies ?? []).filter((c) => c.origin === "login");
-      toast.success("登录状态已保存", `共 ${saved.length} 个 Cookie`);
+      if (saved.length > 0) toast.success("已保存网页登录状态", guangyu ? "该源的搜索仍依赖 Legado 脚本" : undefined);
+      else toast.info("已关闭网页", "未检测到可保存的登录状态");
       onOpenChange(false);
     } catch (e) {
       toast.error("登录未完成", cleanError(e));
@@ -86,14 +96,14 @@ export function LoginDialog({
 
   return (
     <Dialog open={open} onOpenChange={(v) => !busy && onOpenChange(v)}>
-      <DialogContent className="max-w-[520px] p-0">
+      <DialogContent className="max-h-[88dvh] w-[min(94vw,520px)] overflow-x-hidden overflow-y-auto p-0 [overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <LogIn className="h-4.5 w-4.5 text-[var(--ux-accent)]" />
-            书源登录
+            {guangyu ? "光遇用户后台" : "书源登录"}
           </DialogTitle>
           <DialogDescription>
-            在应用内打开登录页，登录完成后会自动采集 Cookie（含 HttpOnly）并保存到该书源，之后搜索、目录、正文请求都会带上登录态。
+            {guangyu ? "在应用内登录或管理账号。网页会话与 Legado 脚本登录不同，登录后仍无法使用脚本搜索。" : "通过内置网页登录，保存的登录状态仅用于该书源匹配的站点请求。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -110,10 +120,10 @@ export function LoginDialog({
               className="h-10 rounded-xl"
             />
             <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-              {rule?.loginUrl
+              {guangyu ? "默认使用书源内的第一条线路，可修改为其他可信线路。" : rule?.loginUrl
                 ? "已从书源 loginUrl 自动带入，可修改。"
                 : "该书源没有提供网页登录地址，请手动填写站点登录页地址。"}
-              书源的 loginUrl 若是 Legado JS 登录脚本（配合 loginUi 账号密码表单），BooBox 不执行 JS，需要在这里填写该站点的普通网页登录地址。
+
             </p>
           </div>
 
@@ -169,7 +179,7 @@ export function LoginDialog({
             </Button>
             <Button size="sm" onClick={() => void startLogin()} disabled={busy || !record}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
-              {busy ? "等待登录完成…" : "打开登录页"}
+              {busy ? "等待登录完成…" : guangyu ? "打开用户后台" : "打开登录页"}
             </Button>
           </div>
           {busy && (

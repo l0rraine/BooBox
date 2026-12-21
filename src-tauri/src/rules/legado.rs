@@ -632,6 +632,13 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
 }
 
 /// 把 Legado JSON 书源对象转换为 BooBox 规则。
+fn rule_object(value: &Value, key: &str) -> Value {
+    match value.get(key) {
+        Some(Value::String(json)) => serde_json::from_str(json).unwrap_or(Value::Null),
+        other => other.cloned().unwrap_or(Value::Null),
+    }
+}
+
 pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), String> {
     let name = req_str(value, "bookSourceName");
     let url = req_str(value, "bookSourceUrl");
@@ -708,7 +715,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     if search_url.contains("{{searchKey}}") {
         // 统一成 key 模板
     }
-    let search_rule_val = value.get("ruleSearch").cloned().unwrap_or(Value::Null);
+    let search_rule_val = rule_object(value, "ruleSearch");
     let list = parse_list_selector(&req_str(&search_rule_val, "bookList"), "ruleSearch.bookList", &mut report);
     let s_name = parse_field_rule(&req_str(&search_rule_val, "name"), "ruleSearch.name", &mut report)
         .unwrap_or_default();
@@ -731,7 +738,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     };
 
     // 详情
-    let info_val = value.get("ruleBookInfo").cloned().unwrap_or(Value::Null);
+    let info_val = rule_object(value, "ruleBookInfo");
     let book_info = BookInfoRule {
         name: parse_field_rule(&req_str(&info_val, "name"), "ruleBookInfo.name", &mut report),
         author: parse_field_rule(&req_str(&info_val, "author"), "ruleBookInfo.author", &mut report),
@@ -744,7 +751,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     };
 
     // 目录
-    let toc_val = value.get("ruleToc").cloned().unwrap_or(Value::Null);
+    let toc_val = rule_object(value, "ruleToc");
     let (toc_list, toc_reverse) =
         parse_list_selector_ex(&req_str(&toc_val, "chapterList"), "ruleToc.chapterList", &mut report);
     let toc_name = parse_field_rule(&req_str(&toc_val, "chapterName"), "ruleToc.chapterName", &mut report)
@@ -760,7 +767,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     };
 
     // 正文
-    let content_val = value.get("ruleContent").cloned().unwrap_or(Value::Null);
+    let content_val = rule_object(value, "ruleContent");
     let mut content = ContentRule {
         title: parse_field_rule(&req_str(&content_val, "title"), "ruleContent.title", &mut report),
         content: parse_field_rule(&req_str(&content_val, "content"), "ruleContent.content", &mut report)
@@ -827,7 +834,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let mut login_url: Option<String> = None;
     if !login_raw.is_empty() && login_raw != "/" {
         let trimmed = login_raw.trim();
-        let is_js = trimmed.starts_with('<') || trimmed.contains("function") || trimmed.contains("java.");
+        let is_js = trimmed.starts_with('<') || trimmed.starts_with("@js:") || trimmed.contains("function") || trimmed.contains("java.");
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             login_url = Some(trimmed.to_string());
             report.summary.push(format!(
@@ -940,12 +947,17 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         });
     }
 
+    let raw_search = req_str(value, "searchUrl").trim().to_ascii_lowercase();
+    let scripted = raw_search.starts_with("<js>") || raw_search.starts_with("@js:");
+    if scripted {
+        report.warnings.insert(0, "搜索依赖 Legado JavaScript 环境，已停用该源。网页登录不能代替脚本运行环境。".into());
+    }
     let source = BookSource {
         format: "boobox/v1".into(),
         id,
         name,
         url: base,
-        enabled: value
+        enabled: !scripted && value
             .get("enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
@@ -981,6 +993,19 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripted_login_and_stringified_rules() {
+        let item = serde_json::json!({
+            "bookSourceName": "🔅示例", "bookSourceUrl": "示例",
+            "searchUrl": "<js>search()</js>", "loginUrl": "function login() {}",
+            "ruleSearch": "{\"bookList\":\".books\",\"name\":\"a@text\"}"
+        });
+        let (rule, report) = convert_legado(&item).unwrap();
+        assert!(!rule.enabled && rule.login_url.is_none());
+        assert_eq!(rule.search.list, ".books");
+        assert!(report.warnings[0].contains("JavaScript"));
+    }
 
     #[test]
     fn strips_options_and_parses_rule() {

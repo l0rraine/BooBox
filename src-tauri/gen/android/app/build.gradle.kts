@@ -41,8 +41,8 @@ android {
         applicationId = "com.boobox.reader"
         minSdk = 24
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = System.getenv("BOOBOX_VERSION_CODE")?.toInt() ?: tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
+        versionName = System.getenv("BOOBOX_VERSION_NAME") ?: tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     signingConfigs {
         if (hasKeystore) {

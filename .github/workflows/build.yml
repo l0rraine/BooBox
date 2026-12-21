@@ -2,7 +2,7 @@ name: Build BooBox
 
 on:
   push:
-  workflow_dispatch:
+    tags: ['v*.*.*']
 
 permissions:
   contents: read
@@ -12,7 +12,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.tag.outputs.name }}
+      code: ${{ steps.tag.outputs.code }}
+    steps:
+      - id: tag
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || exit 1
+          code=$((BASH_REMATCH[1]*1000000 + BASH_REMATCH[2]*1000 + BASH_REMATCH[3]))
+          ((code > 0 && code <= 2100000000)) || exit 1
+          echo "name=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: version
     name: Windows x64
     runs-on: windows-2022
     timeout-minutes: 60
@@ -29,6 +45,11 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci --replace-registry-host=always
+      - name: Set app version from tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.name }}
+        run: node .github/set-version.cjs
       - name: Build portable EXE
         run: npm run tauri -- build --ci --no-bundle --target x86_64-pc-windows-msvc
       - name: Include ONNX Runtime for offline reading
@@ -47,11 +68,15 @@ jobs:
           Copy-Item "runtime/$ort/ThirdPartyNotices.txt" portable/
       - uses: actions/upload-artifact@v6
         with:
-          name: BooBox-Windows-x64
+          name: BooBox-${{ github.ref_name }}-Windows-x64
           path: portable/
           if-no-files-found: error
 
   android:
+    needs: version
+    env:
+      BOOBOX_VERSION_NAME: ${{ needs.version.outputs.name }}
+      BOOBOX_VERSION_CODE: ${{ needs.version.outputs.code }}
     name: Android ARM64
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -73,6 +98,11 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci --replace-registry-host=always
+      - name: Set app version from tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.name }}
+        run: node .github/set-version.cjs
       - name: Prepare Android SDK and Gradle
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;26.1.10909125"
@@ -93,23 +123,44 @@ jobs:
           jni=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$jni"
           unzip -p ort.aar jni/arm64-v8a/libonnxruntime.so > "$jni/libonnxruntime.so"
-      - name: Create temporary test signing key
+      - name: Prepare release signing
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.jks" -storetype JKS -alias ci \
-            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 3650 \
-            -dname "CN=BooBox CI"
-          printf 'storeFile=%s/ci.jks\nkeyAlias=ci\npassword=android\n' "$RUNNER_TEMP" > src-tauri/gen/android/keystore.properties
+          if [[ -z "$KEYSTORE" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD before releasing."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          python3 - <<'PY'
+          import os, pathlib
+          def prop(s):
+              return ''.join('\\u' + s[i:i+2].hex() for i in range(0,len(s),2))
+          props = {'storeFile':os.environ['RUNNER_TEMP']+'/release.jks','keyAlias':os.environ['KEY_ALIAS'],'password':os.environ['KEY_PASSWORD']}
+          pathlib.Path('src-tauri/gen/android/keystore.properties').write_text(''.join(k+'='+prop(v.encode('utf-16-be'))+'\n' for k,v in props.items()))
+          PY
       - name: Build and verify APK
         run: |
           npm run tauri -- android build --ci --apk --split-per-abi --target aarch64
           apk=src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signers"
+          if [[ "$GITHUB_REPOSITORY" == "l0rraine/BooBox" ]]; then
+            grep -Fx 'Signer #1 certificate SHA-256 digest: 4470c296e0ebec3401ec350391e0abe5011507f4261686d44685370a5531f43c' "$RUNNER_TEMP/signers"
+          fi
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "versionCode='$BOOBOX_VERSION_CODE' versionName='${GITHUB_REF_NAME#v}'" "$RUNNER_TEMP/badging"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-files"
           grep -Fx 'lib/arm64-v8a/libboobox_lib.so' "$RUNNER_TEMP/apk-files"
           grep -Fx 'lib/arm64-v8a/libonnxruntime.so' "$RUNNER_TEMP/apk-files"
           cp "$apk" BooBox-Android-arm64.apk
+      - name: Remove signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks" src-tauri/gen/android/keystore.properties
       - uses: actions/upload-artifact@v6
         with:
-          name: BooBox-Android-arm64
+          name: BooBox-${{ github.ref_name }}-Android-arm64
           path: BooBox-Android-arm64.apk
           if-no-files-found: error

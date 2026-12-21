@@ -14,9 +14,9 @@ import {
   XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { LoginDialog } from "@/components/LoginDialog";
+import { LoginDialog, isGuangyuSource } from "@/components/LoginDialog";
 import { Switch } from "@/components/ui/controls";
-import { Sheet } from "@/components/ui/sheet";
+import { Sheet, PromptSheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -57,6 +57,7 @@ export function SourceDetailPage() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [guardBusy, setGuardBusy] = useState(false);
+  const [newName, setNewName] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
 
   const [booksOpen, setBooksOpen] = useState(false);
@@ -250,8 +251,9 @@ export function SourceDetailPage() {
             <Globe className="h-6 w-6" />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <h1 className="truncate text-[21px] font-semibold tracking-tight text-[var(--ux-ink)]">{source.name}</h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="min-w-0 [overflow-wrap:anywhere] text-[19px] font-semibold tracking-tight text-[var(--ux-ink)]">{source.name}</h1>
+              <button className="text-xs text-[var(--ux-accent)]" onClick={() => setNewName(source.name)}>改名</button>
               {source.testOk === true ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-mint)]">
                   <CheckCircle2 className="h-3 w-3" />
@@ -268,7 +270,7 @@ export function SourceDetailPage() {
             </div>
             <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">{hostOf(source.url)}</p>
             <p className="mt-0.5 text-[11px] text-[var(--ux-ink-3)]">
-              格式 {rule.format || "未知"}
+              导入于 {new Date(source.createdAt).toLocaleString()} · {rule.format || "未知"}
               {source.testMsg ? ` · ${source.testMsg}` : ""}
             </p>
           </div>
@@ -382,13 +384,14 @@ export function SourceDetailPage() {
             {shelfBooks.length > 0 ? "批量换源 ›" : "0 本"}
           </span>
         </button>
+        <SourceLoginNotice raw={source.raw} />
         <button
           type="button"
           onClick={() => setLoginOpen(true)}
           className="flex w-full items-center justify-between gap-3 border-t border-[var(--ux-line)] px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)] md:px-6"
         >
           <span className="min-w-0">
-            <span className="block text-[14px] font-medium text-[var(--ux-ink)]">网页登录 / Cookie</span>
+            <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
             <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
               已保存 {(source.rule.cookies ?? []).length} 条会话凭证
             </span>
@@ -447,11 +450,21 @@ export function SourceDetailPage() {
         </button>
       </section>
 
+      <PromptSheet open={newName !== null} title="修改书源名称" value={newName ?? ""}
+        onChange={setNewName} onClose={() => setNewName(null)}
+        onConfirm={async () => {
+          if (!newName?.trim()) return;
+          try {
+            setSource(await api.renameSource(source.id, newName.trim()));
+            setNewName(null);
+            await Promise.all([refreshSources(), refreshBookshelf()]);
+          } catch (e) { toast.error("改名失败", cleanError(e)); }
+        }} />
       <LoginDialog
         open={loginOpen}
         record={source}
         onOpenChange={setLoginOpen}
-        onUpdated={(next) => setSource(next)}
+        onUpdated={(next) => { setSource(next); void refreshSources(); }}
       />
 
       {/* 该书源下的书籍：批量换源 */}
@@ -556,4 +569,22 @@ export function SourceDetailPage() {
       />
     </div>
   );
+}
+function SourceLoginNotice({ raw }: { raw: unknown }) {
+  if (!raw || typeof raw !== "object") return null;
+  const { loginUi, loginUrl, searchUrl } = raw as Record<string, unknown>;
+  const scriptedSearch = /^\s*(<js>|@js:)/i.test(String(searchUrl));
+  const scriptedLogin = !/^https?:/i.test(String(loginUrl)) &&
+    /function\s|java\.|<js>|@js:/i.test(String(loginUrl));
+  if (!scriptedSearch && !scriptedLogin) return null;
+  let actions: string[] = [];
+  try {
+    const fields = typeof loginUi === "string" ? JSON.parse(loginUi) : loginUi;
+    if (Array.isArray(fields)) actions = fields.filter(f => f?.type === "button" && typeof f.name === "string").map(f => f.name);
+  } catch { /* 部分书源使用非 JSON 的表单 */ }
+  return <div className="border-t border-[var(--ux-line)] px-5 py-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
+    <strong>需要 Legado 脚本支持</strong>
+    <p>{[scriptedLogin && "登录", scriptedSearch && "搜索"].filter(Boolean).join("和")}依赖脚本，普通网页登录无法代替。脚本功能需在原阅读应用中使用。</p>
+    {actions.length > 0 && <details><summary>查看脚本操作</summary><p className="mt-1 text-[var(--ux-ink-2)]">书源提供的操作：{actions.join("、")}</p></details>}
+  </div>;
 }

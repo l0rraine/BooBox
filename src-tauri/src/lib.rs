@@ -396,6 +396,27 @@ fn is_boobox_source(v: &serde_json::Value) -> bool {
 }
 
 #[tauri::command]
+fn rename_source(state: State<'_, AppState>, id: String, name: String) -> Result<SourceRecord, String> {
+    state.db.rename_source(&id, &name)
+}
+
+#[tauri::command]
+async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: tauri_plugin_fs::FilePath) -> Result<db::legado_backup::Migration, String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let file = app.fs().open(path, options).map_err(|e| e.to_string())?;
+        let mut current = state.settings.lock().map_err(|_| "设置锁失败".to_string())?;
+        let mut next = current.clone();
+        let report = state.db.merge_legado(file, &mut next).map_err(|e| e.to_string())?;
+        *current = next;
+        Ok(report)
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
 fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<ImportResult, String> {
     // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
     let cleaned: String = payload
@@ -430,7 +451,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                 .or_else(|| map.get("source").filter(|v| v.is_object()));
             if map.contains_key("bookSourceUrl") || map.contains_key("bookSourceName") {
                 vec![(0, value.clone())]
-            } else if let Some(serde_json::Value::Array(items)) = map.get("sources") {
+            } else if let Some(serde_json::Value::Array(items)) = map.get("sources").or_else(||map.get("bookSources")).or_else(||map.get("bookSource").filter(|v|v.is_array())) {
                 items.iter().cloned().enumerate().collect()
             } else if let Some(inner) = unwrapped {
                 vec![(0, inner.clone())]
@@ -512,9 +533,13 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
             .unwrap_or("")
             .to_string();
         match legado::convert_legado(&item) {
-            Ok((mut source, report)) => {
+            Ok((mut source, mut report)) => {
                 // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie 与手动填写的登录地址
                 if let Ok(Some(existing)) = state.db.get_source(&source.id) {
+                    if existing.raw.get("bookSourceName").and_then(|v| v.as_str()) != Some(existing.name.as_str()) {
+                        source.name = existing.name.clone();
+                        report.source_name = existing.name.clone();
+                    }
                     if source.cookies.is_empty() {
                         source.cookies = existing.rule.cookies;
                     }
@@ -2113,6 +2138,17 @@ async fn fetch_source_text(url: String) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err("网址返回了空内容".into());
     }
+    if text.trim_start().starts_with('<') {
+        let page = scraper::Html::parse_document(&text);
+        let selector = scraper::Selector::parse("pre#jsonpre, pre, textarea").unwrap();
+        for node in page.select(&selector) {
+            let json = node.text().collect::<String>();
+            if json.contains("bookSourceUrl") && serde_json::from_str::<serde_json::Value>(&json).is_ok() {
+                return Ok(json);
+            }
+        }
+        return Err("网页没有可导入的书源 JSON，请使用书源直链".into());
+    }
     Ok(text)
 }
 
@@ -2395,6 +2431,8 @@ pub fn run() {
             get_source,
             create_source,
             import_legado_source,
+            import_legado_backup,
+            rename_source,
             fetch_source_text,
             delete_source,
             set_source_enabled,

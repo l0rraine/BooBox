@@ -314,7 +314,7 @@ export function TtsSetupDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-h-[86vh] w-[min(94vw,560px)] max-w-[560px] overflow-y-auto !bg-[var(--ux-surface)] p-0 border border-[var(--ux-line)]">
+        <DialogContent className="max-h-[86vh] w-[min(94vw,560px)] max-w-[560px] overflow-x-hidden overflow-y-auto [overflow-wrap:anywhere] !bg-[var(--ux-surface)] p-0 border border-[var(--ux-line)]">
           <DialogHeader className="px-4 pb-2 pt-5 md:px-6 md:pt-6">
             <DialogTitle className="pr-8">选择朗读方式</DialogTitle>
             <DialogDescription className="px-0">
@@ -503,7 +503,7 @@ export function TtsSetupDialog({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="whitespace-nowrap"
+                        className="min-w-0 whitespace-normal"
                         title="编辑这个模型的参数"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -518,7 +518,7 @@ export function TtsSetupDialog({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="whitespace-nowrap"
+                        className="min-w-0 whitespace-normal"
                         title="打开系统的文字转语音设置"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -537,7 +537,7 @@ export function TtsSetupDialog({
                         <Button
                           size="sm"
                           variant="ghost"
-                          className="whitespace-nowrap"
+                          className="min-w-0 whitespace-normal"
                           onClick={(e) => {
                             e.stopPropagation();
                             setConfirmDelete(m);
@@ -550,7 +550,7 @@ export function TtsSetupDialog({
                         <Button
                           size="sm"
                           variant={active ? "default" : "ghost"}
-                          className="whitespace-nowrap"
+                          className="min-w-0 whitespace-normal"
                           disabled={busy === m.id}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -590,11 +590,11 @@ export function TtsSetupDialog({
                                   : "border-[var(--ux-line)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)]/60"
                               }`}
                             >
-                              {label}
+                              {v === "mimo_default" ? "默认" : label}
                             </button>
                           );
                         })}
-                        {m.voices.length === 0 && (
+                        {!isMimo && m.voices.length === 0 && (
                           <span className="text-xs text-[var(--ux-ink-3)]">
                             模型未安装，装好后会列出音色
                           </span>

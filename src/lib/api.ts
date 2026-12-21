@@ -41,6 +41,10 @@ export const api = {
   /** 新建一个空的 boobox/v1 书源，之后在详情页补选择器 */
   createSource: (name: string, url: string) =>
     call<SourceRecord>("create_source", { name, url }),
+  renameSource: (id: string, name: string) => call<SourceRecord>("rename_source", { id, name }),
+  importLegadoBackup: (path: string) => call<{
+    books: number; groups: number; sources: number; unmatched: number; skipped: number; issues: string[];
+  }>("import_legado_backup", { path }),
   importLegadoSource: (payload: string) =>
     call<ImportResult>("import_legado_source", { payload }),
   /** 从网址拉取书源 JSON 文本（远程书源列表） */

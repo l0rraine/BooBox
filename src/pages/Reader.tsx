@@ -2057,12 +2057,12 @@ function ReaderTopBar({
   disableTools?: boolean;
 }) {
   return (
-    <header className="flex h-11 items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
+    <header className="flex h-12 items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
       <button type="button" aria-label="返回书籍详情" title="返回书籍详情" className={iconButtonClass()} onClick={onBack}>
         <ArrowLeft className="h-4.5 w-4.5" />
       </button>
-      <div className="flex min-w-0 flex-1 items-baseline gap-2 px-1">
-        <span className="max-w-[55%] truncate text-sm font-semibold">{bookName}</span>
+      <div className="flex min-w-0 flex-1 flex-col px-1">
+        <span className="truncate text-sm font-semibold leading-5">{bookName}</span>
         <span className="truncate text-xs text-[var(--rd-muted)]">{chapterTitle}</span>
       </div>
       {onDownload && (
