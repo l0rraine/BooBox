@@ -2,6 +2,7 @@ import { useState, useEffect, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Sheet } from "./ui/sheet";
+import { SpeechSpeed } from "./SpeechControls";
 import { ReadingRules } from "./ReadingRules";
 import { copyText } from "@/lib/copyText";
 import { useAppStore } from "@/store/app";
@@ -73,11 +74,7 @@ export function VoicePicker({close, start}:Close & {start:()=>void}) {
         {!voices.length && <option value="">默认发音人</option>}
         {voices.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
       </select>
-      <div className="flex items-center justify-between">语速
-        <button className="p-3" onClick={() => adjust(Math.max(0.5, +(speed-0.1).toFixed(1)))}>−</button>
-        {speed.toFixed(1)} ×
-        <button className="p-3" onClick={() => adjust(Math.min(2, +(speed+0.1).toFixed(1)))}>＋</button>
-      </div>
+      <SpeechSpeed provider={provider} value={speed} onChange={adjust}/>
       {!available && <p className="text-xs opacity-70">当前方式尚未就绪，可到更多设置检查语音引擎、模型或密钥。</p>}
       <div className="flex justify-between"><button onClick={() => {close(); navigate("/settings/tts");}}>更多设置 ›</button>
         <button className={primary} disabled={!available} onClick={apply}>从当前页朗读</button></div>

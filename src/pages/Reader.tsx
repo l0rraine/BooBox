@@ -35,6 +35,7 @@ import { toast } from "@/store/toast";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
+import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { buildSpeakItems, createTtsPlayer, type TtsPlayerLike } from "@/lib/tts";
 import { createPowerMeter } from "@/lib/power";
@@ -1715,7 +1716,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
                         ? "系统 TTS"
                         : "本地朗读"}
                 {" · "}
-                {(settings.ttsSpeed ?? 1).toFixed(2)}×
+                {speedLabel(settings.ttsProvider, settings.ttsSpeed ?? 1)}
               </p>
             </div>
             <button

@@ -26,7 +26,6 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
-  SlidersHorizontal,
   Smartphone,
   Sun,
   Trash2,
@@ -34,7 +33,8 @@ import {
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Sheet } from "@/components/ui/sheet";
-import { Slider, Switch } from "@/components/ui/controls";
+import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
+import { Switch } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
@@ -393,7 +393,7 @@ function TtsSection() {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceQuery, setVoiceQuery] = useState("");
   const [voiceTag, setVoiceTag] = useState<"all" | "女声" | "男声" | "旁白">("all");
-  const [auditioning, setAuditioning] = useState(false);
+  const [auditioning, setAuditioning] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [mimoKey, setMimoKey] = useState(settings.ttsMimoKey ?? "");
   const playerRef = useRef<TtsPlayerLike | null>(null);
@@ -466,7 +466,7 @@ function TtsSection() {
   const stopAudition = () => {
     playerRef.current?.stop();
     playerRef.current = null;
-    setAuditioning(false);
+    setAuditioning(null);
   };
 
   const cfgOf = (voiceOverride?: string) => ({
@@ -474,7 +474,7 @@ function TtsSection() {
     voice: voiceOverride ?? settings.ttsVoice ?? "",
     speed: settings.ttsSpeed ?? 1,
     pitch: settings.ttsPitch ?? 1,
-    apiKey: settings.ttsMimoKey ?? "",
+    apiKey: mimoKey.trim(),
     style: settings.ttsStyle ?? "",
     params: (settings.ttsModelParams ?? {})[provider],
   });
@@ -501,25 +501,28 @@ function TtsSection() {
     }
   };
 
+  const sampleText = "雨停了。她轻轻推开窗，笑着问：“你听，谁在唱歌？”";
   const audit = async (voiceOverride?: string) => {
     stopAudition();
-    setAuditioning(true);
+    setAuditioning(voiceOverride ?? settings.ttsVoice ?? "");
     try {
       const player = createTtsPlayer(cfgOf(voiceOverride));
       playerRef.current = player;
       player.onEnd = () => {
-        setAuditioning(false);
+        if (playerRef.current !== player) return;
+        setAuditioning(null);
         playerRef.current = null;
       };
       player.onError = (msg) => {
+        if (playerRef.current !== player) return;
         toast.error("试听失败", msg);
-        setAuditioning(false);
+        setAuditioning(null);
         playerRef.current = null;
       };
-      player.start([{ text: "这是一段试听，听听这个声音读小说合不合适。", para: 0 }], 0);
+      player.start([{ text: sampleText, para: 0 }], 0);
     } catch (e) {
+      stopAudition();
       toast.error("试听失败", cleanError(e));
-      setAuditioning(false);
     }
   };
 
@@ -548,6 +551,7 @@ function TtsSection() {
 
   const currentParams: TtsModelParams = { ...TTS_PARAMS_DEFAULT, ...((settings.ttsModelParams ?? {})[provider] ?? {}) };
   const saveParams = async (patch: Partial<TtsModelParams>) => {
+    stopAudition();
     const next = { ...(settings.ttsModelParams ?? {}), [provider]: { ...currentParams, ...patch } };
     try {
       await persistSettings({ ttsModelParams: next });
@@ -557,10 +561,10 @@ function TtsSection() {
   };
 
   const KNOWN: Record<string, { name: string; desc: string }> = {
-    hojo40: { name: "Hojo 40M 本地", desc: "约 40MB，低功耗快速推理，适合日常手机本地听书" },
-    hojo80: { name: "Hojo 80M 本地", desc: "约 80MB，更自然的韵律与停顿，推荐旗舰机型" },
+    hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读，支持多音字纠错。" },
+    hojo80: { name: "Hojo 80M 本地", desc: "下载后可离线朗读，对手机性能要求较高。" },
     mimo: { name: "MiMo 2.5 在线", desc: "使用预置音色，填入 API Key 后可试听" },
-    system: { name: "系统 TTS", desc: "调用系统原生语音引擎，零体积、即开即用" },
+    system: { name: "系统 TTS", desc: "使用手机自带的语音服务，可以单独调整音调。" },
   };
 
   const providerCards: { id: string; name: string; desc: string }[] = [];
@@ -582,10 +586,18 @@ function TtsSection() {
   }
 
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
+  const previewHint = isLocal && !currentModel?.installed ? "请先下载所选模型。"
+    : provider === "mimo" && !mimoKey.trim() ? "请先在下方填写 MiMo 密钥。"
+    : provider === SYSTEM_TTS_ID && !sysInfo?.ready ? "正在等待系统语音服务就绪。"
+    : "";
+  const savePlayback = (patch: {ttsSpeed?: number; ttsPitch?: number}) => {
+    stopAudition();
+    void persistSettings(patch).catch(e => toast.error("保存失败", cleanError(e)));
+  };
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="朗读" desc="选择朗读引擎、音色与语速。朗读时可在阅读器底部悬浮条里随时暂停或调整。" />
+      <SubHeader title="朗读" desc="选好声音后，点「试听当前设置」听听效果。" />
 
       {/* 引擎 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">选择引擎</p>
@@ -600,7 +612,7 @@ function TtsSection() {
               tabIndex={0}
               onClick={() => void pickProvider(p.id)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void pickProvider(p.id);
+                if (e.key === "Enter" && e.target === e.currentTarget) void pickProvider(p.id);
               }}
               className={cn(
                 "cursor-pointer rounded-[22px] border p-4 transition-colors",
@@ -629,7 +641,7 @@ function TtsSection() {
                 </div>
               </div>
               {model && !model.installed && p.id !== SYSTEM_TTS_ID && (
-                <div className="mt-3 flex items-center gap-2 pl-8">
+                <div className="mt-3 flex flex-wrap items-center gap-2 sm:pl-8">
                   <button
                     type="button"
                     disabled={downloading !== null}
@@ -637,7 +649,7 @@ function TtsSection() {
                       e.stopPropagation();
                       void download(model.id);
                     }}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--ux-ink)] px-3.5 text-xs font-medium text-[var(--ux-page)] disabled:opacity-50"
+                    className="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full bg-[var(--ux-ink)] px-3.5 text-xs font-medium text-[var(--ux-page)] disabled:opacity-50"
                   >
                     {downloading === model.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
                     {downloading === model.id ? "下载中…" : `下载模型（${formatBytes(model.bytes)}）`}
@@ -670,6 +682,7 @@ function TtsSection() {
         <button
           type="button"
           onClick={() => {
+            stopAudition();
             setVoiceQuery("");
             setVoiceTag("all");
             setVoiceOpen(true);
@@ -677,137 +690,44 @@ function TtsSection() {
           className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
         >
           <span className="min-w-0">
-            <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">模型音色</span>
+            <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">发音人</span>
             <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
               {voices.length > 0 ? `${voices.length} 个音色可选 · 支持搜索与试听` : "该引擎暂无可选音色"}
             </span>
           </span>
-          <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-[var(--ux-accent)]">
-            <span className="max-w-[130px] truncate">{activeVoice}</span>
+          <span className="flex min-w-0 max-w-[45%] items-center gap-1 text-xs font-medium text-[var(--ux-accent)]">
+            <span className="break-all">{activeVoice}</span>
             <ChevronRight className="h-3.5 w-3.5" />
           </span>
         </button>
 
-        <div className="border-t border-[var(--ux-line)] px-5 py-4">
-          <div className="flex items-center justify-between">
-            <p className="text-[13px] font-medium text-[var(--ux-ink)]">播放语速（通用）</p>
-            <span className="text-xs font-medium tabular-nums text-[var(--ux-accent)]">{(settings.ttsSpeed ?? 1).toFixed(2)}×</span>
-          </div>
-          <Slider
-            className="mt-2"
-            min={0.5}
-            max={2}
-            step={0.05}
-            value={[settings.ttsSpeed ?? 1]}
-            onValueChange={([v]) => void persistSettings({ ttsSpeed: v }).catch(() => undefined)}
-          />
-          <div className="mt-1 flex justify-between text-[10px] text-[var(--ux-ink-3)]">
-            <span>0.5× 慢</span>
-            <span>1.0× 原速</span>
-            <span>2.0× 快</span>
+        <div className="space-y-4 border-t border-[var(--ux-line)] p-4 sm:p-5">
+          <SpeechSpeed provider={provider} value={settings.ttsSpeed ?? 1} onChange={ttsSpeed => savePlayback({ttsSpeed})}/>
+          {provider === SYSTEM_TTS_ID && (
+            <SpeechPitch value={settings.ttsPitch ?? 1} onChange={ttsPitch => savePlayback({ttsPitch})}/>
+          )}
+          {((settings.ttsSpeed ?? 1) !== 1 || (provider === SYSTEM_TTS_ID && (settings.ttsPitch ?? 1) !== 1)) &&
+            <button type="button" className="text-xs font-medium text-[var(--ux-accent)]"
+              onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {ttsSpeed:1, ttsPitch:1} : {ttsSpeed:1})}>
+              {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
+            </button>}
+          {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
+          <div className="space-y-2 border-t border-[var(--ux-line)] pt-4">
+            <p className="text-[13px] leading-relaxed text-[var(--ux-ink-2)]">{sampleText}</p>
+            <button type="button" disabled={!!previewHint}
+              onClick={() => auditioning !== null ? stopAudition() : void audit()}
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-3 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50">
+              {auditioning === null && <Play size={15}/>}
+              {auditioning !== null ? "停止试听" : "试听当前设置"}
+            </button>
+            <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+              {previewHint || (provider === "mimo" ? "试听会调用 MiMo 在线服务。" : "调整后再试听同一句，比较声音的变化。")}
+            </p>
           </div>
         </div>
-
-        {provider === SYSTEM_TTS_ID && (
-          <div className="border-t border-[var(--ux-line)] px-5 py-4">
-            <div className="flex items-center justify-between">
-              <p className="text-[13px] font-medium text-[var(--ux-ink)]">音调（系统 TTS 原生支持）</p>
-              <span className="text-xs font-medium tabular-nums text-[var(--ux-accent)]">{(settings.ttsPitch ?? 1).toFixed(2)}</span>
-            </div>
-            <Slider
-              className="mt-2"
-              min={0.5}
-              max={2}
-              step={0.05}
-              value={[settings.ttsPitch ?? 1]}
-              onValueChange={([v]) => void persistSettings({ ttsPitch: v }).catch(() => undefined)}
-            />
-            <div className="mt-1 flex justify-between text-[10px] text-[var(--ux-ink-3)]">
-              <span>0.5 低沉</span>
-              <span>1.0 默认</span>
-              <span>2.0 清亮</span>
-            </div>
-          </div>
-        )}
       </section>
 
       {provider === "hojo40" && <ReadingRules />}
-
-      {/* 本地推理参数 */}
-      {isLocal && (
-        <>
-          <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地推理参数 (ONNX)</p>
-          <div className="mb-3 flex flex-wrap gap-2">
-            {([["平稳", 0.65, 0.88], ["自然", 0.8, 0.95], ["生动", provider === "hojo40" ? 0.86 : 0.93, provider === "hojo40" ? 0.95 : 0.97]] as const).map(([label, temperature, topP]) =>
-              <button key={label} className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
-                aria-pressed={currentParams.temperature === temperature && currentParams.topP === topP}
-                onClick={() => void saveParams({ temperature, topP })}>{label}</button>)}
-          </div>
-          <section className="paper-card mb-4 space-y-4 p-5">
-            <ParamSlider
-              label="Temperature"
-              min={0.1}
-              max={1.5}
-              step={0.05}
-              value={currentParams.temperature}
-              format={(v) => v.toFixed(2)}
-              onChange={(v) => void saveParams({ temperature: v })}
-            />
-            <ParamSlider
-              label="Top P"
-              min={0.5}
-              max={1}
-              step={0.01}
-              value={currentParams.topP}
-              format={(v) => v.toFixed(2)}
-              onChange={(v) => void saveParams({ topP: v })}
-            />
-            <ParamSlider
-              label="Repetition Penalty"
-              min={1}
-              max={1.5}
-              step={0.02}
-              value={currentParams.repetitionPenalty}
-              format={(v) => v.toFixed(2)}
-              onChange={(v) => void saveParams({ repetitionPenalty: v })}
-            />
-            <ParamSlider
-              label="Max New Tokens"
-              min={128}
-              max={4096}
-              step={64}
-              value={currentParams.maxNewTokens}
-              format={(v) => String(Math.round(v))}
-              onChange={(v) => void saveParams({ maxNewTokens: Math.round(v) })}
-            />
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[13px] font-medium text-[var(--ux-ink)]">Seed 随机种子</p>
-                <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">固定种子时同一句结果可复现</p>
-              </div>
-              <input
-                type="number"
-                min={0}
-                max={4294967295}
-                step={1}
-                value={currentParams.seed}
-                onChange={(e) => {
-                  const n = Number(e.target.value);
-                  if (Number.isFinite(n) && n >= 0) void saveParams({ seed: Math.floor(n) });
-                }}
-                className="h-9 w-[110px] shrink-0 rounded-[12px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3 text-center text-sm tabular-nums text-[var(--ux-ink)] outline-none focus:border-[var(--ux-accent)]"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => void saveParams(TTS_PARAMS_DEFAULT)}
-              className="h-9 rounded-full border border-[var(--ux-line-2)] px-4 text-xs font-medium text-[var(--ux-ink)]"
-            >
-              恢复默认参数
-            </button>
-          </section>
-        </>
-      )}
 
       {/* MiMo 在线配置 */}
       {provider === "mimo" && (
@@ -896,7 +816,7 @@ function TtsSection() {
                   : "该引擎没有可选音色，将使用默认音色。"}
             </p>
           ) : (
-            <div className="max-h-[52vh] overflow-y-auto">
+            <div className="max-h-[52vh] min-w-0 overflow-y-auto overflow-x-hidden">
               {filteredVoices.length === 0 && <p className="py-8 text-center text-xs text-[var(--ux-ink-3)]">未找到匹配音色</p>}
               {filteredVoices.map((v) => {
                 const active = (settings.ttsVoice ?? "") === v.value;
@@ -912,7 +832,7 @@ function TtsSection() {
                       });
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && e.target === e.currentTarget) {
                         void pickVoice(v.value).then(() => {
                           stopAudition();
                           setVoiceOpen(false);
@@ -937,12 +857,12 @@ function TtsSection() {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (auditioning) stopAudition();
+                        if (auditioning === v.value) stopAudition();
                         else void audit(v.value);
                       }}
                       className="h-8 shrink-0 rounded-full bg-[var(--ux-surface-2)] px-3 text-[11.5px] font-medium text-[var(--ux-ink-2)] hover:text-[var(--ux-accent)]"
                     >
-                      {auditioning ? "停止" : "试听"}
+                      {auditioning === v.value ? "停止" : "试听"}
                     </button>
                     <span className="w-4 shrink-0 text-center text-sm font-bold text-[var(--ux-accent)]">{active ? "✓" : ""}</span>
                   </div>
@@ -956,34 +876,6 @@ function TtsSection() {
   );
 }
 
-
-function ParamSlider({
-  label,
-  min,
-  max,
-  step,
-  value,
-  onChange,
-  format,
-}: {
-  label: string;
-  min: number;
-  max: number;
-  step: number;
-  value: number;
-  onChange: (v: number) => void;
-  format?: (v: number) => string;
-}) {
-  return (
-    <div>
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[13px] font-medium text-[var(--ux-ink)]">{label}</p>
-        <span className="text-xs font-medium tabular-nums text-[var(--ux-accent)]">{format ? format(value) : value}</span>
-      </div>
-      <Slider className="mt-1" min={min} max={max} step={step} value={[value]} onValueChange={([v]) => onChange(v)} />
-    </div>
-  );
-}
 
 /* ============================== 正文与缓存 ============================== */
 
