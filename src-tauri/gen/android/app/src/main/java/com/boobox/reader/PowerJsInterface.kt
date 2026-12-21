@@ -4,8 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.webkit.JavascriptInterface
 import org.json.JSONObject
@@ -14,7 +12,7 @@ import org.json.JSONObject
  * 耗电采样桥（window.__BBPower）。
  *
  * Android 没有「这个应用用了多少电」的直接读数，这里用最接近的口径：
- * 每秒采一次 [BatteryManager.BATTERY_PROPERTY_CURRENT_NOW]（微安）与电池电压，
+ * 在阅读页请求时采集 [BatteryManager.BATTERY_PROPERTY_CURRENT_NOW]（微安）与电池电压，
  * 积分成毫瓦时。采样只在页面要求的时间窗内进行，所以拿到的是「这期间整机功耗」，
  * 用同一台机器、同一亮度下对比「朗读」与「只看文字」两个窗口即可。
  *
@@ -23,8 +21,7 @@ import org.json.JSONObject
  */
 class PowerJsInterface(private val context: Context) {
     private val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-    private val handler = Handler(Looper.getMainLooper())
-    // JS bridge 线程会调 start/stop/peek，主线程跑 tick，字段都要 volatile 保可见性
+    // 仅由 JS 定时请求采样，不在主线程另开轮询。
     @Volatile private var running = false
     @Volatile private var startAt = 0L
     @Volatile private var lastAt = 0L
@@ -33,14 +30,6 @@ class PowerJsInterface(private val context: Context) {
     @Volatile private var lastVoltUv = 0L
     @Volatile private var samples = 0
     @Volatile private var validSamples = 0
-
-    private val tick = object : Runnable {
-        override fun run() {
-            if (!running) return
-            sample()
-            handler.postDelayed(this, PERIOD_MS)
-        }
-    }
 
     private fun batteryIntent(): Intent? =
         context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -109,7 +98,6 @@ class PowerJsInterface(private val context: Context) {
     fun start(): String {
         // 同步执行：bridge 线程刚调完 start 就 peek 时必须立刻看到新窗口
         running = false
-        handler.removeCallbacks(tick)
         startAt = SystemClock.elapsedRealtime()
         lastAt = startAt
         accumUaMs = 0.0
@@ -118,7 +106,6 @@ class PowerJsInterface(private val context: Context) {
         samples = 0
         validSamples = 0
         running = true
-        handler.postDelayed(tick, PERIOD_MS)
         return "{\"ok\":true}"
     }
 
@@ -128,7 +115,6 @@ class PowerJsInterface(private val context: Context) {
             sample()
             running = false
         }
-        handler.removeCallbacks(tick)
         val secs = if (startAt == 0L) 0.0 else (SystemClock.elapsedRealtime() - startAt) / 1000.0
         // accumUaMs（微安·毫秒）→ 毫瓦时：uA·ms * 1e-6 A/uA * V * (1/3.6e6) h/ms
         val volt = if (lastVoltUv > 0) lastVoltUv / 1_000_000.0 else 4.0
@@ -144,9 +130,9 @@ class PowerJsInterface(private val context: Context) {
     }
 
     @JavascriptInterface
-    fun peek(): String = snapshotJson().toString()
-
-    companion object {
-        private const val PERIOD_MS = 1000L
+    fun peek(): String {
+        if (running) sample()
+        return snapshotJson().toString()
     }
+
 }

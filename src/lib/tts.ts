@@ -123,7 +123,7 @@ export interface SpeakItem {
 /** 按句末标点分段，记录原文位置，便于跨页时从可见字符续读。 */
 export function buildSpeakItems(
   paragraphs: string[],
-  opts?: { maxChars?: number; fromPara?: number; offset?: number },
+  opts?: { maxChars?: number; limit?: number; fromPara?: number; offset?: number },
 ): SpeakItem[] {
   const max = Math.max(16, opts?.maxChars ?? 42);
   const out: SpeakItem[] = [];
@@ -191,6 +191,7 @@ export function buildSpeakItems(
       for (const text of splitLong(sentence)) {
         const offset = raw.indexOf(text, cursor);
         out.push({ text, para, offset });
+        if (opts?.limit && out.length >= opts.limit) return out;
         cursor = offset + text.length;
       }
     }
@@ -265,6 +266,7 @@ export class TtsPlayer implements TtsPlayerLike {
   }
 
   private phase(value: PlayerState) {
+    if (this.state === value) return;
     this.state = value;
     this.onState?.(value);
   }

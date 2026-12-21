@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -139,8 +139,6 @@ export function ReaderPage() {
 
   const settings = useAppStore((s) => s.settings);
   const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
-  const refreshBookshelf = useAppStore((s) => s.refreshBookshelf);
-  const refreshOverview = useAppStore((s) => s.refreshOverview);
 
   const [book, setBook] = useState<Book | null>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
@@ -192,7 +190,6 @@ export function ReaderPage() {
   const pageIdxRef = useRef(0);
   pageIdxRef.current = pageIdx;
   const scrollProgressRef = useRef(0);
-  scrollProgressRef.current = scrollProgress;
   const pagedRef = useRef(true);
   pagedRef.current = settings.pageTurn !== "scroll";
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -205,6 +202,8 @@ export function ReaderPage() {
   const [ttsOn, setTtsOn] = useState(false);
   const [ttsPhase, setTtsPhase] = useState<"idle" | "buffering" | "playing" | "paused">("idle");
   // 当前正在读的段落下标，用来画高亮 + 对齐翻页
+  const bufferingTimer = useRef<number | undefined>(undefined);
+  const lastPhase = useRef<typeof ttsPhase>("idle");
   const [speakPara, setSpeakPara] = useState(-1);
   const [ttsSetupOpen, setTtsSetupOpen] = useState(false);
   const manualSeek = useRef(false);
@@ -302,8 +301,11 @@ export function ReaderPage() {
                   }
                 : prev,
             );
-            void refreshBookshelf();
-            void refreshOverview();
+            // 进度接口已经返回了本书的最新记录。缓存统计在打开设置时刷新。
+            useAppStore.setState(state => {
+              if (!state.books.some(entry => entry.id === bookId)) return state;
+              return { books: [updated, ...state.books.filter(entry => entry.id !== bookId)] };
+            });
           })
           .catch(() => {});
         // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
@@ -320,7 +322,7 @@ export function ReaderPage() {
         setContentLoading(false);
       }
     },
-    [bookId, refreshBookshelf, refreshOverview],
+    [bookId],
   );
 
   // ---------- 初始化 ----------
@@ -379,7 +381,7 @@ export function ReaderPage() {
     const start = Date.now();
     const timer = window.setInterval(() => {
       setContentElapsed((Date.now() - start) / 1000);
-    }, 100);
+    }, 500);
     return () => window.clearInterval(timer);
   }, [contentLoading]);
 
@@ -566,7 +568,10 @@ export function ReaderPage() {
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const sync = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const sync = () => {
+      const w = el.clientWidth, h = el.clientHeight;
+      setSize(prev => prev.w === w && prev.h === h ? prev : { w, h });
+    };
     sync();
     const ro = new ResizeObserver(sync);
     ro.observe(el);
@@ -653,8 +658,16 @@ export function ReaderPage() {
         if (!cancelled) progressReadyRef.current = true;
       }, 0);
     };
-    const timer = window.setTimeout(measure, 40);
-    void document.fonts?.ready.then(measure).catch(() => {});
+    let timer: number | undefined;
+    if (document.fonts?.status === "loading") {
+      timer = window.setTimeout(measure, 40);
+      void document.fonts.ready.then(() => {
+        window.clearTimeout(timer);
+        measure();
+      }).catch(() => {});
+    } else {
+      measure();
+    }
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -786,7 +799,7 @@ export function ReaderPage() {
     prevXRef.current = x;
     animRef.current?.cancel();
     animRef.current = null;
-    if (from === null || from === x || settings.pageTurn === "none") {
+    if (document.hidden || from === null || from === x || settings.pageTurn === "none") {
       el.style.transform = `translate3d(${-x}px, 0, 0)`;
       return;
     }
@@ -938,9 +951,14 @@ export function ReaderPage() {
   const goRelativeRef = useRef(goRelative);
   goRelativeRef.current = goRelative;
 
-  const locatePara = useCallback((i: number) => {
-    return pagerRef.current?.querySelector<HTMLElement>(`[data-para="${i}"]`) ?? null;
-  }, []);
+  const articleRef = useRef<HTMLDivElement>(null);
+  // 正文节点只在换章时创建，切换高亮仅修改前后两个段落。
+  useLayoutEffect(() => {
+    if (!settings.ttsHighlight || speakPara < 0) return;
+    const current = articleRef.current?.children.item(speakPara);
+    current?.classList.add("tts-speaking");
+    return () => current?.classList.remove("tts-speaking");
+  }, [paragraphs, speakPara, settings.ttsHighlight, contentLoading]);
 
   // 多栏布局中同一段可跨多页。按字符位置二分查找当前页的起点。
   const firstVisible = useCallback(() => {
@@ -951,9 +969,19 @@ export function ReaderPage() {
       : sc.getBoundingClientRect().top + 2;
     const before = (r: DOMRect) => paged ? r.left < edge : r.bottom <= edge;
     const range = document.createRange();
-    for (const p of pager.querySelectorAll<HTMLElement>("[data-para]")) {
-      const node = p.firstChild;
-      if (!node?.textContent || !Array.from(p.getClientRects()).some(r => !before(r))) continue;
+    const rows = articleRef.current?.children;
+    if (!rows) return { fromPara: 0 };
+    // 段落按阅读顺序排列，跨栏时以最后一块矩形判断整段是否在当前页之前。
+    let left = 0, right = rows.length;
+    while (left < right) {
+      const mid = (left + right) >> 1;
+      const rects = rows[mid].getClientRects();
+      if (rects.length && before(rects[rects.length - 1])) left = mid + 1;
+      else right = mid;
+    }
+    for (let i = left; i < rows.length; i++) {
+      const node = rows[i].firstChild;
+      if (!node?.textContent) continue;
       let lo = 0;
       let hi = node.textContent.length;
       while (lo < hi) {
@@ -963,14 +991,14 @@ export function ReaderPage() {
         if (before(range.getBoundingClientRect())) lo = mid + 1;
         else hi = mid;
       }
-      if (lo < node.textContent.length) return { fromPara: Number(p.dataset.para), offset: lo };
+      if (lo < node.textContent.length) return { fromPara: i, offset: lo };
     }
     return { fromPara: paragraphs.length };
   }, [paged, pageIdx, stride, paragraphs]);
 
   const revealRef = useRef<(para: number, offset: number) => void>(() => {});
   revealRef.current = (i, offset) => {
-    const node = locatePara(i)?.firstChild;
+    const node = articleRef.current?.children.item(i)?.firstChild;
     const pager = pagerRef.current;
     const sc = scrollRef.current;
     if (!node?.textContent || !pager || !sc || offset >= node.textContent.length) return;
@@ -1014,7 +1042,19 @@ export function ReaderPage() {
         setSpeakPara(item.para);
         revealRef.current(item.para, item.offset ?? 0);
       };
-      p.onState = (s) => setTtsPhase(s);
+      p.onState = (s) => {
+        window.clearTimeout(bufferingTimer.current);
+        // 已预取的短句会立即开始播放，避免每句都切换一次加载动画。
+        if (s === "buffering" && lastPhase.current === "playing") {
+          bufferingTimer.current = window.setTimeout(() => {
+            lastPhase.current = "buffering";
+            setTtsPhase("buffering");
+          }, 150);
+        } else {
+          lastPhase.current = s;
+          setTtsPhase(s);
+        }
+      };
       p.onError = (msg) => {
         toast.error("朗读中断", msg);
         setTtsOn(false);
@@ -1112,8 +1152,11 @@ export function ReaderPage() {
                 .split(/\n+/)
                 .map((s) => s.trim())
                 .filter(Boolean);
-        const texts = buildSpeakItems(paras)
-          .slice(0, 1)
+        if (playerRef.current !== p || p.state === "idle" || p.state === "paused" || currentIdxRef.current + 1 !== nextIdx) {
+          warmChapterRef.current = null;
+          return;
+        }
+        const texts = buildSpeakItems(paras, { limit: 1 })
           .map((it) => it.text);
         if (texts.length > 0) await p.warm(texts);
       } catch {
@@ -1190,14 +1233,13 @@ export function ReaderPage() {
         ttsSecs: s.ttsPowerSecs ?? 0,
       },
       flush: (b) => {
-        useAppStore.getState().updateSettingsLocal({
+        void useAppStore.getState().persistSettings({
           readPowerMwh: b.readMwh,
           readPowerSecs: b.readSecs,
           ttsPowerMwh: b.ttsMwh,
           ttsPowerSecs: b.ttsSecs,
           powerUpdatedAt: Date.now(),
-        });
-        void useAppStore.getState().persistSettings().catch(() => {});
+        }).catch(() => {});
       },
     });
     meterRef.current = meter;
@@ -1208,13 +1250,15 @@ export function ReaderPage() {
     };
   }, []);
 
+  const meteringTts = ttsOn && ttsPhase !== "paused";
   useEffect(() => {
-    meterRef.current?.setMode(ttsOn ? "tts" : "read");
-  }, [ttsOn]);
+    meterRef.current?.setMode(meteringTts ? "tts" : "read");
+  }, [meteringTts]);
 
   useEffect(() => {
     return () => {
       playerRef.current?.stop();
+      window.clearTimeout(bufferingTimer.current);
       playerRef.current = null;
     };
   }, []);
@@ -1464,7 +1508,10 @@ export function ReaderPage() {
                     const max = el.scrollHeight - el.clientHeight;
                     const pct = max > 0 ? el.scrollTop / max : 0;
                     if (scrollSeek.current) scheduleRestart(180);
-                    setScrollProgress(pct);
+                    if (Math.round(pct * 100) !== Math.round(scrollProgressRef.current * 100)) {
+                      setScrollProgress(pct);
+                    }
+                    lastFractionRef.current = pct;
                     scrollProgressRef.current = pct;
                     if (!bookId || !progressReadyRef.current || currentIdxRef.current < 0) return;
                     if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
@@ -1599,23 +1646,7 @@ export function ReaderPage() {
                 </div>
               </header>
 
-              <div className="reader-article">
-                {paragraphs.length > 0 ? (
-                  paragraphs.map((p, i) => (
-                    <p
-                      key={i}
-                      data-para={i}
-                      className={
-                        settings.ttsHighlight && i === speakPara ? "tts-speaking" : undefined
-                      }
-                    >
-                      {p}
-                    </p>
-                  ))
-                ) : (
-                  <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>
-                )}
-              </div>
+              <ChapterText paragraphs={paragraphs} articleRef={articleRef} />
 
               {!paged && (
                 <footer className="mt-12 border-t border-[var(--rd-line)] pt-7">
@@ -1787,11 +1818,21 @@ export function ReaderPage() {
       <TtsSetupDialog
         open={ttsSetupOpen}
         onOpenChange={setTtsSetupOpen}
-        onReady={() => startSpeak()}
+        onReady={startSpeak}
       />
     </div>
   );
 }
+
+const ChapterText = memo(function ChapterText({ paragraphs, articleRef }: {
+  paragraphs: string[];
+  articleRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  return <div ref={articleRef} className="reader-article">
+    {paragraphs.length ? paragraphs.map((p, i) => <p key={i} data-para={i}>{p}</p>)
+      : <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>}
+  </div>;
+});
 
 function ChapterErrorPanel({
   chapterTitle,
@@ -2188,12 +2229,13 @@ function TocDrawer({
 
   const kw = filter.trim().toLowerCase();
   const filtered = useMemo(() => {
+    if (!open) return [];
     const base = reverse ? [...chapters].reverse() : chapters;
     if (!kw) return base;
     return base.filter(
       (ch) => ch.title.toLowerCase().includes(kw) || String(ch.idx + 1) === kw,
     );
-  }, [chapters, kw, reverse]);
+  }, [open, chapters, kw, reverse]);
 
   return (
     <ReaderDrawer

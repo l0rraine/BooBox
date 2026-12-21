@@ -1098,7 +1098,7 @@ async fn refresh_book(
 }
 
 #[tauri::command]
-fn get_chapters(state: State<'_, AppState>, book_id: String) -> Result<Vec<Chapter>, String> {
+async fn get_chapters(state: State<'_, AppState>, book_id: String) -> Result<Vec<Chapter>, String> {
     state.db.get_chapters(&book_id)
 }
 
@@ -1222,8 +1222,11 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<Ap
 }
 
 #[tauri::command]
-fn get_overview(app: AppHandle, state: State<'_, AppState>) -> Result<AppOverview, String> {
-    overview_with_covers(&app, &state)
+async fn get_overview(app: AppHandle, state: State<'_, AppState>) -> Result<AppOverview, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || overview_with_covers(&app, &state))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 书架下拉刷新：按域名分组、同站顺序、单本只刷目录页（1 个请求）。

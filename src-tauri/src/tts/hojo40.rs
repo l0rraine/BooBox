@@ -107,10 +107,15 @@ impl Hojo {
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| {
                 let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-                (cores / 2).clamp(2, 4)
+                let max = if cfg!(target_os = "android") { 2 } else { 4 };
+                (cores / 2).clamp(2, max)
             });
         let mk = |p: &std::path::Path| -> Result<Session> {
             let b = Session::builder()?;
+            // Avoid busy-waiting on mobile while other sessions decode audio.
+            #[cfg(target_os = "android")]
+            let b = b.with_intra_op_spinning(false)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut b = if threads > 0 {
                 b.with_intra_threads(threads).map_err(|e| anyhow::anyhow!("{e}"))?
             } else {

@@ -104,7 +104,7 @@ export type PowerMode = "read" | "tts";
  *  - 朗读中进 tts 桶
  * 两个桶的「平均毫瓦」相减，就是朗读相对纯阅读的额外功耗。
  *
- * 采样周期 2 秒：太密会让 peek 的 IPC 变成负担，太疏又会把暂停/恢复的时间算错。
+ * 每 10 秒采一次，播放模式变化时补采；后台非朗读期间暂停。
  */
 export function createPowerMeter(opts: {
   initial: PowerBuckets;
@@ -113,8 +113,8 @@ export function createPowerMeter(opts: {
   flushEveryMs?: number;
 }) {
   const buckets: PowerBuckets = { ...opts.initial };
-  const period = opts.periodMs ?? 2000;
-  const flushEvery = opts.flushEveryMs ?? 30000;
+  const period = opts.periodMs ?? 10000;
+  const flushEvery = opts.flushEveryMs ?? 120000;
   let mode: PowerMode = "read";
   let timer: number | null = null;
   let lastAt = 0;
@@ -122,7 +122,7 @@ export function createPowerMeter(opts: {
 
   const tick = () => {
     const now = Date.now();
-    const dt = lastAt > 0 ? Math.min(6000, now - lastAt) / 1000 : 0;
+    const dt = lastAt > 0 ? Math.min(period * 3, now - lastAt) / 1000 : 0;
     lastAt = now;
     const snap = powerApi.peek();
     if (snap && snap.valid && snap.running && dt > 0) {
@@ -142,29 +142,46 @@ export function createPowerMeter(opts: {
     }
   };
 
+  let enabled = false;
+  const suspend = () => {
+    if (timer === null) return;
+    tick();
+    window.clearInterval(timer);
+    timer = null;
+    powerApi.stop();
+    if (unsavedSince) {
+      unsavedSince = 0;
+      opts.flush({ ...buckets });
+    }
+  };
+  const sync = () => {
+    if (!enabled || (document.hidden && mode !== "tts")) return suspend();
+    if (timer !== null || !powerApi.start()) return;
+    lastAt = Date.now();
+    timer = window.setInterval(tick, period);
+  };
+
   return {
     start() {
-      if (!powerApi.available()) return;
-      powerApi.start();
-      lastAt = Date.now();
-      if (timer === null) timer = window.setInterval(tick, period);
+      if (enabled || !powerApi.available()) return;
+      enabled = true;
+      document.addEventListener("visibilitychange", sync);
+      sync();
     },
     setMode(m: PowerMode) {
-      // 切换前先把当前间隔记到旧桶里，避免把朗读的头两秒算成阅读
-      if (timer !== null) tick();
+      if (mode === m) return;
+      if (timer !== null && document.hidden && m === "read") suspend();
+      else if (timer !== null) tick();
       mode = m;
+      sync();
     },
     stop() {
-      if (timer !== null) {
-        tick();
-        window.clearInterval(timer);
-        timer = null;
-      }
-      if (!powerApi.available()) return;
-      powerApi.stop();
-      opts.flush({ ...buckets });
+      enabled = false;
+      document.removeEventListener("visibilitychange", sync);
+      suspend();
     },
     flushNow() {
+      unsavedSince = 0;
       opts.flush({ ...buckets });
     },
     snapshot(): PowerBuckets {
