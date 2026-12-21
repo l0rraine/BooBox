@@ -186,6 +186,7 @@ export interface SearchItem {
 }
 
 export interface SourceTiming {
+  needsVerification: boolean;
   sourceId: string;
   sourceName: string;
   ms: number;

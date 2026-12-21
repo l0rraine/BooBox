@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AddBookInput,
   AppOverview,
@@ -100,8 +100,16 @@ export const api = {
   /** 清除书源的 Cookie（kind 为空清除全部；"login" 只清登录态） */
   clearSourceCookies: (sourceId: string, kind?: string) =>
     call<SourceRecord>("clear_source_cookies", { sourceId, kind: kind ?? null }),
-  searchBooks: (keyword: string, sourceId?: string | null) =>
-    call<SearchResponse>("search_books", { keyword, sourceId: sourceId || null }),
+  searchBooks: (keyword: string, sourceId?: string | null, options: {
+    interactive?: boolean;
+    onProgress?: (completed: number, total: number) => void;
+  } = {}) => {
+    const progress = new Channel<[number, number]>();
+    progress.onmessage = ([done, total]) => options.onProgress?.(done, total);
+    return call<SearchResponse>("search_books", {
+      keyword, sourceId: sourceId || null, interactive: options.interactive ?? false, progress,
+    });
+  },
   addBook: (input: AddBookInput) => call<Book>("add_book", { input }),
   getBookshelf: () => call<Book[]>("get_bookshelf"),
   getBook: (id: string) => call<Book>("get_book", { id }),

@@ -863,7 +863,12 @@ async fn search_books(
     state: State<'_, AppState>,
     keyword: String,
     source_id: Option<String>,
+    interactive: Option<bool>,
+    progress: tauri::ipc::Channel<(usize, usize)>,
 ) -> Result<SearchResponse, String> {
+    let interactive = interactive.unwrap_or(false) && source_id.as_deref().is_some_and(|id| !id.is_empty());
+    #[cfg(not(desktop))]
+    let _ = &app;
     let keyword = keyword.trim().to_string();
     if keyword.is_empty() {
         return Err("请输入搜索关键词".into());
@@ -889,8 +894,13 @@ async fn search_books(
     let client = state.client.clone();
     let guard = state.guard.clone();
     let scheduler = state.scheduler.clone();
+    let total = sources.len();
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    let _ = progress.send((0, total));
     let mut futs = Vec::new();
     for source in sources {
+        let progress = &progress;
+        let completed = &completed;
         let client = client.clone();
         let guard = guard.clone();
         let scheduler = scheduler.clone();
@@ -904,44 +914,52 @@ async fn search_books(
                 settings: &settings,
                 scheduler: &scheduler,
             };
-            let result = engine::search_source(&ctx, &source.rule, &keyword).await;
+            let result = engine::search_with_ui(&ctx, &source.rule, &keyword, interactive).await;
             let ms = started.elapsed().as_millis() as u64;
+            let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let _ = progress.send((done, total));
             (source, result, ms)
         });
     }
-    let mut results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
+    let results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
         futures::future::join_all(futs).await;
 
-    // 遇到站点验证的书源：依次打开验证窗口 / 验证页，通过后自动重试该源
-    for i in 0..results.len() {
-        let blocked = match &results[i].1 {
-            Err(e) => siteguard::parse_site_error(e).is_some(),
-            Ok(_) => false,
-        };
-        if !blocked {
-            continue;
-        }
-        let err_msg = match &results[i].1 {
-            Err(e) => e.clone(),
-            Ok(_) => continue,
-        };
-        match verify_for_error(&app, &state, &results[i].0, &err_msg).await {
-            Ok(updated) => {
-                let started = Instant::now();
-                let ctx = EngineContext {
-                    client: &state.client,
-                    guard: &state.guard,
-                    settings: &settings,
-                    scheduler: &state.scheduler,
-                };
-                let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
-                results[i].0 = updated;
-                results[i].1 = again;
-                results[i].2 = started.elapsed().as_millis() as u64;
+    // 仅桌面端有独立认证窗口。移动端检索不允许导航主 WebView，
+    // 单源交互只能使用独立浮层，避免销毁 React 页面及正在播放的音频。
+    #[cfg(desktop)]
+    let mut results = results;
+    #[cfg(desktop)]
+    if interactive {
+        for i in 0..results.len() {
+            let blocked = match &results[i].1 {
+                Err(e) => siteguard::parse_site_error(e).is_some(),
+                Ok(_) => false,
+            };
+            if !blocked {
+                continue;
             }
-            Err(e) => {
-                if let Err(orig) = &results[i].1 {
-                    results[i].1 = Err(humanize_site_error(orig, Some(&e)));
+            let err_msg = match &results[i].1 {
+                Err(e) => e.clone(),
+                Ok(_) => continue,
+            };
+            match verify_for_error(&app, &state, &results[i].0, &err_msg).await {
+                Ok(updated) => {
+                    let started = Instant::now();
+                    let ctx = EngineContext {
+                        client: &state.client,
+                        guard: &state.guard,
+                        settings: &settings,
+                        scheduler: &state.scheduler,
+                    };
+                    let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
+                    results[i].0 = updated;
+                    results[i].1 = again;
+                    results[i].2 = started.elapsed().as_millis() as u64;
+                }
+                Err(e) => {
+                    if let Err(orig) = &results[i].1 {
+                        results[i].1 = Err(humanize_site_error(orig, Some(&e)));
+                    }
                 }
             }
         }
@@ -958,6 +976,7 @@ async fn search_books(
                     source_name: source.name.clone(),
                     ms,
                     count,
+                    needs_verification: false,
                     error: None,
                 });
                 items.append(&mut found);
@@ -974,6 +993,7 @@ async fn search_books(
                     source_name: source.name.clone(),
                     ms,
                     count: 0,
+                    needs_verification: siteguard::parse_site_error(&e).is_some(),
                     error: Some(msg),
                 });
             }

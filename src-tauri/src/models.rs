@@ -273,6 +273,8 @@ pub struct SearchItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceTiming {
+    #[serde(default)]
+    pub needs_verification: bool,
     pub source_id: String,
     pub source_name: String,
     pub ms: u64,

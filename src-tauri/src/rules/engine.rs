@@ -245,6 +245,18 @@ pub async fn request_html_with_priority(
     body: Option<&str>,
     priority: Priority,
 ) -> Result<FetchedPage, String> {
+    request_page(ctx, source, method, url, body, priority, true).await
+}
+
+async fn request_page(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    priority: Priority,
+    interactive: bool,
+) -> Result<FetchedPage, String> {
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 120000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
@@ -333,6 +345,10 @@ pub async fn request_html_with_priority(
                 // Cloudflare 人机验证：交给站点守卫（验证窗口）处理后重试
                 if siteguard::is_cloudflare_challenge(status.as_u16(), &headers, &text) {
                     permit.finish(RequestOutcome::Challenge);
+                    // 聚合检索只返回待验证状态，不在后台弹出站点页面。
+                    if !interactive {
+                        return Err(siteguard::cf_error(url));
+                    }
                     // 非浏览器 TLS/HTTP2 指纹会被 Bot 防护拦截（如 69shuba 即使带合法 cf_clearance 仍返回 403），
                     // 统一改走 WebView 浏览器数据通道：复用浏览器 Cookie、真实指纹，并处理站点 Turnstile 门禁页。
                     let nav_url = guard_nav_url(url, method, body);
@@ -458,6 +474,15 @@ pub async fn search_source(
     source: &BookSource,
     keyword: &str,
 ) -> Result<Vec<SearchItem>, String> {
+    search_with_ui(ctx, source, keyword, true).await
+}
+
+pub async fn search_with_ui(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    keyword: &str,
+    interactive: bool,
+) -> Result<Vec<SearchItem>, String> {
     if source.search.url.is_empty() {
         return Err("书源未配置 searchUrl".into());
     }
@@ -473,9 +498,9 @@ pub async fn search_source(
     let page = if method == "POST" {
         let body_tpl = source.search.body.clone().unwrap_or_default();
         let body = render_template_with_key(&body_tpl, &encoded_key, Some("1"));
-        request_html(ctx, source, "POST", &url, Some(&body)).await?
+        request_page(ctx, source, "POST", &url, Some(&body), Priority::Interactive, interactive).await?
     } else {
-        request_html(ctx, source, "GET", &url, None).await?
+        request_page(ctx, source, "GET", &url, None, Priority::Interactive, interactive).await?
     };
     let doc = Html::parse_document(&page.text);
     let list = select_list(&doc, &source.search.list);

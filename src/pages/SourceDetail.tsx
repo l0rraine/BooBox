@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   AlertCircle,
   ArrowLeft,
@@ -42,6 +42,7 @@ function hostOf(url: string): string {
 export function SourceDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
   const settings = useAppStore((s) => s.settings);
   const sources = useAppStore((s) => s.sources);
   const books = useAppStore((s) => s.books);
@@ -184,7 +185,8 @@ export function SourceDetailPage() {
       await api.deleteSource(source.id);
       await refreshSources();
       toast.success("已删除书源", source.name);
-      navigate("/sources", { replace: true });
+      if (location.state?.fromSourceList) navigate(-1);
+      else navigate("/sources", { replace: true });
     } catch (e) {
       toast.error("删除失败", cleanError(e));
     } finally {

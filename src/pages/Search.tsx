@@ -6,9 +6,10 @@ import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
+import { editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { Book, SearchItem, SourceTiming } from "@/lib/types";
+import type { Book, SearchItem } from "@/lib/types";
 
 const HISTORY_KEY = "bb_search_history_v1";
 const HISTORY_LIMIT = 30;
@@ -45,19 +46,16 @@ export function SearchPage() {
   const persistSettings = useAppStore((s) => s.persistSettings);
 
   const inputRef = useRef<HTMLInputElement>(null);
-  const [keyword, setKeyword] = useState("");
+  const { keyword, lastQuery, loading, items, timings, completed, total, retrying, error } = useSearchSession();
+  const forced = !!lastQuery;
+  const pendingVerification = timings.filter(t => t.needsVerification);
+  const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<string[]>(() => loadHistory());
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [historyManaging, setHistoryManaging] = useState(false);
-  const [forced, setForced] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [lastQuery, setLastQuery] = useState("");
-  const [items, setItems] = useState<SearchItem[]>([]);
-  const [timings, setTimings] = useState<SourceTiming[]>([]);
   const [adding, setAdding] = useState<string | null>(null);
   const [addTarget, setAddTarget] = useState<SearchItem | null>(null);
   const [newGroup, setNewGroup] = useState("");
-  const runSeq = useRef(0);
 
   const enabledSources = useMemo(() => sources.filter((s) => s.enabled), [sources]);
   const [removeTarget, setRemoveTarget] = useState<Book | null>(null);
@@ -76,58 +74,29 @@ export function SearchPage() {
     });
   }, []);
 
-  const forceSearch = useCallback(
-    async (raw?: string) => {
-      const q = (raw ?? keyword).trim();
-      if (!q) return;
-      setKeyword(q);
-      pushHistory(q);
-      setLastQuery(q);
-      setForced(true);
-      if (enabledSources.length === 0) {
-        toast.info("还没有可用书源", "先到「书源」页导入并启用一个书源");
-        setItems([]);
-        setTimings([]);
-        return;
-      }
-      const seq = ++runSeq.current;
-      setLoading(true);
-      setItems([]);
-      setTimings([]);
-      try {
-        const res = await api.searchBooks(q);
-        if (seq !== runSeq.current) return;
-        setItems(res.items);
-        setTimings(res.timings ?? []);
-      } catch (e) {
-        if (seq !== runSeq.current) return;
-        toast.error("搜索失败", cleanError(e));
-        setItems([]);
-        setTimings([]);
-      } finally {
-        if (seq === runSeq.current) setLoading(false);
-      }
-    },
-    [keyword, enabledSources.length, pushHistory],
-  );
+  const forceSearch = useCallback((raw?: string) => {
+    const q = (raw ?? keyword).trim();
+    if (!q) return;
+    const active = useSearchSession.getState();
+    if (active.loading && active.lastQuery === q) return;
+    pushHistory(q);
+    inputRef.current?.blur();
+    inputRef.current?.closest("main")?.scrollTo({ top: 0 });
+    void searchAll(q, enabledSources.length);
+  }, [keyword, enabledSources.length, pushHistory]);
 
-  // 从换源/详情跳转：?q=xxx&run=1 自动强制搜索
-  const initialQ = searchParams.get("q") ?? "";
+  // 消费一次详情页带来的查询，返回搜索页时不重复发起请求。
+  const initialQ = searchParams.get("q")?.trim() ?? "";
   const initialRun = searchParams.get("run") === "1";
-  const bootedRef = useRef(false);
+  const consumed = useRef(false);
   useEffect(() => {
-    if (bootedRef.current) return;
-    bootedRef.current = true;
-    if (initialQ) {
-      setKeyword(initialQ);
-      if (initialRun) {
-        void forceSearch(initialQ);
-      }
-    } else {
-      inputRef.current?.focus();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!initialQ) { consumed.current = false; return; }
+    if (consumed.current) return;
+    consumed.current = true;
+    if (initialRun) forceSearch(initialQ);
+    else editSearch(initialQ);
+    navigate("/search", { replace: true });
+  }, [initialQ, initialRun, forceSearch, navigate]);
 
   const q = keyword.trim().toLowerCase();
 
@@ -177,26 +146,8 @@ export function SearchPage() {
 
   const createdGroups = settings.shelfGroups ?? [];
 
-  const onInputChange = (v: string) => {
-    setKeyword(v);
-    if (forced) {
-      setForced(false);
-      setItems([]);
-      setTimings([]);
-      setLastQuery("");
-      setLoading(false);
-      runSeq.current += 1;
-    }
-  };
-
   const clearInput = () => {
-    setKeyword("");
-    setForced(false);
-    setItems([]);
-    setTimings([]);
-    setLastQuery("");
-    setLoading(false);
-    runSeq.current += 1;
+    editSearch("");
     inputRef.current?.focus();
   };
 
@@ -214,9 +165,9 @@ export function SearchPage() {
           <input
             ref={inputRef}
             value={keyword}
-            onChange={(e) => onInputChange(e.target.value)}
+            onChange={(e) => editSearch(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") void forceSearch();
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) forceSearch();
             }}
             placeholder="输入书名、作者或关键词…"
             className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)]"
@@ -245,7 +196,11 @@ export function SearchPage() {
       </div>
 
       {/* 输入为空：搜索历史 */}
-      {!q && (
+      {!q && history.length > 0 && !showHistory && (
+        <button type="button" className="inline-flex items-center gap-2 py-2 text-xs text-[var(--ux-ink-2)]"
+          onClick={() => setShowHistory(true)}><Clock size={14}/>查看搜索历史</button>
+      )}
+      {!q && showHistory && (
         <div>
           {history.length === 0 ? (
             <div className="paper-card flex flex-col items-center px-6 py-12 text-center">
@@ -413,14 +368,29 @@ export function SearchPage() {
           {loading && (
             <div className="mb-4 flex items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-3.5">
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--ux-accent)]" />
-              <p className="text-[13px] font-medium text-[var(--ux-ink)]">
-                正在检索 {enabledSources.length} 个已启用书源…
+              <p role="status" className="text-[13px] font-medium text-[var(--ux-ink)]">
+                正在搜索书源 · 已完成 <span className="tabular-nums">{completed}/{total || "…"}</span>
               </p>
             </div>
           )}
 
-          {!loading && (
+          {error && <p role="alert" className="paper-card break-words p-4 text-sm">搜索失败，{error}</p>}
+          {!loading && !error && (
             <>
+              {pendingVerification.length > 0 && (
+                <details className="paper-card mb-3 px-3 py-2 text-xs">
+                  <summary className="cursor-pointer py-1">有 {pendingVerification.length} 个书源需要验证</summary>
+                  {pendingVerification.map(t => (
+                    <div key={t.sourceId} className="flex items-center justify-between gap-3 py-2">
+                      <span className="min-w-0 break-all">{t.sourceName}</span>
+                      <button type="button" className="shrink-0 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 disabled:opacity-60"
+                        disabled={!!retrying} onClick={() => void retrySource(t.sourceId)}>
+                        {retrying === t.sourceId ? "正在重试…" : "验证并重试"}
+                      </button>
+                    </div>
+                  ))}
+                </details>
+              )}
               {timings.length > 0 && (
                 <div className="no-scrollbar mb-3.5 flex gap-1.5 overflow-x-auto pb-0.5">
                   {timings.map((t) => (
@@ -441,8 +411,8 @@ export function SearchPage() {
               )}
               <p className="mb-2.5 text-xs font-semibold text-[var(--ux-ink-2)]">
                 {items.length > 0
-                  ? `来自 ${enabledSources.length} 个启用书源 · ${items.length} 条结果`
-                  : `在已启用书源中未找到“${lastQuery}”`}
+                  ? `已完成 ${timings.length}/${total || timings.length} 个书源 · ${items.length} 条结果`
+                  : `已完成 ${timings.length}/${total || timings.length} 个书源 · 暂无结果`}
               </p>
 
               {items.length === 0 ? (

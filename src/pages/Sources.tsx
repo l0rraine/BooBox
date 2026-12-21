@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   ChevronDown,
@@ -70,13 +70,40 @@ function guardModeOf(s: SourceRecord): "inherit" | "auto" | "ask" | "off" {
   return s.rule.guardMode ?? "inherit";
 }
 
+// 仅记录最近一次从列表进入详情时的位置，返回时优先锚定原行或相邻行。
+let listPosition: {
+  key: string;
+  filter: string;
+  candidates: string[];
+  offset: number;
+  top: number;
+} | undefined;
+
 export function SourcesPage() {
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
   const sourcesLoaded = useAppStore((s) => s.sourcesLoaded);
   const refreshSources = useAppStore((s) => s.refreshSources);
 
-  const [filter, setFilter] = useState("");
+  const location = useLocation();
+  const listRef = useRef<HTMLDivElement>(null);
+  const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
+  const [filter, setFilter] = useState(restore?.filter ?? "");
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const main = list?.closest("main");
+    if (!list || !main) return;
+    if (!restore || !sourcesLoaded) {
+      main.scrollTop = 0;
+      return;
+    }
+    const rows = new Map(Array.from(list.querySelectorAll<HTMLElement>("[data-source-id]"),
+      row => [row.dataset.sourceId, row] as const));
+    const anchor = restore.candidates.map(id => rows.get(id)).find(Boolean);
+    main.scrollTop = anchor
+      ? anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - restore.offset
+      : restore.top;
+  }, [restore, sourcesLoaded]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [mode, setMode] = useState<ImportMode>("paste");
@@ -102,6 +129,21 @@ export function SourcesPage() {
         (s.rule.format || "").toLowerCase().includes(q),
     );
   }, [sources, filter]);
+
+  function openSource(index: number, row: HTMLElement) {
+    const list = listRef.current;
+    const main = list?.closest("main");
+    if (list && main) {
+      listPosition = {
+        key: location.key,
+        filter,
+        candidates: [visible[index], visible[index + 1], visible[index - 1]].filter(Boolean).map(s => s.id),
+        offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top - main.scrollTop,
+        top: main.scrollTop,
+      };
+    }
+    navigate(`/sources/${visible[index].id}`, { state: { fromSourceList: true } });
+  }
 
   // 点击页面其他位置时关闭下拉
   useEffect(() => {
@@ -229,7 +271,7 @@ export function SourcesPage() {
   };
 
   return (
-    <div className="page-enter">
+    <div ref={listRef} className={restore ? undefined : "page-enter"}>
       <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
         <div>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
@@ -317,16 +359,17 @@ export function SourcesPage() {
         <div className="paper-card px-6 py-10 text-center text-sm text-[var(--ux-ink-2)]">没有匹配「{filter}」的书源</div>
       ) : (
         <div className="grid gap-2.5 md:grid-cols-2">
-          {visible.map((s) => {
+          {visible.map((s, index) => {
             const mode = guardModeOf(s);
             return (
               <div
                 key={s.id}
+                data-source-id={s.id}
                 role="button"
                 tabIndex={0}
-                onClick={() => navigate(`/sources/${s.id}`)}
+                onClick={e => openSource(index, e.currentTarget)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") navigate(`/sources/${s.id}`);
+                  if (e.key === "Enter" && e.target === e.currentTarget) openSource(index, e.currentTarget);
                 }}
                 className={cn(
                   "flex cursor-pointer items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3.5 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]",

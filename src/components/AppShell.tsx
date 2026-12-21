@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { searchScroll } from "@/store/search";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { motion } from "motion/react";
 import { BookOpen, Library, Search, Settings2 } from "lucide-react";
@@ -33,8 +34,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const books = useAppStore((s) => s.books);
   const sources = useAppStore((s) => s.sources);
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo({ top: 0, behavior: "auto" });
+  useLayoutEffect(() => {
+    // 书源列表自行按行恢复，避免在子组件完成定位后又把它滚回顶部。
+    if (location.pathname === "/sources") return;
+    const restore = location.pathname === "/search" && !location.search;
+    scrollRef.current?.scrollTo({ top: restore ? searchScroll.top : 0, behavior: "auto" });
   }, [location.pathname]);
 
   // 详情类页面在移动端隐藏底部胶囊导航，避免遮挡操作区
@@ -148,7 +152,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* ---------- 主内容区 ---------- */}
-      <main ref={scrollRef} className="scroll-area relative z-10 h-full md:pl-[236px]">
+      <main ref={scrollRef} onScroll={e => {
+        if (p === "/search") searchScroll.top = e.currentTarget.scrollTop;
+      }} className="scroll-area relative z-10 h-full md:pl-[236px]">
         <div
           className={cn(
             "mx-auto w-full max-w-[1200px] px-4 pt-3.5 sm:px-6 md:px-10 md:pt-9",

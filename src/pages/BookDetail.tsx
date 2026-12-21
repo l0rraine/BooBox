@@ -266,7 +266,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     setSourceSearching(s.id);
     setSourceResults({ sourceId: s.id, sourceName: s.name, items: [] });
     try {
-      const res = await api.searchBooks(book.name, s.id);
+      const res = await api.searchBooks(book.name, s.id, { interactive: true });
+      if (res.timings?.[0]?.error) throw new Error(res.timings[0].error);
       const items = res.items.filter((it) => it.name === book.name || it.name.includes(book.name) || book.name.includes(it.name));
       setSourceResults({ sourceId: s.id, sourceName: s.name, items: items.length > 0 ? items : res.items.slice(0, 10) });
     } catch (e) {
