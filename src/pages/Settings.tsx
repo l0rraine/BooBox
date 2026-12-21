@@ -36,7 +36,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
 import { Switch } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
+import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type BackupInfo, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
@@ -367,11 +367,7 @@ function SettingsLinkRow({
 
 /* ============================== 朗读 TTS ============================== */
 
-function defaultVoiceFor(provider: string, models: TtsModelInfo[], sys: SystemTtsInfo | null): string {
-  if (provider === SYSTEM_TTS_ID) {
-    const zh = sys?.voices.find((v) => v.locale.startsWith("zh") || v.display === "普通话");
-    return zh?.name ?? sys?.voices[0]?.name ?? "";
-  }
+function defaultVoiceFor(provider: string, models: TtsModelInfo[]): string {
   if (provider === "mimo") return "mimo_default";
   return models.find((m) => m.id === provider)?.voices[0] ?? "";
 }
@@ -429,17 +425,7 @@ function TtsSection() {
   const currentModel = models.find((m) => m.id === provider);
 
   const voices: { value: string; label: string; sub?: string; tag: "女声" | "男声" | "旁白" }[] = useMemo(() => {
-    if (provider === SYSTEM_TTS_ID) {
-      return (sysInfo?.voices ?? []).map((v) => {
-        const label = v.display || v.label || v.name;
-        return {
-          value: v.name,
-          label,
-          sub: `${v.locale}${v.network ? " · 网络音色" : ""}${v.installed ? "" : " · 未安装"}`,
-          tag: voiceTagOf(label, v.name),
-        };
-      });
-    }
+    if (provider === SYSTEM_TTS_ID) return [];
     if (provider === "mimo") {
       return (currentModel?.voices.length ? currentModel.voices : ["mimo_default"]).map((v) => ({
         value: v,
@@ -450,7 +436,7 @@ function TtsSection() {
     }
     const list = currentModel?.voices ?? [];
     return list.map((v) => ({ value: v, label: v, tag: voiceTagOf(v, v) }));
-  }, [provider, sysInfo, currentModel, settings.ttsVoice]);
+  }, [provider, currentModel]);
 
   const filteredVoices = useMemo(() => {
     const q = voiceQuery.trim().toLowerCase();
@@ -471,7 +457,7 @@ function TtsSection() {
 
   const cfgOf = (voiceOverride?: string) => ({
     provider,
-    voice: voiceOverride ?? settings.ttsVoice ?? "",
+    voice: provider === SYSTEM_TTS_ID ? "" : voiceOverride ?? settings.ttsVoice ?? "",
     speed: settings.ttsSpeed ?? 1,
     pitch: settings.ttsPitch ?? 1,
     apiKey: mimoKey.trim(),
@@ -482,7 +468,7 @@ function TtsSection() {
   const pickProvider = async (id: string) => {
     stopAudition();
     const remembered = settings.ttsVoices?.[id];
-    const voice = remembered || defaultVoiceFor(id, models, sysInfo);
+    const voice = id === SYSTEM_TTS_ID ? "" : remembered || defaultVoiceFor(id, models);
     try {
       await persistSettings({ ttsProvider: id, ttsVoice: voice });
     } catch (e) {
@@ -679,7 +665,9 @@ function TtsSection() {
       {/* 音色与语速 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">音色与语速</p>
       <section className="paper-card mb-4 overflow-hidden">
-        <button
+        {provider === SYSTEM_TTS_ID ? <button className="w-full p-5 text-left text-sm" onClick={()=>{if(!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>
+          更多 · 系统语音设置 ›<span className="mt-1 block text-xs opacity-70">跟随默认引擎，发音人请在 MultiTTS 等引擎中选择。</span>
+        </button> : <button
           type="button"
           onClick={() => {
             stopAudition();
@@ -699,7 +687,7 @@ function TtsSection() {
             <span className="break-all">{activeVoice}</span>
             <ChevronRight className="h-3.5 w-3.5" />
           </span>
-        </button>
+        </button>}
 
         <div className="space-y-4 border-t border-[var(--ux-line)] p-4 sm:p-5">
           <SpeechSpeed provider={provider} value={settings.ttsSpeed ?? 1} onChange={ttsSpeed => savePlayback({ttsSpeed})}/>
@@ -1499,11 +1487,15 @@ function BackupSection() {
   const [remoteBusy, setRemoteBusy] = useState<null | "test" | "backup" | "restore">(null);
   const [lastRemote, setLastRemote] = useState<BackupInfo | null>(null);
   const [showPass, setShowPass] = useState(false);
-  const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote" }>(null);
+  const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote"; name:string }>(null);
+  const [files,setFiles] = useState<{remote:boolean; paths:string[]} | null>(null);
 
-  const url = settings.webdavUrl ?? "";
-  const user = settings.webdavUser ?? "";
-  const pass = settings.webdavPass ?? "";
+  const original = settings.webdavUrl ?? "";
+  const legacy = !settings.webdavFolder && original.match(/\/(boobox)\/?$/i);
+  const [url,setUrl] = useState(legacy ? original.slice(0,-legacy[0].length) : original);
+  const [folder,setFolder] = useState(settings.webdavFolder || (legacy && legacy[1]) || (original ? "" : "BooBox"));
+  const [user,setUser] = useState(settings.webdavUser ?? "");
+  const [pass,setPass] = useState(settings.webdavPass ?? "");
   const backupDir = (settings.backupDir ?? "").trim();
   const lastAt = settings.lastBackupAt ?? 0;
 
@@ -1587,7 +1579,7 @@ function BackupSection() {
     }
   };
 
-  const saveWebdav = async (patch: Partial<{ webdavUrl: string; webdavUser: string; webdavPass: string; webdavAutoBackup: boolean }>) => {
+  const saveWebdav = async (patch: Partial<{ webdavFolder:string; localAutoBackup:boolean; webdavUrl: string; webdavUser: string; webdavPass: string; webdavAutoBackup: boolean }>) => {
     try {
       await persistSettings(patch);
     } catch (e) {
@@ -1600,23 +1592,21 @@ function BackupSection() {
       toast.error("请先填写 WebDAV 地址");
       return;
     }
-    if (kind === "restore") {
-      setConfirmRestore({ kind: "remote" });
-      return;
-    }
     setRemoteBusy(kind);
     try {
-      if (kind === "test") {
-        const msg = await api.webdavTest(url, user, pass);
+      if (kind === "restore") {
+        setFiles({remote:true, paths:await api.webdavFiles(url,user,pass,folder)});
+      } else if (kind === "test") {
+        const msg = await api.webdavTest(url, user, pass, folder);
         toast.success("WebDAV 连接正常", msg);
       } else {
-        const info = await api.webdavBackup(url, user, pass);
+        const info = await api.webdavBackup(url, user, pass, folder);
         setLastRemote(info);
         await persistSettings({ lastBackupAt: info.createdAt });
         toast.success("云端备份已上传", `${info.name} · ${formatBytes(info.size)}`);
       }
     } catch (e) {
-      toast.error(kind === "test" ? "连接测试失败" : "上传失败", cleanError(e));
+      toast.error(kind === "test" ? "连接测试失败" : kind === "restore" ? "读取失败" : "上传失败", cleanError(e));
     } finally {
       setRemoteBusy(null);
     }
@@ -1625,7 +1615,8 @@ function BackupSection() {
   const doRestoreRemote = async () => {
     setRemoteBusy("restore");
     try {
-      await api.webdavRestore(url, user, pass);
+      if (confirmRestore?.kind !== "remote") return;
+      await api.webdavRestore(url, user, pass, folder, confirmRestore.name);
       await refreshAll();
       toast.success("已从云端备份恢复", "书源、书架与设置已还原");
       setConfirmRestore(null);
@@ -1695,32 +1686,53 @@ function BackupSection() {
         )}
       </section>
 
+      <section className="paper-card mb-4 p-4 text-sm">
+        <div className="flex items-center justify-between gap-2">{mobile ? "离开应用时自动备份到本地" : "退出时自动备份到本地"}
+          <Switch checked={!!settings.localAutoBackup} onCheckedChange={localAutoBackup=>void saveWebdav({localAutoBackup})}/>
+        </div>
+        <p className="my-2 text-xs text-[var(--ux-ink-2)]">{mobile ? "转入后台时保存，30 分钟内最多一次。保存到" : "正常退出时保存到"}{!isAndroid() && backupDir ? backupDir : "应用数据目录，卸载前请手动导出"}。强制结束应用可能无法备份。</p>
+        <button className="text-[var(--ux-accent)]" onClick={()=>void api.autoFiles().then(paths=>setFiles({remote:false,paths})).catch(e=>toast.error("读取失败",cleanError(e)))}>查看本地备份</button>
+      </section>
+      <Sheet open={!!files} onClose={()=>setFiles(null)} title={files?.remote?"选择云端备份":"选择本地备份"}>
+        {!files?.paths.length && <p className="py-6 text-center text-sm">暂无备份</p>}
+        {files?.paths.map(path=>{
+          const name=path.split(/[\\/]/).pop()!;
+          const stamp=Number(name.match(/\d{13}/)?.[0]);
+          return <button key={path} className="block w-full border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
+            setConfirmRestore(files.remote ? {kind:"remote",name} : {kind:"local",name,path}); setFiles(null);
+          }}>{stamp ? new Date(stamp).toLocaleString() : "最近一次备份"}<span className="block text-xs opacity-60">{name}</span></button>;
+        })}
+      </Sheet>
       {/* WebDAV */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">WebDAV 备份</p>
       <section className="paper-card p-5">
         <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          支持坚果云、Nextcloud 等 WebDAV 服务。上传时写入带时间戳的文件与 <code className="rounded bg-[var(--ux-surface-2)] px-1">boobox-backup-latest.db</code>，恢复时读取 latest。
+          填写服务根地址和备份文件夹。测试或备份时会自动创建文件夹，留空则使用服务根目录。
         </p>
         <div className="mt-4 space-y-2.5">
           <label className="block">
             <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">WebDAV 地址</span>
             <input
-              defaultValue={url}
+              value={url} onChange={e=>setUrl(e.target.value)}
               onBlur={(e) => {
                 const v = e.target.value.trim();
-                if (v !== url) void saveWebdav({ webdavUrl: v });
+                setUrl(v); void saveWebdav({ webdavUrl: v, webdavFolder:folder });
               }}
-              placeholder="https://dav.example.com/boobox/"
+              placeholder="https://dav.example.com/dav/"
               className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
             />
+          </label>
+          <label className="block"><span className="mb-1 block text-xs">备份文件夹</span>
+            <input value={folder} onChange={e=>setFolder(e.target.value)} onBlur={()=>void saveWebdav({webdavUrl:url,webdavFolder:folder.trim()})}
+              placeholder="BooBox" className="h-11 w-full rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm"/>
           </label>
           <label className="block">
             <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">账号</span>
             <input
-              defaultValue={user}
+              value={user} onChange={e=>setUser(e.target.value)}
               onBlur={(e) => {
                 const v = e.target.value.trim();
-                if (v !== user) void saveWebdav({ webdavUser: v });
+                if (v !== settings.webdavUser) void saveWebdav({ webdavUser: v });
               }}
               placeholder="输入 WebDAV 账号"
               autoComplete="off"
@@ -1732,10 +1744,10 @@ function BackupSection() {
             <div className="flex items-center gap-2">
               <input
                 type={showPass ? "text" : "password"}
-                defaultValue={pass}
+                value={pass} onChange={e=>setPass(e.target.value)}
                 onBlur={(e) => {
                   const v = e.target.value;
-                  if (v !== pass) void saveWebdav({ webdavPass: v });
+                  if (v !== settings.webdavPass) void saveWebdav({ webdavPass: v });
                 }}
                 placeholder="输入应用密码"
                 autoComplete="off"
@@ -1756,7 +1768,7 @@ function BackupSection() {
         <div className="mt-4 flex items-center justify-between gap-3 border-y border-[var(--ux-line)] py-3.5">
           <div className="min-w-0">
             <p className="text-[14px] font-medium text-[var(--ux-ink)]">退出时自动备份</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">仅 Wi-Fi 环境下静默上传</p>
+            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">正常退出时上传，可能使用移动数据</p>
           </div>
           <Switch
             checked={settings.webdavAutoBackup ?? false}
@@ -1814,7 +1826,7 @@ function BackupSection() {
         title="确认从备份恢复？"
         description={
           confirmRestore?.kind === "remote"
-            ? "将从 WebDAV 拉取 boobox-backup-latest.db 并覆盖当前的书源、书架、目录缓存与设置。建议先上传一份当前备份。"
+            ? `将从 WebDAV 拉取「${confirmRestore.name}」并覆盖当前的书源、书架、目录缓存与设置。`
             : `将用备份「${confirmRestore?.name ?? ""}」覆盖当前的书源、书架、目录缓存与设置，此操作不可撤销。`
         }
         confirmLabel="恢复备份"

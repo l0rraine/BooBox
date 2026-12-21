@@ -8,7 +8,7 @@ import {
   customFontError,
   fontFileExts,
   isCustomFamily,
-  loadCustomFont,
+  loadCustomFont, rememberTitle, readTitle, fontTitle,
 } from "@/lib/customFonts";
 import { toast } from "@/store/toast";
 
@@ -68,7 +68,8 @@ export function FontPickerDialog({
   useEffect(() => {
     if (!open || fonts.length === 0) return;
     let alive = true;
-    void Promise.all(fonts.map((f) => loadCustomFont(f))).then(() => {
+    void Promise.all(fonts.map((f) => loadCustomFont(f))).then(async () => {
+      for (const font of fonts) { if (!alive) return; await rememberTitle(font); }
       if (alive) setFontPreviewTick((n) => n + 1);
     });
     return () => {
@@ -118,7 +119,7 @@ export function FontPickerDialog({
         await invoke("custom_font_import_chunk", { token, index: i, dataBase64: part });
         setProgress(Math.round(((i + 1) / chunks) * 90));
       }
-      const name = file.name.slice(0, dot >= 0 ? dot : file.name.length).slice(0, 40);
+      const name = await readTitle(await file.arrayBuffer()) || "自定义字体";
       const saved = await invoke<CustomFont>("custom_font_import_finish", {
         token,
         name,
@@ -126,6 +127,7 @@ export function FontPickerDialog({
       });
       setProgress(95);
       const ok = await loadCustomFont(saved);
+      await rememberTitle(saved, name);
       const nextFonts = [saved, ...fonts.filter((f) => f.id !== saved.id)];
       await onFontsChange(nextFonts);
       if (!ok) {
@@ -158,7 +160,7 @@ export function FontPickerDialog({
       if (isCustomFamily(settings.fontFamily) && settings.fontFamily === `custom:${font.id}`) {
         onApply("serif");
       }
-      toast.info("已删除字体", font.name);
+      toast.info("已删除字体", fontTitle(font));
     } catch (e) {
       toast.error("删除失败", e instanceof Error ? e.message : String(e));
     } finally {
@@ -261,7 +263,7 @@ export function FontPickerDialog({
                         书
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{font.name}</span>
+                        <span className="block truncate text-sm font-medium">{fontTitle(font)}</span>
                         <span className="block truncate text-[11px] text-[var(--rd-muted)]">
                           {active ? "使用中" : "点击应用"}
                         </span>
@@ -270,7 +272,7 @@ export function FontPickerDialog({
                     </button>
                     <button
                       type="button"
-                      aria-label={`删除字体 ${font.name}`}
+                      aria-label={`删除字体 ${fontTitle(font)}`}
                       disabled={busy}
                       onClick={() => void handleDelete(font)}
                       className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-[var(--ux-danger)] transition-colors hover:border-[rgb(var(--ux-danger-rgb)_/_0.6)] disabled:opacity-50"

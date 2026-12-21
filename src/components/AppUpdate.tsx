@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { Switch } from "@/components/ui/controls";
-import { installUpdate, isAndroid } from "@/lib/android";
+import { installUpdate, isAndroid, setUpdateActive } from "@/lib/android";
 import { cleanError } from "@/lib/utils";
 import { toast } from "@/store/toast";
 
@@ -52,15 +52,23 @@ export function useReleaseCheck() {
 
 async function download(release: Release) {
   if (useUpdate.getState().progress !== null) return;
-  useUpdate.setState({ progress: 0, message: "", path: "" });
+  useUpdate.setState({ progress: 0, message: "正在连接 GitHub，可切换页面", path: "" });
+  setUpdateActive(true);
   let unlisten: (() => void) | undefined;
   try {
-    unlisten = await listen<number>("release-progress", event => useUpdate.setState({ progress: event.payload }));
+    unlisten = await listen<[number, number, boolean]>("release-progress", ({payload: [bytes, retry, connecting]}) => {
+      useUpdate.setState({progress: Math.floor(bytes * 100 / release.size), message: connecting
+        ? (retry ? "重新连接中 · " + retry + "/2" : "正在连接 GitHub，可切换页面")
+        : (bytes / 1048576).toFixed(2) + " / " + (release.size / 1048576).toFixed(2) + " MB"});
+    });
     const path = await invoke<string>("download_release", { tag: release.tag });
-    useUpdate.setState({ path });
+    useUpdate.setState({ path, message: "" });
+    toast.success("更新已下载并校验", "可在设置中查看");
   } catch (e) {
+    toast.error("更新下载失败", cleanError(e));
     useUpdate.setState({ message: "下载失败 · " + cleanError(e) });
   } finally {
+    setUpdateActive(false);
     unlisten?.();
     useUpdate.setState({ progress: null });
   }

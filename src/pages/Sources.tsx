@@ -1,3 +1,5 @@
+import {useTests,verifyAll} from "@/store/sourceTests";
+import {ConfirmDialog} from "@/components/ConfirmDialog";
 import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
@@ -74,6 +76,7 @@ function guardModeOf(s: SourceRecord): "inherit" | "auto" | "ask" | "off" {
 let listPosition: {
   key: string;
   filter: string;
+  status:number;
   candidates: string[];
   offset: number;
   top: number;
@@ -88,6 +91,9 @@ export function SourcesPage() {
   const location = useLocation();
   const listRef = useRef<HTMLDivElement>(null);
   const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
+  const [pending,setPending] = useState<{body:string;message:string}|null>(null);
+  const [status,setStatus] = useState(restore?.status ?? 0);
+  const tests = useTests();
   const [filter, setFilter] = useState(restore?.filter ?? "");
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -117,18 +123,19 @@ export function SourcesPage() {
   const qrInputRef = useRef<HTMLInputElement>(null);
 
   const enabledCount = sources.filter((s) => s.enabled).length;
-  const okCount = sources.filter((s) => s.enabled && s.testOk === true).length;
+  const okCount = sources.filter((s) => s.testOk === true).length;
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return sources;
-    return sources.filter(
+    const list = status ? sources.filter(x=>x.testOk === [null,true,false,null][status]) : sources;
+    if (!q) return list;
+    return list.filter(
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.url.toLowerCase().includes(q) ||
         (s.rule.format || "").toLowerCase().includes(q),
     );
-  }, [sources, filter]);
+  }, [sources, filter,status]);
 
   function openSource(index: number, row: HTMLElement) {
     const list = listRef.current;
@@ -136,7 +143,7 @@ export function SourcesPage() {
     if (list && main) {
       listPosition = {
         key: location.key,
-        filter,
+        filter, status,
         candidates: [visible[index], visible[index + 1], visible[index - 1]].filter(Boolean).map(s => s.id),
         offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top - main.scrollTop,
         top: main.scrollTop,
@@ -175,7 +182,7 @@ export function SourcesPage() {
     }
   };
 
-  const doImportPayload = async (payload: string) => {
+  const doImportPayload = async (payload: string, overwrite=false) => {
     let text = payload.trim();
     if (/^legado:\/\/import\/booksource\?/i.test(text)) {
       text = new URLSearchParams(text.split("?")[1]).get("src") ?? "";
@@ -192,7 +199,12 @@ export function SourcesPage() {
       if (/^https?:\/\/\S+$/i.test(text)) {
         body = await api.fetchSourceText(text);
       }
-      const res = await api.importLegadoSource(body);
+      const res = await api.importLegadoSource(body,overwrite).catch(e=>{
+        const msg = cleanError(e);
+        if (!msg.startsWith("OVERWRITE:")) throw e;
+        setPending({body,message:msg.slice(10)}); return null;
+      });
+      if (!res) return;
       setResult(res.imported.length ? null : res);
       await refreshSources();
       if (res.imported.length > 0) {
@@ -222,7 +234,7 @@ export function SourcesPage() {
   const [scanning, setScanning] = useState(false);
   const preview = useRef<HTMLVideoElement>(null);
   useEffect(() => {
-    if (!scanning || !importOpen || mode !== "qr") return;
+    if (!scanning || !importOpen || pending || mode !== "qr") return;
     let stopped = false;
     let stream: MediaStream | undefined;
     let timer: number | undefined;
@@ -253,7 +265,7 @@ export function SourcesPage() {
     }
     void scan();
     return () => { stopped = true; clearTimeout(timer); stop(); };
-  }, [scanning, mode, importOpen]);
+  }, [scanning, mode, importOpen,pending]);
 
   const decodeQrFile = async (file: File) => {
     setQrNote("");
@@ -276,7 +288,7 @@ export function SourcesPage() {
         <div>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
           <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">
-            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个已验证可用
+            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个已验证
           </p>
         </div>
         <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -319,6 +331,9 @@ export function SourcesPage() {
         </div>
       </header>
 
+      <ConfirmDialog open={!!pending} onOpenChange={v=>!v&&setPending(null)} title="覆盖已有书源？"
+        description={(pending?.message ?? "")+"。将替换规则并清空旧验证结果，保留书架关联和启用状态。取消则本次全部不导入。"}
+        confirmLabel="覆盖并导入" onConfirm={()=>{if (pending) void doImportPayload(pending.body,true);setPending(null);}}/>
       {/* 筛选 */}
       {sources.length > 0 && (
         <div className="mb-3.5">
@@ -328,6 +343,13 @@ export function SourcesPage() {
             placeholder="筛选书源名称或域名"
             className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] md:max-w-sm"
           />
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+            {["全部","已验证","未通过","未验证"].map((title,i)=><button key={i} aria-pressed={status===i}
+              className={cn("rounded-full px-3 py-2",status===i?"bg-[var(--ux-accent)] text-[var(--ux-on-accent)]":"bg-[var(--ux-surface)]")}
+              onClick={()=>setStatus(i)}>{title} {i?sources.filter(s=>s.testOk===[null,true,false,null][i]).length:sources.length}</button>)}
+            <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!tests.total || tests.manual || busy} onClick={()=>void verifyAll()}>
+              {tests.total ? "验证中 "+tests.done+"/"+tests.total : "验证全部书源"}</button>
+          </div>
         </div>
       )}
 
@@ -418,7 +440,7 @@ export function SourcesPage() {
 
       {/* 导入弹层 */}
       <Sheet
-        open={importOpen}
+        open={importOpen && !pending}
         onClose={() => {
           if (!busy) { setScanning(false); setImportOpen(false); }
         }}

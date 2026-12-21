@@ -62,7 +62,6 @@ export const defaultSettings: AppSettings = {
   guardDetectors: [],
   customDetectors: [],
   guardSiteRules: {},
-  hideStatusBar: false,
   ttsProvider: "",
   ttsVoice: "",
   ttsSpeed: 1,

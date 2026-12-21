@@ -23,7 +23,7 @@ struct Asset {
     digest: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Update {
     tag: String,
     name: String,
@@ -89,12 +89,17 @@ fn select(release: Release, installed: &str, android: bool) -> Result<Option<Upd
 }
 
 fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .user_agent("BooBox-Updater")
         .https_only(true)
-        .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(600))
-        .build()?)
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(15))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 async fn latest() -> Result<Option<Update>> {
@@ -115,9 +120,14 @@ async fn latest() -> Result<Option<Update>> {
     )
 }
 
+static CHECKED: std::sync::Mutex<Option<(std::time::Instant, Update)>> =
+    std::sync::Mutex::new(None);
+
 #[tauri::command]
 pub async fn check_release() -> Result<Option<Update>, String> {
-    latest().await.map_err(|e| e.to_string())
+    let release = latest().await.map_err(|e| e.to_string())?;
+    *CHECKED.lock().unwrap() = release.clone().map(|u| (std::time::Instant::now(), u));
+    Ok(release)
 }
 
 fn verify(update: &Update, n: u64, hash: Sha256) -> Result<()> {
@@ -131,10 +141,14 @@ fn verify(update: &Update, n: u64, hash: Sha256) -> Result<()> {
 async fn download(app: AppHandle, tag: String) -> Result<String> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.try_lock().context("已有更新正在下载")?;
-    let update = latest()
-        .await
-        .context("无法获取版本信息")?
-        .context("暂无新版本")?;
+    let cached = CHECKED.lock().unwrap().clone();
+    let update = match cached {
+        Some((at, u)) if u.tag == tag && at.elapsed().as_secs() < 1800 => u,
+        _ => latest()
+            .await
+            .context("无法获取版本信息")?
+            .context("暂无新版本")?,
+    };
     ensure!(update.tag == tag, "版本已变化，请重新检查更新");
     let android = cfg!(target_os = "android");
     let dir = if android {
@@ -145,25 +159,60 @@ async fn download(app: AppHandle, tag: String) -> Result<String> {
     std::fs::create_dir_all(&dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
     let url = format!("{DOWNLOAD}/{}/{}", update.tag, update.name);
-    let mut response = client()?
-        .get(url)
-        .send()
-        .await
-        .context("下载请求失败")?
-        .error_for_status()
-        .context("无法获取安装包")?;
     let mut hash = Sha256::new();
-    let mut n = 0;
-    let mut percent = 0;
-    while let Some(chunk) = response.chunk().await.context("下载中断")? {
-        n += chunk.len() as u64;
-        ensure!(n <= update.size, "安装包超过预期大小");
-        hash.update(&chunk);
-        temp.write_all(&chunk)?;
-        let p = n * 100 / update.size;
-        if p != percent {
-            percent = p;
-            let _ = app.emit("release-progress", p);
+    let mut n = 0u64;
+    let mut last = std::time::Instant::now();
+    for attempt in 0..3 {
+        let _ = app.emit("release-progress", (n, attempt, true));
+        let mut request = client()?
+            .get(&url)
+            .timeout(Duration::from_secs(600))
+            .header("Accept-Encoding", "identity");
+        if n > 0 {
+            request = request.header("Range", format!("bytes={n}-"));
+        }
+        let result: Result<()> = async {
+            let mut response = request
+                .send()
+                .await
+                .context("下载请求失败")?
+                .error_for_status()
+                .context("无法获取安装包")?;
+            if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                let range = response
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("");
+                ensure!(range.starts_with(&format!("bytes {n}-")), "断点位置不匹配");
+            } else if n > 0 {
+                use std::io::Seek;
+                temp.as_file_mut().set_len(0)?;
+                temp.as_file_mut().rewind()?;
+                n = 0;
+                hash = Sha256::new();
+            }
+            let mut first = true;
+            while let Some(chunk) = response.chunk().await.context("下载中断")? {
+                ensure!(n + chunk.len() as u64 <= update.size, "安装包超过预期大小");
+                temp.write_all(&chunk)?;
+                hash.update(&chunk);
+                n += chunk.len() as u64;
+                if first || last.elapsed().as_millis() >= 250 || n == update.size {
+                    let _ = app.emit("release-progress", (n, attempt, false));
+                    last = std::time::Instant::now();
+                    first = false;
+                }
+            }
+            ensure!(n == update.size, "下载中断");
+            Ok(())
+        }
+        .await;
+        if result.is_ok() {
+            break;
+        }
+        if attempt == 2 || n == update.size {
+            result?;
         }
     }
     verify(&update, n, hash)?;

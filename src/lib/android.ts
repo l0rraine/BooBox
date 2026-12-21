@@ -8,7 +8,7 @@
  *
  * Tauri 的 Android WebView 里 `env(safe-area-inset-top)` 恒为 0，前端拿不到安全区，
  * 所以状态栏可见时由这里把高度写进 CSS 变量 `--android-status-bar`，
- * 根节点据此留白。状态栏默认显示；只有阅读页在用户打开开关后才会隐藏，离开自动复位。
+ * 根节点据此留白。阅读页背景铺满屏幕，正文和菜单独立避让。
  *
  * edge-to-edge 下状态栏本身是透明的，它的颜色就是 WebView 顶部留白区的颜色，
  * 所以留白区背景由 `--android-status-bar-bg` 控制，图标明暗也必须跟着它走，
@@ -20,6 +20,7 @@ interface AndroidUi {
   setStatusBarLightBackground?: (light: boolean) => void;
   statusBarHeight: () => number;
   /** 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏不中断 */
+  setUpdateActive?: (active:boolean) => void;
   setTtsKeepAlive?: (active: boolean) => void;
 }
 
@@ -156,4 +157,8 @@ export function installUpdate() {
   const ui = bridge();
   if (!ui?.installUpdate) throw new Error("此版本无法启动系统安装程序");
   ui.installUpdate();
+}
+
+export function setUpdateActive(active:boolean) {
+  try { bridge()?.setUpdateActive?.(active); } catch { /* Native transfer remains usable. */ }
 }

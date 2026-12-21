@@ -421,7 +421,7 @@ async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: 
 }
 
 #[tauri::command]
-fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<ImportResult, String> {
+fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>) -> Result<ImportResult, String> {
     // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
     let cleaned: String = payload
         .trim_start_matches('\u{feff}')
@@ -481,6 +481,8 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
         skipped: Vec::new(),
         errors: Vec::new(),
     };
+    let mut pending = Vec::new();
+    let mut conflicts = Vec::new();
     for (idx, item) in list {
         if !item.is_object() {
             result.skipped.push(format!("第 {} 项不是对象，已跳过", idx + 1));
@@ -508,7 +510,13 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                     report
                         .summary
                         .push("自有 boobox/v1 规则，未做转换，原样导入".into());
-                    if let Ok(Some(existing)) = state.db.get_source(&source.id) {
+                    if let Some(existing) = state.db.get_source(&source.id)? {
+                        if existing.url != source.url {
+                            result.errors.push(format!("书源 {} 的标识已被其他网址占用", source.name));
+                            continue;
+                        }
+                        conflicts.push(existing.name.clone());
+                        source.enabled = existing.enabled;
                         if source.cookies.is_empty() {
                             source.cookies = existing.rule.cookies;
                         }
@@ -516,12 +524,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                             source.login_url = existing.rule.login_url;
                         }
                     }
-                    match state.db.save_source(&source, &report, &item) {
-                        Ok(record) => result.imported.push(record),
-                        Err(e) => result
-                            .errors
-                            .push(format!("第 {} 项《{}》保存失败: {}", idx + 1, name, e)),
-                    }
+                    pending.push((source,report,item));
                 }
                 Err(e) => result.errors.push(format!(
                     "第 {} 项自有 boobox/v1 规则解析失败: {}（缺字段请对照导出样例检查）",
@@ -539,7 +542,13 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
         match legado::convert_legado(&item) {
             Ok((mut source, mut report)) => {
                 // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie 与手动填写的登录地址
-                if let Ok(Some(existing)) = state.db.get_source(&source.id) {
+                if let Some(existing) = state.db.get_source(&source.id)? {
+                    if existing.url != source.url {
+                        result.errors.push(format!("书源 {} 的标识已被其他网址占用", source.name));
+                        continue;
+                    }
+                    conflicts.push(existing.name.clone());
+                    source.enabled = existing.enabled;
                     if existing.raw.get("bookSourceName").and_then(|v| v.as_str()) != Some(existing.name.as_str()) {
                         source.name = existing.name.clone();
                         report.source_name = existing.name.clone();
@@ -551,15 +560,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                         source.login_url = existing.rule.login_url;
                     }
                 }
-                match state.db.save_source(&source, &report, &item) {
-                    Ok(record) => result.imported.push(record),
-                    Err(e) => result.errors.push(format!(
-                        "第 {} 项《{}》保存失败: {}",
-                        idx + 1,
-                        if name.is_empty() { "未命名" } else { &name },
-                        e
-                    )),
-                }
+                pending.push((source,report,item));
             }
             Err(e) => result.errors.push(format!(
                 "第 {} 项{}转换失败: {}",
@@ -571,6 +572,15 @@ fn import_legado_source(state: State<'_, AppState>, payload: String) -> Result<I
                 },
                 e
             )),
+        }
+    }
+    if !conflicts.is_empty() && !overwrite.unwrap_or(false) {
+        return Err(format!("OVERWRITE:{} 个书源已存在，包括 {}",conflicts.len(),conflicts.into_iter().take(3).collect::<Vec<_>>().join("、")));
+    }
+    for (source,report,item) in pending {
+        match state.db.save_source(&source,&report,&item) {
+            Ok(record) => result.imported.push(record),
+            Err(e) => result.errors.push(format!("《{}》保存失败 {e}",source.name)),
         }
     }
     Ok(result)
@@ -794,6 +804,7 @@ fn save_and_apply_settings(state: &AppState, s: AppSettings) -> Result<AppSettin
 
 #[tauri::command]
 async fn test_source(
+    background: Option<bool>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -815,14 +826,14 @@ async fn test_source(
             settings: &settings,
             scheduler: &state.scheduler,
         };
-        engine::run_source_test(&ctx, &record.rule, &keyword).await
+        engine::test_with_ui(&ctx, &record.rule, &keyword, !background.unwrap_or(false)).await
     };
     // 若试跑中遇到站点验证：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
     let blocked = result
         .steps
         .iter()
         .find_map(|s| if s.ok { None } else { siteguard::parse_site_error(&s.message) });
-    if let Some((_host, _url, _detail)) = blocked {
+    if let Some((_host, _url, _detail)) = blocked.filter(|_| !background.unwrap_or(false)) {
         let mut verify_err: Option<String> = None;
         let err_msg = result
             .steps
@@ -2082,34 +2093,240 @@ async fn restore_backup(app: AppHandle, state: State<'_, AppState>, path: tauri_
     }).await.map_err(|e|e.to_string())?
 }
 
-fn webdav_base(url: &str) -> Result<String, String> {
-    let u = url.trim().trim_end_matches('/');
-    if !(u.starts_with("http://") || u.starts_with("https://")) {
-        return Err("WebDAV 地址需以 http:// 或 https:// 开头".into());
+fn backup_stamp(name: &str) -> Option<u64> {
+    let stamp = name.strip_prefix("boobox-backup-")?.strip_suffix(".db")?;
+    if stamp.len() != 13 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    Ok(u.to_string())
+    stamp.parse().ok()
 }
 
-/// 测试 WebDAV 连通性（PROPFIND Depth:0；200/207 表示目录可用）
+fn auto_dir(app: &AppHandle, settings: &AppSettings) -> Result<std::path::PathBuf, String> {
+    if !cfg!(target_os = "android") && !settings.backup_dir.trim().is_empty() {
+        return Ok(settings.backup_dir.clone().into());
+    }
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("backups"))
+}
+
+fn save_local_auto(app: &AppHandle, st: &AppState) -> Result<(), String> {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().map_err(|e| e.to_string())?;
+    if cfg!(target_os = "android") && last.as_ref().is_some_and(|v| v.elapsed().as_secs() < 1800) {
+        return Ok(());
+    }
+    let mut s = st.settings();
+    if !s.local_auto_backup {
+        return Ok(());
+    }
+    let dir = auto_dir(app, &s)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+    let path = tmp.path().join("snapshot.db");
+    st.db.export_to(&path)?;
+    std::fs::rename(path, dir.join(backup_file_name())).map_err(|e| e.to_string())?;
+    *last = Some(std::time::Instant::now());
+    s = st.settings();
+    s.last_backup_at = db::now_ms();
+    save_and_apply_settings(st, s)?;
+    Ok(())
+}
+
 #[tauri::command]
-async fn webdav_test(state: State<'_, AppState>, url: String, user: String, pass: String) -> Result<String, String> {
-    let base = webdav_base(&url)?;
-    let resp = state
+async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || save_local_auto(&app, &st))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let dir = auto_dir(&app, &state.settings())?;
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter(|f| {
+            f.file_type().is_ok_and(|t| t.is_file())
+                && backup_stamp(&f.file_name().to_string_lossy()).is_some()
+        })
+        .map(|f| f.path().to_string_lossy().into_owned())
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(files)
+}
+
+async fn dav_dir(
+    state: &AppState,
+    url: &str,
+    user: &str,
+    pass: &str,
+    folder: &str,
+) -> Result<String, String> {
+    let mut base = url::Url::parse(url.trim()).map_err(|_| "WebDAV 地址无效")?;
+    if !matches!(base.scheme(), "https" | "http")
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return Err("请填写完整的 WebDAV 服务地址".into());
+    }
+    let mut path = folder.trim().trim_matches('/').to_owned();
+    if path.is_empty()
+        && base
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("boobox")
+    {
+        path = base
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        base.path_segments_mut().unwrap().pop_if_empty().pop();
+    }
+    for segment in path.split('/').filter(|part| !part.is_empty()) {
+        if matches!(segment, "." | "..") || segment.contains('\\') {
+            return Err("备份文件夹名称无效".into());
+        }
+        base.path_segments_mut()
+            .unwrap()
+            .pop_if_empty()
+            .push(segment)
+            .push("");
+        let found = state
+            .client
+            .request(
+                reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+                base.clone(),
+            )
+            .basic_auth(user.trim(), Some(pass))
+            .header("Depth", "0")
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if found.status().is_success() {
+            continue;
+        }
+        if found.status().as_u16() != 404 {
+            return Err(format!("检查备份目录失败 · {}", found.status()));
+        }
+        let response = state
+            .client
+            .request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), base.clone())
+            .basic_auth(user.trim(), Some(pass))
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() && response.status().as_u16() != 405 {
+            return Err(format!("无法创建文件夹 · {}", response.status()));
+        }
+    }
+    Ok(base.as_str().trim_end_matches('/').to_string())
+}
+
+async fn dav_find(
+    state: &AppState,
+    url: &str,
+    user: &str,
+    pass: &str,
+    folder: &str,
+    depth: &str,
+) -> Result<String, String> {
+    let base = dav_dir(state, url, user, pass, folder).await?;
+    let response = state
         .client
-        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &base)
-        .basic_auth(user.trim(), if pass.is_empty() { None } else { Some(pass.as_str()) })
-        .header("Depth", "0")
-        .timeout(std::time::Duration::from_secs(15))
+        .request(
+            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
+            format!("{base}/"),
+        )
+        .basic_auth(user.trim(), Some(pass))
+        .header("Depth", depth)
+        .header("Content-Type", "application/xml")
+        .body("<propfind xmlns='DAV:'><prop><resourcetype/></prop></propfind>")
+        .timeout(std::time::Duration::from_secs(25))
         .send()
         .await
-        .map_err(|e| format!("连接失败: {}", e))?;
-    let code = resp.status().as_u16();
-    match code {
-        200 | 207 | 204 | 301 | 302 => Ok("连接成功".into()),
-        401 | 403 => Err("认证失败：请检查用户名与密码".into()),
-        404 => Err("目标目录不存在（404）".into()),
-        _ => Err(format!("服务器返回 HTTP {}", code)),
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("读取 WebDAV 目录失败 · {}", response.status()));
     }
+    response.text().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn webdav_test(
+    state: State<'_, AppState>,
+    url: String,
+    user: String,
+    pass: String,
+    folder: String,
+) -> Result<String, String> {
+    dav_find(&state, &url, &user, &pass, &folder, "0").await?;
+    Ok("备份目录可用".into())
+}
+
+#[tauri::command]
+async fn webdav_files(
+    state: State<'_, AppState>,
+    url: String,
+    user: String,
+    pass: String,
+    folder: String,
+) -> Result<Vec<String>, String> {
+    let xml = dav_find(&state, &url, &user, &pass, &folder, "1").await?;
+    Ok(dav_names(&xml))
+}
+
+fn dav_names(xml: &str) -> Vec<String> {
+    let href = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?href\b[^>]*>([^<]+)<").unwrap();
+    let mut files = Vec::new();
+    let mut latest = false;
+    for cap in href.captures_iter(xml) {
+        let name = cap[1].trim().rsplit('/').next().unwrap_or("");
+        if backup_stamp(name).is_some() {
+            files.push(name.to_owned());
+        }
+        latest |= name == "boobox-backup-latest.db";
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.dedup();
+    if files.is_empty() && latest {
+        files.push("boobox-backup-latest.db".into());
+    }
+    files
+}
+
+#[test]
+fn lists_dav_snapshots_once_newest_first() {
+    let xml = r#"<d:href>/dav/boobox-backup-1710000000000.db</d:href>
+      <D:href>https://example.org/path/boobox-backup-1790000000000.db</D:href>
+      <href>/boobox-backup-1710000000000.db</href><d:href>/boobox-backup-latest.db</d:href>
+      <d:href>/other.db</d:href><d:href>/boobox-backup-1710000000010.db/</d:href>"#;
+    assert_eq!(
+        dav_names(xml),
+        vec![
+            "boobox-backup-1790000000000.db",
+            "boobox-backup-1710000000000.db"
+        ]
+    );
+    assert_eq!(
+        dav_names("<href>/boobox-backup-latest.db</href>"),
+        vec!["boobox-backup-latest.db"]
+    );
+    assert!(backup_stamp("../boobox-backup-1710000000000.db").is_none());
 }
 
 /// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件
@@ -2118,8 +2335,9 @@ async fn upload_backup_to_webdav(
     url: &str,
     user: &str,
     pass: &str,
+    folder: &str,
 ) -> Result<BackupInfo, String> {
-    let base = webdav_base(url)?;
+    let base = dav_dir(state,url,user,pass,folder).await?;
     let temp = write_temp_backup(state)?;
     let bytes = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {}", e))?;
     let _ = std::fs::remove_file(&temp);
@@ -2162,24 +2380,27 @@ async fn webdav_backup(
     url: String,
     user: String,
     pass: String,
+    folder: String,
 ) -> Result<BackupInfo, String> {
-    let info = upload_backup_to_webdav(&state, &url, &user, &pass).await?;
+    let info = upload_backup_to_webdav(&state, &url, &user, &pass, &folder).await?;
     let mut s = state.settings();
     s.last_backup_at = info.created_at;
     let _ = save_and_apply_settings(&state, s);
     Ok(info)
 }
 
-/// 从 WebDAV 拉取 latest 备份并恢复
+/// 从 WebDAV 拉取选定的备份并恢复
 #[tauri::command]
 async fn webdav_restore(
+    folder:String, name:String,
     state: State<'_, AppState>,
     url: String,
     user: String,
     pass: String,
 ) -> Result<AppSettings, String> {
-    let base = webdav_base(&url)?;
-    let target = format!("{}/boobox-backup-latest.db", base);
+    if backup_stamp(&name).is_none() && name != "boobox-backup-latest.db" { return Err("无效备份名".into()); }
+    let base = dav_dir(&state,&url,&user,&pass,&folder).await?;
+    let target = format!("{base}/{name}");
     let resp = state
         .client
         .get(&target)
@@ -2190,7 +2411,7 @@ async fn webdav_restore(
         .map_err(|e| format!("连接失败: {}", e))?;
     let code = resp.status().as_u16();
     if code == 404 {
-        return Err("云端还没有备份（找不到 boobox-backup-latest.db）".into());
+        return Err("所选备份已不存在".into());
     }
     if code == 401 || code == 403 {
         return Err("认证失败：请检查用户名与密码".into());
@@ -2564,6 +2785,9 @@ pub fn run() {
             export_document,
             restore_backup,
             webdav_test,
+            webdav_files,
+            auto_files,
+            backup_on_hide,
             webdav_backup,
             webdav_restore,
             list_guard_detectors,
@@ -2618,23 +2842,32 @@ pub fn run() {
                 }
                 let state = app.state::<AppState>();
                 let s = state.settings();
-                if !s.webdav_auto_backup || s.webdav_url.trim().is_empty() {
+                let remote = s.webdav_auto_backup && !s.webdav_url.trim().is_empty();
+                if !remote && !s.local_auto_backup {
                     return;
                 }
                 api.prevent_exit();
+                static SAVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if SAVING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = handle.state::<AppState>();
                     let s = st.settings();
-                    match upload_backup_to_webdav(&st, &s.webdav_url, &s.webdav_user, &s.webdav_pass)
-                        .await
-                    {
-                        Ok(info) => {
-                            let mut next = st.settings();
-                            next.last_backup_at = info.created_at;
-                            let _ = save_and_apply_settings(&st, next);
+                    if s.local_auto_backup {
+                        let result = save_local_auto(&handle,&st);
+                        if let Err(e) = result { eprintln!("退出本地备份失败 {e}"); }
+                    }
+                    if remote {
+                        match upload_backup_to_webdav(&st, &s.webdav_url, &s.webdav_user, &s.webdav_pass, &s.webdav_folder)
+                            .await
+                        {
+                            Ok(info) => {
+                                let mut next = st.settings();
+                                next.last_backup_at = info.created_at;
+                                let _ = save_and_apply_settings(&st, next);
+                            }
+                            Err(e) => eprintln!("退出自动备份失败: {}", e),
                         }
-                        Err(e) => eprintln!("退出自动备份失败: {}", e),
                     }
                     handle.exit(0);
                 });

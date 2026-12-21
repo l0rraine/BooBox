@@ -297,7 +297,7 @@ export function TtsSetupDialog({
     // 兜底：音色不在当前模型的音色表里（例如旧配置残留）就回落到第一个，避免把
     // 别的模型的音色名提交给当前引擎导致「unknown voice」中断朗读
     const voices = currentModel?.voices ?? [];
-    const picked = voice && (voices.length === 0 || voices.includes(voice)) ? voice : voices[0] ?? "";
+    const picked = provider === SYSTEM_TTS_ID ? "" : voice && (voices.length === 0 || voices.includes(voice)) ? voice : voices[0] ?? "";
     const v =
       provider === "mimo"
         ? picked || "mimo_default"

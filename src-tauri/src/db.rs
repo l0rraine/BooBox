@@ -185,7 +185,7 @@ impl Db {
                ON CONFLICT(id) DO UPDATE SET
                  name=excluded.name, url=excluded.url, enabled=excluded.enabled,
                  rule_json=excluded.rule_json, report_json=excluded.report_json,
-                 raw_json=excluded.raw_json, updated_at=excluded.updated_at"#,
+                 raw_json=excluded.raw_json, updated_at=excluded.updated_at, test_ok=NULL, test_msg=NULL"#,
             params![
                 source.id,
                 source.name,
@@ -408,6 +408,7 @@ impl Db {
                 ],
             )
             .map_err(|e| format!("加入书架失败: {}", e))?;
+            conn.execute("UPDATE sources SET test_ok=1,test_msg='已成功加入书架' WHERE id=?1 AND test_ok IS NULL",params![input.source_id]).map_err(|e|e.to_string())?;
         }
         self.get_book(&id)?
             .ok_or_else(|| "加入书架后读取失败".to_string())

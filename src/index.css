@@ -754,3 +754,6 @@ button {
     transition-duration: 0.001ms !important;
   }
 }
+/* 阅读纸张延伸到屏幕顶部，正文和菜单各自预留安全区。 */
+body.reader-active { padding-top: 0; }
+body.reader-active::before { display: none; }

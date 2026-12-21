@@ -2,13 +2,13 @@ import { useState, useEffect, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Sheet } from "./ui/sheet";
-import { SpeechSpeed } from "./SpeechControls";
+import { SpeechSpeed, SpeechPitch } from "./SpeechControls";
 import { ReadingRules } from "./ReadingRules";
 import { copyText } from "@/lib/copyText";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import { ttsInfo, type TtsModelInfo } from "@/lib/tts";
-import { systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
+import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 
 const actions = ["下一页","上一页","菜单","上一章","下一章","目录","朗读","朗读设置","排版","无操作"];
 const defaults = Array.from({length:9}, (_,i) => i === 4 ? "菜单" : "下一页");
@@ -48,6 +48,7 @@ export function VoicePicker({close, start}:Close & {start:()=>void}) {
   const [sys, setSys] = useState<SystemTtsInfo | null>(null);
   const [provider, choose] = useState(s.ttsProvider || (systemTtsAvailable() ? "system" : "hojo40"));
   const [voice, change] = useState(s.ttsVoice || "");
+  const [pitch,setPitch] = useState(s.ttsPitch ?? 1);
   const [speed, adjust] = useState(s.ttsSpeed ?? 1);
   useEffect(() => {
     void ttsInfo().then(info => setModels(info.models)).catch(() => toast.error("无法读取朗读方式"));
@@ -55,12 +56,12 @@ export function VoicePicker({close, start}:Close & {start:()=>void}) {
   }, []);
   const model = models.find(m => m.id === provider);
   const available = provider === "system" ? sys?.ready : provider === "mimo" ? s.ttsMimoKey?.trim() : model?.installed;
-  const voices = provider === "system" ? (sys?.voices ?? []).filter(v => v.installed).map(v => [v.name,v.display || v.label || v.name]) :
+  const voices = provider === "system" ? [] :
     (model?.voices ?? []).map(v => [v, v === "mimo_default" ? "默认音色" : v]);
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
   async function apply() {
     try {
-      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeed:speed,ttsVoices:{...s.ttsVoices,[provider]:selected}});
+      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeed:speed,ttsPitch:pitch,ttsVoices:{...s.ttsVoices,[provider]:selected}});
       close(); start();
     } catch { toast.error("保存朗读设置失败"); }
   }
@@ -70,10 +71,13 @@ export function VoicePicker({close, start}:Close & {start:()=>void}) {
         {models.map(m => <option value={m.id} key={m.id}>{m.name}</option>)}
         {systemTtsAvailable() && <option value="system">系统朗读</option>}
       </select>
-      <select aria-label="发音人" className={field} value={selected} onChange={e => change(e.target.value)}>
+      {provider === "system" ? <>
+        <SpeechPitch value={pitch} onChange={setPitch}/>
+        <button onClick={()=>{if (!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>更多 · 系统语音设置 ›</button>
+      </> : <select aria-label="发音人" className={field} value={selected} onChange={e => change(e.target.value)}>
         {!voices.length && <option value="">默认发音人</option>}
         {voices.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
-      </select>
+      </select>}
       <SpeechSpeed provider={provider} value={speed} onChange={adjust}/>
       {!available && <p className="text-xs opacity-70">当前方式尚未就绪，可到更多设置检查语音引擎、模型或密钥。</p>}
       <div className="flex justify-between"><button onClick={() => {close(); navigate("/settings/tts");}}>更多设置 ›</button>

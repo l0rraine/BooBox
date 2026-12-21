@@ -237,6 +237,8 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 
 /// 所有页面请求都会先经过按站礼貌调度器（HostScheduler）：单站串行、间隔+抖动、
 /// 优先级排队、自适应降速与站点冷却。priority 决定它在站内队列中的先后。
+tokio::task_local! { static TEST_INTERACTIVE: bool; }
+
 pub async fn request_html_with_priority(
     ctx: &EngineContext<'_>,
     source: &BookSource,
@@ -245,7 +247,8 @@ pub async fn request_html_with_priority(
     body: Option<&str>,
     priority: Priority,
 ) -> Result<FetchedPage, String> {
-    request_page(ctx, source, method, url, body, priority, true).await
+    let interactive = TEST_INTERACTIVE.try_with(|v| *v).unwrap_or(true);
+    request_page(ctx, source, method, url, body, priority, interactive).await
 }
 
 async fn request_page(
@@ -934,6 +937,14 @@ pub async fn run_source_test(
     source: &BookSource,
     keyword: &str,
 ) -> SourceTestResult {
+    test_with_ui(ctx, source, keyword, true).await
+}
+
+pub async fn test_with_ui(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str, interactive: bool) -> SourceTestResult {
+    TEST_INTERACTIVE.scope(interactive, test_steps(ctx,source,keyword,interactive)).await
+}
+
+async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str, interactive: bool) -> SourceTestResult {
     let started = Instant::now();
     let mut steps: Vec<TestStep> = Vec::new();
     let mut sample_cover = None;
@@ -944,7 +955,7 @@ pub async fn run_source_test(
 
     // 搜索
     let t = Instant::now();
-    let search_res = search_source(ctx, source, keyword).await;
+    let search_res = search_with_ui(ctx, source, keyword, interactive).await;
     match search_res {
         Ok(items) if !items.is_empty() => {
             let ms = t.elapsed().as_millis() as u64;

@@ -505,9 +505,6 @@ pub struct AppSettings {
     /// 键不存在表示该站未单独配置，沿用全局开关；空数组表示该站明确「一个都不用」。
     #[serde(default)]
     pub guard_site_rules: std::collections::BTreeMap<String, Vec<String>>,
-    /// 阅读页是否隐藏 Android 系统状态栏（仅阅读页生效，默认关闭）
-    #[serde(default)]
-    pub hide_status_bar: bool,
 
     // ---- 朗读（TTS）----
     /// 朗读引擎：空 = 还没选过 | hojo40 | hojo80 | mimo
@@ -549,6 +546,12 @@ pub struct AppSettings {
     /// 自定义书架分组（不含「全部」；「未分组」以空字符串表示，不在此列表里）
     #[serde(default)]
     pub shelf_groups: Vec<String>,
+    #[serde(default)]
+    pub hide_all_group: bool,
+    #[serde(default)]
+    pub webdav_folder: String,
+    #[serde(default)]
+    pub local_auto_backup: bool,
     /// 全局站点验证策略：auto | ask | off
     #[serde(default = "default_guard_mode")]
     pub global_guard_mode: String,
@@ -656,7 +659,6 @@ impl Default for AppSettings {
             guard_detectors: crate::rules::verify::builtin_ids(),
             custom_detectors: Vec::new(),
             guard_site_rules: Default::default(),
-            hide_status_bar: false,
             tts_provider: String::new(),
             tts_voice: String::new(),
             tts_speed: 1.0,
@@ -670,6 +672,9 @@ impl Default for AppSettings {
             read_power_secs: 0.0,
             power_updated_at: 0,
             shelf_groups: Vec::new(),
+            hide_all_group: false,
+            webdav_folder: String::new(),
+            local_auto_backup: false,
             global_guard_mode: "auto".into(),
             tts_pitch: 1.0,
             tts_keep_alive: true,

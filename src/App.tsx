@@ -1,3 +1,5 @@
+import { isAndroid } from "@/lib/android";
+import { invoke } from "@tauri-apps/api/core";
 import { useReleaseCheck } from "@/components/AppUpdate";
 import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from "react";
 import {
@@ -113,6 +115,16 @@ function ReadingSessions() {
 
 export default function App() {
   useReleaseCheck();
+  useEffect(()=>{
+    if (!isAndroid()) return;
+    const onHidden=()=>{
+      if (document.hidden && useAppStore.getState().settings.localAutoBackup) {
+        void invoke("backup_on_hide").catch(e=>console.warn("自动备份失败",e));
+      }
+    };
+    document.addEventListener("visibilitychange",onHidden);
+    return ()=>document.removeEventListener("visibilitychange",onHidden);
+  },[]);
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   useEffect(() => {

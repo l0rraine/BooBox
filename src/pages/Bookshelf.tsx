@@ -123,15 +123,14 @@ export function BookshelfPage() {
 
   const customGroups = settings.shelfGroups ?? [];
   const groups = useMemo(() => {
-    const list: string[] = [ALL, ...customGroups];
+    const list: string[] = settings.hideAllGroup ? [...customGroups] : [ALL, ...customGroups];
     if (books.some((b) => !b.group)) list.push(UNGROUPED);
-    return list;
-  }, [books, customGroups]);
+    return list.length ? list : [ALL];
+  }, [books, customGroups, settings.hideAllGroup]);
 
-  // 分组被删除后回退到「全部」
   useEffect(() => {
-    if (group !== ALL && group !== UNGROUPED && !customGroups.includes(group)) setGroup(ALL);
-  }, [group, customGroups]);
+    if (!groups.includes(group)) setGroup(groups[0]);
+  }, [group, groups]);
 
   const visible = useMemo(() => {
     if (group === ALL) return books;
@@ -617,6 +616,13 @@ export function BookshelfPage() {
             新建
           </button>
         </div>
+        <label className="mb-2 flex items-center justify-between gap-2 rounded-2xl bg-[var(--ux-surface-2)] px-4 py-3 text-sm">
+          <span>全部 · {books.length} 本</span>
+          <span className="flex items-center gap-2 text-xs">在书架显示
+            <input type="checkbox" checked={!settings.hideAllGroup}
+              onChange={e => void persistSettings({hideAllGroup: !e.target.checked}).catch(e => toast.error("保存失败", cleanError(e)))}/>
+          </span>
+        </label>
         {customGroups.length === 0 ? (
           <p className="py-6 text-center text-sm text-[var(--ux-ink-2)]">还没有自定义分组</p>
         ) : (

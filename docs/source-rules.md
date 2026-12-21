@@ -22,3 +22,11 @@
 不执行任意 Legado JavaScript，部分常见脚本仅提取静态规则。XPath、动态请求、依赖脚本计算的字段和复杂索引不能保证等价。超时、登录要求和站点限流应先处理网络或账户问题。不要把账号、密钥、Cookie、完整请求头或私人阅读记录提供给第三方。复制诊断后先核对内容，再交给助手。
 
 参考 [Legado-E 源规则帮助](https://github.com/Luoyacheng/legado-E/blob/main/app/src/main/assets/web/help/md/ruleHelp.md)、[转换器](../src-tauri/src/rules/legado.rs) 和 [提取器](../src-tauri/src/rules/extract.rs)。
+
+## 验证和修复
+
+在书源详情输入书名并验证。批量验证按顺序使用各书源上次手动验证的书名，没有历史时使用候选列表第一项。加入书架只会将未验证的书源标为已验证，不会覆盖已有失败记录。
+
+展开验证过程，预览并复制修复提示词。分享前检查原规则中是否含私人地址或脚本内的凭据。[书源修复技能](../skills/boobox-source-repair/SKILL.md) 会指导 Agent 检查规则并返回完整 JSON。静态检查通过后仍要在栖页用原书名验证。
+
+粘贴修复结果后核对覆盖提示。Legado 按原始名称和地址识别，栖页自有格式按 ID 识别并核对地址。确认后保留书架关联和启用状态，清空旧验证结果。没有出现覆盖提示时，请检查原始名称和地址是否被改动。

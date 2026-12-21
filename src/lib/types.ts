@@ -288,7 +288,7 @@ export interface SourceTestResult {
 export interface CustomFont {
   /** 字体内容 sha256 前 16 位，同时是文件名 */
   id: string;
-  /** 显示名，默认取文件名 */
+  /** 字体元数据中的显示名 */
   name: string;
   /** 落盘绝对路径 */
   path: string;
@@ -360,8 +360,6 @@ export interface AppSettings {
   customDetectors: CustomDetector[];
   /** 按站点 host 持久化的检测器选择；键不存在 = 沿用全局开关，空数组 = 该站一个都不用 */
   guardSiteRules: Record<string, string[]>;
-  /** 阅读页是否隐藏 Android 系统状态栏（仅阅读页生效，默认关闭） */
-  hideStatusBar: boolean;
   /** 朗读引擎：空 = 还没选过 | hojo40 | hojo80 | mimo */
   ttsProvider: string;
   /** 音色（本地模型自带音色 / 参考音频文件名 / 在线预置音色名） */
@@ -386,6 +384,9 @@ export interface AppSettings {
   powerUpdatedAt: number;
   /** 自定义书架分组 */
   shelfGroups: string[];
+  hideAllGroup?: boolean;
+  webdavFolder?: string;
+  localAutoBackup?: boolean;
   /** 全局站点验证策略 */
   globalGuardMode: GlobalGuardMode;
   /** 系统 TTS 音调 0.5–2.0 */

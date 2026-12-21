@@ -35,6 +35,7 @@ import { toast } from "@/store/toast";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
+import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
@@ -45,7 +46,7 @@ import {
   customFontError,
   customFontIdOf,
   isCustomFontLoaded,
-  loadCustomFont,
+  loadCustomFont, fontTitle, rememberTitle,
 } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
 
@@ -486,10 +487,12 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   }, []);
 
   // ---------- Android 状态栏（仅阅读页生效，离开时复位） ----------
-  const hideStatusBar = settings.hideStatusBar ?? false;
-  useEffect(() => {
-    if (visible) setStatusBarHidden(hideStatusBar);
-  }, [hideStatusBar, visible]);
+  useLayoutEffect(() => {
+    if (!visible) return;
+    setStatusBarHidden(false);
+    document.body.classList.add("reader-active");
+    return () => document.body.classList.remove("reader-active");
+  }, [visible]);
 
   // 状态栏透明，背景就是页面顶部留白区。阅读页主题可能是浅色（纸色/护眼绿），
   // 必须把留白区刷成阅读桌面色，否则状态栏会是一条黑带、图标也看不见。
@@ -499,7 +502,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     const id = window.requestAnimationFrame(() => {
       const shell = viewportRef.current?.closest<HTMLElement>(".reader-shell");
       if (!shell) return;
-      const desk = window.getComputedStyle(shell).getPropertyValue("--rd-desk").trim();
+      const desk = window.getComputedStyle(shell).getPropertyValue("--rd-paper").trim();
       if (desk) setStatusBarBackground(desk);
     });
     return () => window.cancelAnimationFrame(id);
@@ -591,14 +594,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [tocOpen, settingsOpen, visible, gridOpen, ttsSetupOpen]);
 
-  const paragraphs = useMemo(() => {
-    if (!content) return [];
-    if (content.paragraphs.length > 0) return content.paragraphs;
-    return content.content
-      .split(/\n+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }, [content]);
+  const paragraphs = useMemo(() => content ? readingParagraphs(content) : [], [content]);
 
   const currentChapter = currentIdx >= 0 ? chapters[currentIdx] : undefined;
   const hasPrev = currentIdx > 0;
@@ -1034,7 +1030,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     const s = useAppStore.getState().settings;
     const cfg = {
       provider: s.ttsProvider,
-      voice: s.ttsVoice,
+      voice: s.ttsProvider === "system" ? "" : s.ttsVoice,
       speed: s.ttsSpeed ?? 1,
       pitch: s.ttsPitch ?? 1,
       apiKey: s.ttsMimoKey,
@@ -1161,13 +1157,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     void (async () => {
       try {
         const res = chapterWindow.current.get(nextIdx) ?? await api.getChapterContent(bookId, nextIdx, false);
-        const paras =
-          res.paragraphs && res.paragraphs.length > 0
-            ? res.paragraphs
-            : (res.content ?? "")
-                .split(/\n+/)
-                .map((s) => s.trim())
-                .filter(Boolean);
+        const paras = readingParagraphs(res);
         if (playerRef.current !== p || p.state === "idle" || p.state === "paused" || currentIdxRef.current + 1 !== nextIdx) {
           warmChapterRef.current = null;
           return;
@@ -1420,10 +1410,29 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         />
       </motion.div>
 
+          <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
+            <div className="reader-paper-texture" />
+            <div className="reader-vignette" />
+            {paged && settings.bookEdges && (
+              <>
+                <BookEdge side="left" width={edgeW} />
+                <BookEdge side="right" width={edgeW} />
+              </>
+            )}
+            {spread && (
+              <div
+                className="reader-spine"
+                style={{
+                  left: `${offsetLeft + singleW + columnGap / 2 - 22}px`,
+                  width: "44px",
+                }}
+              />
+            )}
+          </div>
       <div
         ref={viewportRef}
         className="absolute inset-0"
-        style={{ touchAction: paged ? "none" : "pan-y" }}
+        style={{ top: "var(--android-status-bar, 0px)", touchAction: paged ? "none" : "pan-y" }}
         onClick={handleTap}
         onTouchStart={(e) => {
           const t = e.touches[0];
@@ -1469,25 +1478,6 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         <div
           className={paged ? "absolute inset-0 overflow-hidden" : "h-full"}
         >
-          <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
-            <div className="reader-paper-texture" />
-            <div className="reader-vignette" />
-            {paged && settings.bookEdges && (
-              <>
-                <BookEdge side="left" width={edgeW} />
-                <BookEdge side="right" width={edgeW} />
-              </>
-            )}
-            {spread && (
-              <div
-                className="reader-spine"
-                style={{
-                  left: `${offsetLeft + singleW + columnGap / 2 - 22}px`,
-                  width: "44px",
-                }}
-              />
-            )}
-          </div>
           {showLoading && fetchingChapter && content && (
             <div role="status" className="pointer-events-none absolute inset-x-0 top-6 z-20 mx-auto w-fit rounded-full bg-[var(--rd-surface)] px-4 py-2 text-xs text-[var(--rd-muted)] shadow-sm">正在加载章节…</div>
           )}
@@ -2082,7 +2072,7 @@ function ReaderTopBar({
   disableTools?: boolean;
 }) {
   return (
-    <header className="flex h-12 items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
+    <header style={{paddingTop:"var(--android-status-bar, 0px)", height:"calc(48px + var(--android-status-bar, 0px))"}} className="flex items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
       <button type="button" aria-label="返回书籍详情" title="返回书籍详情" className={iconButtonClass()} onClick={onBack}>
         <ArrowLeft className="h-4.5 w-4.5" />
       </button>
@@ -2374,8 +2364,19 @@ function ReaderSettingsSheet({
   pageWidthMatters: boolean;
 }) {
   const [fontOpen, setFontOpen] = useState(false);
-  // 状态栏开关只在 Android 端有意义，PC 上不显示这一组
-  const android = useMemo(() => isAndroid(), []);
+  const [,refreshTitles] = useState(0);
+  useEffect(()=>{
+    if (!open) return;
+    let alive=true;
+    void (async()=>{
+      for(const font of settings.customFonts ?? []) {
+        if (!alive) return;
+        await rememberTitle(font);
+      }
+      if (alive) refreshTitles(v=>v+1);
+    })();
+    return ()=>{alive=false;};
+  },[open,settings.customFonts]);
   // 关闭排版时同步关闭字体库。
   useEffect(() => {
     if (!open) setFontOpen(false);
@@ -2384,7 +2385,7 @@ function ReaderSettingsSheet({
     ...fontOptions,
     ...(settings.customFonts ?? []).map((font) => ({
       value: `custom:${font.id}` as const,
-      label: font.name,
+      label: fontTitle(font),
     })),
   ];
 
@@ -2734,42 +2735,6 @@ function ReaderSettingsSheet({
                 );
               })}
             </div>
-          </section>
-        )}
-
-        {/* Android 状态栏 */}
-        {android && (
-          <section>
-            <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">系统状态栏</p>
-            <button
-              type="button"
-              onClick={() => onPatch({ hideStatusBar: !settings.hideStatusBar })}
-              className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
-                settings.hideStatusBar
-                  ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                  : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-              }`}
-            >
-              <span>
-                <span className="block text-xs font-medium">阅读时隐藏状态栏</span>
-                <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
-                  只在阅读页生效，退出后自动恢复；隐藏后下拉仍可临时唤出
-                </span>
-              </span>
-              <span
-                className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                  settings.hideStatusBar
-                    ? "bg-[var(--rd-accent)]"
-                    : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
-                }`}
-              >
-                <span
-                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
-                    settings.hideStatusBar ? "left-[18px]" : "left-0.5"
-                  }`}
-                />
-              </span>
-            </button>
           </section>
         )}
 

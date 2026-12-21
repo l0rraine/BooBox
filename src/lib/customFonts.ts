@@ -135,13 +135,36 @@ export function cssFamilyOf(
   return builtinStacks[fallback];
 }
 
+export function fontTitle(font: CustomFont) {
+  return localStorage.getItem("font-title:"+font.id) || "自定义字体";
+}
+
+export async function readTitle(bytes:ArrayBuffer) {
+  try {
+    const {create} = await import("fontkit");
+    const data = create(new Uint8Array(bytes));
+    const face = "fonts" in data ? data.fonts[0] : data;
+    const records = (face as unknown as {name?:{records?:Record<string,Record<string,string>>}}).name?.records;
+    return (records?.fullName?.zh || records?.fontFamily?.zh || face.fullName || face.familyName || "").trim().slice(0,40);
+  } catch { return ""; }
+}
+
+export async function rememberTitle(font:CustomFont, title?:string) {
+  const key = "font-title:"+font.id;
+  if (!title && localStorage.getItem(key)) return;
+  try {
+    localStorage.setItem(key, title || await readTitle(await readFontBytes(font.id)) || "自定义字体");
+  } catch { /* 字体不可用时保留原有标签 */ }
+}
+
 export function fontLabel(
   fontFamily: AppSettings["fontFamily"],
   customFonts: CustomFont[] | undefined,
 ): string {
   if (isCustomFamily(fontFamily)) {
     const id = customFontIdOf(fontFamily);
-    return customFonts?.find((f) => f.id === id)?.name ?? "自定义";
+    const font = customFonts?.find((f) => f.id === id);
+    return font ? fontTitle(font) : "自定义";
   }
   return fontFamily === "sans" ? "黑体" : fontFamily === "kai" ? "楷体" : "宋体";
 }

@@ -22,6 +22,7 @@ class MainActivity : TauriActivity() {
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
   private var ttsKeepAlive: Boolean = false
+  private var downloadingUpdate = false
   private var ttsWakeLock: PowerManager.WakeLock? = null
 
   /**
@@ -45,10 +46,10 @@ class MainActivity : TauriActivity() {
     ttsBridge = SystemTtsBridge(this)
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
-    // 挖孔屏：不让窗口铺进刘海/摄像头开孔区域，避免阅读页标题被开孔遮挡
+    // 背景延伸到屏幕顶部，文字和菜单由 WebView 按安全区域避让
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       window.attributes = window.attributes.apply {
-        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
       }
     }
     applyStatusBar()
@@ -90,7 +91,7 @@ class MainActivity : TauriActivity() {
     activityPaused = true
     if (ttsKeepAlive) acquireTtsWakeLock()
     super.onPause()
-    if (ttsKeepAlive) {
+    if (ttsKeepAlive || downloadingUpdate) {
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()
@@ -203,6 +204,24 @@ class MainActivity : TauriActivity() {
 
   private inner class UiJsInterface {
     @JavascriptInterface
+    fun setUpdateActive(active: Boolean) {
+      runOnUiThread {
+        val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
+        if (origin.host != "tauri.localhost") return@runOnUiThread
+        val intent = Intent(this@MainActivity, UpdateService::class.java)
+        try {
+          if (!active) stopService(intent)
+          else if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+          else startService(intent)
+          downloadingUpdate = active
+          if (!active && activityPaused && !ttsKeepAlive) mainWebView?.onPause()
+        } catch (e: Exception) {
+          Log.w("BooBoxUi", "Update service unavailable", e)
+        }
+      }
+    }
+
+    @JavascriptInterface
     fun installUpdate() {
       runOnUiThread {
         val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
@@ -262,7 +281,7 @@ class MainActivity : TauriActivity() {
     val wv = mainWebView
     if (wv != null) {
       val fromInsets = ViewCompat.getRootWindowInsets(wv)
-        ?.getInsets(WindowInsetsCompat.Type.statusBars())
+        ?.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
         ?.top ?: 0
       if (fromInsets > 0) return fromInsets
     }

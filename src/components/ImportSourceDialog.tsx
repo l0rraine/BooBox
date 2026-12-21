@@ -27,6 +27,7 @@ export function ImportSourceDialog({
 }) {
   const refreshSources = useAppStore((s) => s.refreshSources);
   const refreshOverview = useAppStore((s) => s.refreshOverview);
+  const [conflict,setConflict] = useState<{text:string;message:string}|null>(null);
   const [payload, setPayload] = useState("");
   const [urlInput, setUrlInput] = useState("");
   const [fileName, setFileName] = useState("");
@@ -35,6 +36,7 @@ export function ImportSourceDialog({
   const [result, setResult] = useState<ImportResult | null>(null);
 
   const reset = () => {
+    setConflict(null);
     setPayload("");
     setUrlInput("");
     setFileName("");
@@ -76,7 +78,8 @@ export function ImportSourceDialog({
     }
   };
 
-  const submit = async (raw?: string) => {
+  const submit = async (raw?: string,overwrite=false) => {
+    setConflict(null);
     const text = (raw ?? payload).trim();
     if (!text) {
       setError("请选择 Legado 书源 JSON 文件、填写书源网址，或将书源 JSON 粘贴到下方文本框。");
@@ -86,7 +89,7 @@ export function ImportSourceDialog({
     setError(null);
     setResult(null);
     try {
-      const res = await api.importLegadoSource(text);
+      const res = await api.importLegadoSource(text,overwrite);
       setResult(res);
       await Promise.all([refreshSources(), refreshOverview()]);
       if (res.imported.length > 0) {
@@ -96,6 +99,7 @@ export function ImportSourceDialog({
       }
     } catch (e) {
       const msg = cleanError(e);
+      if (msg.startsWith("OVERWRITE:")) {setConflict({text,message:msg.slice(10)});return;}
       setError(msg);
       toast.error("导入失败", msg);
     } finally {
@@ -200,6 +204,11 @@ export function ImportSourceDialog({
             />
           </div>
 
+          {conflict && <div className="space-y-2 text-sm">
+            <p>{conflict.message}。覆盖将保留书架关联并清空旧验证结果。</p>
+            <Button onClick={()=>setConflict(null)}>取消</Button>
+            <Button onClick={()=>void submit(conflict.text,true)}>覆盖并导入</Button>
+          </div>}
           {error && (
             <div className="flex items-start gap-2 rounded-xl border border-[rgb(var(--ux-danger-rgb)_/_0.35)] bg-[rgb(var(--ux-danger-rgb)_/_0.10)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ux-danger)]">
               <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />

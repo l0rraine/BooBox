@@ -126,6 +126,7 @@ export function SearchPage() {
       });
       if (group) await api.setBookGroup(book.id, group === UNGROUPED ? "" : group);
       await refreshBookshelf();
+      void useAppStore.getState().refreshSources();
       toast.success("已加入书架", group && group !== UNGROUPED ? `已放入「${group}」` : item.name);
       setAddTarget(null);
       setNewGroup("");

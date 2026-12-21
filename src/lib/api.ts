@@ -45,8 +45,8 @@ export const api = {
   importLegadoBackup: (path: string) => call<{
     books: number; groups: number; sources: number; unmatched: number; skipped: number; issues: string[];
   }>("import_legado_backup", { path }),
-  importLegadoSource: (payload: string) =>
-    call<ImportResult>("import_legado_source", { payload }),
+  importLegadoSource: (payload: string, overwrite=false) =>
+    call<ImportResult>("import_legado_source", { payload, overwrite }),
   /** 从网址拉取书源 JSON 文本（远程书源列表） */
   fetchSourceText: (url: string) => call<string>("fetch_source_text", { url }),
   deleteSource: (id: string) => call<void>("delete_source", { id }),
@@ -75,12 +75,11 @@ export const api = {
   /** 从本地备份文件恢复，返回恢复后的设置 */
   restoreBackup: (path: string) =>
     call<AppSettings>("restore_backup", { path }),
-  webdavTest: (url: string, user: string, pass: string) =>
-    call<string>("webdav_test", { url, user, pass }),
-  webdavBackup: (url: string, user: string, pass: string) =>
-    call<import("./types").BackupInfo>("webdav_backup", { url, user, pass }),
-  webdavRestore: (url: string, user: string, pass: string) =>
-    call<AppSettings>("webdav_restore", { url, user, pass }),
+  autoFiles: () => call<string[]>("auto_files"),
+  webdavFiles: (url:string,user:string,pass:string,folder:string) => call<string[]>("webdav_files",{url,user,pass,folder}),
+  webdavTest: (url:string,user:string,pass:string,folder:string) => call<string>("webdav_test",{url,user,pass,folder}),
+  webdavBackup: (url:string,user:string,pass:string,folder:string) => call<import("./types").BackupInfo>("webdav_backup",{url,user,pass,folder}),
+  webdavRestore: (url:string,user:string,pass:string,folder:string,name:string) => call<AppSettings>("webdav_restore",{url,user,pass,folder,name}),
   /** 站点验证检测器清单（内置 + 自定义） */
   listGuardDetectors: () => call<GuardDetector[]>("list_guard_detectors"),
   /** 设置页新增一个自定义检测器 */
@@ -92,8 +91,8 @@ export const api = {
   /** 按站点 host 保存检测器选择；detectors 传 null 表示删除单独配置、沿用全局开关 */
   setSiteGuardRule: (host: string, detectors: string[] | null) =>
     call<AppSettings>("set_site_guard_rule", { host, detectors }),
-  testSource: (id: string, keyword?: string) =>
-    call<SourceTestResult>("test_source", { id, keyword: keyword ?? null }),
+  testSource: (id: string, keyword?: string, background=false) =>
+    call<SourceTestResult>("test_source", { id, background, keyword: keyword ?? null }),
   /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
   startSourceLogin: (sourceId: string, loginUrl?: string) =>
     call<SourceRecord>("start_source_login", { sourceId, loginUrl: loginUrl ?? null }),

@@ -320,6 +320,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           });
       if (group) await api.setBookGroup(created.id, group === UNGROUPED ? "" : group);
       await refreshBookshelf();
+      void useAppStore.getState().refreshSources();
       toast.success("已加入书架", group && group !== UNGROUPED ? `已放入「${group}」` : created.name);
       setAddOpen(false);
       setNewGroup("");
