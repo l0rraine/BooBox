@@ -1,7 +1,7 @@
 import { useReleaseCheck } from "@/components/AppUpdate";
-import { Component, useEffect, type ErrorInfo, type ReactNode } from "react";
+import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from "react";
 import {
-  HashRouter,
+  HashRouter, useLocation, matchPath,
   Navigate,
   Outlet,
   Route,
@@ -93,6 +93,24 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
   }
 }
 
+// 只保留正在朗读的书及当前阅读的书。按路径复用，跨页时不销毁音频队列。
+function ReadingSessions() {
+  const location = useLocation();
+  const [owner, setOwner] = useState<typeof location | null>(null);
+  const reading = matchPath("/read/:bookId", location.pathname);
+  const sessions = owner ? [owner] : [];
+  if (reading && location.pathname !== owner?.pathname) sessions.push(location);
+  return sessions.map(session => {
+    const visible = session.pathname === location.pathname;
+    return <div key={session.pathname} className={visible ? "h-full" : "invisible opacity-0 pointer-events-none fixed inset-0"} aria-hidden={!visible}>
+      <Routes location={session}>
+        <Route path="/read/:bookId" element={<ReaderPage visible={visible} entry={visible ? location : session} metered={!owner || owner.pathname === session.pathname}
+          onPlayback={active => setOwner(current => active ? session : current?.pathname === session.pathname ? null : current)} />} />
+      </Routes>
+    </div>;
+  });
+}
+
 export default function App() {
   useReleaseCheck();
   const refreshAll = useAppStore((s) => s.refreshAll);
@@ -106,8 +124,9 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <HashRouter>
+        <ReadingSessions />
         <Routes>
-          <Route path="/read/:bookId" element={<ReaderPage />} />
+          <Route path="/read/:bookId" element={<></>} />
           <Route element={<ShellLayout />}>
             <Route path="/" element={<BookshelfPage />} />
             <Route path="/search" element={<SearchPage />} />

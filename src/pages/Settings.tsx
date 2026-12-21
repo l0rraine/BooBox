@@ -3,7 +3,8 @@ import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
+import { isAndroid } from "@/lib/android";
 import {
   ArrowLeft,
   BookText,
@@ -737,7 +738,7 @@ function TtsSection() {
         <>
           <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地推理参数 (ONNX)</p>
           <div className="mb-3 flex flex-wrap gap-2">
-            {([["平稳", 0.65, 0.88], ["自然", 0.8, 0.95], ["生动", 0.93, 0.97]] as const).map(([label, temperature, topP]) =>
+            {([["平稳", 0.65, 0.88], ["自然", 0.8, 0.95], ["生动", provider === "hojo40" ? 0.86 : 0.93, provider === "hojo40" ? 0.95 : 0.97]] as const).map(([label, temperature, topP]) =>
               <button key={label} className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
                 aria-pressed={currentParams.temperature === temperature && currentParams.topP === topP}
                 onClick={() => void saveParams({ temperature, topP })}>{label}</button>)}
@@ -1064,6 +1065,12 @@ function StorageSection() {
             value={Math.min(3, Math.max(0, settings.maxRetries ?? 2))}
             onChange={(v) => save({ maxRetries: v })}
           />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
+          <div><p className="text-sm">离线缓存重试次数</p>
+            <p className="text-xs opacity-60">依次间隔 3 章、8 章，之后排到队尾</p></div>
+          <Segmented options={[0,1,2,3,5].map(value => ({ label: String(value), value }))}
+            value={settings.cacheRetries ?? 3} onChange={cacheRetries => save({ cacheRetries })} />
         </div>
         <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
           <div className="min-w-0">
@@ -1548,21 +1555,14 @@ function GuardSection() {
 }
 
 
-function LegadoImport() {
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<Awaited<ReturnType<typeof api.importLegadoBackup>>>();
+type Migration = Awaited<ReturnType<typeof api.importLegadoBackup>>;
+function LegadoImport({ onImport, busy, result }: { result?: Migration; onImport: (path: string) => Promise<void>; busy: boolean }) {
   const choose = async () => {
-    setBusy(true);
-    setResult(undefined);
     try {
       const file = await open({ multiple: false, title: "选择 Legado 备份", filters: [{ name: "Legado", extensions: ["zip"] }] });
       if (!file || typeof file !== "string") return;
-      const report = await api.importLegadoBackup(file);
-      setResult(report);
-      await useAppStore.getState().refreshAll();
-    } catch (error) {
-      toast.error("备份导入失败", cleanError(error));
-    } finally { setBusy(false); }
+      await onImport(file);
+    } catch (error) { toast.error("备份导入失败", cleanError(error)); }
   };
   return (
     <section className="paper-card mb-5 p-5 text-sm">
@@ -1585,6 +1585,19 @@ function LegadoImport() {
 }
 
 function BackupSection() {
+  const mobile = isAndroid();
+  const [migration, setMigration] = useState<Migration>();
+  const mergeZip = async (file: string) => {
+    setLocalBusy("restore");
+    setMigration(undefined);
+    try {
+      const report = await api.importLegadoBackup(file);
+      setMigration(report);
+      await useAppStore.getState().refreshAll();
+      toast.success("Legado 合并完成", `新增 ${report.books} 本书 · ${report.sources} 个书源 · ${report.groups} 个分组`);
+    } catch (error) { toast.error("备份导入失败", cleanError(error)); }
+    finally { setLocalBusy(null); }
+  };
   const settings = useAppStore((s) => s.settings);
   const persistSettings = useAppStore((s) => s.persistSettings);
   const refreshAll = useAppStore((s) => s.refreshAll);
@@ -1619,6 +1632,16 @@ function BackupSection() {
   const exportLocal = async () => {
     let dir = backupDir;
     try {
+      if (mobile) {
+        setLocalBusy("export");
+        const path = await saveFile({ title: "保存栖页备份", defaultPath: `boobox-backup-${Date.now()}.db` });
+        if (!path) return;
+        const info = await api.exportDocument(path);
+        setLastLocal(info);
+        await persistSettings({ lastBackupAt: info.createdAt });
+        toast.success("备份已导出", formatBytes(info.size));
+        return;
+      }
       if (!dir) {
         const picked = await open({ directory: true, multiple: false, title: "选择备份保存目录" });
         if (!picked || Array.isArray(picked)) return;
@@ -1641,11 +1664,18 @@ function BackupSection() {
       const picked = await open({
         multiple: false,
         directory: false,
-        title: "选择 BooBox 备份文件",
-        filters: [{ name: "BooBox 备份", extensions: ["db", "sqlite", "sqlite3"] }],
+        title: "选择栖页数据库或 Legado ZIP",
+        filters: [{ name: "阅读备份", extensions: ["db", "sqlite", "sqlite3", "zip"] }],
       });
       if (!picked || Array.isArray(picked)) return;
-      setConfirmRestore({ kind: "local", path: picked, name: picked.split(/[\\/]/).pop() || picked });
+      const kind = await api.inspectBackup(picked);
+      if (kind === "zip") {
+        await mergeZip(picked);
+        return;
+      }
+      let name = picked;
+      try { name = decodeURIComponent(picked); } catch { /* 保留原文件名 */ }
+      setConfirmRestore({ kind: "local", path: picked, name: name.split(/[\\/]/).pop() || "栖页备份" });
     } catch (e) {
       toast.error("选择文件失败", cleanError(e));
     }
@@ -1720,18 +1750,18 @@ function BackupSection() {
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="备份与恢复" desc="备份包含书源、书架、目录缓存与全部设置（不含已下载的朗读模型与自定义字体文件）。恢复会覆盖当前数据。" />
 
-      <LegadoImport />
+      <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
       {/* 本地备份 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
       <section className="paper-card mb-5 p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">备份目录</p>
+            <p className="text-[14px] font-medium text-[var(--ux-ink)]">{mobile ? "备份文件" : "备份目录"}</p>
             <p className={cn("mt-0.5 break-all font-mono text-[11px]", backupDir ? "text-[var(--ux-ink-2)]" : "text-[var(--ux-ink-3)]")}>
-              {backupDir || "未选择（首次备份时再选）"}
+              {mobile ? "导出时使用系统文件选择器指定保存位置" : backupDir || "未选择（首次备份时再选）"}
             </p>
           </div>
-          <button
+          {!mobile && <button
             type="button"
             disabled={localBusy !== null}
             onClick={() => void pickBackupDir()}
@@ -1739,7 +1769,7 @@ function BackupSection() {
           >
             {localBusy === "dir" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             选择目录
-          </button>
+          </button>}
         </div>
         <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
           {lastText} · 含书架、书源、阅读进度与设置

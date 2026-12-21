@@ -409,6 +409,9 @@ async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: 
         let mut options = OpenOptions::new();
         options.read(true);
         let file = app.fs().open(path, options).map_err(|e| e.to_string())?;
+        // Android 文档提供方可能只允许顺序读取，ZIP 需要可随机访问的文件。
+        let mut tmp = temporary_document(&app, file)?;
+        let file = tmp.as_file_mut();
         let mut current = state.settings.lock().map_err(|_| "设置锁失败".to_string())?;
         let mut next = current.clone();
         let report = state.db.merge_legado(file, &mut next).map_err(|e| e.to_string())?;
@@ -1339,6 +1342,8 @@ async fn refresh_shelf(
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<ShelfRefreshResult, String> {
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = REFRESH.try_lock().map_err(|_| "书架正在刷新".to_string())?;
     let state = state.inner().clone();
     let force = force.unwrap_or(false);
     let books = state.db.list_books()?;
@@ -1507,20 +1512,29 @@ async fn refresh_shelf(
 
 /// 阅读时预取后 N 章（P1 低优先级，不阻塞当前章请求）。
 #[tauri::command]
-fn prefetch_chapters(
+async fn prefetch_chapters(
     state: State<'_, AppState>,
     book_id: String,
     from_idx: i64,
     count: Option<i64>,
-) -> Result<(), String> {
+) -> Result<Option<ChapterContent>, String> {
     let n = count
         .unwrap_or_else(|| state.settings().prefetch_chapters)
         .clamp(0, 10) as usize;
     if n == 0 {
-        return Ok(());
+        return Ok(None);
     }
-    cache::spawn_prefetch(state.inner().clone(), book_id, from_idx, n);
-    Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    cache::spawn_prefetch(state.inner().clone(), book_id.clone(), from_idx, n, tx);
+    Ok(rx.await.ok().map(|(title, content)| ChapterContent {
+        book_id,
+        idx: from_idx,
+        title,
+        paragraphs: content.lines().map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect(),
+        content,
+        cached: true,
+        ms: 0,
+    }))
 }
 
 #[tauri::command]
@@ -1968,14 +1982,84 @@ fn export_backup(app: AppHandle, state: State<'_, AppState>, dir: String) -> Res
     })
 }
 
-/// 从本地备份文件恢复（会覆盖当前书源、书架与设置；封面缓存保留）
 #[tauri::command]
-fn restore_backup(state: State<'_, AppState>, path: String) -> Result<AppSettings, String> {
-    let p = std::path::PathBuf::from(path.trim().trim_start_matches("file://"));
-    if !p.is_file() {
-        return Err("备份文件不存在".into());
+async fn lookup_word(word: String) -> Result<serde_json::Value, String> {
+    let word = word.trim();
+    if word.is_empty() || word.chars().count() > 40 ||
+        !word.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'')) {
+        return Err("请选择单个字词".into());
     }
-    read_backup_into_app(&state, &p)
+    let base = if word.is_ascii() { "https://api.dictionaryapi.dev/api/v2/entries/en" }
+        else { "https://www.moedict.tw/uni" };
+    let mut url = url::Url::parse(base).map_err(|e| e.to_string())?;
+    url.path_segments_mut().map_err(|_| "词典地址不可用")?.push(word);
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
+        .build().map_err(|e| e.to_string())?;
+    client.get(url).send().await.and_then(|r| r.error_for_status())
+        .map_err(|_| "无法查询词典")?.json().await.map_err(|_| "词典格式异常".into())
+}
+
+fn open_document(app: &AppHandle, path: tauri_plugin_fs::FilePath) -> Result<std::fs::File, String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+    let mut options = OpenOptions::new();
+    options.read(true);
+    app.fs().open(path, options).map_err(|e| format!("打开备份失败：{e}"))
+}
+
+fn temporary_document(app: &AppHandle, mut file: std::fs::File) -> Result<tempfile::NamedTempFile, String> {
+    use std::io::Seek;
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+    std::io::copy(&mut file, tmp.as_file_mut()).map_err(|e| format!("暂存备份失败：{e}"))?;
+    tmp.as_file_mut().rewind().map_err(|e|e.to_string())?;
+    Ok(tmp)
+}
+
+fn backup_kind(mut file: &std::fs::File) -> Result<&'static str,String> {
+    use std::io::Read;
+    let mut header = [0;16];
+    file.read_exact(&mut header).map_err(|_| "无法读取备份文件头".to_string())?;
+    if header.starts_with(b"PK\x03\x04") { return Ok("zip"); }
+    if &header == b"SQLite format 3\0" { return Ok("db"); }
+    Err("无法识别备份，请选择栖页数据库或 Legado ZIP".into())
+}
+
+#[tauri::command]
+async fn inspect_backup(app: AppHandle, path: tauri_plugin_fs::FilePath) -> Result<String,String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        backup_kind(&open_document(&app,path)?).map(str::to_owned)
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn export_document(app: AppHandle, state: State<'_, AppState>, path: tauri_plugin_fs::FilePath) -> Result<BackupInfo,String> {
+    use tauri_plugin_fs::{FsExt, OpenOptions};
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<BackupInfo,String> {
+        let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+        let tmp = tempfile::tempdir_in(dir).map_err(|e|e.to_string())?;
+        let name = backup_file_name();
+        let file = tmp.path().join(&name);
+        db.export_to(&file)?;
+        let mut src = std::fs::File::open(file).map_err(|e| e.to_string())?;
+        let mut options = OpenOptions::new();
+        options.write(true).truncate(true);
+        let mut target = app.fs().open(path,options).map_err(|e|e.to_string())?;
+        let size = std::io::copy(&mut src, &mut target).map_err(|e| e.to_string())? as i64;
+        Ok(BackupInfo { path: name.clone(), name, size, created_at: db::now_ms(), remote_url: None })
+    }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+async fn restore_backup(app: AppHandle, state: State<'_, AppState>, path: tauri_plugin_fs::FilePath) -> Result<AppSettings, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let tmp = temporary_document(&app, open_document(&app,path)?)?;
+        if backup_kind(tmp.as_file())? != "db" { return Err("ZIP 请使用 Legado 合并导入".into()); }
+        read_backup_into_app(&state,tmp.path())
+    }).await.map_err(|e|e.to_string())?
 }
 
 fn webdav_base(url: &str) -> Result<String, String> {
@@ -2404,7 +2488,14 @@ pub fn run() {
             let db = Db::open(&data_dir.join("boobox.db"))
                 .map_err(|e| format!("无法初始化数据库: {}", e))?;
             repair_outdated_sources(&db);
-            let settings = db.get_settings();
+            let mut settings = db.get_settings();
+            // 仅迁移旧版 Hojo 40M 的“生动”预设，避免覆盖其它参数组合。
+            if let Some(p) = settings.tts_model_params.get_mut("hojo40") {
+                if (p.temperature - 0.93).abs() < 0.0001 && (p.top_p - 0.97).abs() < 0.0001 {
+                    p.temperature = 0.86;
+                    p.top_p = 0.95;
+                }
+            }
             let jar = Arc::new(Jar::default());
             let client = engine::make_http_client(jar.clone())
                 .map_err(|e| format!("无法初始化 HTTP 客户端: {}", e))?;
@@ -2448,6 +2539,9 @@ pub fn run() {
             batch_change_book_source,
             switch_book_source,
             export_backup,
+            inspect_backup,
+            lookup_word,
+            export_document,
             restore_backup,
             webdav_test,
             webdav_backup,

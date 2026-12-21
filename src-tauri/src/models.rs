@@ -458,6 +458,8 @@ pub struct AppSettings {
     pub custom_fonts: Vec<CustomFont>,
     pub timeout_ms: u64,
     pub max_retries: u32,
+    #[serde(default)]
+    pub cache_retries: Option<u32>,
     /// 阅读时自动预取后 N 章（0–10，默认 3）
     #[serde(default = "default_prefetch_chapters")]
     pub prefetch_chapters: i64,
@@ -636,6 +638,7 @@ impl Default for AppSettings {
             custom_fonts: Vec::new(),
             timeout_ms: 30000,
             max_retries: 0,
+            cache_retries: None,
             prefetch_chapters: 3,
             font_weight: 400,
             letter_spacing: 0.01,
@@ -680,6 +683,17 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheFailure {
+    pub idx: i64,
+    pub title: String,
+    pub error: String,
+    pub attempts: u32,
+    pub next_cursor: i64,
+    pub retry_at: i64,
+}
+
 /// 整本批量缓存任务（持久化到 SQLite，可在重启后继续）
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -695,6 +709,8 @@ pub struct CacheJob {
     /// 已处理（缓存命中 + 新抓取成功）的章节数
     pub done: i64,
     pub failed: i64,
+    #[serde(default)]
+    pub failures: Vec<CacheFailure>,
     /// 当前等待原因：reading | cooldown | batch
     pub wait_reason: Option<String>,
     pub last_error: Option<String>,

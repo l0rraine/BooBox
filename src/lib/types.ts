@@ -331,6 +331,7 @@ export interface AppSettings {
   customFonts: CustomFont[];
   timeoutMs: number;
   maxRetries: number;
+  cacheRetries?: number | null;
   /** 阅读时自动预取后 N 章（0–5，默认 3） */
   prefetchChapters: number;
   /** 正文字重 400 / 500 / 600 */
@@ -417,6 +418,7 @@ export interface CacheJob {
   /** 已处理（缓存命中 + 新抓取成功）的章节数 */
   done: number;
   failed: number;
+  failures: { idx: number; title: string; attempts: number; error: string }[];
   /** reading | cooldown | batch */
   waitReason: string | null;
   lastError: string | null;

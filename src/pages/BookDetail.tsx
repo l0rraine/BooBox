@@ -692,7 +692,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                   : job.status === "paused"
                     ? `已暂停 · 完成 ${job.done}/${job.total} 章`
                     : job.status === "done"
-                      ? `全部缓存完成 · ${job.done}/${job.total} 章`
+                      ? `${job.failed ? "缓存结束，部分失败" : "全部缓存完成"} · ${job.done}/${job.total} 章`
                       : job.status === "error"
                         ? `缓存中断：${job.lastError || "未知错误"}`
                         : `已缓存 ${job.done}/${job.total} 章`}
@@ -742,9 +742,16 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
             )}
           </div>
           {job.failed > 0 && (
-            <p className="mt-2 text-[11px] text-[var(--ux-ink-3)]">
-              失败 {job.failed} 章 · 已缓存 {cachedChapters} 章
-            </p>
+            <details className="mt-2 text-xs">
+              <summary className="cursor-pointer py-2">失败 {job.failed} 章 · 已缓存 {cachedChapters} 章</summary>
+              <div className="max-h-52 overflow-y-auto break-all">
+                {job.failures?.map(f => <div key={f.idx} className="py-1.5">
+                  {f.title}{f.attempts > 0 && ` · 已尝试 ${f.attempts} 次`}
+                  <p className="opacity-65">{f.error}</p>
+                </div>)}
+                {job.failed > (job.failures?.length ?? 0) && "旧任务没有记录章节明细，可重新缓存以补齐缺失章节。"}
+              </div>
+            </details>
           )}
         </section>
       )}

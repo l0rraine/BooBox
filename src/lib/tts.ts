@@ -174,6 +174,14 @@ export function buildSpeakItems(
           break;
         }
       }
+      // 短分句紧跟上文时尽量保留上下文，避免新一段从四五个字的短语起声。
+      if (cut > 0 && /^[^，,、：:—]{1,5}(?:[，,、：:—]|$)/.test(rest.slice(cut))) {
+        for (let i = cut - 2; i >= from; i--) {
+          if (!softBreak.test(rest[i])) continue;
+          if (cut - i - 1 <= max - 6) cut = i + 1;
+          break;
+        }
+      }
       if (cut <= 0) cut = max;
       if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
       const head = rest.slice(0, cut).trim();

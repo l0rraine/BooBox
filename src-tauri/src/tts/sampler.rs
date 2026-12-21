@@ -50,41 +50,44 @@ pub fn sample(
     }
 
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<f32> = logits.iter().map(|&v| ((v - max) / temperature).exp()).collect();
+    // 复用一次性 logits，避免每生成一个音频 token 再分配整张概率表。
+    let probs = logits;
+    for p in probs.iter_mut() {
+        *p = ((*p - max) / temperature).exp();
+    }
     let sum: f32 = probs.iter().sum();
     for p in probs.iter_mut() {
         *p /= sum;
     }
 
     if top_p < 1.0 {
-        let mut order: Vec<usize> = (0..probs.len()).collect();
-        order.sort_unstable_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
-        let mut cum = 0.0f32;
-        let mut keep = 0usize;
-        for (n, &idx) in order.iter().enumerate() {
-            cum += probs[idx];
-            if cum > top_p {
-                keep = n + 1;
-                break;
+        let mut order: Vec<usize> = (0..probs.len()).filter(|&i| probs[i] > 0.0).collect();
+        let compare = |&a: &usize, &b: &usize| probs[b].total_cmp(&probs[a]).then(a.cmp(&b));
+        // 先排最高的 64 个候选。若累计概率不足，再按需扩大范围。
+        let mut keep = 0;
+        let mut cum = 0.0;
+        while keep < order.len() && cum <= top_p {
+            let end = (keep * 2).max(64).min(order.len());
+            if end < order.len() {
+                order[keep..].select_nth_unstable_by(end - keep, compare);
+            }
+            order[keep..end].sort_unstable_by(compare);
+            while keep < end && cum <= top_p {
+                cum += probs[order[keep]];
+                keep += 1;
             }
         }
-        if keep > 0 && keep < probs.len() {
-            let mut mask = vec![false; probs.len()];
-            for &idx in order.iter().take(keep) {
-                mask[idx] = true;
+        if keep > 0 && keep < order.len() {
+            // 保持按原始 token 顺序抽样，固定种子时结果稳定。
+            order[..keep].sort_unstable();
+            let sum: f32 = order[..keep].iter().map(|&i| probs[i]).sum();
+            let u = rng.next_f32();
+            let mut mass = 0.0;
+            for &i in &order[..keep] {
+                mass += probs[i] / sum;
+                if u <= mass { return i as u32; }
             }
-            let mut s = 0.0f32;
-            for i in 0..probs.len() {
-                if !mask[i] {
-                    probs[i] = 0.0;
-                }
-                s += probs[i];
-            }
-            if s > 0.0 {
-                for p in probs.iter_mut() {
-                    *p /= s;
-                }
-            }
+            return order[keep - 1] as u32;
         }
     }
 

@@ -4,7 +4,7 @@ Windows 和 Android 小说阅读器，支持多源搜索、离线缓存、语音
 
 在「书源」中导入并启用 BooBox（`boobox/v1`）或 Legado 书源，即可按书名或作者搜索。
 
-在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖 Legado 登录或搜索脚本的书源可能无法使用。
+在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖登录或搜索脚本的书源参见[兼容说明](docs/source-rules.md)。
 
 从 [GitHub Releases](https://github.com/l0rraine/BooBox/releases/latest) 下载 Windows x64 便携包或 Android ARM64 APK。每个版本附带 `SHA256SUMS.txt`。
 

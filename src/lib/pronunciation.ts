@@ -17,13 +17,24 @@ export function saveReadings(rules: ReadingRule[]) {
   localStorage.setItem(key, JSON.stringify(rules));
 }
 
+const index = new WeakMap<ReadingRule[], Map<string, ReadingRule[]>>();
+
 // 长词优先，替换后的同音字不再参与匹配。
 export function correctReading(text: string, rules: ReadingRule[]) {
   if (!rules.length) return text;
-  const sorted = [...rules].sort((a, b) => b.word.length - a.word.length);
+  let byFirst = index.get(rules);
+  if (!byFirst) {
+    byFirst = new Map();
+    for (const rule of [...rules].sort((a, b) => b.word.length - a.word.length)) {
+      const first = rule.word[0];
+      if (!byFirst.has(first)) byFirst.set(first, []);
+      byFirst.get(first)!.push(rule);
+    }
+    index.set(rules, byFirst);
+  }
   let result = "";
   for (let i = 0; i < text.length;) {
-    const match = sorted.find(r => text.startsWith(r.word, i));
+    const match = byFirst.get(text[i])?.find(r => text.startsWith(r.word, i));
     result += match?.replacement ?? text[i];
     i += match?.word.length ?? 1;
   }

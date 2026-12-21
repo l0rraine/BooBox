@@ -2,14 +2,33 @@ import { useState } from "react";
 import { loadReadings, saveReadings, type ReadingRule } from "@/lib/pronunciation";
 import { toast } from "@/store/toast";
 
-export function ReadingRules() {
+import { Sheet } from "./ui/sheet";
+
+const readings: Record<string,string[]> = {
+  重:["崇 chóng","众 zhòng"], 行:["航 háng","型 xíng"], 长:["常 cháng","掌 zhǎng"], 乐:["月 yuè","泐 lè"],
+  还:["孩 hái","环 huán"], 得:["德 dé","的 de"], 地:["弟 dì","的 de"], 好:["郝 hǎo","浩 hào"],
+  藏:["葬 zàng"], 弹:["谈 tán","但 dàn"], 便:["变 biàn","骈 pián"], 数:["鼠 shǔ","树 shù"],
+  薄:["博 bó","簸 bò"], 朝:["招 zhāo","潮 cháo"], 角:["脚 jiǎo","决 jué"], 强:["墙 qiáng","抢 qiǎng","匠 jiàng"],
+  了:["钌 liǎo"], 为:["围 wéi","位 wèi"], 转:["撰 zhuàn"],
+  一:["衣 yī","宜 yí","意 yì"], 挤:["己 jǐ"], 觉:["决 jué","叫 jiào"], 着:["招 zhāo","桌 zhuó"],
+  调:["条 tiáo","掉 diào"], 传:["船 chuán","撰 zhuàn"], 曾:["层 céng","增 zēng"], 单:["丹 dān","善 shàn"],
+  露:["路 lù","漏 lòu"], 似:["四 sì","式 shì"], 教:["交 jiāo","叫 jiào"], 少:["绍 shào"],
+  中:["忠 zhōng","众 zhòng"], 应:["英 yīng","映 yìng"], 处:["楚 chǔ","触 chù"],
+  折:["哲 zhé","舌 shé"], 系:["细 xì","记 jì"], 空:["控 kòng"], 差:["叉 chā","岔 chà","拆 chāi"],
+};
+
+export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClose?:()=>void} = {}) {
+  const [open,show] = useState(!!initialWord);
+  const [query,search] = useState("");
   const [rules, setRules] = useState(loadReadings);
-  const [word, setWord] = useState("");
+  const [word, setWord] = useState(initialWord);
   const [replacement, setReplacement] = useState("");
   function commit(next: ReadingRule[]) {
     try {
       saveReadings(next);
       setRules(next);
+      toast.success("已更新多音字");
+      onClose?.();
       setWord("");
       setReplacement("");
     } catch {
@@ -18,11 +37,12 @@ export function ReadingRules() {
   }
   const input = "w-0 flex-1 rounded-lg border border-current/20 bg-transparent px-2 py-2";
   return (
-    <details className="rounded-2xl border border-current/15 p-3 text-sm">
-      <summary className="cursor-pointer font-medium">多音字纠错 · {rules.length} 条</summary>
+    <>
+      {!onClose && <button className="w-full rounded-xl border border-current/15 p-3 text-left text-sm" onClick={() => {setRules(loadReadings());show(true);}}>多音字纠错 · {rules.length} 条 ›</button>}
+      <Sheet open={open} title="多音字纠错" onClose={() => {show(false);onClose?.();}}>
       <p className="my-2 text-xs opacity-70">用同音字指定读法，例如「重庆」读作「崇庆」。仅影响 Hojo 40M，重新开始朗读后生效。</p>
       <div className="flex items-center gap-2">
-        <input className={input} aria-label="原词" placeholder="原词" value={word} onChange={e => setWord(e.target.value)} />
+        <input className={input} aria-label="原词" placeholder="原词" value={word} onChange={e => { setWord(e.target.value); setReplacement(""); }} />
         <span>→</span>
         <input className={input} aria-label="同音字" placeholder="同音字" value={replacement} onChange={e => setReplacement(e.target.value)} />
         <button type="button" className="p-2 disabled:opacity-40" disabled={!word.trim() || !replacement.trim()}
@@ -30,7 +50,17 @@ export function ReadingRules() {
           保存
         </button>
       </div>
-      {rules.map(r => (
+      <div className="my-2 flex flex-wrap gap-2">
+        {Array.from(word.slice(0,80)).slice(0,40).flatMap((ch,i) => (readings[ch] ?? []).map(choice => {
+          const text = Array.from(replacement && replacement.length === word.length ? replacement : word);
+          text[i] = choice.split(" ")[0];
+          return <button key={i+choice} className="rounded-xl bg-[var(--ux-surface-2)] px-2 py-1.5 text-sm"
+            onClick={() => setReplacement(text.join(""))}>{ch} → {choice}</button>;
+        }))}
+      </div>
+      <input className="my-2 w-full rounded-xl border border-current/15 bg-transparent p-2" placeholder="搜索原词或同音字" value={query} onChange={e => search(e.target.value)}/>
+      <div className="max-h-[42dvh] overflow-y-auto text-sm">
+      {rules.filter(r => r.word.includes(query) || r.replacement.includes(query)).map(r => (
         <div key={r.word} className="mt-2 flex items-center gap-2 border-t border-current/10 pt-2">
           <button type="button" className="min-w-0 flex-1 break-all text-left" onClick={() => { setWord(r.word); setReplacement(r.replacement); }}>
             {r.word} → {r.replacement}
@@ -38,6 +68,8 @@ export function ReadingRules() {
           <button type="button" className="p-2 text-red-500" onClick={() => commit(rules.filter(item => item !== r))}>删除</button>
         </div>
       ))}
-    </details>
+      </div>
+      </Sheet>
+    </>
   );
 }

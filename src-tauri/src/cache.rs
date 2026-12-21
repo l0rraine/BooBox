@@ -167,6 +167,7 @@ pub fn start_job(
         total: to - from + 1,
         done: 0,
         failed: 0,
+        failures: vec![],
         wait_reason: None,
         last_error: None,
         created_at: now,
@@ -250,7 +251,7 @@ pub fn resume_job(app: &AppHandle, state: &AppState, book_id: &str) -> Result<Ca
         "cancelled" => return Err("任务已取消，请重新开始缓存".into()),
         _ => {}
     }
-    if job.cursor_idx > job.to_idx {
+    if job.cursor_idx > job.to_idx && job.failures.is_empty() {
         job.status = "done".into();
         job.wait_reason = None;
         job.updated_at = now_ms();
@@ -471,8 +472,7 @@ async fn run_job_inner(
     };
     let cfg = state.scheduler.config();
     let mut consecutive_fail: u32 = 0;
-    let mut cooldown_retry_idx: i64 = -1;
-    let mut cooldown_retry_count: u32 = 0;
+    let legacy_failed = (job.failed - job.failures.len() as i64).max(0);
     let mut batch_rest_for: i64 = -1;
 
     loop {
@@ -482,7 +482,12 @@ async fn run_job_inner(
         if ctrl.paused.load(Ordering::SeqCst) {
             return Ok(RunEnd::Paused);
         }
-        if job.cursor_idx > job.to_idx {
+        let limit = state.settings().cache_retries.unwrap_or(3).min(5);
+        let end = job.cursor_idx > job.to_idx;
+        let retry = job.failures.iter()
+            .filter(|f| limit > 0 && f.attempts <= limit && (end || job.cursor_idx >= f.next_cursor))
+            .min_by_key(|f| f.retry_at);
+        if end && retry.is_none() {
             job.status = "done".into();
             job.wait_reason = None;
             job.updated_at = now_ms();
@@ -490,11 +495,18 @@ async fn run_job_inner(
             emit_job(app, &job);
             return Ok(RunEnd::Done);
         }
-        let idx = job.cursor_idx;
+        if end && retry.is_some_and(|f| f.retry_at > now_ms()) {
+            emit_progress_if_changed(app, state, &mut job, Some("cooldown"))?;
+            sleep_interruptible(500, ctrl).await;
+            continue;
+        }
+        let idx = retry.filter(|f| f.retry_at <= now_ms()).map_or(job.cursor_idx, |f| f.idx);
 
         // 已缓存：直接计入进度，不发请求
         if state.db.get_cached_content(book_id, idx)?.is_some() {
-            job.cursor_idx = idx + 1;
+            job.cursor_idx = job.cursor_idx.max(idx + 1);
+            job.failures.retain(|f| f.idx != idx);
+            job.failed = legacy_failed + job.failures.len() as i64;
             job.done += 1;
             job.wait_reason = None;
             job.updated_at = now_ms();
@@ -515,7 +527,7 @@ async fn run_job_inner(
         let Some(book) = state.db.get_book(book_id)? else {
             return Ok(RunEnd::Error("书籍已被移除".into()));
         };
-        let Some(source) = state.db.get_source(&book.source_id)? else {
+        let Some(mut source) = state.db.get_source(&book.source_id)? else {
             return Ok(RunEnd::Error("该书对应的书源已被删除".into()));
         };
         let Some(chapter) = state.db.get_chapter(book_id, idx)? else {
@@ -556,6 +568,8 @@ async fn run_job_inner(
             settings: &settings,
             scheduler: &state.scheduler,
         };
+        // 批量下载由队列统一重试。
+        source.rule.max_retries = Some(0);
         let res = engine::fetch_content_with_priority(
             &ctx,
             &source.rule,
@@ -578,16 +592,14 @@ async fn run_job_inner(
                 state
                     .db
                     .save_cached_content(book_id, idx, &f.title, &f.content)?;
-                job.cursor_idx = idx + 1;
+                job.cursor_idx = job.cursor_idx.max(idx + 1);
+                job.failures.retain(|f| f.idx != idx);
+                job.failed = legacy_failed + job.failures.len() as i64;
                 job.done += 1;
                 job.wait_reason = None;
                 job.last_error = None;
                 job.updated_at = now_ms();
                 consecutive_fail = 0;
-                if cooldown_retry_idx != idx {
-                    cooldown_retry_idx = -1;
-                    cooldown_retry_count = 0;
-                }
                 state.db.save_cache_job(&job)?;
                 emit_job(app, &job);
             }
@@ -595,39 +607,29 @@ async fn run_job_inner(
                 if ctrl.paused.load(Ordering::SeqCst) {
                     return Ok(RunEnd::Paused);
                 }
-                // 站点进入冷却：等待后重试当前章（同一章最多 3 次，之后按失败跳过）
-                if let Some(rem) = state.scheduler.cooldown_remaining(&host) {
-                    if rem > Duration::from_millis(100) {
-                        if cooldown_retry_idx == idx {
-                            cooldown_retry_count += 1;
-                        } else {
-                            cooldown_retry_idx = idx;
-                            cooldown_retry_count = 1;
-                        }
-                        if cooldown_retry_count <= 3 {
-                            emit_progress_if_changed(app, state, &mut job, Some("cooldown"))?;
-                            if !sleep_interruptible(rem.as_millis().min(1000) as u64, ctrl).await {
-                                continue;
-                            }
-                            continue;
-                        }
-                    }
-                }
                 if siteguard::parse_cf_error(&e).is_some() {
                     return Ok(RunEnd::Error(
                         "站点需要 Cloudflare 人机验证，请先到详情页刷新目录或完成验证后再继续".into(),
                     ));
                 }
                 // 失败章跳过，不拖死整本任务
-                job.cursor_idx = idx + 1;
-                job.failed += 1;
+                job.cursor_idx = job.cursor_idx.max(idx + 1);
+                let attempts = job.failures.iter().find(|f| f.idx == idx).map_or(1, |f| f.attempts + 1);
+                job.failures.retain(|f| f.idx != idx);
+                let gap = match attempts { 1 => 3, 2 => 8, _ => job.to_idx + 1 };
+                job.failures.push(crate::models::CacheFailure {
+                    idx, title: chapter.title.clone(), attempts, error: truncate(&e, 180),
+                    next_cursor: job.cursor_idx.saturating_add(gap),
+                    retry_at: now_ms() + 1000 * (1_i64 << attempts.min(6)),
+                });
+                job.failed = legacy_failed + job.failures.len() as i64;
                 job.wait_reason = None;
                 job.last_error = Some(truncate(&e, 180));
                 job.updated_at = now_ms();
                 consecutive_fail += 1;
                 state.db.save_cache_job(&job)?;
                 emit_job(app, &job);
-                if consecutive_fail >= 5 {
+                if consecutive_fail >= 5 && job.failures.len() >= 5 {
                     return Ok(RunEnd::Error(format!(
                         "连续 5 章失败，已暂停：{}",
                         truncate(&e, 160)
@@ -639,30 +641,34 @@ async fn run_job_inner(
 }
 
 /// 阅读时预取后 N 章（P1）。静默执行，失败不影响阅读。
-pub fn spawn_prefetch(state: AppState, book_id: String, from_idx: i64, count: usize) {
+pub fn spawn_prefetch(
+    state: AppState,
+    book_id: String,
+    from_idx: i64,
+    count: usize,
+    first: tokio::sync::oneshot::Sender<(String, String)>,
+) {
     if count == 0 || from_idx < 0 {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let Ok(chapters) = state.db.get_chapters(&book_id) else {
-            return;
-        };
-        let start = from_idx as usize;
-        if start >= chapters.len() {
-            return;
-        }
-        let end = (start + count).min(chapters.len());
-        for chapter in &chapters[start..end] {
-            let idx = chapter.idx;
+        // 只按索引读取所需章节；第一章完成即可交给阅读页，不必等待其余预取。
+        let mut first = Some(first);
+        for idx in from_idx..from_idx.saturating_add(count as i64) {
+            let Ok(Some(chapter)) = state.db.get_chapter(&book_id, idx) else { break; };
             let key = (book_id.clone(), idx);
             {
                 let mut inflight = lock(&state.cache.inner.prefetch_inflight);
                 if !inflight.insert(key.clone()) {
+                    if idx == from_idx { first.take(); }
                     continue;
                 }
             }
             let result: Result<(), String> = async {
-                if state.db.get_cached_content(&book_id, idx)?.is_some() {
+                if let Some(cached) = state.db.get_cached_content(&book_id, idx)? {
+                    if idx == from_idx {
+                        if let Some(tx) = first.take() { let _ = tx.send(cached); }
+                    }
                     return Ok(());
                 }
                 let Some(book) = state.db.get_book(&book_id)? else {
@@ -698,6 +704,9 @@ pub fn spawn_prefetch(state: AppState, book_id: String, from_idx: i64, count: us
                 state
                     .db
                     .save_cached_content(&book_id, idx, &f.title, &f.content)?;
+                if idx == from_idx {
+                    if let Some(tx) = first.take() { let _ = tx.send((f.title, f.content)); }
+                }
                 Ok(())
             }
             .await;

@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { customFontIdOf, loadCustomFont } from "@/lib/customFonts";
 import { api } from "@/lib/api";
 import type { AppOverview, AppSettings, Book, SourceRecord } from "@/lib/types";
 import { defaultSettings } from "./toast";
@@ -60,6 +61,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const settings = await api.getSettings();
       applyTheme(settings.theme);
       set({ settings, settingsLoaded: true });
+      // 只预热当前阅读字体，不阻塞书架，也不读取其他字体或章节。
+      const id = customFontIdOf(settings.fontFamily);
+      if (id && settings.customFonts?.some(font => font.id === id)) {
+        void loadCustomFont({ id });
+      }
     } catch {
       const fallback = defaultSettings;
       applyTheme(fallback.theme);

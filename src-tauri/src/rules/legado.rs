@@ -44,66 +44,45 @@ fn legacy_selector_to_css(selector: &str) -> Option<(String, Vec<String>)> {
         if seg.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = seg.split('.').collect();
-        match fields.first().copied() {
-            Some("class") if fields.len() >= 2 && !fields[1].is_empty() => {
-                let (name, excl) = split_index_exclusion(fields[1]);
-                let mut out = format!(".{}", name);
-                if let Some(n) = excl {
-                    out.push_str(&format!(":not(:nth-child({}))", n + 1));
-                } else if fields.len() >= 3 && fields[2] != "0" && !fields[2].is_empty() {
-                    warnings.push(format!("Legado 选择器索引 `{}` 已忽略，仅保留 class", seg));
-                }
-                parts.push(out);
+        let (base, excluded) = seg.split_once('!').unwrap_or((seg, ""));
+        let mut fields = base.split('.');
+        let kind = fields.next()?;
+        let mut out = match kind {
+            "class" => format!(".{}", fields.next()?.split_whitespace().collect::<Vec<_>>().join(".")),
+            "id" => format!("#{}", fields.next()?),
+            "tag" => fields.next()?.to_owned(),
+            "text" if base.starts_with("text.") => {
+                warnings.push("Legado text. 选择器已近似转换为 *".into());
+                "*".into()
             }
-            Some("id") if fields.len() >= 2 && !fields[1].is_empty() => {
-                let (name, excl) = split_index_exclusion(fields[1]);
-                let mut out = format!("#{}", name);
-                if let Some(n) = excl {
-                    out.push_str(&format!(":not(:nth-child({}))", n + 1));
-                }
-                parts.push(out);
-            }
-            Some("tag") if fields.len() >= 2 && !fields[1].is_empty() => {
-                let (name, excl) = split_index_exclusion(fields[1]);
-                let mut out = name.to_string();
-                if let Some(n) = excl {
-                    out.push_str(&format!(":not(:nth-of-type({}))", n + 1));
-                } else if fields.len() >= 3 && !fields[2].is_empty() {
-                    match fields[2].parse::<usize>() {
-                        Ok(0) => {}
-                        Ok(n) => out.push_str(&format!(":nth-of-type({})", n + 1)),
-                        Err(_) => warnings.push(format!(
-                            "Legado 选择器索引 `{}` 无法识别，已忽略",
-                            seg
-                        )),
-                    }
-                }
-                parts.push(out);
-            }
-            Some("text") => {
-                // 文本节点选择：退化为 * 并由文本提取处理
-                parts.push("*".to_string());
-                warnings.push("Legado text. 选择器已近似转换为 *".to_string());
-            }
+            "a" | "img" | "li" | "dd" | "dt" | "span" | "div" | "p" | "tr" | "td" | "ul" | "h1" | "h2" | "h3" if base == kind => kind.to_owned(),
             _ => return None,
+        };
+        let nth = if matches!(kind, "class" | "id") { "nth-child" } else { "nth-of-type" };
+        if let Some(index) = fields.next().filter(|v| !v.is_empty() && *v != "0") {
+            if let Ok(n) = index.parse::<u16>() {
+                out.push_str(&format!(":{nth}({})", u32::from(n) + 1));
+            } else {
+                warnings.push(format!("选择器索引 {seg} 无法识别，已忽略"));
+            }
         }
+        if !excluded.is_empty() {
+            let indices = excluded.split(':').map(str::parse::<u16>).collect::<Result<Vec<_>, _>>().ok()?;
+            if indices.len() > 1 && indices.iter().enumerate().all(|(i, n)| i == usize::from(*n)) {
+                out.push_str(&format!(":{nth}(n+{})", indices.len() + 1));
+            } else {
+                for i in indices {
+                    out.push_str(&format!(":not(:{nth}({}))", u32::from(i) + 1));
+                }
+            }
+        }
+        parts.push(out);
     }
     if parts.is_empty() {
         None
     } else {
         Some((parts.join(" "), warnings))
     }
-}
-
-/// 拆分 Legado 的排除索引写法，例如 `label!0` -> (`label`, Some(0))。
-fn split_index_exclusion(part: &str) -> (&str, Option<usize>) {
-    if let Some((name, n)) = part.rsplit_once('!') {
-        if let Ok(idx) = n.parse::<usize>() {
-            return (name, Some(idx));
-        }
-    }
-    (part, None)
 }
 
 fn selector_warnings(selector: &str) -> Vec<String> {
@@ -270,14 +249,14 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
     let mut lower = clean.as_str();
     let mut kind = ExtractKind::Css;
     let mut is_css_prefix = false;
-    if lower.len() >= 5 && lower[..5].eq_ignore_ascii_case("@css:") {
+    if lower.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("@css:")) {
         lower = &lower[5..];
         kind = ExtractKind::Css;
         is_css_prefix = true;
-    } else if lower.len() >= 6 && lower[..6].eq_ignore_ascii_case("@json:") {
+    } else if lower.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("@json:")) {
         lower = &lower[6..];
         kind = ExtractKind::Json;
-    } else if lower.len() >= 7 && lower[..7].eq_ignore_ascii_case("@xpath:") {
+    } else if lower.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("@xpath:")) {
         report.warnings.push(format!(
             "{} 使用了 XPath 规则 `{}`，BooBox 第一版暂不支持 XPath",
             field_path, raw
@@ -391,7 +370,12 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
                     replacement,
                 }
             } else {
-                let (selector_raw, attr) = split_selector_attr(selector_part_raw);
+                let own_attr = !is_css_prefix && matches!(selector_part_raw, "href" | "src" | "text" | "textNodes" | "html");
+                let (selector_raw, attr) = if own_attr {
+                    (String::new(), Some(selector_part_raw.to_string()))
+                } else {
+                    split_selector_attr(selector_part_raw)
+                };
                 let mut selector = selector_raw;
 
                 if !is_css_prefix {
@@ -418,7 +402,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
                         }
                     }
                 }
-                if selector.is_empty() {
+                if selector.is_empty() && attr.is_none() {
                     selector = "body".to_string();
                 }
                 notes.extend(selector_warnings(&selector));
@@ -457,7 +441,7 @@ pub fn describe_rule(rule: &FieldRule) -> String {
         ExtractKind::Css => {
             let attr = rule.attr.clone().unwrap_or_else(|| "text".into());
             if rule.expr.is_empty() {
-                format!("css: {} @{}", "body", attr)
+                format!("css: :scope @{}", attr)
             } else {
                 format!("css: {} @{}", rule.expr, attr)
             }
@@ -506,9 +490,9 @@ fn parse_list_selector_ex(raw: &str, field_path: &str, report: &mut ConversionRe
             s = "body".into();
             adapted_from_js = true;
         }
-    } else if s.len() >= 5 && s[..5].eq_ignore_ascii_case("@css:") {
+    } else if s.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("@css:")) {
         s = s[5..].trim().to_string();
-    } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("@xpath:") {
+    } else if s.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("@xpath:")) {
         report.warnings.push(format!("{} 为 XPath 列表选择器，暂不支持，已回退 body", field_path));
         s = "body".into();
     } else if let Some((css, warns)) = legacy_selector_to_css(&s) {
@@ -992,7 +976,55 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chained_search_and_toc() {
+        assert_eq!(legacy_selector_to_css("class.novelslist2@li!0").unwrap().0, ".novelslist2 li:not(:nth-of-type(1))");
+        assert_eq!(legacy_selector_to_css("class.s2 wid@a").unwrap().0, ".s2.wid a");
+        assert_eq!(legacy_selector_to_css("id.list@tag.dd!0:1:2:3:4:5:6:7:8:9:10:11@a").unwrap().0, "#list dd:nth-of-type(n+13) a");
+        let rule = parse_field_rule("href", "ruleToc.chapterUrl", &mut ConversionReport::default()).unwrap();
+        assert!(rule.expr.is_empty());
+        assert_eq!(rule.attr.as_deref(), Some("href"));
+    }
     use super::*;
+
+    #[test]
+    fn extracts_legacy_search_rows_and_chapter_links() {
+        use crate::rules::extract::{extract_from_element, select_list};
+        use scraper::Html;
+        let raw = serde_json::json!({
+            "bookSourceName":"示例","bookSourceUrl":"https://example.com",
+            "searchUrl":"/search.html?name={{key}}",
+            "ruleSearch":{"bookList":"class.novelslist2@li!0","name":"class.s2 wid@text",
+                "bookUrl":"class.s2 wid@a@href","author":"class.s4 wid@text"},
+            "ruleToc":{"chapterList":"id.list@tag.dd!0:1:2:3:4:5:6:7:8:9:10:11@a",
+                "chapterName":"text","chapterUrl":"href"}
+        });
+        let (source, _) = convert_legado(&raw).unwrap();
+        let html = format!(r#"<ul class="novelslist2"><li>表头</li><li>
+            <span class="s2 wid"><a href="/book">例书</a></span><span class="s4 wid">作者</span>
+            </li></ul><dl id="list">{}<dd><a href="/1">第一章</a></dd></dl>"#,
+            "<dd><a>最新</a></dd>".repeat(12));
+        let doc = Html::parse_document(&html);
+        let rows = select_list(&doc, &source.search.list);
+        assert_eq!(rows.len(), 1);
+        let read = |rule: &FieldRule| extract_from_element(rule, &doc, Some(rows[0]), "");
+        assert_eq!(read(&source.search.name), "例书");
+        assert_eq!(read(source.search.author.as_ref().unwrap()), "作者");
+        assert_eq!(read(&source.search.book_url), "/book");
+        let chapters = select_list(&doc, &source.toc.list);
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(extract_from_element(&source.toc.name, &doc, Some(chapters[0]), ""), "第一章");
+        assert_eq!(extract_from_element(source.toc.url.as_ref().unwrap(), &doc, Some(chapters[0]), ""), "/1");
+    }
+
+    #[test]
+    fn unicode_selectors_do_not_split_characters() {
+        let source = serde_json::json!({
+            "bookSourceName":"测试","bookSourceUrl":"https://example.com",
+            "ruleSearch":{"bookList":"中文列表","name":"书名字段@text","bookUrl":"a@href"}
+        });
+        assert!(convert_legado(&source).is_ok());
+    }
 
     #[test]
     fn scripted_login_and_stringified_rules() {

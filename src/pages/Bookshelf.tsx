@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useNavigate } from "react-router-dom";
-import { listen } from "@tauri-apps/api/event";
+import { create } from "zustand";
 import {
   BookOpen,
   Check,
@@ -21,7 +21,7 @@ import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { Book, ShelfRefreshEvent } from "@/lib/types";
+import type { Book } from "@/lib/types";
 
 const ALL = "全部";
 const UNGROUPED = "未分组";
@@ -32,6 +32,13 @@ function progressPct(b: Book): number {
 }
 
 const PULL_THRESHOLD = 56;
+
+const useShelfRefresh = create<{ busy: boolean }>(() => ({ busy: false }));
+function beginRefresh() {
+  if (useShelfRefresh.getState().busy) return false;
+  useShelfRefresh.setState({ busy: true });
+  return true;
+}
 
 function usePullToRefresh(onRefresh: () => Promise<void>, disabled: boolean) {
   // Only animate the floating indicator. The book grid stays out of the gesture loop.
@@ -98,8 +105,7 @@ export function BookshelfPage() {
 
   const [group, setGroup] = useState<string>(ALL);
   const [view, setView] = useState<"grid" | "list">("grid");
-  const [refreshing, setRefreshing] = useState(false);
-  const progressText = useMotionValue("");
+  const refreshing = useShelfRefresh(s => s.busy);
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [actionBook, setActionBook] = useState<Book | null>(null);
@@ -135,19 +141,6 @@ export function BookshelfPage() {
 
   const hero = useMemo(() => books.find((b) => b.currentChapterIdx >= 0) ?? books[0], [books]);
 
-  useEffect(() => {
-    const subscription = listen<ShelfRefreshEvent>("shelf-refresh", (ev) => {
-      const p = ev.payload;
-      if (p.phase === "start") {
-        progressText.set(`正在刷新 ${p.total} 本…`);
-      } else if (p.phase === "progress") {
-        progressText.set(`刷新中 ${p.done}/${p.total}${p.bookName ? ` · ${p.bookName}` : ""}`);
-      } else if (p.phase === "done") {
-        progressText.set("");
-      }
-    }).catch(() => undefined);
-    return () => { void subscription.then(unlisten => unlisten?.()); };
-  }, [progressText]);
 
   const doRefresh = useCallback(
     async (force = false) => {
@@ -155,9 +148,8 @@ export function BookshelfPage() {
         toast.info("书架是空的", "先添加几本书再刷新");
         return;
       }
-      if (refreshing) return;
-      setRefreshing(true);
-      progressText.set("正在连接书源…");
+      if (!beginRefresh()) return;
+      toast.info("正在刷新书架", "同一站点的书籍会排队刷新");
       try {
         const res = await api.refreshShelf(force);
         if (res.failed.length > 0) {
@@ -177,11 +169,10 @@ export function BookshelfPage() {
       } catch (e) {
         toast.error("刷新书架失败", cleanError(e));
       } finally {
-        setRefreshing(false);
-        progressText.set("");
+        useShelfRefresh.setState({ busy: false });
       }
     },
-    [books.length, refreshing, refreshBookshelf, progressText],
+    [books.length, refreshBookshelf],
   );
 
   const modalOpen = !!(manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
@@ -257,8 +248,8 @@ export function BookshelfPage() {
 
   const refreshOne = async (book: Book) => {
     setActionBook(null);
-    setRefreshing(true);
-    progressText.set(`刷新《${book.name}》…`);
+    if (!beginRefresh()) return;
+    toast.info(`刷新《${book.name}》…`);
     try {
       const res = await api.refreshBook(book.id);
       await refreshBookshelf();
@@ -266,8 +257,7 @@ export function BookshelfPage() {
     } catch (e) {
       toast.error("刷新目录失败", cleanError(e));
     } finally {
-      setRefreshing(false);
-      progressText.set("");
+      useShelfRefresh.setState({ busy: false });
     }
   };
 
@@ -324,7 +314,7 @@ export function BookshelfPage() {
             disabled={refreshing}
             className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)] disabled:opacity-50"
           >
-            <RefreshCw className={cn("h-[17px] w-[17px]", refreshing && "animate-spin")} />
+            <RefreshCw className="h-[17px] w-[17px]" />
           </button>
           <button
             type="button"
@@ -346,12 +336,6 @@ export function BookshelfPage() {
         </div>
       </header>
 
-      {refreshing && (
-        <div className="mb-4 flex items-center gap-2 rounded-full bg-[var(--ux-accent-soft)] px-4 py-2 text-xs text-[var(--ux-accent)]">
-          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-          <motion.span className="truncate">{progressText}</motion.span>
-        </div>
-      )}
 
       {/* 正在阅读 Hero */}
       {booksLoaded && hero && (

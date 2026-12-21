@@ -20,6 +20,7 @@ class MainActivity : TauriActivity() {
   private var ttsBridge: SystemTtsBridge? = null
   private var mainWebView: WebView? = null
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
+  private var activityPaused = false
   private var ttsKeepAlive: Boolean = false
   private var ttsWakeLock: PowerManager.WakeLock? = null
 
@@ -86,6 +87,8 @@ class MainActivity : TauriActivity() {
    * 2) 持一个 PARTIAL_WAKE_LOCK，避免熄屏后 CPU 休眠把合成/播放一起停掉。
    */
   override fun onPause() {
+    activityPaused = true
+    if (ttsKeepAlive) acquireTtsWakeLock()
     super.onPause()
     if (ttsKeepAlive) {
       try {
@@ -98,6 +101,8 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    activityPaused = false
+    releaseTtsWakeLock()
     if (ttsKeepAlive) {
       try {
         mainWebView?.resumeTimers()
@@ -119,7 +124,7 @@ class MainActivity : TauriActivity() {
       Log.w("BooBox", "无法切换后台朗读服务", e)
     }
     if (active) {
-      acquireTtsWakeLock()
+      if (activityPaused) acquireTtsWakeLock()
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()

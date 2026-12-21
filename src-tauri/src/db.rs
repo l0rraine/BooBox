@@ -143,6 +143,9 @@ impl Db {
             "#,
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
+        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs') WHERE name='failures_json')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+            conn.execute("ALTER TABLE cache_jobs ADD COLUMN failures_json TEXT NOT NULL DEFAULT '[]'", []).map_err(|e| e.to_string())?;
+        }
         // 旧库迁移：补充缺失的列（toc_synced_at / 页内进度）
         let existing_cols: Vec<String> = {
             let mut stmt = conn
@@ -701,6 +704,7 @@ impl Db {
             total: row.get(5)?,
             done: row.get(6)?,
             failed: row.get(7)?,
+            failures: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
             wait_reason: row.get(8)?,
             last_error: row.get(9)?,
             created_at: row.get(10)?,
@@ -709,17 +713,17 @@ impl Db {
     }
 
     const CACHE_JOB_COLS: &'static str =
-        "book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at";
+        "book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, failures_json";
 
     pub fn save_cache_job(&self, job: &CacheJob) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute(
-            r#"INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            r#"INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, failures_json)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                ON CONFLICT(book_id) DO UPDATE SET
                  status=excluded.status, from_idx=excluded.from_idx, to_idx=excluded.to_idx,
                  cursor_idx=excluded.cursor_idx, total=excluded.total, done=excluded.done,
-                 failed=excluded.failed, wait_reason=excluded.wait_reason, last_error=excluded.last_error,
+                 failed=excluded.failed, failures_json=excluded.failures_json, wait_reason=excluded.wait_reason, last_error=excluded.last_error,
                  updated_at=excluded.updated_at"#,
             params![
                 job.book_id,
@@ -733,7 +737,8 @@ impl Db {
                 job.wait_reason,
                 job.last_error,
                 job.created_at,
-                job.updated_at
+                job.updated_at,
+                serde_json::to_string(&job.failures).map_err(|e| e.to_string())?
             ],
         )
         .map_err(|e| format!("保存缓存任务失败: {}", e))?;
@@ -743,9 +748,27 @@ impl Db {
     pub fn get_cache_job(&self, book_id: &str) -> Result<Option<CacheJob>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let sql = format!("SELECT {} FROM cache_jobs WHERE book_id = ?1", Self::CACHE_JOB_COLS);
-        conn.query_row(&sql, params![book_id], Self::row_to_cache_job)
+        let mut job = conn.query_row(&sql, params![book_id], Self::row_to_cache_job)
             .optional()
-            .map_err(|e| format!("读取缓存任务失败: {}", e))
+            .map_err(|e| format!("读取缓存任务失败: {}", e))?;
+        // 老版本只记录失败总数，按处理过的范围与当前缓存差集推断，明确标记。
+        if let Some(j) = job.as_mut().filter(|j| j.failed > 0 && j.failures.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT c.idx,c.title FROM chapters c LEFT JOIN chapter_cache k
+                 ON k.book_id=c.book_id AND k.idx=c.idx
+                 WHERE c.book_id=?1 AND c.idx>=?2 AND c.idx<?3 AND k.idx IS NULL
+                 ORDER BY c.idx LIMIT ?4"
+            ).map_err(|e| e.to_string())?;
+            let missing = stmt.query_map(params![book_id, j.from_idx, j.cursor_idx, j.failed], |row| {
+                Ok(CacheFailure {
+                    idx: row.get(0)?, title: row.get(1)?, attempts: 0,
+                    error: "旧任务推断：此章未缓存，可重新下载".into(),
+                    next_cursor: j.cursor_idx, retry_at: 0,
+                })
+            }).map_err(|e| e.to_string())?;
+            j.failures = missing.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+        }
+        Ok(job)
     }
 
     pub fn list_cache_jobs(&self) -> Result<Vec<CacheJob>, String> {
@@ -978,55 +1001,62 @@ impl Db {
                 return Err(e);
             }
         }
-        let backup_books_cols: Vec<String> = {
-            let mut stmt = conn
-                .prepare("PRAGMA bak.table_info(books)")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| e.to_string())?;
-            let mut v = Vec::new();
-            for r in rows {
-                v.push(r.map_err(|e| e.to_string())?);
-            }
-            v
-        };
-        let group_expr = if backup_books_cols.iter().any(|c| c == "group_name") {
-            "COALESCE(group_name, '')"
-        } else {
-            "''"
-        };
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let script = format!(
-            r#"
-            DELETE FROM chapters;
-            DELETE FROM chapter_cache;
-            DELETE FROM cache_jobs;
-            DELETE FROM books;
-            DELETE FROM sources;
-            INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)
-                SELECT id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg FROM bak.sources;
-            INSERT INTO books (id, source_id, url, name, author, cover, intro, kind, word_count, last_chapter, toc_url,
-                               total_chapters, current_chapter_idx, current_chapter_title, current_page_idx, current_scroll_pct,
-                               toc_synced_at, created_at, updated_at, group_name)
-                SELECT id, source_id, url, COALESCE(name,''), COALESCE(author,''), COALESCE(cover,''), COALESCE(intro,''),
-                       COALESCE(kind,''), COALESCE(word_count,''), COALESCE(last_chapter,''), COALESCE(toc_url,''),
-                       COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
-                       COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
-                       created_at, updated_at, {group_expr} FROM bak.books;
-            INSERT INTO chapters (book_id, idx, title, url) SELECT book_id, idx, title, url FROM bak.chapters;
-            INSERT INTO chapter_cache (book_id, idx, title, content, updated_at) SELECT book_id, idx, title, content, updated_at FROM bak.chapter_cache;
-            INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at)
-                SELECT book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at FROM bak.cache_jobs;
-            INSERT INTO settings (key, value) SELECT key, value FROM bak.settings;
-            INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', (SELECT value FROM bak.settings WHERE key = 'app_settings'));
-            "#
-        );
-        tx.execute_batch(&script)
-            .map_err(|e| format!("恢复备份失败: {}", e))?;
-        tx.commit().map_err(|e| e.to_string())?;
+        // 结构检查或导入失败时也要分离备份，否则下一次恢复会提示 bak 已占用。
+        let result = (|| -> Result<(), String> {
+            let backup_books_cols: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("PRAGMA bak.table_info(books)")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r.map_err(|e| e.to_string())?);
+                }
+                v
+            };
+            let failures_expr = if conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs','bak') WHERE name='failures_json')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
+                "failures_json"
+            } else { "'[]'" };
+            let group_expr = if backup_books_cols.iter().any(|c| c == "group_name") {
+                "COALESCE(group_name, '')"
+            } else {
+                "''"
+            };
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let script = format!(
+                r#"
+                DELETE FROM chapters;
+                DELETE FROM chapter_cache;
+                DELETE FROM cache_jobs;
+                DELETE FROM books;
+                DELETE FROM sources;
+                INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)
+                    SELECT id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg FROM bak.sources;
+                INSERT INTO books (id, source_id, url, name, author, cover, intro, kind, word_count, last_chapter, toc_url,
+                                   total_chapters, current_chapter_idx, current_chapter_title, current_page_idx, current_scroll_pct,
+                                   toc_synced_at, created_at, updated_at, group_name)
+                    SELECT id, source_id, url, COALESCE(name,''), COALESCE(author,''), COALESCE(cover,''), COALESCE(intro,''),
+                           COALESCE(kind,''), COALESCE(word_count,''), COALESCE(last_chapter,''), COALESCE(toc_url,''),
+                           COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
+                           COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
+                           created_at, updated_at, {group_expr} FROM bak.books;
+                INSERT INTO chapters (book_id, idx, title, url) SELECT book_id, idx, title, url FROM bak.chapters;
+                INSERT INTO chapter_cache (book_id, idx, title, content, updated_at) SELECT book_id, idx, title, content, updated_at FROM bak.chapter_cache;
+                INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, failures_json)
+                    SELECT book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, {failures_expr} FROM bak.cache_jobs;
+                INSERT INTO settings (key, value) SELECT key, value FROM bak.settings;
+                INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', (SELECT value FROM bak.settings WHERE key = 'app_settings'));
+                "#
+            );
+            tx.execute_batch(&script)
+                .map_err(|e| format!("恢复备份失败: {}", e))?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
         let _ = conn.execute_batch("DETACH DATABASE bak");
-        Ok(())
+        result
     }
 }
 
@@ -1142,6 +1172,7 @@ mod tests {
             total: 3,
             done: 1,
             failed: 0,
+            failures: vec![],
             wait_reason: None,
             last_error: None,
             created_at: now,

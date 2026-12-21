@@ -68,6 +68,8 @@ export const api = {
   switchBookSource: (bookId: string, sourceId: string, bookUrl: string) =>
     call<Book>("switch_book_source", { bookId, sourceId, bookUrl }),
   /** 导出备份到目录 */
+  inspectBackup: (path: string) => call<"zip" | "db">("inspect_backup", { path }),
+  exportDocument: (path: string) => call<import("./types").BackupInfo>("export_document", { path }),
   exportBackup: (dir: string) =>
     call<import("./types").BackupInfo>("export_backup", { dir }),
   /** 从本地备份文件恢复，返回恢复后的设置 */
@@ -128,7 +130,7 @@ export const api = {
   refreshShelf: (force = false) => call<ShelfRefreshResult>("refresh_shelf", { force }),
   /** 阅读时自动预取后 N 章（P1 低优先级） */
   prefetchChapters: (bookId: string, fromIdx: number, count?: number | null) =>
-    call<void>("prefetch_chapters", { bookId, fromIdx, count: count ?? null }),
+    call<ChapterContent | null>("prefetch_chapters", { bookId, fromIdx, count: count ?? null }),
   startBulkCache: (bookId: string, fromIdx?: number | null, toIdx?: number | null) =>
     call<CacheJob>("start_bulk_cache", {
       bookId,
