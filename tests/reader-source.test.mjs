@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {adjacentStep, storageSteps, timeoutLabel} from "../src/lib/storageSteps.ts";
 import {pageSwipe} from "../src/lib/pageSwipe.ts";
 import {readingParagraphs} from "../src/lib/cleanParagraphs.ts";
 import {repairPrompt} from "../src/lib/repairPrompt.ts";
@@ -49,4 +50,33 @@ test("accept diagonal turns and short flicks without stealing vertical scroll or
     assert.equal(pageSwipe(60*sign,20,125,false),-sign);
     assert.equal(pageSwipe(9*sign,1,10,true),0);
   }
+});
+
+test("filter escaped, split and merged biqusa notices in the shared reading and speech text",()=>{
+  const paragraphs=[
+    String.raw`最新网址：www\.xbiqusa.net`,
+    "最新网址：ｗｗｗ．xbiqusa．net。",
+    "最新网址：www.\u200bxbiqusa.net",
+    "最新网址：","www.xbiqusa.net",
+    "最新网址：www.xbiqusa.net第一章",
+    "他回来了。最新网址：www.xbiqusa.net",
+    "“最新网址：www.xbiqusa.net”",
+    "最新网址：www.xbiqusa.net.example/path",
+    "最新网址：","他说完了。"
+  ];
+  assert.deepEqual(readingParagraphs({paragraphs}),["第一章","他回来了。",...paragraphs.slice(-4)]);
+});
+
+test("cache controls respect individual limits and every step is reversible",()=>{
+  const bounds={timeoutMs:[3000,120000], maxRetries:[0,4], cacheRetries:[0,5], prefetchChapters:[0,10]};
+  for(const [key,steps] of Object.entries(storageSteps)) {
+    assert.deepEqual([steps[0],steps.at(-1)],bounds[key]);
+    for(const [i,current] of steps.entries()){
+      assert.equal(adjacentStep(steps,current,-1),steps[i-1]);
+      assert.equal(adjacentStep(steps,current,1),steps[i+1]);
+    }
+  }
+  assert.equal(adjacentStep(storageSteps.timeoutMs,40000,-1),30000);
+  assert.equal(adjacentStep(storageSteps.timeoutMs,40000,1),45000);
+  assert.deepEqual(storageSteps.timeoutMs.filter(v=>v%60000===0).map(timeoutLabel),["1 分钟","2 分钟"]);
 });

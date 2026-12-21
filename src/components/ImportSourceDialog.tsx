@@ -205,7 +205,7 @@ export function ImportSourceDialog({
           </div>
 
           {conflict && <div className="space-y-2 text-sm">
-            <p>{conflict.message}。覆盖将保留书架关联并清空旧验证结果。</p>
+            <p>{conflict.message}。覆盖将保留书架关联并清空旧检测结果。</p>
             <Button onClick={()=>setConflict(null)}>取消</Button>
             <Button onClick={()=>void submit(conflict.text,true)}>覆盖并导入</Button>
           </div>}

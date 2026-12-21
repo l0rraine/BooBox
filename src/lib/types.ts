@@ -397,7 +397,7 @@ export interface AppSettings {
   ttsVoices?: Record<string, string>;
   /** 仅 Wi-Fi 下自动预取后续章节 */
   prefetchWifiOnly?: boolean;
-  /** 上次备份时间（毫秒时间戳） */
+  /** 上次本地备份时间（毫秒时间戳） */
   lastBackupAt?: number;
   /** 默认本地备份目录 */
   backupDir?: string;

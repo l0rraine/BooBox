@@ -68,10 +68,6 @@ function hostOf(url: string): string {
   }
 }
 
-function guardModeOf(s: SourceRecord): "inherit" | "auto" | "ask" | "off" {
-  return s.rule.guardMode ?? "inherit";
-}
-
 // 仅记录最近一次从列表进入详情时的位置，返回时优先锚定原行或相邻行。
 let listPosition: {
   key: string;
@@ -288,7 +284,7 @@ export function SourcesPage() {
         <div>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
           <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">
-            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个已验证
+            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个搜索可用
           </p>
         </div>
         <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -332,7 +328,7 @@ export function SourcesPage() {
       </header>
 
       <ConfirmDialog open={!!pending} onOpenChange={v=>!v&&setPending(null)} title="覆盖已有书源？"
-        description={(pending?.message ?? "")+"。将替换规则并清空旧验证结果，保留书架关联和启用状态。取消则本次全部不导入。"}
+        description={(pending?.message ?? "")+"。将替换规则并清空旧检测结果，保留书架关联和启用状态。取消则本次全部不导入。"}
         confirmLabel="覆盖并导入" onConfirm={()=>{if (pending) void doImportPayload(pending.body,true);setPending(null);}}/>
       {/* 筛选 */}
       {sources.length > 0 && (
@@ -344,11 +340,11 @@ export function SourcesPage() {
             className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] md:max-w-sm"
           />
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-            {["全部","已验证","未通过","未验证"].map((title,i)=><button key={i} aria-pressed={status===i}
+            {["全部","搜索可用","搜索异常","未检测"].map((title,i)=><button key={i} aria-pressed={status===i}
               className={cn("rounded-full px-3 py-2",status===i?"bg-[var(--ux-accent)] text-[var(--ux-on-accent)]":"bg-[var(--ux-surface)]")}
               onClick={()=>setStatus(i)}>{title} {i?sources.filter(s=>s.testOk===[null,true,false,null][i]).length:sources.length}</button>)}
             <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!tests.total || tests.manual || busy} onClick={()=>void verifyAll()}>
-              {tests.total ? "验证中 "+tests.done+"/"+tests.total : "验证全部书源"}</button>
+              {tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
           </div>
         </div>
       )}
@@ -382,7 +378,6 @@ export function SourcesPage() {
       ) : (
         <div className="grid gap-2.5 md:grid-cols-2">
           {visible.map((s, index) => {
-            const mode = guardModeOf(s);
             return (
               <div
                 key={s.id}
@@ -408,19 +403,14 @@ export function SourcesPage() {
                       (s.testOk === true ? (
                         <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-mint)]">
                           <CheckCircle2 className="h-2.5 w-2.5" />
-                          可用
+                          搜索可用
                         </span>
                       ) : s.testOk === false ? (
                         <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-danger)]">
                           <XCircle className="h-2.5 w-2.5" />
-                          异常
+                          搜索异常
                         </span>
                       ) : null)}
-                    {mode !== "inherit" && (
-                      <span className="rounded-full bg-[var(--ux-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-accent)]">
-                        {mode === "auto" ? "自动验证" : mode === "ask" ? "询问验证" : "禁用验证"}
-                      </span>
-                    )}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">{hostOf(s.url)}</p>
                   <p className="mt-0.5 text-[10px] text-[var(--ux-ink-3)]">{new Date(s.createdAt).toLocaleDateString()} 导入</p>

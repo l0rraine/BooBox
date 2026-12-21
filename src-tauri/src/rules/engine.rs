@@ -853,7 +853,10 @@ pub async fn fetch_content_with_priority(
         // FrontGuard 流程内部会连续发多个请求：整段持有该站点许可，保证同站不并发、章节间仍有间隔
         let permit = ctx.scheduler.acquire(chapter_url, priority).await?;
         let started = Instant::now();
-        let res = front_guard::fetch_content(ctx.client, ctx.guard, source, chapter_url).await;
+        let mut effective = source.clone();
+        effective.timeout_ms.get_or_insert(ctx.settings.timeout_ms);
+        effective.max_retries.get_or_insert(ctx.settings.max_retries);
+        let res = front_guard::fetch_content(ctx.client, ctx.guard, &effective, chapter_url).await;
         let latency_ms = started.elapsed().as_millis() as u64;
         match &res {
             Ok(_) => permit.finish(RequestOutcome::Success {

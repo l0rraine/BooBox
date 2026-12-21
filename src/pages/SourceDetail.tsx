@@ -124,14 +124,14 @@ export function SourceDetailPage() {
       setKeyword(word);
       const res = await verifySource(source.id,word);
       setTestRes(res);
-      if (res.ok) toast.success("书源验证通过", res.summary);
-      else toast.error("书源验证未通过", res.summary);
+      if (res.ok) toast.success("书源搜索可用", res.summary);
+      else toast.error("书源搜索异常", res.summary);
       await load();
       await refreshSources();
     } catch (e) {
       const summary = cleanError(e);
       setTestRes({ ok:false, keyword, summary, totalMs:0, steps:[], sampleCover:null, sampleAuthor:null, sampleIntro:null, chapterSample:null });
-      toast.error("验证失败", summary);
+      toast.error("检测失败", summary);
     } finally {
       setTesting(false);
     }
@@ -144,7 +144,7 @@ export function SourceDetailPage() {
       const next = await api.setSourceGuardMode(source.id, mode);
       setSource(next);
       await refreshSources();
-      toast.success("验证策略已更新", GUARD_MODES.find((m) => m.value === mode)?.label);
+      toast.success("网站人机验证已更新", GUARD_MODES.find((m) => m.value === mode)?.label);
     } catch (e) {
       toast.error("设置失败", cleanError(e));
     } finally {
@@ -271,15 +271,15 @@ export function SourceDetailPage() {
               {source.testOk === true ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-mint)]">
                   <CheckCircle2 className="h-3 w-3" />
-                  可用
+                  搜索可用
                 </span>
               ) : source.testOk === false ? (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-danger)]">
                   <XCircle className="h-3 w-3" />
-                  异常
+                  搜索异常
                 </span>
               ) : (
-                <span className="shrink-0 rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-3)]">未测试</span>
+                <span className="shrink-0 rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-3)]">未检测</span>
               )}
             </div>
             <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">{hostOf(source.url)}</p>
@@ -298,10 +298,10 @@ export function SourceDetailPage() {
           <input
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
-            onFocus={()=>setChoices(true)} placeholder="输入验证书名"
+            onFocus={()=>setChoices(true)} placeholder="输入检测用书名"
             className="h-11 min-w-0 flex-1 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
           />
-          <button aria-label="选择验证书名" aria-expanded={choices} onClick={()=>setChoices(v=>!v)} className="px-2">▾</button>
+          <button aria-label="选择检测用书名" aria-expanded={choices} onClick={()=>setChoices(v=>!v)} className="px-2">▾</button>
           <button
             type="button"
             disabled={testing || !!total || manual}
@@ -309,7 +309,7 @@ export function SourceDetailPage() {
             className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50"
           >
             {testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            {testing ? "验证中…" : "验证连接"}
+            {testing ? "检测中…" : "检测书源"}
           </button>
         </div>
 
@@ -318,15 +318,15 @@ export function SourceDetailPage() {
             <button className="min-w-0 flex-1 truncate py-3 text-left" onClick={()=>{setKeyword(w);setChoices(false);}}>{w}</button>
             <button aria-label={"删除"+w} className="p-2" onClick={()=>{deleteWord(w);if(keyword===w)setKeyword(keywordFor(source.id));}}>×</button>
           </div>)}
-          {!words.length && <p className="py-3">输入书名并验证后会保存在这里</p>}
+          {!words.length && <p className="py-3">输入书名并检测后会保存在这里</p>}
         </div>}
         {testRes && <button className="mt-3 w-full text-left text-xs" aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}>
-          {expanded?"收起":"展开"}验证过程 · {testRes.keyword} {expanded?"▴":"▾"}</button>}
+          {expanded?"收起":"展开"}检测过程 · {testRes.keyword} {expanded?"▴":"▾"}</button>}
         {testRes && expanded && (
           <div className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
             <div className="flex items-center justify-between gap-2">
               <p className={cn("text-sm font-semibold", testRes.ok ? "text-[var(--ux-mint)]" : "text-[var(--ux-danger)]")}>
-                {testRes.ok ? "验证通过" : "验证未通过"}
+                {testRes.ok ? "搜索可用" : "搜索异常"}
               </p>
               <span className="text-[11px] tabular-nums text-[var(--ux-ink-3)]">总耗时 {formatMs(testRes.totalMs)}</span>
             </div>
@@ -357,16 +357,16 @@ export function SourceDetailPage() {
         )}
       </section>
 
-      {/* 验证策略 */}
+      {/* 网站人机验证 */}
       <section className="paper-card mt-4 p-5 md:p-6">
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
               <ShieldCheck className="h-4 w-4 text-[var(--ux-accent)]" />
-              验证策略
+              网站人机验证
             </p>
             <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              触发 Cloudflare 或滑块拦截时的处理方式。当前生效：
+              遇到验证码或滑块时的处理方式 ·
               {mode === "inherit" ? `跟随全局（${globalLabel}）` : GUARD_MODES.find((m) => m.value === mode)?.label}
             </p>
           </div>
@@ -456,7 +456,7 @@ export function SourceDetailPage() {
               </dl>
             )}
             <p className="mt-4 text-[11px] text-[var(--ux-ink-3)]">
-              最近测试：{source.testMsg || "尚未测试"}
+              最近检测：{source.testMsg || "尚未检测"}
               {source.updatedAt > 0 ? ` · 更新于 ${formatRelativeTime(source.updatedAt)}` : ""}
             </p>
           </div>

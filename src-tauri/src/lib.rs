@@ -259,7 +259,8 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         s.page_turn = "slide".into();
     }
     s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
-    s.max_retries = s.max_retries.min(5);
+    s.max_retries = s.max_retries.min(4);
+    s.cache_retries = s.cache_retries.map(|n| n.min(5));
     s.prefetch_chapters = s.prefetch_chapters.clamp(0, 10);
     // 丢弃已不存在的检测器 id（升级后检测器被移除时避免残留），全空则恢复默认全开。
     // 自定义检测器先清洗：id 非法、重复、校验不过的一律丢掉。
@@ -2145,9 +2146,12 @@ fn save_local_auto(app: &AppHandle, st: &AppState) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || save_local_auto(&app, &st))
+    tauri::async_runtime::spawn_blocking(move || {
+        save_local_auto(&app, &st)?;
+        Ok::<i64, String>(st.settings().last_backup_at)
+    })
         .await
         .map_err(|e| e.to_string())?
 }
@@ -2391,11 +2395,7 @@ async fn webdav_backup(
     pass: String,
     folder: String,
 ) -> Result<BackupInfo, String> {
-    let info = upload_backup_to_webdav(&state, &url, &user, &pass, &folder).await?;
-    let mut s = state.settings();
-    s.last_backup_at = info.created_at;
-    let _ = save_and_apply_settings(&state, s);
-    Ok(info)
+    upload_backup_to_webdav(&state, &url, &user, &pass, &folder).await
 }
 
 /// 从 WebDAV 拉取选定的备份并恢复
@@ -2868,15 +2868,10 @@ pub fn run() {
                         if let Err(e) = result { eprintln!("退出本地备份失败 {e}"); }
                     }
                     if remote {
-                        match upload_backup_to_webdav(&st, &s.webdav_url, &s.webdav_user, &s.webdav_pass, &s.webdav_folder)
-                            .await
-                        {
-                            Ok(info) => {
-                                let mut next = st.settings();
-                                next.last_backup_at = info.created_at;
-                                let _ = save_and_apply_settings(&st, next);
-                            }
-                            Err(e) => eprintln!("退出自动备份失败: {}", e),
+                        if let Err(e) = upload_backup_to_webdav(
+                            &st, &s.webdav_url, &s.webdav_user, &s.webdav_pass, &s.webdav_folder
+                        ).await {
+                            eprintln!("退出自动备份失败: {}", e);
                         }
                     }
                     handle.exit(0);

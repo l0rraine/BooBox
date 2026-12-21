@@ -116,7 +116,7 @@ fn user_agent(source: &BookSource) -> String {
 }
 
 fn timeout_for(source: &BookSource) -> Duration {
-    Duration::from_millis(source.timeout_ms.unwrap_or(30000).clamp(3000, 60000))
+    Duration::from_millis(source.timeout_ms.unwrap_or(30000).clamp(3000, 120000))
 }
 
 fn apply_source_headers(

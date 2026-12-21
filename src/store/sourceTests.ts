@@ -9,7 +9,7 @@ function read<T>(key:string, fallback:T):T {
   try {return JSON.parse(localStorage.getItem(key) || "null") ?? fallback;} catch {return fallback;}
 }
 function save(key:string,data:unknown) {
-  try {localStorage.setItem(key, JSON.stringify(data));} catch {toast.info("设备空间不足，无法保存验证记录");}
+  try {localStorage.setItem(key, JSON.stringify(data));} catch {toast.info("设备空间不足，无法保存检测记录");}
 }
 
 export const useTests = create(()=>({
@@ -38,7 +38,7 @@ export function lastTest(source:SourceRecord) {
 
 export async function verifySource(id:string,keyword:string,background=false) {
   if (!background) {
-    if (useTests.getState().total || useTests.getState().manual) throw new Error("已有验证进行中");
+    if (useTests.getState().total || useTests.getState().manual) throw new Error("已有检测进行中");
     const words = Array.from(new Set([...useTests.getState().words,keyword]));
     save("test-words",words);
     save("manual-word:"+id,keyword);
@@ -62,8 +62,8 @@ export async function verifyAll() {
     for (const [index,source] of sources.entries()) {
       useTests.setState({current:source.name,done:index});
       try { if ((await verifySource(source.id,keywordFor(source.id),true)).ok) ok++; }
-      catch(e) {console.warn("书源验证失败",cleanError(e));}
+      catch(e) {console.warn("书源检测失败",cleanError(e));}
     }
-    toast.info("书源验证完成", "通过 "+ok+" 个，未通过 "+(sources.length-ok)+" 个");
+    toast.info("书源检测完成", "搜索可用 "+ok+" 个，异常 "+(sources.length-ok)+" 个");
   } finally { useTests.setState({done:0,total:0,current:""}); }
 }

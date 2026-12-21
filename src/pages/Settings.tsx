@@ -20,6 +20,7 @@ import {
   HardDriveDownload,
   Info,
   Loader2,
+  Minus,
   Monitor,
   Moon,
   Play,
@@ -35,10 +36,11 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
 import { Switch } from "@/components/ui/controls";
+import { adjacentStep, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type BackupInfo, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
+import { TTS_PARAMS_DEFAULT, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -80,40 +82,26 @@ const PAPER_THEMES: { value: "paper" | "sepia" | "green" | "night"; label: strin
   { value: "night", label: "夜间", bg: "#121316", fg: "#C9C5BC" },
 ];
 
-function Segmented<T extends string | number>({
-  options,
-  value,
-  onChange,
-  disabled,
-}: {
-  options: { label: string; value: T }[];
-  value: T;
-  onChange: (v: T) => void;
-  disabled?: boolean;
+function StorageStepper({label,hint,values,value,display,onChange}:{
+  label:string; hint:string; values:readonly number[]; value:number; display:string;
+  onChange:(next:number)=>void;
 }) {
-  return (
-    <div className="flex min-w-0 flex-wrap rounded-2xl bg-[var(--ux-surface-2)] p-1">
-      {options.map((o) => {
-        const active = value === o.value;
-        return (
-          <button
-            key={String(o.value)}
-            type="button"
-            disabled={disabled}
-            onClick={() => onChange(o.value)}
-            className={cn(
-              "min-h-8 rounded-full px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
-              active
-                ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm"
-                : "text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
-            )}
-          >
-            {o.label}
-          </button>
-        );
-      })}
+  const previous=adjacentStep(values,value,-1);
+  const next=adjacentStep(values,value,1);
+  const button="grid size-10 shrink-0 place-items-center rounded-xl text-[var(--ux-accent)] active:bg-[var(--ux-accent-soft)] disabled:opacity-30";
+  return <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3.5 sm:px-5">
+    <div className="min-w-0 flex-1 basis-28">
+      <p className="text-sm font-medium">{label}</p>
+      <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">{hint}</p>
     </div>
-  );
+    <div role="group" aria-label={label} className="ml-auto flex items-center rounded-xl bg-[var(--ux-surface-2)]">
+      <button type="button" aria-label={"减少"+label} className={button} disabled={previous===undefined}
+        onClick={()=>previous!==undefined && onChange(previous)}><Minus size={16}/></button>
+      <output className="min-w-16 text-center text-sm font-medium tabular-nums">{display}</output>
+      <button type="button" aria-label={"增加"+label} className={button} disabled={next===undefined}
+        onClick={()=>next!==undefined && onChange(next)}><Plus size={16}/></button>
+    </div>
+  </div>;
 }
 
 function SubHeader({ title, desc }: { title: string; desc?: string }) {
@@ -897,6 +885,10 @@ function StorageSection() {
     void persistSettings(patch).catch((e) => toast.error("保存失败", cleanError(e)));
   };
 
+  const timeout = settings.timeoutMs ?? 30000;
+  const retries = Math.min(4,settings.maxRetries ?? 0);
+  const cacheRetries = Math.min(5,settings.cacheRetries ?? 3);
+  const prefetch = settings.prefetchChapters ?? 3;
   const textBytes = overview.cacheTextBytes ?? 0;
   const coverBytes = overview.coverBytes ?? 0;
 
@@ -907,67 +899,18 @@ function StorageSection() {
       {/* 请求策略 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">请求策略</p>
       <section className="paper-card mb-5 divide-y divide-[var(--ux-line)]">
-        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <div className="min-w-0">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">请求超时时间</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">单次抓取等待上限</p>
-          </div>
-          <Segmented
-            options={[
-              { label: "10s", value: 10000 },
-              { label: "15s", value: 15000 },
-              { label: "30s", value: 30000 },
-            ]}
-            value={
-              [10000, 15000, 30000].includes(settings.timeoutMs ?? 15000)
-                ? (settings.timeoutMs ?? 15000)
-                : settings.timeoutMs && settings.timeoutMs < 15000
-                  ? 10000
-                  : settings.timeoutMs && settings.timeoutMs < 30000
-                    ? 15000
-                    : 30000
-            }
-            onChange={(v) => save({ timeoutMs: v })}
-          />
-        </div>
-        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <div className="min-w-0">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">最大重试次数</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">网络抖动时自动重试</p>
-          </div>
-          <Segmented
-            options={[
-              { label: "0", value: 0 },
-              { label: "1", value: 1 },
-              { label: "2", value: 2 },
-              { label: "3", value: 3 },
-            ]}
-            value={Math.min(3, Math.max(0, settings.maxRetries ?? 2))}
-            onChange={(v) => save({ maxRetries: v })}
-          />
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
-          <div><p className="text-sm">离线缓存重试次数</p>
-            <p className="text-xs opacity-60">依次间隔 3 章、8 章，之后排到队尾</p></div>
-          <Segmented options={[0,1,2,3,5].map(value => ({ label: String(value), value }))}
-            value={settings.cacheRetries ?? 3} onChange={cacheRetries => save({ cacheRetries })} />
-        </div>
-        <div className="flex flex-col items-start gap-2.5 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <div className="min-w-0">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">自动预取后续章节</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">阅读时静默缓存后续正文</p>
-          </div>
-          <Segmented
-            options={[
-              { label: "关闭", value: 0 },
-              { label: "3章", value: 3 },
-              { label: "5章", value: 5 },
-              { label: "10章", value: 10 },
-            ]}
-            value={[0, 3, 5, 10].includes(settings.prefetchChapters ?? 3) ? (settings.prefetchChapters ?? 3) : 3}
-            onChange={(v) => save({ prefetchChapters: v })}
-          />
-        </div>
+        <StorageStepper label="请求超时时间" hint="单次请求最多等待多久"
+          values={storageSteps.timeoutMs} value={timeout} display={timeoutLabel(timeout)}
+          onChange={timeoutMs=>save({timeoutMs})}/>
+        <StorageStepper label="最大重试次数" hint="网络请求失败后重试"
+          values={storageSteps.maxRetries} value={retries} display={retries+" 次"}
+          onChange={maxRetries=>save({maxRetries})}/>
+        <StorageStepper label="离线缓存重试次数" hint="失败章节延后重试"
+          values={storageSteps.cacheRetries} value={cacheRetries} display={cacheRetries+" 次"}
+          onChange={cacheRetries=>save({cacheRetries})}/>
+        <StorageStepper label="自动预取后续章节" hint="提前缓存后续正文"
+          values={storageSteps.prefetchChapters} value={prefetch} display={prefetch ? prefetch+" 章" : "关闭"}
+          onChange={prefetchChapters=>save({prefetchChapters})}/>
         <div className="flex items-center justify-between gap-3 px-5 py-3.5">
           <div className="min-w-0">
             <p className="text-[14px] font-medium text-[var(--ux-ink)]">仅 Wi-Fi 自动预取</p>
@@ -1464,6 +1407,96 @@ function LegadoImport({ onImport, busy, result }: { result?: Migration; onImport
   );
 }
 
+type DavConfig = {url:string;folder:string;user:string;pass:string};
+
+function WebdavSettings({initial,onClose}:{initial:DavConfig;onClose:()=>void}) {
+  const [url,setUrl]=useState(initial.url);
+  const [folder,setFolder]=useState(initial.folder);
+  const [user,setUser]=useState(initial.user);
+  const [pass,setPass]=useState(initial.pass);
+  const [showPass,setShowPass]=useState(false);
+  const [busy,setBusy]=useState<"save"|"test"|null>(null);
+  const persist=useAppStore(s=>s.persistSettings);
+
+  async function run(action:"save"|"test") {
+    if (busy) return;
+    const address=url.trim();
+    if (action==="test" && !address) return toast.error("请先填写 WebDAV 地址");
+    setBusy(action);
+    try {
+      if (action==="test") {
+        const msg=await api.webdavTest(address,user.trim(),pass,folder.trim());
+        toast.success("WebDAV 连接正常",msg);
+      } else {
+        await persist({webdavUrl:address,webdavFolder:folder.trim(),webdavUser:user.trim(),webdavPass:pass,
+          ...(!address ? {webdavAutoBackup:false} : {})});
+        onClose();
+      }
+    } catch(e) {
+      toast.error(action==="test"?"连接测试失败":"保存 WebDAV 配置失败",cleanError(e));
+    } finally {setBusy(null);}
+  }
+
+  return <Sheet open title="WebDAV 设置" onClose={()=>{if (!busy) onClose();}}
+    footer={<div className="grid grid-cols-2 gap-2 text-sm">
+      <button disabled={!!busy} onClick={()=>void run("test")} className="h-10 rounded-full bg-[var(--ux-surface-2)] disabled:opacity-50">
+        {busy==="test"?"测试中…":"测试连接"}
+      </button>
+      <button disabled={!!busy} onClick={()=>void run("save")} className="h-10 rounded-full bg-[var(--ux-accent)] text-[var(--ux-on-accent)] disabled:opacity-50">
+        {busy==="save"?"保存中…":"保存"}
+      </button>
+    </div>}>
+    <fieldset disabled={!!busy} className="min-w-0 pb-3">
+        <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          填写服务根地址和备份文件夹。测试或备份时会自动创建文件夹，留空则使用服务根目录。
+        </p>
+        <div className="mt-4 space-y-2.5">
+          <label className="block">
+            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">WebDAV 地址</span>
+            <input
+              value={url} onChange={e=>setUrl(e.target.value)}
+              placeholder="https://dav.example.com/dav/"
+              className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+          </label>
+          <label className="block"><span className="mb-1 block text-xs">备份文件夹</span>
+            <input value={folder} onChange={e=>setFolder(e.target.value)}
+              placeholder="BooBox" className="h-11 w-full rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm"/>
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">账号</span>
+            <input
+              value={user} onChange={e=>setUser(e.target.value)}
+              placeholder="输入 WebDAV 账号"
+              autoComplete="off"
+              className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">应用密码</span>
+            <div className="flex items-center gap-2">
+              <input
+                type={showPass ? "text" : "password"}
+                value={pass} onChange={e=>setPass(e.target.value)}
+                placeholder="输入应用密码"
+                autoComplete="off"
+                className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+              />
+              <button
+                type="button"
+                aria-label={showPass ? "隐藏应用密码" : "显示应用密码"}
+                onClick={() => setShowPass((v) => !v)}
+                className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
+              >
+                {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </label>
+        </div>
+    </fieldset>
+  </Sheet>;
+}
+
 function BackupSection() {
   const mobile = isAndroid();
   const [migration, setMigration] = useState<Migration>();
@@ -1483,19 +1516,17 @@ function BackupSection() {
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   const [localBusy, setLocalBusy] = useState<"export" | "restore" | "dir" | null>(null);
-  const [lastLocal, setLastLocal] = useState<BackupInfo | null>(null);
-  const [remoteBusy, setRemoteBusy] = useState<null | "test" | "backup" | "restore">(null);
-  const [lastRemote, setLastRemote] = useState<BackupInfo | null>(null);
-  const [showPass, setShowPass] = useState(false);
+  const [remoteBusy, setRemoteBusy] = useState<null | "backup" | "restore">(null);
+  const [davOpen,setDavOpen] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote"; name:string }>(null);
   const [files,setFiles] = useState<{remote:boolean; paths:string[]} | null>(null);
 
   const original = settings.webdavUrl ?? "";
   const legacy = !settings.webdavFolder && original.match(/\/(boobox)\/?$/i);
-  const [url,setUrl] = useState(legacy ? original.slice(0,-legacy[0].length) : original);
-  const [folder,setFolder] = useState(settings.webdavFolder || (legacy && legacy[1]) || (original ? "" : "BooBox"));
-  const [user,setUser] = useState(settings.webdavUser ?? "");
-  const [pass,setPass] = useState(settings.webdavPass ?? "");
+  const url = legacy ? original.slice(0,-legacy[0].length) : original;
+  const folder = settings.webdavFolder || (legacy && legacy[1]) || (original ? "" : "BooBox");
+  const user = settings.webdavUser ?? "";
+  const pass = settings.webdavPass ?? "";
   const backupDir = (settings.backupDir ?? "").trim();
   const lastAt = settings.lastBackupAt ?? 0;
 
@@ -1521,7 +1552,6 @@ function BackupSection() {
         const path = await saveFile({ title: "保存栖页备份", defaultPath: `boobox-backup-${Date.now()}.db` });
         if (!path) return;
         const info = await api.exportDocument(path);
-        setLastLocal(info);
         await persistSettings({ lastBackupAt: info.createdAt });
         toast.success("备份已导出", formatBytes(info.size));
         return;
@@ -1533,7 +1563,6 @@ function BackupSection() {
       }
       setLocalBusy("export");
       const info = await api.exportBackup(dir);
-      setLastLocal(info);
       await persistSettings({ backupDir: dir, lastBackupAt: info.createdAt });
       toast.success("备份已导出", `${info.name} · ${formatBytes(info.size)}`);
     } catch (e) {
@@ -1579,34 +1608,26 @@ function BackupSection() {
     }
   };
 
-  const saveWebdav = async (patch: Partial<{ webdavFolder:string; localAutoBackup:boolean; webdavUrl: string; webdavUser: string; webdavPass: string; webdavAutoBackup: boolean }>) => {
+  const readLocal = async () => {
     try {
-      await persistSettings(patch);
-    } catch (e) {
-      toast.error("保存 WebDAV 配置失败", cleanError(e));
-    }
+      const paths = await api.autoFiles();
+      if (paths.length) { setFiles({remote:false,paths}); return; }
+    } catch { /* 目录不可访问时仍可用系统文件选择器。 */ }
+    await pickRestoreLocal();
   };
 
-  const runWebdav = async (kind: "test" | "backup" | "restore") => {
-    if (!url.trim()) {
-      toast.error("请先填写 WebDAV 地址");
-      return;
-    }
+  const runWebdav = async (kind: "backup" | "restore") => {
+    if (!url.trim()) { setDavOpen(true); return; }
     setRemoteBusy(kind);
     try {
       if (kind === "restore") {
         setFiles({remote:true, paths:await api.webdavFiles(url,user,pass,folder)});
-      } else if (kind === "test") {
-        const msg = await api.webdavTest(url, user, pass, folder);
-        toast.success("WebDAV 连接正常", msg);
       } else {
-        const info = await api.webdavBackup(url, user, pass, folder);
-        setLastRemote(info);
-        await persistSettings({ lastBackupAt: info.createdAt });
-        toast.success("云端备份已上传", `${info.name} · ${formatBytes(info.size)}`);
+        await api.webdavBackup(url, user, pass, folder);
+        toast.success("云端备份已上传");
       }
     } catch (e) {
-      toast.error(kind === "test" ? "连接测试失败" : kind === "restore" ? "读取失败" : "上传失败", cleanError(e));
+      toast.error(kind === "restore" ? "读取失败" : "上传失败", cleanError(e));
     } finally {
       setRemoteBusy(null);
     }
@@ -1627,11 +1648,11 @@ function BackupSection() {
     }
   };
 
-  const lastText = lastAt > 0 ? `上次备份：${new Date(lastAt).toLocaleString()}` : "尚未备份";
+  const lastText = lastAt > 0 ? new Date(lastAt).toLocaleString() : "尚未备份";
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="备份与恢复" desc="备份包含书源、书架、目录缓存与全部设置（不含已下载的朗读模型与自定义字体文件）。恢复会覆盖当前数据。" />
+      <SubHeader title="备份与恢复" />
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
       {/* 本地备份 */}
@@ -1639,12 +1660,18 @@ function BackupSection() {
       <section className="paper-card mb-5 p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">{mobile ? "备份文件" : "备份目录"}</p>
-            <p className={cn("mt-0.5 break-all font-mono text-[11px]", backupDir ? "text-[var(--ux-ink-2)]" : "text-[var(--ux-ink-3)]")}>
-              {mobile ? "导出时使用系统文件选择器指定保存位置" : backupDir || "未选择（首次备份时再选）"}
-            </p>
+            <p className="text-sm font-medium">备份文件</p>
+            <p className="mt-1 text-xs text-[var(--ux-ink-2)]">{lastText}</p>
           </div>
-          {!mobile && <button
+          <div className="flex shrink-0 items-center gap-2 text-xs">
+            自动备份
+            <Switch checked={!!settings.localAutoBackup} onCheckedChange={localAutoBackup=>
+              void persistSettings({localAutoBackup}).catch(e=>toast.error("保存本地备份设置失败",cleanError(e)))}/>
+          </div>
+        </div>
+        {!mobile && <div className="mt-3 flex items-center justify-between gap-2">
+          <span className="min-w-0 truncate text-xs text-[var(--ux-ink-2)]" title={backupDir}>{backupDir || "默认目录"}</span>
+          <button
             type="button"
             disabled={localBusy !== null}
             onClick={() => void pickBackupDir()}
@@ -1652,11 +1679,8 @@ function BackupSection() {
           >
             {localBusy === "dir" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             选择目录
-          </button>}
-        </div>
-        <p className="mt-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-          {lastText} · 含书架、书源、阅读进度与设置
-        </p>
+          </button>
+        </div>}
         <div className="mt-3 grid grid-cols-2 gap-2">
           <button
             type="button"
@@ -1670,128 +1694,42 @@ function BackupSection() {
           <button
             type="button"
             disabled={localBusy !== null}
-            onClick={() => void pickRestoreLocal()}
+            onClick={() => void readLocal()}
             className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium text-[var(--ux-ink)] disabled:opacity-50"
           >
             {localBusy === "restore" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
             从本地读取
           </button>
         </div>
-        {lastLocal && (
-          <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
-            <p className="font-medium text-[var(--ux-ink)]">最近导出：{lastLocal.name}</p>
-            <p className="mt-0.5 break-all">{lastLocal.path}</p>
-            <p className="mt-0.5">{formatBytes(lastLocal.size)} · {new Date(lastLocal.createdAt).toLocaleString()}</p>
-          </div>
-        )}
       </section>
 
-      <section className="paper-card mb-4 p-4 text-sm">
-        <div className="flex items-center justify-between gap-2">{mobile ? "离开应用时自动备份到本地" : "退出时自动备份到本地"}
-          <Switch checked={!!settings.localAutoBackup} onCheckedChange={localAutoBackup=>void saveWebdav({localAutoBackup})}/>
-        </div>
-        <p className="my-2 text-xs text-[var(--ux-ink-2)]">{mobile ? "转入后台时保存，30 分钟内最多一次。保存到" : "正常退出时保存到"}{!isAndroid() && backupDir ? backupDir : "应用数据目录，卸载前请手动导出"}。强制结束应用可能无法备份。</p>
-        <button className="text-[var(--ux-accent)]" onClick={()=>void api.autoFiles().then(paths=>setFiles({remote:false,paths})).catch(e=>toast.error("读取失败",cleanError(e)))}>查看本地备份</button>
-      </section>
       <Sheet open={!!files} onClose={()=>setFiles(null)} title={files?.remote?"选择云端备份":"选择本地备份"}>
+        {files && !files.remote && <button className="w-full py-3 text-left text-sm text-[var(--ux-accent)]"
+          onClick={()=>{setFiles(null);void pickRestoreLocal();}}>选择其他文件…</button>}
         {!files?.paths.length && <p className="py-6 text-center text-sm">暂无备份</p>}
         {files?.paths.map(path=>{
           const name=path.split(/[\\/]/).pop()!;
           const stamp=Number(name.match(/\d{13}/)?.[0]);
           return <button key={path} className="block w-full border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
             setConfirmRestore(files.remote ? {kind:"remote",name} : {kind:"local",name,path}); setFiles(null);
-          }}>{stamp ? new Date(stamp).toLocaleString() : "最近一次备份"}<span className="block text-xs opacity-60">{name}</span></button>;
+          }}>{stamp ? new Date(stamp).toLocaleString() : "最近一次备份"}</button>;
         })}
       </Sheet>
       {/* WebDAV */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">WebDAV 备份</p>
       <section className="paper-card p-5">
-        <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          填写服务根地址和备份文件夹。测试或备份时会自动创建文件夹，留空则使用服务根目录。
-        </p>
-        <div className="mt-4 space-y-2.5">
-          <label className="block">
-            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">WebDAV 地址</span>
-            <input
-              value={url} onChange={e=>setUrl(e.target.value)}
-              onBlur={(e) => {
-                const v = e.target.value.trim();
-                setUrl(v); void saveWebdav({ webdavUrl: v, webdavFolder:folder });
-              }}
-              placeholder="https://dav.example.com/dav/"
-              className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-            />
-          </label>
-          <label className="block"><span className="mb-1 block text-xs">备份文件夹</span>
-            <input value={folder} onChange={e=>setFolder(e.target.value)} onBlur={()=>void saveWebdav({webdavUrl:url,webdavFolder:folder.trim()})}
-              placeholder="BooBox" className="h-11 w-full rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm"/>
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">账号</span>
-            <input
-              value={user} onChange={e=>setUser(e.target.value)}
-              onBlur={(e) => {
-                const v = e.target.value.trim();
-                if (v !== settings.webdavUser) void saveWebdav({ webdavUser: v });
-              }}
-              placeholder="输入 WebDAV 账号"
-              autoComplete="off"
-              className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-            />
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-xs text-[var(--ux-ink-2)]">应用密码</span>
-            <div className="flex items-center gap-2">
-              <input
-                type={showPass ? "text" : "password"}
-                value={pass} onChange={e=>setPass(e.target.value)}
-                onBlur={(e) => {
-                  const v = e.target.value;
-                  if (v !== settings.webdavPass) void saveWebdav({ webdavPass: v });
-                }}
-                placeholder="输入应用密码"
-                autoComplete="off"
-                className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-              />
-              <button
-                type="button"
-                aria-label={showPass ? "隐藏应用密码" : "显示应用密码"}
-                onClick={() => setShowPass((v) => !v)}
-                className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
-              >
-                {showPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            </div>
-          </label>
-        </div>
-
-        <div className="mt-4 flex items-center justify-between gap-3 border-y border-[var(--ux-line)] py-3.5">
-          <div className="min-w-0">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">退出时自动备份</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">正常退出时上传，可能使用移动数据</p>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm">
+            退出时自动备份
+            <Switch checked={!!settings.webdavAutoBackup} onCheckedChange={enabled=>{
+              if (enabled && !url) {setDavOpen(true);return;}
+              void persistSettings({webdavAutoBackup:enabled}).catch(e=>toast.error("保存云端备份设置失败",cleanError(e)));
+            }}/>
           </div>
-          <Switch
-            checked={settings.webdavAutoBackup ?? false}
-            onCheckedChange={(v) => {
-              if (v && !url.trim()) {
-                toast.error("请先填写 WebDAV 地址");
-                return;
-              }
-              void saveWebdav({ webdavAutoBackup: v });
-            }}
-          />
+          <button className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs font-medium" aria-label="WebDAV 设置"
+            disabled={!!remoteBusy} onClick={()=>setDavOpen(true)}>设置</button>
         </div>
-
-        <button
-          type="button"
-          disabled={remoteBusy !== null}
-          onClick={() => void runWebdav("test")}
-          className="mt-4 inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium text-[var(--ux-ink)] disabled:opacity-50"
-        >
-          {remoteBusy === "test" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          测试 WebDAV 连接
-        </button>
-        <div className="mt-2 grid grid-cols-2 gap-2">
+        <div className="mt-3 grid grid-cols-2 gap-2">
           <button
             type="button"
             disabled={remoteBusy !== null}
@@ -1808,17 +1746,11 @@ function BackupSection() {
             className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium text-[var(--ux-ink)] disabled:opacity-50"
           >
             {remoteBusy === "restore" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
-            从云端读取
+            从云端拉取
           </button>
         </div>
-        {lastRemote && (
-          <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
-            <p className="font-medium text-[var(--ux-ink)]">最近上传：{lastRemote.name}</p>
-            <p className="mt-0.5 break-all">{lastRemote.remoteUrl ?? lastRemote.path}</p>
-            <p className="mt-0.5">{formatBytes(lastRemote.size)} · {new Date(lastRemote.createdAt).toLocaleString()}</p>
-          </div>
-        )}
       </section>
+      {davOpen && <WebdavSettings initial={{url,folder,user,pass}} onClose={()=>setDavOpen(false)}/>}
 
       <ConfirmDialog
         open={confirmRestore !== null}

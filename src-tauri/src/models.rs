@@ -567,7 +567,7 @@ pub struct AppSettings {
     /// 仅 Wi-Fi 下自动预取后续章节
     #[serde(default = "default_true")]
     pub prefetch_wifi_only: bool,
-    /// 上次备份时间（毫秒时间戳，0 = 从未备份）
+    /// 上次本地备份时间（毫秒时间戳，0 = 从未备份）
     #[serde(default)]
     pub last_backup_at: i64,
     /// 默认本地备份目录（供下次直接使用）

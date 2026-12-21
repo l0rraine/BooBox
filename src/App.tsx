@@ -119,7 +119,10 @@ export default function App() {
     if (!isAndroid()) return;
     const onHidden=()=>{
       if (document.hidden && useAppStore.getState().settings.localAutoBackup) {
-        void invoke("backup_on_hide").catch(e=>console.warn("自动备份失败",e));
+        void invoke<number>("backup_on_hide").then(lastBackupAt=>{
+          const store=useAppStore.getState();
+          if (lastBackupAt > (store.settings.lastBackupAt ?? 0)) store.updateSettingsLocal({lastBackupAt});
+        }).catch(e=>console.warn("自动备份失败",e));
       }
     };
     document.addEventListener("visibilitychange",onHidden);
