@@ -43,6 +43,7 @@ realfft = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 anyhow = "1"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

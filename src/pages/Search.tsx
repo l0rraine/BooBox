@@ -170,7 +170,7 @@ export function SearchPage() {
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.nativeEvent.isComposing) forceSearch();
             }}
-            placeholder="输入书名、作者或关键词…"
+            placeholder="输入完整书名搜索书源…"
             className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)]"
           />
           {keyword && (
@@ -210,7 +210,7 @@ export function SearchPage() {
               </div>
               <h3 className="mt-4 text-[15px] font-semibold text-[var(--ux-ink)]">想看点什么？</h3>
               <p className="mt-1.5 max-w-xs text-[13px] leading-relaxed text-[var(--ux-ink-2)]">
-                输入书名或作者，先查书架；点右侧放大镜，再并发检索所有已启用的书源。
+                输入书名或作者可筛选书架。搜索书源时仅显示完整书名相同的结果。
               </p>
             </div>
           ) : (
@@ -420,7 +420,7 @@ export function SearchPage() {
                 <div className="paper-card px-6 py-10 text-center">
                   <p className="text-sm text-[var(--ux-ink)]">没有找到「{lastQuery}」</p>
                   <p className="mt-1.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                    换个关键词再试，或者到「书源」页检查书源是否启用。
+                    请核对完整书名和标点，或到「书源」页检查书源是否启用。
                   </p>
                 </div>
               ) : (

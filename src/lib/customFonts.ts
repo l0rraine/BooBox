@@ -111,6 +111,7 @@ export function isCustomFamily(value: AppSettings["fontFamily"]): value is `cust
 }
 
 export function customFontIdOf(value: AppSettings["fontFamily"]): string {
+  if (value?.startsWith("system:sys-")) return value.slice("system:".length);
   return isCustomFamily(value) ? value.slice("custom:".length) : "";
 }
 
@@ -123,6 +124,7 @@ export function cssFamilyOf(
   customFonts: CustomFont[] | undefined,
   fallback: keyof typeof builtinStacks = "serif",
 ): string {
+  if (fontFamily?.startsWith("system:sys-")) return `"${customFamily(customFontIdOf(fontFamily))}", ${builtinStacks[fallback]}`;
   if (isCustomFamily(fontFamily)) {
     const id = customFontIdOf(fontFamily);
     const exists = (customFonts ?? []).some((f) => f.id === id);
@@ -157,10 +159,15 @@ export async function rememberTitle(font:CustomFont, title?:string) {
   } catch { /* 字体不可用时保留原有标签 */ }
 }
 
+export function systemFontLabel(id:string) {
+  return localStorage.getItem("font-title:"+id) || "系统字体";
+}
+
 export function fontLabel(
   fontFamily: AppSettings["fontFamily"],
   customFonts: CustomFont[] | undefined,
 ): string {
+  if (fontFamily?.startsWith("system:sys-")) return systemFontLabel(customFontIdOf(fontFamily));
   if (isCustomFamily(fontFamily)) {
     const id = customFontIdOf(fontFamily);
     const font = customFonts?.find((f) => f.id === id);

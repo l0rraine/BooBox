@@ -2,7 +2,7 @@
 
 Windows 和 Android 小说阅读器，支持多源搜索、离线缓存、语音朗读和 WebDAV 备份。
 
-在「书源」中导入并启用 BooBox（`boobox/v1`）或 Legado 书源，即可按书名或作者搜索。
+在「书源」中导入并启用 BooBox（`boobox/v1`）或 Legado 书源，即可按完整书名搜索。书架内可按书名或作者筛选。
 
 在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖登录或搜索脚本的书源参见[兼容说明](docs/source-rules.md)。
 

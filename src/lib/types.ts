@@ -321,7 +321,7 @@ export interface AppSettings {
   theme: "dark" | "light" | "system";
   readerTheme: "paper" | "sepia" | "green" | "night";
   /** serif | sans | kai | custom:<字体 id> */
-  fontFamily: "serif" | "sans" | "kai" | `custom:${string}`;
+  fontFamily: "serif" | "sans" | "kai" | `custom:${string}` | `system:${string}`;
   fontSize: number;
   lineHeight: number;
   pageWidth: number;

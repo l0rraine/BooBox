@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {pageSwipe} from "../src/lib/pageSwipe.ts";
 import {readingParagraphs} from "../src/lib/cleanParagraphs.ts";
 import {repairPrompt} from "../src/lib/repairPrompt.ts";
 
@@ -36,4 +37,16 @@ test("repair prompt includes re-importable original identity, selectors and diag
   assert.deepEqual(JSON.parse(original.header),{"User-Agent":"Reader"});
   assert.match(original.searchUrl,/\{\{key\}\}/);
   assert.equal(raw.cookies.length,1);
+});
+
+test("accept diagonal turns and short flicks without stealing vertical scroll or taps",()=>{
+  for (const sign of [1,-1]) {
+    assert.equal(pageSwipe(32*sign,38,350,true),-sign);
+    assert.equal(pageSwipe(19*sign,6,65,true),-sign);
+    assert.equal(pageSwipe(19*sign,6,365,true),0);
+    assert.equal(pageSwipe(60*sign,110,125,true),0);
+    assert.equal(pageSwipe(52*sign,49,125,false),0);
+    assert.equal(pageSwipe(60*sign,20,125,false),-sign);
+    assert.equal(pageSwipe(9*sign,1,10,true),0);
+  }
 });

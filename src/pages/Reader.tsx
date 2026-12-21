@@ -36,6 +36,7 @@ import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
+import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
@@ -46,7 +47,7 @@ import {
   customFontError,
   customFontIdOf,
   isCustomFontLoaded,
-  loadCustomFont, fontTitle, rememberTitle,
+  loadCustomFont, fontTitle, rememberTitle, systemFontLabel,
 } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
 
@@ -136,7 +137,7 @@ function isWifiConnection(): boolean {
 function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
   const family = settings.fontFamily;
   const id = customFontIdOf(family);
-  const exists = !!id && !!settings.customFonts?.some(font => font.id === id);
+  const exists = id.startsWith("sys-") || (!!id && !!settings.customFonts?.some(font => font.id === id));
   const selected = cssFamilyOf(family, settings.customFonts);
   const ready = settingsLoaded && (!exists || isCustomFontLoaded(id));
   const [active, setActive] = useState<string | null>(null);
@@ -152,7 +153,7 @@ function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
     void loadCustomFont({ id }).then(ok => {
       if (cancelled) return;
       setActive(ok ? selected : cssFamilyOf("serif", undefined));
-      if (!ok) toast.error("自定义字体加载失败", customFontError(id) || "请重新导入字体");
+      if (!ok) toast.error(id.startsWith("sys-") ? "系统字体不可用，已使用宋体" : "自定义字体加载失败", customFontError(id) || "请重新导入字体");
     });
     return () => { cancelled = true; };
   }, [settingsLoaded, id, exists, selected, ready]);
@@ -215,7 +216,8 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   const loadingRef = useRef(false);
   loadingRef.current = contentLoading;
   const persistTimerRef = useRef<number | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
+  const pendingSwipe = useRef<{dir:number; token:number; at:number} | null>(null);
   const touchMovedRef = useRef(false);
   // 滑动结束后浏览器若仍补发一次 click，用它把这次点击挡掉，避免「滑一页又翻一页」
   const suppressTapRef = useRef(0);
@@ -850,7 +852,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     (dir: number) => {
       if (contentLoading) return;
       if (!paged) return;
-      const next = pageIdx + dir * colsPerView;
+      const next = pageIdxRef.current + dir * colsPerView;
       if (next < 0) {
         if (hasPrev) goRelative(-1, true);
         return;
@@ -860,9 +862,10 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         return;
       }
       manualSeek.current = true;
+      pageIdxRef.current = next;
       setPageIdx(next);
     },
-    [contentLoading, paged, pageIdx, pageCount, colsPerView, hasPrev, hasNext, goRelative],
+    [contentLoading, paged, pageCount, colsPerView, hasPrev, hasNext, goRelative],
   );
 
   // 滚动模式下「翻一页」= 平滑滚动一屏；已到本章底部/顶部则接上一章/下一章
@@ -900,6 +903,24 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     },
     [paged, turnPage, scrollPage],
   );
+
+  // 换章期间旧页仍然可见，只接收一次最近的滑动，避免慢请求完成后意外跳页。
+  useEffect(()=>{
+    if (contentLoading || waitingForPosition) return;
+    const intent=pendingSwipe.current;
+    if (!intent) return;
+    if (!visible || !paged || !content || contentError || intent.token!==requestTokenRef.current) {
+      pendingSwipe.current=null;
+      return;
+    }
+    // 新章测量更新页数后再执行；若先收到新手势则取消旧请求。
+    const frame=requestAnimationFrame(()=>{
+      if (pendingSwipe.current!==intent) return;
+      pendingSwipe.current=null;
+      if (intent.token===requestTokenRef.current && performance.now()-intent.at<=700) advancePage(intent.dir);
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[contentLoading,waitingForPosition,visible,paged,content,contentError,advancePage]);
 
   const chapterPct = paged
     ? viewCount > 1
@@ -1435,44 +1456,43 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
         style={{ top: "var(--android-status-bar, 0px)", touchAction: paged ? "none" : "pan-y" }}
         onClick={handleTap}
         onTouchStart={(e) => {
-          const t = e.touches[0];
-          if (t) {
-            if (window.getSelection()?.toString()) suppressTapRef.current = Date.now();
-            touchStartRef.current = { x: t.clientX, y: t.clientY };
-            touchMovedRef.current = false;
+          const t=e.touches[0];
+          pendingSwipe.current=null;
+          touchMovedRef.current=false;
+          if (e.touches.length!==1 || !t) {
+            touchStartRef.current=null;
+            suppressTapRef.current=Date.now();
+            return;
           }
+          const selecting=!!window.getSelection()?.toString();
+          suppressTapRef.current=selecting ? Date.now() : 0;
+          touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
         }}
         onTouchMove={(e) => {
-          const start = touchStartRef.current;
-          const t = e.touches[0];
-          if (!start || !t || touchMovedRef.current) return;
-          if (Math.abs(t.clientX - start.x) > 10 || Math.abs(t.clientY - start.y) > 10) {
-            touchMovedRef.current = true;
-          }
+          const start=touchStartRef.current;
+          const t=e.touches[0];
+          if (start && t && (Math.abs(t.clientX-start.x)>10 || Math.abs(t.clientY-start.y)>10)) touchMovedRef.current=true;
         }}
         onTouchCancel={() => {
-          touchStartRef.current = null;
-          touchMovedRef.current = false;
+          touchStartRef.current=null;
+          touchMovedRef.current=false;
         }}
         onTouchEnd={(e) => {
-          const start = touchStartRef.current;
-          const moved = touchMovedRef.current;
-          touchStartRef.current = null;
-          touchMovedRef.current = false;
-          if (!start) return;
-          if (window.getSelection()?.toString()) return;
-          if (!moved) return; // 纯点击交给 onClick 处理
-          const t = e.changedTouches[0];
-          if (!t) return;
-          const dx = t.clientX - start.x;
-          const dy = t.clientY - start.y;
-          // 无论是否判定成翻页手势，只要手指移动过就挡掉随后可能补发的 click
-          suppressTapRef.current = Date.now();
-          if (contentLoading) return;
-          // 向左滑（dx < 0）向前翻一页，向右滑（dx > 0）向后翻一页
-          if (Math.abs(dx) > Math.abs(dy) * 1.5 && Math.abs(dx) > 44) {
-            advancePage(dx < 0 ? 1 : -1);
+          const start=touchStartRef.current;
+          touchStartRef.current=null;
+          const t=e.changedTouches[0];
+          if (!start || !t || start.id!==t.identifier || start.selecting || window.getSelection()?.toString()) return;
+          const dx=t.clientX-start.x, dy=t.clientY-start.y;
+          if (!touchMovedRef.current && Math.max(Math.abs(dx),Math.abs(dy))<=10) return;
+          suppressTapRef.current=Date.now();
+          const dir=pageSwipe(dx,dy,e.timeStamp-start.at,paged);
+          if (!dir) return;
+          if (contentLoading || waitingForPosition) {
+            if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now()};
+            return;
           }
+          pendingSwipe.current=null;
+          advancePage(dir);
         }}
       >
         <div
@@ -1782,7 +1802,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
       {visible && <>
         <ReaderTools article={articleRef} />
         {gridOpen && <TapSettings grid={grid} save={changeGrid} close={() => setGridOpen(false)} />}
-        {ttsSetupOpen && <VoicePicker close={() => setTtsSetupOpen(false)} start={startSpeak} />}
+        {ttsSetupOpen && <VoicePicker themeClass={readerThemeClass} close={() => setTtsSetupOpen(false)} start={startSpeak} />}
       </>}
       {!visible && ttsOn && createPortal(
         <div className="fixed left-0 top-1/2 z-50 flex -translate-y-1/2 flex-col rounded-r-2xl border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-lg">
@@ -2383,6 +2403,7 @@ function ReaderSettingsSheet({
   }, [open]);
   const fonts = [
     ...fontOptions,
+    ...(settings.fontFamily.startsWith("system:") ? [{value:settings.fontFamily,label:systemFontLabel(customFontIdOf(settings.fontFamily))}] : []),
     ...(settings.customFonts ?? []).map((font) => ({
       value: `custom:${font.id}` as const,
       label: fontTitle(font),

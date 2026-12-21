@@ -757,3 +757,15 @@ button {
 /* 阅读纸张延伸到屏幕顶部，正文和菜单各自预留安全区。 */
 body.reader-active { padding-top: 0; }
 body.reader-active::before { display: none; }
+
+.reader-speech {
+  --ux-surface: var(--rd-surface);
+  --ux-surface-2: var(--rd-bg-2);
+  --ux-ink: var(--rd-ink);
+  --ux-ink-2: var(--rd-muted);
+  --ux-ink-3: var(--rd-muted);
+  --ux-line: var(--rd-line);
+  --ux-line-2: var(--rd-line);
+  --ux-accent: var(--rd-accent);
+  --ux-accent-soft: rgb(var(--rd-accent-rgb) / 0.10);
+}

@@ -2,6 +2,7 @@ mod cache;
 mod db;
 mod models;
 mod rules;
+mod system_fonts;
 mod tts;
 mod updates;
 
@@ -241,7 +242,9 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         .strip_prefix("custom:")
         .map(|id| s.custom_fonts.iter().any(|f| f.id == id))
         .unwrap_or(false);
-    if !["serif", "sans", "kai"].contains(&s.font_family.as_str()) && !custom_ok {
+    let system_ok = s.font_family.strip_prefix("system:sys-")
+        .is_some_and(|id| id.len() == 24 && id.bytes().all(|ch| ch.is_ascii_hexdigit()));
+    if !["serif", "sans", "kai"].contains(&s.font_family.as_str()) && !custom_ok && !system_ok {
         s.font_family = "serif".into();
     }
     s.font_size = s.font_size.clamp(12.0, 34.0);
@@ -981,6 +984,8 @@ async fn search_books(
     for (source, result, ms) in results {
         match result {
             Ok(mut found) => {
+                // 在统计和传回界面前统一过滤，单源重试及换源也使用相同规则。
+                found.retain(|item| item.name.trim() == keyword.as_str());
                 let count = found.len();
                 timings.push(SourceTiming {
                     source_id: source.id.clone(),
@@ -1880,7 +1885,11 @@ fn custom_font_read_chunk(
     use base64::Engine;
     use std::io::{Read, Seek, SeekFrom};
 
-    let path = find_font_file(&app, &id)?;
+    let path = if id.starts_with("sys-") {
+        system_fonts::resolve(&id)?
+    } else {
+        find_font_file(&app, &id)?
+    };
     let mut file = std::fs::File::open(&path).map_err(|e| format!("打开字体文件失败: {}", e))?;
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let start = offset.min(total);
@@ -2813,6 +2822,7 @@ pub fn run() {
             custom_font_import_chunk,
             custom_font_import_finish,
             custom_font_import_cancel,
+            system_fonts::list_system_fonts,
             custom_font_read_chunk,
             delete_custom_font,
             start_source_login,

@@ -183,7 +183,7 @@ export function FontPickerDialog({
           <div>
             <p className="text-sm font-semibold">字体库</p>
             <p className="mt-0.5 text-[11px] text-[var(--rd-muted)]">
-              默认字体 + 已导入字体，选中即应用
+              内置、系统及导入字体，选中即应用
             </p>
           </div>
           <button
@@ -230,6 +230,7 @@ export function FontPickerDialog({
             })}
           </div>
 
+          <SystemFonts current={settings.fontFamily} onApply={onApply}/>
           <p className="mb-2 mt-5 text-[11px] font-semibold tracking-wide text-[var(--rd-muted)]">
             自定义字体（{fonts.length}）
           </p>
@@ -310,4 +311,64 @@ export function FontPickerDialog({
       </div>
     </div>
   );
+}
+type SystemFont = {id:string;name:string;chinese:boolean};
+function SystemFonts({current,onApply}:{current:AppSettings["fontFamily"];onApply:(family:AppSettings["fontFamily"])=>void}) {
+  const [expanded,toggle]=useState(current.startsWith("system:"));
+  const [list,setList]=useState<SystemFont[]|null>(null);
+  const [query,search]=useState("");
+  const [all,showAll]=useState(false);
+  const [loading,setLoading]=useState("");
+  const [limit,show]=useState(24);
+  const alive=useRef(false);
+  const selection=useRef(current);
+  selection.current=current;
+  useEffect(()=>{
+    alive.current=true;
+    return ()=>{alive.current=false;};
+  },[]);
+  useEffect(()=>{
+    if(!expanded || list) return;
+    let active=true;
+    void invoke<SystemFont[]>("list_system_fonts").then(fonts=>{
+      if(!active) return;
+      setList(fonts);
+      showAll(!fonts.some(f=>f.chinese) || fonts.some(f=>!f.chinese && current==="system:"+f.id));
+    }).catch(()=>{if(active) {setList([]);toast.error("读取系统字体失败");}});
+    return ()=>{active=false;};
+  },[expanded,list,current]);
+  async function apply(font:SystemFont) {
+    setLoading(font.id);
+    const ok=await loadCustomFont(font);
+    if (!alive.current) return;
+    setLoading("");
+    if (selection.current!==current) return;
+    if (!ok) {toast.error("此字体无法用于阅读",customFontError(font.id));return;}
+    localStorage.setItem("font-title:"+font.id,font.name);
+    onApply(`system:${font.id}`);
+  }
+  const chinese=list?.filter(f=>f.chinese).length ?? 0;
+  const matches=(list ?? []).filter(f=>(all||f.chinese) && f.name.toLowerCase().includes(query.trim().toLowerCase()));
+  return <section className="mt-4 border-y border-[var(--rd-line)] py-2">
+    <button className="flex w-full items-center justify-between py-2 text-sm font-medium" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>
+      系统字体<span className="text-xs text-[var(--rd-muted)]">{list ? chinese+" 款支持中文" : "查看本机字体"} {expanded?"▴":"▾"}</span>
+    </button>
+    {expanded && (!list ? <p className="py-3 text-xs">正在读取字体名称…</p> : !list.length ?
+      <p className="py-3 text-xs text-[var(--rd-muted)]">系统没有开放可用字体，可从下方导入字体文件。</p> :
+      <div className="space-y-3 py-2">
+        <div className="flex items-center gap-2 text-xs">
+          {["中文 "+chinese,"全部 "+list.length].map((label,i)=><button key={i} aria-pressed={all===!!i}
+            className="shrink-0 rounded-full px-3 py-2 aria-pressed:bg-[var(--rd-bg-2)] aria-pressed:text-[var(--rd-accent)]"
+            onClick={()=>{showAll(!!i);show(24);}}>{label}</button>)}
+          <input placeholder="搜索字体" aria-label="搜索系统字体" className="min-w-0 flex-1 rounded-full bg-[var(--rd-surface)] px-3 py-2" value={query} onChange={e=>{search(e.target.value);show(24);}}/>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {matches.slice(0,limit).map(f=><button key={f.id} disabled={!!loading} aria-pressed={current==="system:"+f.id}
+            className="max-w-full break-all rounded-xl border border-[var(--rd-line)] px-3 py-2 text-[13px] aria-pressed:border-[var(--rd-accent)] aria-pressed:text-[var(--rd-accent)]"
+            onClick={()=>void apply(f)}>{loading===f.id?"加载中…":f.name}</button>)}
+          {!matches.length && <p className="text-xs text-[var(--rd-muted)]">未找到字体，可切换到全部查找。</p>}
+        </div>
+        {matches.length>limit && <button className="w-full py-2 text-xs text-[var(--rd-accent)]" onClick={()=>show(limit+24)}>显示更多 · 还有 {matches.length-limit} 款</button>}
+      </div>)}
+  </section>;
 }

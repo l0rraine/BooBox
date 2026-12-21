@@ -1,4 +1,4 @@
-import { useState, useEffect, type RefObject } from "react";
+import { useState, useEffect, useRef, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Sheet } from "./ui/sheet";
@@ -41,13 +41,22 @@ export function TapSettings({grid, save, close}: Close & {grid:string[]; save:(g
   </Sheet>;
 }
 
-export function VoicePicker({close, start}:Close & {start:()=>void}) {
+export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;themeClass:string}) {
   const navigate = useNavigate();
   const s = useAppStore(x => x.settings);
   const [models, setModels] = useState<TtsModelInfo[]>([]);
   const [sys, setSys] = useState<SystemTtsInfo | null>(null);
   const [provider, choose] = useState(s.ttsProvider || (systemTtsAvailable() ? "system" : "hojo40"));
-  const [voice, change] = useState(s.ttsVoice || "");
+  const [picks, setPicks] = useState<Record<string,string>>(()=>({...s.ttsVoices,[provider]:s.ttsVoice || s.ttsVoices?.[provider] || ""}));
+  const voice = picks[provider];
+  const rail = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    const list=rail.current;
+    const item=list?.querySelector<HTMLElement>('[aria-pressed=true]');
+    if (!list || !item) return;
+    const delta=item.getBoundingClientRect().left-list.getBoundingClientRect().left;
+    if(delta<0 || delta+item.offsetWidth>list.clientWidth) list.scrollLeft+=delta-(list.clientWidth-item.offsetWidth)/2;
+  },[provider,models]);
   const [pitch,setPitch] = useState(s.ttsPitch ?? 1);
   const [speed, adjust] = useState(s.ttsSpeed ?? 1);
   useEffect(() => {
@@ -57,31 +66,43 @@ export function VoicePicker({close, start}:Close & {start:()=>void}) {
   const model = models.find(m => m.id === provider);
   const available = provider === "system" ? sys?.ready : provider === "mimo" ? s.ttsMimoKey?.trim() : model?.installed;
   const voices = provider === "system" ? [] :
-    (model?.voices ?? []).map(v => [v, v === "mimo_default" ? "默认音色" : v]);
+    (model?.voices ?? []).map(v => {
+      const hojo = provider==="hojo40" ? /^hojo_zh_([fm])_0?(\d+)$/.exec(v) : null;
+      const label=hojo ? (hojo[1]==="f"?"中文女声 ":"中文男声 ")+hojo[2] : v;
+      return [v, v==="mimo_default" ? "默认音色" : label];
+    });
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
   async function apply() {
     try {
-      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeed:speed,ttsPitch:pitch,ttsVoices:{...s.ttsVoices,[provider]:selected}});
+      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeed:speed,ttsPitch:pitch,ttsVoices:{...picks,[provider]:selected}});
       close(); start();
     } catch { toast.error("保存朗读设置失败"); }
   }
-  return <Sheet open title="朗读设置" onClose={close}>
-    <div className="space-y-3 text-sm">
-      <select aria-label="朗读方式" className={field} value={provider} onChange={e => {choose(e.target.value); change(s.ttsVoices?.[e.target.value] ?? "");}}>
-        {models.map(m => <option value={m.id} key={m.id}>{m.name}</option>)}
-        {systemTtsAvailable() && <option value="system">系统朗读</option>}
-      </select>
+  const engines = models.map(m=>({id:m.id,label:m.name.split(/[（(]/)[0].trim()}));
+  if (systemTtsAvailable()) engines.push({id:"system",label:"系统朗读"});
+  return <Sheet open title="朗读设置" onClose={close} className={themeClass+" reader-speech"}
+    footer={<div className="flex items-center justify-between gap-3">
+      <button className="py-2 text-sm text-[var(--rd-muted)]" onClick={() => {close(); navigate("/settings/tts");}}>更多设置 ›</button>
+      <button className="rounded-full bg-[var(--rd-accent)] px-5 py-3 text-sm font-semibold text-[var(--rd-surface)] disabled:opacity-40" disabled={!available} onClick={apply}>从当前页朗读</button>
+    </div>}>
+    <div className="space-y-5 pb-2 text-sm">
+      <div role="group" aria-label="朗读方式" ref={rail} className="flex gap-1 overflow-x-auto overscroll-x-contain rounded-2xl bg-[rgb(var(--rd-ink-rgb)/0.06)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {engines.map(m=><button key={m.id} aria-pressed={provider===m.id} onClick={()=>choose(m.id)}
+          className="min-h-10 shrink-0 grow whitespace-nowrap rounded-xl px-3 text-[13px] font-medium text-[var(--rd-muted)] aria-pressed:bg-[var(--rd-surface)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm">{m.label}</button>)}
+      </div>
+      <SpeechSpeed provider={provider} value={speed} onChange={adjust}/>
       {provider === "system" ? <>
         <SpeechPitch value={pitch} onChange={setPitch}/>
-        <button onClick={()=>{if (!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>更多 · 系统语音设置 ›</button>
-      </> : <select aria-label="发音人" className={field} value={selected} onChange={e => change(e.target.value)}>
-        {!voices.length && <option value="">默认发音人</option>}
-        {voices.map(([id,label]) => <option key={id} value={id}>{label}</option>)}
-      </select>}
-      <SpeechSpeed provider={provider} value={speed} onChange={adjust}/>
-      {!available && <p className="text-xs opacity-70">当前方式尚未就绪，可到更多设置检查语音引擎、模型或密钥。</p>}
-      <div className="flex justify-between"><button onClick={() => {close(); navigate("/settings/tts");}}>更多设置 ›</button>
-        <button className={primary} disabled={!available} onClick={apply}>从当前页朗读</button></div>
+        <button className="text-[var(--rd-accent)]" onClick={()=>{if (!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>系统语音设置 ›</button>
+      </> : !!voices.length && <section>
+        <h4 className="mb-2.5 text-xs font-medium text-[var(--rd-muted)]">音色 · {voices.length}</h4>
+        <div role="group" aria-label="音色" className="flex flex-wrap gap-2">
+          {voices.map(([id,label])=><button key={id} aria-pressed={selected===id}
+            onClick={()=>setPicks(old=>({...old,[provider]:id}))}
+            className="min-h-9 max-w-full break-all rounded-full border border-[var(--rd-line)] px-4 py-2 text-[13px] aria-pressed:border-[var(--rd-accent)] aria-pressed:bg-[rgb(var(--rd-accent-rgb)/0.10)] aria-pressed:font-semibold aria-pressed:text-[var(--rd-accent)]">{label}</button>)}
+        </div>
+      </section>}
+      {!available && <p className="text-xs text-[var(--rd-muted)]">{provider==="system"?"正在等待系统语音引擎就绪":provider==="mimo"?"在更多设置中填写 MiMo 密钥后即可使用。":model?"在更多设置中下载该模型后即可使用。":"正在读取朗读方式…"}</p>}
     </div>
   </Sheet>;
 }

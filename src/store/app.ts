@@ -63,7 +63,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ settings, settingsLoaded: true });
       // 只预热当前阅读字体，不阻塞书架，也不读取其他字体或章节。
       const id = customFontIdOf(settings.fontFamily);
-      if (id && settings.customFonts?.some(font => font.id === id)) {
+      if (id && (id.startsWith("sys-") || settings.customFonts?.some(font => font.id === id))) {
         void loadCustomFont({ id });
       }
     } catch {
