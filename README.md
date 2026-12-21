@@ -6,7 +6,13 @@ Windows 和 Android 小说阅读器，支持多源搜索、离线缓存、语音
 
 在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖 Legado 登录或搜索脚本的书源可能无法使用。
 
-推送 `v1.2.3` 格式的标签后，从 [GitHub Actions](https://github.com/l0rraine/BooBox/actions/workflows/build.yml) 下载对应版本的 Windows x64 便携包和 Android ARM64 APK。普通推送不构建。
+从 [GitHub Releases](https://github.com/l0rraine/BooBox/releases/latest) 下载 Windows x64 便携包或 Android ARM64 APK。每个版本附带 `SHA256SUMS.txt`。
+
+「设置 → 应用更新」每天首次启动时检查 GitHub，可关闭。确认下载后自动校验 SHA-256。Android 通过系统安装程序更新，Windows 退出应用后解压覆盖。
+
+## 发布
+
+推送形如 `v1.2.3` 的标签后自动构建并发布两个平台的安装包。普通推送不构建。
 
 首次发布前，用 JDK 17 和已登录的 GitHub CLI 在项目根目录运行以下命令，将本机发布签名配置到仓库 Actions Secrets。请离线备份密钥，后续版本沿用同一签名并递增版本号。旧临时签名包需先备份数据再卸载。
 

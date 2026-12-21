@@ -1,3 +1,4 @@
+import { useReleaseCheck } from "@/components/AppUpdate";
 import { Component, useEffect, type ErrorInfo, type ReactNode } from "react";
 import {
   HashRouter,
@@ -93,6 +94,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
 }
 
 export default function App() {
+  useReleaseCheck();
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   useEffect(() => {

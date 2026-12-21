@@ -1,3 +1,4 @@
+import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -328,7 +329,7 @@ function SettingsHome() {
         />
       </section>
 
-      <p className="mt-8 text-center text-[11px] text-[var(--ux-ink-3)]">BooBox · 栖页 {version && `v${version}`}</p>
+      <AppUpdate version={version} />
     </div>
   );
 }

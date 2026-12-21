@@ -47,6 +47,8 @@ android {
     signingConfigs {
         if (hasKeystore) {
             create("release") {
+                enableV2Signing = true
+                enableV3Signing = true
                 keyAlias = keystoreProperties["keyAlias"] as String
                 keyPassword = keystoreProperties["password"] as String
                 storeFile = file(keystoreProperties["storeFile"] as String)

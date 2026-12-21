@@ -157,7 +157,54 @@ class MainActivity : TauriActivity() {
    * 而 Tauri 的 Android WebView 里 env(safe-area-inset-top) 恒为 0，前端拿不到安全区高度，
    * 所以由原生把高度报给前端，前端统一在根节点留白。
    */
+  private fun updateMessage(message: String) {
+    runOnUiThread { android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show() }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun installVerifiedUpdate() {
+    val file = java.io.File(cacheDir, "updates/BooBox-update.apk")
+    Thread {
+      try {
+        val flags = android.content.pm.PackageManager.GET_SIGNATURES
+        val installed = packageManager.getPackageInfo(packageName, flags)
+        val next = packageManager.getPackageArchiveInfo(file.absolutePath, flags)
+        if (next == null || next.packageName != packageName || next.versionCode <= installed.versionCode ||
+            next.signatures.isNullOrEmpty() || !next.signatures.contentEquals(installed.signatures)) {
+          updateMessage("安装包版本或签名不匹配，请重新下载")
+          return@Thread
+        }
+        runOnUiThread {
+          try {
+            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+              updateMessage("如需更新，请允许栖页安装应用，返回后再次点击安装")
+              startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:$packageName")))
+              return@runOnUiThread
+            }
+            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            startActivity(Intent(Intent.ACTION_VIEW)
+              .setDataAndType(uri, "application/vnd.android.package-archive")
+              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+          } catch (_: Exception) {
+            updateMessage("无法启动系统安装程序")
+          }
+        }
+      } catch (_: Exception) {
+        updateMessage("无法验证安装包，请重新下载")
+      }
+    }.start()
+  }
+
   private inner class UiJsInterface {
+    @JavascriptInterface
+    fun installUpdate() {
+      runOnUiThread {
+        val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
+        if (origin.host == "tauri.localhost") installVerifiedUpdate()
+      }
+    }
+
     @JavascriptInterface
     fun setStatusBarHidden(hidden: Boolean) {
       runOnUiThread {

@@ -3,6 +3,7 @@ mod db;
 mod models;
 mod rules;
 mod tts;
+mod updates;
 
 use cache::CacheManager;
 use db::Db;
@@ -2427,6 +2428,8 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            updates::check_release,
+            updates::download_release,
             list_sources,
             get_source,
             create_source,

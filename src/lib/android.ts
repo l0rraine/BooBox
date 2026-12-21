@@ -15,6 +15,7 @@
  * 否则深色图标压在深色留白上会彻底看不见。
  */
 interface AndroidUi {
+  installUpdate?: () => void;
   setStatusBarHidden: (hidden: boolean) => void;
   setStatusBarLightBackground?: (light: boolean) => void;
   statusBarHeight: () => number;
@@ -149,4 +150,10 @@ export function hostOf(url: string): string {
   } catch {
     return "";
   }
+}
+
+export function installUpdate() {
+  const ui = bridge();
+  if (!ui?.installUpdate) throw new Error("此版本无法启动系统安装程序");
+  ui.installUpdate();
 }

@@ -146,7 +146,9 @@ jobs:
         run: |
           npm run tauri -- android build --ci --apk --split-per-abi --target aarch64
           apk=src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signers"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/signers"
+          grep -E '^Verified using v2 scheme .*: true$' "$RUNNER_TEMP/signers"
+          grep -E '^Verified using v3 scheme .*: true$' "$RUNNER_TEMP/signers"
           if [[ "$GITHUB_REPOSITORY" == "l0rraine/BooBox" ]]; then
             grep -Fx 'Signer #1 certificate SHA-256 digest: 4470c296e0ebec3401ec350391e0abe5011507f4261686d44685370a5531f43c' "$RUNNER_TEMP/signers"
           fi
@@ -164,3 +166,33 @@ jobs:
           name: BooBox-${{ github.ref_name }}-Android-arm64
           path: BooBox-Android-arm64.apk
           if-no-files-found: error
+
+  release:
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: BooBox-${{ github.ref_name }}-Windows-x64
+          path: portable
+      - uses: actions/download-artifact@v6
+        with:
+          name: BooBox-${{ github.ref_name }}-Android-arm64
+          path: android
+      - name: Publish verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          win="BooBox-$tag-Windows-x64.zip"
+          apk="BooBox-$tag-Android-arm64.apk"
+          (cd portable && zip -q -r "../$win" .)
+          cp android/BooBox-Android-arm64.apk "$apk"
+          sha256sum "$win" "$apk" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "栖页 $tag" --generate-notes \
+            "$win" "$apk" SHA256SUMS.txt
