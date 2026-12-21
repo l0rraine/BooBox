@@ -68,8 +68,12 @@ export function customFontError(id: string): string {
   return loadErrors.get(id) ?? "";
 }
 
+export function isCustomFontLoaded(id: string): boolean {
+  return loaded.has(id);
+}
+
 /** 把字体注册进 document.fonts，成功后返回 true（同一 id 只加载一次） */
-export function loadCustomFont(font: CustomFont): Promise<boolean> {
+export function loadCustomFont(font: Pick<CustomFont, "id">): Promise<boolean> {
   if (loaded.has(font.id)) return Promise.resolve(true);
   const existing = pending.get(font.id);
   if (existing) return existing;

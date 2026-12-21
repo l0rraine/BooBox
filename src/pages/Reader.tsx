@@ -41,7 +41,7 @@ import {
   cssFamilyOf,
   customFontError,
   customFontIdOf,
-  isCustomFamily,
+  isCustomFontLoaded,
   loadCustomFont,
 } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
@@ -129,6 +129,34 @@ function isWifiConnection(): boolean {
   return type === "wifi" || type === "ethernet" || type === "unknown";
 }
 
+function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
+  const family = settings.fontFamily;
+  const id = customFontIdOf(family);
+  const exists = !!id && !!settings.customFonts?.some(font => font.id === id);
+  const selected = cssFamilyOf(family, settings.customFonts);
+  const ready = settingsLoaded && (!exists || isCustomFontLoaded(id));
+  const [active, setActive] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    if (ready) {
+      if (id && !exists) toast.error("自定义字体加载失败", "字体已不存在，请重新导入");
+      setActive(selected);
+      return;
+    }
+    let cancelled = false;
+    void loadCustomFont({ id }).then(ok => {
+      if (cancelled) return;
+      setActive(ok ? selected : cssFamilyOf("serif", undefined));
+      if (!ok) toast.error("自定义字体加载失败", customFontError(id) || "请重新导入字体");
+    });
+    return () => { cancelled = true; };
+  }, [settingsLoaded, id, exists, selected, ready]);
+
+  // 首次打开等待字体注册；阅读中换字体则保留当前字体，避免卸载正文。
+  return ready ? selected : active;
+}
+
 export function ReaderPage() {
   const { bookId } = useParams<{ bookId: string }>();
   const [searchParams] = useSearchParams();
@@ -147,14 +175,18 @@ export function ReaderPage() {
 
   const [currentIdx, setCurrentIdx] = useState(-1);
   const [content, setContent] = useState<ChapterContent | null>(null);
-  const [contentLoading, setContentLoading] = useState(false);
+  const [fetchingChapter, setFetchingChapter] = useState(false);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  const settingsLoaded = useAppStore((s) => s.settingsLoaded);
+  const fontFamilyCss = useReadingFont(settingsLoaded, settings);
+  // 章节和字体并行读取。首屏排版、进度恢复和朗读必须使用相同的最终字体与视口。
+  const layoutPending = !fontFamilyCss || !size.w || !size.h;
+  const contentLoading = fetchingChapter || (layoutPending && !!content);
   const [contentError, setContentError] = useState<string | null>(null);
   const [contentElapsed, setContentElapsed] = useState(0);
 
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(() => searchParams.get("settings") === "1");
-  // 自定义字体加载完成后 +1，触发一次重新分页（字体度量变了，页数要重算）
-  const [fontEpoch, setFontEpoch] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestTokenRef = useRef(0);
@@ -192,7 +224,6 @@ export function ReaderPage() {
   const scrollProgressRef = useRef(0);
   const pagedRef = useRef(true);
   pagedRef.current = settings.pageTurn !== "scroll";
-  const [size, setSize] = useState({ w: 0, h: 0 });
   const viewportRef = useRef<HTMLDivElement>(null);
   const pagerRef = useRef<HTMLDivElement>(null);
   const animRef = useRef<Animation | null>(null);
@@ -268,7 +299,7 @@ export function ReaderPage() {
       setCurrentIdx(target);
       setContent(null);
       setContentError(null);
-      setContentLoading(true);
+      setFetchingChapter(true);
       setContentElapsed(0);
       scrollRef.current?.scrollTo({ top: 0 });
       setPageIdx(0);
@@ -280,7 +311,7 @@ export function ReaderPage() {
         const res = await api.getChapterContent(bookId, target, force);
         if (token !== requestTokenRef.current) return;
         setContent(res);
-        setContentLoading(false);
+        setFetchingChapter(false);
         const title = list[target]?.title ?? res.title;
         // 恢复打开书时的页进度；换新章/上一章先写 0，排版完成后再写实际页号
         const initPage = restore && !landAtEnd ? Math.max(0, Math.round(restore.page)) : 0;
@@ -319,7 +350,7 @@ export function ReaderPage() {
         if (token !== requestTokenRef.current) return;
         setTtsOn(false);
         setContentError(cleanError(e));
-        setContentLoading(false);
+        setFetchingChapter(false);
       }
     },
     [bookId],
@@ -333,7 +364,7 @@ export function ReaderPage() {
     setFatal(null);
     setContent(null);
     setContentError(null);
-    setContentLoading(false);
+    setFetchingChapter(false);
     setTocOpen(openTocParam === "1");
 
     void (async () => {
@@ -522,8 +553,6 @@ export function ReaderPage() {
   const hasNext = currentIdx >= 0 && currentIdx < chapters.length - 1;
 
   // ---------- 分页排版 ----------
-  // 正文实际使用的 font-family：内置字体走 CSS 变量，自定义字体走 FontFace 注册的家族名
-  const fontFamilyCss = cssFamilyOf(settings.fontFamily, settings.customFonts);
   const paged = settings.pageTurn !== "scroll";
   const isLandscape = size.w > size.h * 1.08;
   const spreadWanted =
@@ -557,7 +586,7 @@ export function ReaderPage() {
     ["--reader-text-align" as string]: settings.textAlign,
   } as React.CSSProperties;
   const typographyStyle: React.CSSProperties = {
-    fontFamily: fontFamilyCss,
+    fontFamily: fontFamilyCss ?? undefined,
     fontSize: `${settings.fontSize}px`,
     fontWeight: settings.fontWeight,
     lineHeight: settings.lineHeight,
@@ -577,33 +606,6 @@ export function ReaderPage() {
     ro.observe(el);
     return () => ro.disconnect();
   }, [booted]);
-
-  // 自定义字体：只加载当前选中的字体（二进制经分片 IPC 读取），失败时明确提示而不是静默回退
-  useEffect(() => {
-    let alive = true;
-    const fonts = settings.customFonts ?? [];
-    if (!isCustomFamily(settings.fontFamily)) {
-      setFontEpoch((n) => n + 1);
-      return;
-    }
-    const id = customFontIdOf(settings.fontFamily);
-    const font = fonts.find((f) => f.id === id);
-    if (!font) {
-      setFontEpoch((n) => n + 1);
-      toast.error("自定义字体加载失败", "字体已不存在，请在字体库重新选择或导入");
-      return;
-    }
-    void loadCustomFont(font).then((ok) => {
-      if (!alive) return;
-      setFontEpoch((n) => n + 1);
-      if (!ok) {
-        toast.error("自定义字体加载失败", customFontError(id) || "字体文件可能已损坏，请重新导入");
-      }
-    });
-    return () => {
-      alive = false;
-    };
-  }, [settings.customFonts, settings.fontFamily]);
 
   // 重新计算本章页数
   useEffect(() => {
@@ -680,12 +682,11 @@ export function ReaderPage() {
     settings.fontSize,
     settings.lineHeight,
     settings.paragraphGap,
-    settings.fontFamily,
     settings.fontWeight,
     settings.letterSpacing,
     settings.paragraphIndent,
     settings.textAlign,
-    fontEpoch,
+    fontFamilyCss,
     contentW,
     singleW,
     columnGap,
@@ -1569,7 +1570,13 @@ export function ReaderPage() {
                     }
               }
             >
-          {contentLoading || !content ? (
+          {layoutPending && !contentError ? (
+            <div aria-busy="true" aria-label="正在准备排版" className="space-y-5">
+              <Skeleton className="h-7 w-1/2 rounded-lg" />
+              <Skeleton className="h-4 w-full rounded-md" />
+              <Skeleton className="h-4 w-4/5 rounded-md" />
+            </div>
+          ) : contentLoading || !content ? (
             contentLoading ? (
               <div>
                 <div className="mb-3 flex items-center gap-3">
