@@ -89,9 +89,9 @@ export async function verifySource(id:string,keyword:string,background=false) {
   }
   const {sources,settings} = useAppStore.getState();
   const rule = sources.find(s=>s.id===id)?.rule;
-  const render = rule?.content?.render;
-  const limit = Math.min(120000,Math.max(3000,rule?.timeoutMs ?? settings.timeoutMs ?? 30000)) +
-    (render ? Math.min(120000,Math.max(1000,render.timeoutMs ?? 20000)) : 0);
+  const renderBudget = [rule?.search?.render, rule?.bookInfo?.render, rule?.toc?.render, rule?.content?.render]
+    .reduce((total, render) => total + (render ? Math.min(120000,Math.max(1000,render.timeoutMs ?? 20000)) : 0), 0);
+  const limit = Math.min(120000,Math.max(3000,rule?.timeoutMs ?? settings.timeoutMs ?? 30000)) + renderBudget;
   let timer: number | undefined;
   let running = true;
   try {

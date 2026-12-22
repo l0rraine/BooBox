@@ -930,6 +930,273 @@ pub async fn fetch_content(
     Err(format!("章节正文抓取失败：{}", last_err))
 }
 
+pub struct FrontGuardTocPage {
+    pub html: String,
+    pub total: Option<usize>,
+    pub count: usize,
+}
+
+/// Fetch one directory API page through the same signed FrontGuard session
+/// used for chapters. The caller keeps HostScheduler pacing between pages.
+pub async fn fetch_toc_page(
+    client: &Client,
+    guard: &GuardState,
+    source: &BookSource,
+    toc_url: &str,
+    curr: u32,
+) -> Result<FrontGuardTocPage, String> {
+    let config = source
+        .front_guard
+        .clone()
+        .ok_or_else(|| "书源未配置 FrontGuard 适配".to_string())?;
+    let toc_api = config.toc_api_path.as_deref().map(str::trim).unwrap_or("");
+    if !toc_api.starts_with('/') {
+        return Err("目录接口路径必须以 / 开头".into());
+    }
+    let book_id = toc_book_id(toc_url).ok_or("无法从目录地址解析 bookId")?;
+    let limit = config.toc_api_limit.unwrap_or(5000).clamp(1, 50_000);
+    let mut guard_lock = guard.session.lock().await;
+    if guard_lock
+        .as_ref()
+        .map(|s| s.base_url != config.base_url.trim_end_matches('/'))
+        .unwrap_or(true)
+    {
+        *guard_lock = Some(FrontGuardSession::new(&config));
+    }
+    let session = guard_lock.as_mut().unwrap();
+    let mut token = cookie_value(&guard.jar, &session.base_url, "novel_browser_token");
+    if token.is_empty() && !session.token.is_empty() {
+        session.token.clear();
+        session.registered = false;
+        session.verified = false;
+    } else if !token.is_empty() && session.token != token {
+        session.token = token.clone();
+        session.registered = false;
+        session.verified = false;
+    }
+    if !session.registered {
+        register_key(client, source, session, toc_url).await?;
+    }
+    if !session.verified {
+        prove(client, source, session, toc_url).await?;
+    }
+    if session.token.is_empty() {
+        token = renew_token(
+            client,
+            &guard.jar,
+            source,
+            session,
+            toc_url,
+            false,
+        )
+        .await?;
+        session.token = token;
+    }
+
+    let path = toc_api_path(&config, &book_id, curr, limit);
+    let body = signed_api_json(client, &guard.jar, source, session, toc_url, &path)
+        .await
+        .map_err(|e| format!("第 {curr} 页：{e}"))?;
+    let data = body.get("data").ok_or("目录接口响应缺少 data")?;
+    let list = data
+        .get("list")
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .ok_or("目录接口响应缺少 data.list")?;
+    let total = data
+        .get("total")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let count = list.len();
+    let html = if count == 0 {
+        String::new()
+    } else {
+        render_toc_html(&book_id, list)?
+    };
+    Ok(FrontGuardTocPage { html, total, count })
+}
+
+fn toc_book_id(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let path = url.path();
+    let rest = path
+        .strip_prefix("/book/indexList-")
+        .or_else(|| path.strip_prefix("/book/indexList/"))?;
+    let id = rest.split(['.', '/']).next()?;
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_string())
+}
+
+fn escape_html_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn toc_api_path(config: &FrontGuardConfig, book_id: &str, curr: u32, limit: u32) -> String {
+    let path = config.toc_api_path.as_deref().unwrap_or("").trim();
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!(
+        "{path}{sep}bookId={book_id}&indexId=&curr={curr}&limit={limit}&orderBy=index_num%20asc"
+    )
+}
+
+fn render_toc_html(book_id: &str, rows: &[Value]) -> Result<String, String> {
+    let mut html = String::from(
+        "<!doctype html><html><body><ul id=\"bookIndexList\">",
+    );
+    let mut written = 0usize;
+    for row in rows {
+        let id = match row.get("id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        let Some(name) = row.get("indexName").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            continue;
+        }
+        html.push_str(&format!(
+            "<li data-index-id=\"{}\"><a href=\"/book/{}/{}.html\">{}</a></li>",
+            id,
+            book_id,
+            id,
+            escape_html_text(name)
+        ));
+        written += 1;
+    }
+    if written == 0 {
+        return Err("目录接口没有返回可用章节".into());
+    }
+    html.push_str("</ul></body></html>");
+    Ok(html)
+}
+
+async fn signed_api_json(
+    client: &Client,
+    jar: &Jar,
+    source: &BookSource,
+    session: &mut FrontGuardSession,
+    referer: &str,
+    api_path: &str,
+) -> Result<Value, String> {
+    let mut retry_header: Option<&'static str> = None;
+    let mut renew_retried = false;
+    let mut last_err = String::new();
+    for _attempt in 0..5 {
+        // The server may rotate the browser token after a request. Adopt the
+        // new value but keep this proven session; otherwise every directory
+        // page would repeat registration and proof unnecessarily.
+        let latest_token = cookie_value(jar, &session.base_url, "novel_browser_token");
+        if !latest_token.is_empty() {
+            session.token = latest_token;
+        }
+        if !session.registered {
+            register_key(client, source, session, referer).await?;
+        }
+        if !session.verified {
+            prove(client, source, session, referer).await?;
+        }
+        if session.token.is_empty() {
+            let fresh = renew_token(client, jar, source, session, referer, false).await?;
+            session.token = fresh;
+        }
+        let ts = ((now_secs() + session.offset_secs).floor() as i64).to_string();
+        let nonce = b64url(&random_bytes(18));
+        let mut mac = HmacSha256::new_from_slice(&session.secret)
+            .map_err(|_| "初始化 HMAC 失败".to_string())?;
+        mac.update(format!("GET\n{}\n{}\n{}", api_path, ts, nonce).as_bytes());
+        let signature = b64url(&mac.finalize().into_bytes());
+        let url = format!("{}{}", session.base_url, api_path);
+        let mut builder = apply_source_headers(
+            client.get(&url),
+            source,
+            &session.config,
+            &session.token,
+            referer,
+        )
+        .timeout(timeout_for(source))
+        .header("X-Browser-Proof-Time", &ts)
+        .header("X-Browser-Proof-Nonce", &nonce)
+        .header("X-Browser-Proof-Signature", signature)
+        .header("Accept", "application/json, text/plain, */*");
+        if let Some(kind) = retry_header.take() {
+            builder = builder.header("X-Front-Retry", kind);
+        }
+        match builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let renew_header = resp
+                    .headers()
+                    .get("x-browser-renew")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let text = resp.text().await.unwrap_or_default();
+                let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                if status.is_success() && body.get("code").and_then(|v| v.as_i64()) == Some(200) {
+                    return Ok(body);
+                }
+                let flag_captcha = body
+                    .get("captchaRequired")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let flag_proof = body
+                    .get("browserProofRequired")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
+                if status.as_u16() == 403 && flag_captcha {
+                    let purpose = body.get("purpose").and_then(Value::as_str).unwrap_or("");
+                    solve_captcha(client, source, session, referer, purpose).await?;
+                    retry_header = Some("slider");
+                    continue;
+                }
+                if status.as_u16() == 403 && flag_proof {
+                    session.verified = false;
+                    prove(client, source, session, referer).await?;
+                    retry_header = Some("proof");
+                    continue;
+                }
+                if renew_header == "1" || msg.contains("过期") || msg.contains("凭证") {
+                    if !renew_retried {
+                        renew_retried = true;
+                        let fresh =
+                            renew_token(client, jar, source, session, referer, true).await?;
+                        session.token = fresh;
+                        retry_header = Some("renew");
+                        continue;
+                    }
+                    last_err = format!("目录接口续期后仍被拒绝：{}", snippet(&text));
+                    break;
+                }
+                if status.as_u16() == 403 && !renew_retried {
+                    renew_retried = true;
+                    let fresh =
+                        renew_token(client, jar, source, session, referer, true).await?;
+                    session.token = fresh;
+                    retry_header = Some("renew");
+                    continue;
+                }
+                last_err = format!("目录接口 HTTP {}：{}", status, snippet(&text));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("目录接口请求失败: {}", e);
+                break;
+            }
+        }
+    }
+    Err(format!("目录接口请求失败：{last_err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,5 +1371,59 @@ mod tests {
         assert!(err.contains("未签发新 token"), "err={err}");
         assert_eq!(session.token, "stale");
         assert_eq!(hits.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn toc_api_helpers_parse_ids_and_escape_rows() {
+        assert_eq!(
+            toc_book_id("https://book.washai.net/book/indexList-1262260513468564078.html").as_deref(),
+            Some("1262260513468564078")
+        );
+        assert_eq!(
+            toc_book_id("https://book.washai.net/book/indexList/1262260513468564078/2.html").as_deref(),
+            Some("1262260513468564078")
+        );
+        assert_eq!(toc_book_id("https://book.washai.net/book/1.html"), None);
+
+        let config = FrontGuardConfig {
+            toc_api_path: Some("/book/queryIndexList".into()),
+            toc_api_limit: Some(5000),
+            ..Default::default()
+        };
+        assert_eq!(
+            toc_api_path(&config, "1262260513468564078", 2, 80),
+            "/book/queryIndexList?bookId=1262260513468564078&indexId=&curr=2&limit=80&orderBy=index_num%20asc"
+        );
+
+        let rows = vec![
+            json!({"id": "2039351400475858722", "indexName": "第一章 <雨夜> & 灯火"}),
+            json!({"id": "not/a/path", "indexName": "skip"}),
+            json!({"id": 2039351400475858723u64, "indexName": "第二章"}),
+        ];
+        let html = render_toc_html("1262260513468564078", &rows).unwrap();
+        assert!(html.contains("data-index-id=\"2039351400475858722\""));
+        assert!(html.contains("/book/1262260513468564078/2039351400475858722.html"));
+        assert!(html.contains("第一章 &lt;雨夜&gt; &amp; 灯火"));
+        assert!(html.contains("data-index-id=\"2039351400475858723\""));
+        assert!(!html.contains("not/a/path"));
+        assert!(!html.contains("<雨夜>"));
+    }
+
+    #[test]
+    fn toc_api_html_fits_existing_toc_rules() {
+        let html = render_toc_html(
+            "1262260513468564078",
+            &[json!({"id": "2039351400475858722", "indexName": "第一章 陨落的天才"})],
+        )
+        .unwrap();
+        let doc = scraper::Html::parse_document(&html);
+        let rows = crate::rules::extract::select_list(
+            &doc,
+            "#bookIndexList > li[data-index-id]",
+        );
+        assert_eq!(rows.len(), 1);
+        let link = crate::rules::extract::select_list(&doc, "a").remove(0);
+        assert_eq!(link.value().attr("href"), Some("/book/1262260513468564078/2039351400475858722.html"));
+        assert_eq!(link.text().collect::<String>(), "第一章 陨落的天才");
     }
 }

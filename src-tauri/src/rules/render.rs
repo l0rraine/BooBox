@@ -51,6 +51,39 @@ pub async fn load(
     raw: &str,
     options: &RenderOptions,
 ) -> Result<FetchedPage, String> {
+    load_inner(source, raw, options, None, true).await
+}
+
+/// Render a non-content rule page (search, detail or directory) in the same
+/// isolated WebView used for chapters. Only the engine's own polling script
+/// runs in the page; no book-source JavaScript is injected.
+pub async fn load_stage(
+    source: &BookSource,
+    raw: &str,
+    options: &RenderOptions,
+    fallback_wait: &str,
+) -> Result<FetchedPage, String> {
+    load_inner(source, raw, options, Some(fallback_wait), false).await
+}
+
+fn stage_wait_for(selector: &str) -> String {
+    let first = selector.split("||").next().unwrap_or(selector).trim();
+    let first = first.split(":contains(").next().unwrap_or(first);
+    let first = first.split(":eq(").next().unwrap_or(first).trim();
+    if !first.is_empty() && scraper::Selector::parse(first).is_ok() {
+        first.to_string()
+    } else {
+        "body".into()
+    }
+}
+
+async fn load_inner(
+    source: &BookSource,
+    raw: &str,
+    options: &RenderOptions,
+    fallback_wait: Option<&str>,
+    content_stage: bool,
+) -> Result<FetchedPage, String> {
     let url = Url::parse(raw).map_err(|_| "章节地址无效")?;
     let base = Url::parse(&source.url).map_err(|_| "动态渲染需要有效书源地址")?;
     if !matches!(url.scheme(), "https" | "http")
@@ -61,22 +94,32 @@ pub async fn load(
         return Err("动态章节必须与书源同源".into());
     }
     let scripted = source.scripts.as_ref().is_some_and(|p|p.fields.contains_key("ruleContent.content"));
-    if options.mode != "webview" || (source.content.content.kind != ExtractKind::Css && !scripted) {
+    if options.mode != "webview"
+        || (content_stage && source.content.content.kind != ExtractKind::Css && !scripted)
+    {
         return Err("动态正文仅支持 webview 模式与 CSS 提取".into());
     }
     let mut cfg = options.clone();
-    if cfg.wait_for.trim().is_empty() && scripted && source.content.content.expr.is_empty() {
+    if content_stage
+        && cfg.wait_for.trim().is_empty()
+        && scripted
+        && source.content.content.expr.is_empty()
+    {
         return Err("脚本提取动态正文需要指定 render.waitFor".into());
     }
     if cfg.wait_for.trim().is_empty() {
-        cfg.wait_for = source
-            .content
-            .content
-            .expr
-            .split("||")
-            .map(|v| v.split(":eq(").next().unwrap_or(v))
-            .collect::<Vec<_>>()
-            .join(",");
+        cfg.wait_for = if content_stage {
+            source
+                .content
+                .content
+                .expr
+                .split("||")
+                .map(|v| v.split(":eq(").next().unwrap_or(v))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            stage_wait_for(fallback_wait.unwrap_or("body"))
+        };
     }
     scraper::Selector::parse(&cfg.wait_for)
         .map_err(|_| "动态正文 waitFor 必须为有效 CSS 选择器")?;
@@ -194,6 +237,14 @@ fn rendered_page_numbers_are_checked() {
     assert!(page_numbers("<h1>标题(第4/3页)</h1>","h1").is_err());
     assert_eq!(page_url("https://example.org/chapter?lang=zh&page=2#p",3).unwrap(),
         "https://example.org/chapter?lang=zh&page=3");
+}
+
+#[test]
+fn stage_wait_for_removes_engine_only_filters() {
+    assert_eq!(stage_wait_for("#list > li[data-id]:contains(下一页)"), "#list > li[data-id]");
+    assert_eq!(stage_wait_for("#first||#second"), "#first");
+    assert_eq!(stage_wait_for("li:eq(2)"), "li");
+    assert_eq!(stage_wait_for(""), "body");
 }
 
 #[test]

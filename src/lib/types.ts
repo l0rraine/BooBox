@@ -10,6 +10,7 @@ export interface FieldRule {
 
 export interface SearchRule {
   url: string;
+  render?: RenderOptions;
   method?: string;
   body?: string;
   charset?: string;
@@ -25,6 +26,7 @@ export interface SearchRule {
 }
 
 export interface BookInfoRule {
+  render?: RenderOptions;
   name?: FieldRule;
   author?: FieldRule;
   kind?: FieldRule;
@@ -38,21 +40,24 @@ export interface BookInfoRule {
 export interface TocRule {
   list: string;
   name: FieldRule;
+  render?: RenderOptions;
   url?: FieldRule;
   nextUrl?: FieldRule;
 }
 
+export interface RenderOptions {
+  mode: "webview";
+  waitFor?: string;
+  minTextLength?: number;
+  stableMs?: number;
+  timeoutMs?: number;
+  autoScroll?: boolean;
+  pageInfo?: string;
+}
+
 export interface ContentRule {
   nextUrl?: FieldRule;
-  render?: {
-    mode: "webview";
-    waitFor?: string;
-    minTextLength?: number;
-    stableMs?: number;
-    timeoutMs?: number;
-    autoScroll?: boolean;
-    pageInfo?: string;
-  };
+  render?: RenderOptions;
   title?: FieldRule;
   content: FieldRule;
 }
@@ -66,6 +71,8 @@ export interface FrontGuardConfig {
   chapterApiPath: string;
   captchaChallengePath: string;
   captchaVerifyPath: string;
+  tocApiPath?: string;
+  tocApiLimit?: number;
 }
 
 export interface BookSource {

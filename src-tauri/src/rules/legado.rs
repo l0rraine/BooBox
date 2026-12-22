@@ -160,6 +160,13 @@ fn options_has_webview(options: &Option<Value>) -> bool {
         .unwrap_or(false)
 }
 
+fn webview_enabled(options: &Option<Value>) -> bool {
+    options
+        .as_ref()
+        .and_then(|v| v.get("webView"))
+        .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
+}
+
 /// Legado 默认选择器（class.xxx / id.xxx / tag.xxx）到 CSS 的轻量转换。
 fn legacy_selector_to_css(selector: &str) -> Option<(String, Vec<String>)> {
     let mut warnings = Vec::new();
@@ -338,8 +345,17 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
     }
     let (clean, options) = strip_legado_options(trimmed);
     let mut notes: Vec<String> = Vec::new();
-    if matches!(field_path, "ruleToc.chapterUrl" | "ruleContent.content") && options_has_webview(&options) {
-        notes.push("webView 由正文渲染配置处理，不执行 webJs".into());
+    if matches!(
+        field_path,
+        "ruleToc.chapterUrl"
+            | "ruleContent.content"
+            | "ruleBookInfo.tocUrl"
+            | "ruleToc.nextTocUrl"
+            | "searchUrl"
+            | "ruleSearch.bookUrl"
+    ) && options_has_webview(&options)
+    {
+        notes.push("webView 由阶段渲染配置处理，不执行 webJs".into());
     } else if options_has_webview(&options) {
         notes.push("已忽略 webView/webJs 选项（由原生 HTTP 引擎处理）".to_string());
     }
@@ -1015,6 +1031,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let mut search_method: Option<String> = None;
     let mut search_body: Option<String> = None;
     let mut search_charset: Option<String> = None;
+    let mut search_render: Option<RenderOptions> = None;
     let mut dropped_opts: Vec<String> = Vec::new();
     if let Some(opts) = &search_opts {
         if let Some(obj) = opts.as_object() {
@@ -1043,7 +1060,17 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                             }
                         }
                     }
-                    "webView" | "webJs" => dropped_opts.push(k.clone()),
+                    "webView" => {
+                        if v.as_bool() == Some(true) || v.as_str() == Some("true") {
+                            search_render = Some(RenderOptions::webview());
+                        }
+                    }
+                    "webJs" => {
+                        dropped_opts.push(k.clone());
+                        report
+                            .warnings
+                            .push("搜索 webJs 不执行，请使用 render.waitFor 等声明式选项".into());
+                    }
                     _ => {}
                 }
             }
@@ -1054,6 +1081,9 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         }
         if let Some(c) = &search_charset {
             note_parts.push(format!("关键词按 {} 编码", c));
+        }
+        if search_render.is_some() {
+            note_parts.push("搜索页由 WebView 渲染".into());
         }
         if !dropped_opts.is_empty() {
             note_parts.push(format!("忽略 {} 选项，改为原生 HTTP 请求", dropped_opts.join("/")));
@@ -1077,6 +1107,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         .unwrap_or_default();
     let search = SearchRule {
         url: search_url.replace("{{searchKey}}", "{{key}}"),
+        render: search_render,
         method: search_method,
         body: search_body,
         charset: search_charset,
@@ -1093,7 +1124,12 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
     // 详情
     let info_val = rule_object(value, "ruleBookInfo");
+    let book_info_render = webview_enabled(
+        &strip_legado_options(&req_str(&search_rule_val, "bookUrl")).1,
+    )
+    .then(RenderOptions::webview);
     let book_info = BookInfoRule {
+        render: book_info_render,
         name: parse_field_rule(&req_str(&info_val, "name"), "ruleBookInfo.name", &mut report),
         author: parse_field_rule(&req_str(&info_val, "author"), "ruleBookInfo.author", &mut report),
         kind: parse_field_rule(&req_str(&info_val, "kind"), "ruleBookInfo.kind", &mut report),
@@ -1112,9 +1148,14 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         .unwrap_or_default();
     let toc_url = parse_field_rule(&req_str(&toc_val, "chapterUrl"), "ruleToc.chapterUrl", &mut report);
     let next_url = parse_field_rule(&req_str(&toc_val, "nextTocUrl"), "ruleToc.nextTocUrl", &mut report);
+    let toc_url_opts = strip_legado_options(&req_str(&info_val, "tocUrl")).1;
+    let next_url_opts = strip_legado_options(&req_str(&toc_val, "nextTocUrl")).1;
+    let toc_render = (webview_enabled(&toc_url_opts) || webview_enabled(&next_url_opts))
+        .then(RenderOptions::webview);
     let toc = TocRule {
         list: toc_list,
         name: toc_name,
+        render: toc_render,
         url: toc_url,
         next_url,
         reverse: toc_reverse,
@@ -1460,6 +1501,41 @@ mod tests {
         raw["ruleContent"]["render"] = Value::Null;
         raw["ruleToc"]["chapterUrl"] = serde_json::json!("href,{\"webView\":false}");
         assert!(convert_legado(&raw).unwrap().0.content.render.is_none());
+    }
+
+    #[test]
+    fn webview_url_options_enable_search_and_toc_rendering() {
+        let mut raw = serde_json::json!({
+            "bookSourceName": "stage-render-demo",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/search?q={{key}},{\"webView\":true}",
+            "ruleSearch": {
+                "bookList": ".result",
+                "name": "a@text",
+                "bookUrl": "a@href,{\"webView\":true}"
+            },
+            "ruleBookInfo": {
+                "tocUrl": "a#all@href,{\"webView\":true}"
+            },
+            "ruleToc": {
+                "chapterList": "#chapters a",
+                "chapterName": "text",
+                "chapterUrl": "href"
+            },
+            "ruleContent": {"content": "#body"}
+        });
+        let (source, report) = convert_legado(&raw).unwrap();
+        assert!(source.search.render.is_some());
+        assert!(source.book_info.render.is_some());
+        assert!(source.toc.render.is_some());
+        assert!(source.content.render.is_none());
+        assert!(report.warnings.iter().all(|w| !w.contains("忽略 webView")));
+
+        raw["searchUrl"] = serde_json::json!("https://example.org/search?q={{key}},{\"webView\":false}");
+        raw["ruleBookInfo"]["tocUrl"] = serde_json::json!("a#all@href");
+        let (source, _) = convert_legado(&raw).unwrap();
+        assert!(source.search.render.is_none());
+        assert!(source.toc.render.is_none());
     }
 
     #[test]

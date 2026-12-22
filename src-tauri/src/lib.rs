@@ -825,7 +825,16 @@ async fn test_source(
     }
     let settings = state.settings();
     let request_ms = record.rule.timeout_ms.unwrap_or(settings.timeout_ms).clamp(3000, 120000);
-    let limit = request_ms + record.rule.content.render.as_ref().map(|r|r.timeout_ms.clamp(1000,120000)).unwrap_or(0);
+    let render_budget = |render: Option<&models::RenderOptions>| {
+        render
+            .map(|r| r.timeout_ms.clamp(1000, 120000))
+            .unwrap_or(0)
+    };
+    let limit = request_ms
+        + render_budget(record.rule.search.render.as_ref())
+        + render_budget(record.rule.book_info.render.as_ref())
+        + render_budget(record.rule.toc.render.as_ref())
+        + render_budget(record.rule.content.render.as_ref());
     let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(false);
     let started = tokio::time::Instant::now();
     let task = engine::TEST_WAIT.scope(wait_tx, engine::TEST_PROGRESS.scope(progress.clone(), async {

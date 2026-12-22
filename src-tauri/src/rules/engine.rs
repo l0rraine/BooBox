@@ -749,7 +749,20 @@ async fn search_run(
         .as_deref()
         .unwrap_or("GET")
         .to_ascii_uppercase();
-    let page = if method == "POST" {
+    let page = if let Some(options) = &source.search.render {
+        if method != "GET" {
+            return Err("搜索 WebView 渲染仅支持 GET 请求".into());
+        }
+        render_stage_page(
+            ctx,
+            source,
+            &url,
+            Priority::Interactive,
+            options,
+            &source.search.list,
+        )
+        .await?
+    } else if method == "POST" {
         let body_tpl = source.search.body.clone().unwrap_or_default();
         let body = render_template_with_key(&body_tpl, &encoded_key, keyword, Some("1"));
         check_search_template(&body)?;
@@ -884,7 +897,24 @@ pub async fn fetch_detail_with_priority(
     book_url: &str,
     priority: Priority,
 ) -> Result<BookInfoData, String> {
-    let page = get_html_with_priority(ctx, source, book_url, priority).await?;
+    let page = if let Some(options) = &source.book_info.render {
+        render_stage_page(
+            ctx,
+            source,
+            book_url,
+            priority,
+            options,
+            source
+                .book_info
+                .name
+                .as_ref()
+                .map(|r| r.expr.as_str())
+                .unwrap_or("body"),
+        )
+        .await?
+    } else {
+        get_html_with_priority(ctx, source, book_url, priority).await?
+    };
     let (page, (name, author, kind, word_count, last_chapter, intro, cover, toc_url)) =
         script::parse(
             ctx.scheduler,
@@ -1024,11 +1054,49 @@ pub async fn fetch_toc_with_priority(
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut pages = 0usize;
     let max_pages = 300usize;
+    let use_toc_api = source
+        .front_guard
+        .as_ref()
+        .and_then(|cfg| cfg.toc_api_path.as_deref())
+        .is_some_and(|path| !path.trim().is_empty());
+    let mut api_curr = 1u32;
+    let mut api_total: Option<usize> = None;
+    let mut api_received = 0usize;
+    let mut api_last_count = 0usize;
     while pages < max_pages {
-        if current.is_empty() || !visited.insert(current.clone()) {
+        if current.is_empty() {
             break;
         }
-        let page = get_html_with_priority(ctx, source, &current, priority).await?;
+        if use_toc_api {
+            if pages == 0 {
+                visited.insert(current.clone());
+            }
+        } else if !visited.insert(current.clone()) {
+            break;
+        }
+        let page = if use_toc_api {
+            let (page, total, count) =
+                front_guard_toc_page(ctx, source, &current, priority, api_curr).await?;
+            api_curr += 1;
+            api_received += count;
+            api_last_count = count;
+            if total.is_some() {
+                api_total = total;
+            }
+            page
+        } else if let Some(options) = &source.toc.render {
+            render_stage_page(
+                ctx,
+                source,
+                &current,
+                priority,
+                options,
+                &source.toc.list,
+            )
+            .await?
+        } else {
+            get_html_with_priority(ctx, source, &current, priority).await?
+        };
         pages += 1;
         let (page,(list,next_raw))=script::parse(ctx.scheduler,source,"ruleToc",page,"",parse_toc_page).await?;
         if list.is_empty() && pages == 1 && chapters.is_empty() {
@@ -1046,6 +1114,12 @@ pub async fn fetch_toc_with_priority(
             let title=if title.is_empty(){format!("第 {} 章",chapters.len()+1)}else{title};
             chapters.push(Chapter{idx:chapters.len() as i64,title,url});
         }
+        if use_toc_api {
+            if api_last_count == 0 || api_total.is_some_and(|total| api_received >= total) {
+                break;
+            }
+            continue;
+        }
         let next = resolve_url(&page.final_url, &next_raw);
         // 末页的「下一页」常是 javascript:void(0) 之类的假链接，必须过滤，否则会当成地址去请求
         if next.is_empty()
@@ -1057,6 +1131,17 @@ pub async fn fetch_toc_with_priority(
             break;
         }
         current = next;
+    }
+    if use_toc_api {
+        if let Some(expected) = api_total {
+            if chapters.len() < expected {
+                return Err(format!(
+                    "目录接口返回不完整：收到 {} 章，接口声明 {} 章",
+                    chapters.len(),
+                    expected
+                ));
+            }
+        }
     }
     if chapters.is_empty() {
         return Err("目录为空".into());
@@ -1261,6 +1346,63 @@ async fn chapter_page(
         Err(msg) => classify_fetch_error(msg, latency_ms),
     });
     result
+}
+
+async fn render_stage_page(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+    priority: Priority,
+    options: &RenderOptions,
+    fallback_wait: &str,
+) -> Result<FetchedPage, String> {
+    let _web = ctx.scheduler.web_slot().await;
+    let permit = ctx.scheduler.acquire(url, priority).await?;
+    let started = Instant::now();
+    let result = super::render::load_stage(source, url, options, fallback_wait).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    permit.finish(match &result {
+        Ok(_) => RequestOutcome::Success {
+            status: 200,
+            latency_ms,
+        },
+        Err(msg) => classify_fetch_error(msg, latency_ms),
+    });
+    result
+}
+
+async fn front_guard_toc_page(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+    priority: Priority,
+    curr: u32,
+) -> Result<(FetchedPage, Option<usize>, usize), String> {
+    // The FrontGuard flow makes several requests while holding this site permit.
+    let permit = ctx.scheduler.acquire(url, priority).await?;
+    let started = Instant::now();
+    let result = front_guard::fetch_toc_page(ctx.client, ctx.guard, source, url, curr).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    permit.finish(match &result {
+        Ok(_) => RequestOutcome::Success {
+            status: 200,
+            latency_ms,
+        },
+        Err(msg) => classify_fetch_error(msg, latency_ms),
+    });
+    let page = result?;
+    Ok((
+        FetchedPage {
+            final_url: url.to_string(),
+            text: page.html,
+            status: 200,
+            attempts: 1,
+            ms: latency_ms,
+            headers: Default::default(),
+        },
+        page.total,
+        page.count,
+    ))
 }
 
 pub async fn fetch_content_with_priority(
@@ -2011,5 +2153,45 @@ mod tests {
             guard_nav_url("https://example.com/search", "GET", Some("a=1")),
             "https://example.com/search"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "live FrontGuard directory probe; set BOOBOX_WASHAI_RULE to a sanitized native source"]
+    async fn live_washai_frontguard_toc_api() {
+        let raw = std::fs::read_to_string(
+            std::env::var_os("BOOBOX_WASHAI_RULE").expect("BOOBOX_WASHAI_RULE"),
+        )
+        .unwrap();
+        let source: BookSource = serde_json::from_str(&raw).unwrap();
+        let jar = Arc::new(Jar::default());
+        let client = make_http_client(jar.clone()).unwrap();
+        let guard = GuardState::new(jar);
+        let settings = AppSettings::default();
+        let scheduler = HostScheduler::new(None);
+        let ctx = EngineContext {
+            client: &client,
+            guard: &guard,
+            settings: &settings,
+            scheduler: &scheduler,
+        };
+        let started = Instant::now();
+        let keyword = std::env::var("BOOBOX_WASHAI_KEYWORD")
+            .unwrap_or_else(|_| "斗破苍穹".to_string());
+        let items = search_source(&ctx, &source, &keyword).await.unwrap();
+        let detail = fetch_detail(&ctx, &source, &items[0].book_url).await.unwrap();
+        let toc = fetch_toc(&ctx, &source, &detail.toc_url).await.unwrap();
+        println!(
+            "LIVE keyword={} book={} toc={} chapters={} pages={} first={} last={} total_ms={}",
+            keyword,
+            detail.name,
+            detail.toc_url,
+            toc.chapters.len(),
+            toc.pages,
+            toc.chapters.first().map(|c| c.title.as_str()).unwrap_or(""),
+            toc.chapters.last().map(|c| c.title.as_str()).unwrap_or(""),
+            started.elapsed().as_millis()
+        );
+        assert!(toc.chapters.len() > 1000);
+        assert!(toc.pages <= 300);
     }
 }

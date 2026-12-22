@@ -24,7 +24,7 @@ import { Switch } from "@/components/ui/controls";
 import { Sheet, PromptSheet } from "@/components/ui/sheet";
 import { SourceStatusIcon } from "@/components/SourceStatus";
 import { api } from "@/lib/api";
-import { truncateTestWord, verifyButtonLabel, verifyResultLabel } from "@/lib/sourceTestLabels";
+import { truncateTestWord, verifyResultLabel } from "@/lib/sourceTestLabels";
 import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -192,8 +192,8 @@ export function SourceDetailPage() {
       setKeyword(word);
       const res = await verifySource(source.id,word);
       setTestRes(res);
-      if (res.ok) toast.success(verifyResultLabel(res.keyword, true), res.summary);
-      else toast.error(verifyResultLabel(res.keyword, false), res.summary);
+      if (res.ok) toast.success("校验通过", res.summary);
+      else toast.error("校验失败", res.summary);
       void refreshSources().catch(e=>console.warn("刷新书源失败",e));
     } catch (e) {
       const summary = cleanError(e);
@@ -382,7 +382,7 @@ export function SourceDetailPage() {
   const shownResult = testRes ?? lastTest(source);
   const settledOk = shownResult?.ok ?? source.testOk;
   const settledWord = shownResult?.keyword || keyword;
-  const failureResult = !runningTest && shownResult && !shownResult.ok ? shownResult : null;
+  const repairResult = !runningTest && testRes && !testRes.ok ? testRes : null;
   const systemTimeout = settings.timeoutMs ?? 30000;
   const timeoutValue = source.rule.timeoutMs ?? systemTimeout;
   const timeoutValues = [...new Set([...storageSteps.timeoutMs, systemTimeout, timeoutValue])].sort((a, b) => a - b);
@@ -417,12 +417,12 @@ export function SourceDetailPage() {
               ) : settledOk === true ? (
                 <span data-source-status="passed" title={settledWord ? `使用 ${settledWord} 校验通过` : undefined} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-mint)]">
                   <CheckCircle2 className="h-3 w-3" />
-                  {verifyResultLabel(settledWord, true)}
+                  校验通过
                 </span>
               ) : settledOk === false ? (
                 <span data-source-status="failed" title={settledWord ? `使用 ${settledWord} 校验失败` : undefined} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-danger)]">
                   <SourceStatusIcon passed={false} className="h-3 w-3" />
-                  {verifyResultLabel(settledWord, false)}
+                  校验失败
                 </span>
               ) : (
                 <span data-source-status="untested" className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-warn-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-warn)]">
@@ -431,20 +431,6 @@ export function SourceDetailPage() {
                 </span>
               )}
             </div>
-            {failureResult && (
-              <button
-                type="button"
-                onClick={() => {
-                  void copyText(repairPrompt(source, failureResult))
-                    .then(() => toast.success("已复制完整修复提示词", "分享前请检查规则内是否还有隐私信息"))
-                    .catch((e) => toast.error("复制失败", cleanError(e)));
-                }}
-                className="mt-1.5 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--ux-accent-soft)] px-3 text-[11px] font-medium text-[var(--ux-accent)] transition-colors hover:bg-[var(--ux-accent)] hover:text-[var(--ux-on-accent)]"
-              >
-                <Copy className="h-3 w-3" />
-                复制修复提示词
-              </button>
-            )}
             <div className="flex items-center gap-2 text-xs text-[var(--ux-ink-2)]">
               <span className="truncate" title={source.url}>{source.url.replace(/^https?:\/\//i,"").replace(/\/$/,"")}</span>
               <button aria-label="复制地址" title="复制地址" className="grid size-10 shrink-0 place-items-center text-[var(--ux-accent)]" onClick={()=>void copyText(source.url).then(()=>toast.success("已复制地址")).catch(()=>toast.error("复制失败"))}><Copy size={16}/></button>
@@ -471,23 +457,38 @@ export function SourceDetailPage() {
         </div>}
 
         <div className="@container mt-5 flex min-w-0 items-center gap-1.5 whitespace-nowrap @min-[400px]:gap-3">
+          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)] @min-[340px]:text-sm">使用</span>
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={choices}
+            aria-label="选择检测书名"
+            title={keyword ? `当前检测书名：${keyword}` : "选择检测书名"}
+            onClick={() => { setManaging(false); setDraft(null); setChoices(true); }}
+            className="flex h-11 min-w-0 flex-1 items-center gap-0.5 overflow-hidden text-left text-[13px] text-[var(--ux-accent)] @min-[340px]:text-sm"
+          >
+            <span className="truncate underline decoration-dotted underline-offset-4">
+              {truncateTestWord(keyword) || "选择书名"}
+            </span>
+            <ChevronDown className="shrink-0" size={14} />
+          </button>
           <button
             type="button"
             disabled={testing || !!total || manual}
             onClick={() => void runTest()}
             aria-label={keyword ? `使用 ${keyword} 校验` : "选择书名并校验"}
             title={keyword ? `使用 ${keyword} 校验` : undefined}
-            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-2.5 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[300px]:px-3.5 @min-[340px]:text-sm"
+            className="inline-flex h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-3 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[340px]:text-sm"
           >
             {testing || activeId===source.id ? (
               <>
                 <Loader2 className="hidden size-3.5 shrink-0 animate-spin @min-[280px]:block" />
-                <span className="truncate">校验中…</span>
+                <span>校验中…</span>
               </>
             ) : (
               <>
                 <Play className="hidden size-3.5 shrink-0 @min-[280px]:block" />
-                <span className="truncate">{verifyButtonLabel(keyword)}</span>
+                <span>校验</span>
               </>
             )}
           </button>
@@ -528,32 +529,21 @@ export function SourceDetailPage() {
         {expanded && (
           <div data-test-log className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
             <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                aria-expanded={choices}
-                title={keyword ? `当前检测书名：${keyword}` : "选择检测书名"}
-                onClick={() => { setManaging(false); setDraft(null); setChoices(true); }}
-                className="flex min-w-0 items-center gap-1 py-0.5 text-xs font-medium text-[var(--ux-ink-2)]"
-              >
-                <span className="shrink-0">检测书名</span>
-                <span className="truncate text-[var(--ux-accent)] underline decoration-dotted underline-offset-4">
-                  {truncateTestWord(keyword) || "选择书名"}
-                </span>
-                <ChevronDown className="shrink-0" size={13} />
-              </button>
+              <p className="min-w-0 truncate text-xs font-medium text-[var(--ux-ink-2)]">
+                检测书名 · {truncateTestWord(runningTest ? keyword : (testRes?.keyword || keyword)) || "未选择"}
+              </p>
               {!runningTest && testRes && (
                 <span className="text-[11px] tabular-nums text-[var(--ux-ink-3)]">总耗时 {formatMs(testRes.totalMs)}</span>
               )}
             </div>
             {!runningTest && !testRes ? (
               <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                尚未校验，点击「{verifyButtonLabel(keyword)}」开始。
+                尚未校验，点击「校验」开始。
               </p>
             ) : (
               <>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                  {runningTest ? "正在按顺序检查搜索、详情、目录和正文" : testRes?.summary}
+                  {runningTest ? "正在按顺序检查搜索、详情、目录和正文" : testRes ? verifyResultLabel(testRes.keyword, testRes.ok) : ""}
                 </p>
                 <div className="mt-3 space-y-2">
                   {runningTest
@@ -571,6 +561,20 @@ export function SourceDetailPage() {
                         />
                       ))}
                 </div>
+                {repairResult && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void copyText(repairPrompt(source, repairResult))
+                        .then(() => toast.success("已复制完整修复提示词", "分享前请检查规则内是否还有隐私信息"))
+                        .catch((e) => toast.error("复制失败", cleanError(e)));
+                    }}
+                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--ux-accent-soft)] px-3 text-[11px] font-medium text-[var(--ux-accent)] transition-colors hover:bg-[var(--ux-accent)] hover:text-[var(--ux-on-accent)]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    复制修复提示词
+                  </button>
+                )}
               </>
             )}
           </div>

@@ -36,6 +36,9 @@ pub struct FieldRule {
 #[serde(rename_all = "camelCase")]
 pub struct SearchRule {
     pub url: String,
+    /// Optional WebView transport for sites whose search result is rendered by page scripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<RenderOptions>,
     /// HTTP 方法（默认 GET）。Legado searchUrl 的 `,{"method":"POST"}` 选项转换而来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
@@ -65,6 +68,9 @@ pub struct SearchRule {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BookInfoRule {
+    /// Optional WebView transport for a JavaScript-rendered detail page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<RenderOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<FieldRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,9 @@ pub struct BookInfoRule {
 pub struct TocRule {
     pub list: String,
     pub name: FieldRule,
+    /// Optional WebView transport for a JavaScript-rendered directory page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<RenderOptions>,
     #[serde(default)]
     pub url: Option<FieldRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +162,12 @@ pub struct FrontGuardConfig {
     pub captcha_challenge_path: String,
     #[serde(default = "default_captcha_verify")]
     pub captcha_verify_path: String,
+    /// Optional directory API used by the same native signed session as chapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toc_api_path: Option<String>,
+    /// Requested page size for the directory API; the endpoint may return a smaller cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toc_api_limit: Option<u32>,
 }
 
 impl Default for FrontGuardConfig {
@@ -166,6 +181,8 @@ impl Default for FrontGuardConfig {
             chapter_api_path: default_chapter_api(),
             captcha_challenge_path: default_captcha_challenge(),
             captcha_verify_path: default_captcha_verify(),
+            toc_api_path: None,
+            toc_api_limit: None,
         }
     }
 }

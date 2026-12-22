@@ -7,11 +7,6 @@ export function truncateTestWord(word: string | null | undefined, max = 5): stri
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
 }
 
-export function verifyButtonLabel(word: string | null | undefined): string {
-  const label = truncateTestWord(word);
-  return label ? `使用 ${label} 校验` : "校验";
-}
-
 export function verifyResultLabel(word: string | null | undefined, passed: boolean): string {
   const label = truncateTestWord(word);
   const result = passed ? "通过" : "失败";
