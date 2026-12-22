@@ -280,8 +280,9 @@ export function SourcesPage() {
   return (
     <div ref={listRef} className={restore ? undefined : "page-enter"}>
       <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
+          <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--ux-ink-2)]">导入、校验与管理书源，让搜索与阅读有更多选择</p>
         </div>
         <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
           <button
