@@ -631,6 +631,7 @@ export function SearchPage() {
                               </span>
                             )}
                           </div>
+                          <p className="mt-1 truncate text-[11px] text-[var(--ux-ink-3)]">{it.lastChapter || "—"}</p>
                         </div>
                         <button
                           type="button"

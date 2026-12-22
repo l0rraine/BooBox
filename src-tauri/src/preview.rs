@@ -288,7 +288,34 @@ pub async fn preview_content(
         settings: &settings,
         scheduler: &state.scheduler,
     };
-    let result = engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await?;
+    let result = match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            // 目录预览与阅读页共用同一条番茄正文回退：Android 上网页版第
+            // 10 章后只有试读时改取 App 正文。预览结果只在内存里显示，
+            // 不写阅读进度或正文缓存。
+            #[cfg(target_os = "android")]
+            {
+                if !error.starts_with(engine::WEB_PREVIEW_PREFIX) {
+                    return Err(error);
+                }
+                match state
+                    .fanqie_app
+                    .fetch_preview_chapter(&pending.book.url, chapter)
+                    .await
+                {
+                    Ok(fetched) => fetched,
+                    Err(app_error) => {
+                        return Err(format!("{error}；App 正文回退失败：{app_error}"));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                return Err(error);
+            }
+        }
+    };
     if result.paragraphs.is_empty() {
         return Err("该章没有正文".into());
     }

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useNavigate } from "react-router-dom";
 import { ArrowDownToLine, ArrowLeft, ArrowUpToLine, BookOpen, ChevronLeft, ChevronRight, Crosshair, Loader2, Search, X } from "lucide-react";
 import { motion } from "motion/react";
 import { api } from "@/lib/api";
@@ -35,14 +36,16 @@ const pill = "inline-flex shrink-0 items-center justify-center gap-1 rounded-ful
 const primary = "inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-white disabled:opacity-40";
 
 /**
- * Read-only catalog browser shared by search preview and bookshelf details.
- * Catalog rows are ordered for display only. Preview text comes from the
- * temporary PreviewStore and is never saved to the shelf or reader cache.
+ * Catalog browser shared by search preview and bookshelf details. Rows are
+ * ordered for display only. A saved book's catalog jumps into the reader;
+ * a search candidate's catalog previews text from the temporary PreviewStore
+ * and never writes the shelf or reader cache.
  */
 export function CatalogPreviewSheet({
   open, onClose, bookName, sourceName, author, bookId, sourceId, bookUrl,
   currentIdx, startIdx, closeLabel = "返回", defaultReverse = false,
 }: Props) {
+  const navigate = useNavigate();
   const [catalog, setCatalog] = useState<SourcePreview | null>(null);
   const [issue, setIssue] = useState("");
   const [attempt, retry] = useState(0);
@@ -166,7 +169,15 @@ export function CatalogPreviewSheet({
     setActive(target);
     requestAnimationFrame(() => jumpTo(target));
   };
-  const openTrial = (idx: number) => { setActive(idx); setTrial(idx); };
+  const openChapter = (idx: number) => {
+    if (bookId) {
+      onClose();
+      navigate(`/read/${bookId}?chapter=${idx}`);
+      return;
+    }
+    setActive(idx);
+    setTrial(idx);
+  };
   const jumpToEdge = (edge: "top" | "bottom") => {
     if (!list.current) return;
     list.current.scrollTop = edge === "top" ? 0 : list.current.scrollHeight - list.current.clientHeight;
@@ -209,7 +220,7 @@ export function CatalogPreviewSheet({
           <div ref={list} className="scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-3" onScroll={(e) => setScroll(e.currentTarget.scrollTop)}>
             <div className="relative" style={{ height: filtered.length * ROW }}>
               {filtered.slice(first, first + 36).map((i, offset) => <div key={i} style={{ top: (first + offset) * ROW, height: ROW - 2 }} className={cn("absolute inset-x-0 flex items-center rounded-xl", i === active && "bg-[var(--ux-accent-soft)]")}>
-                <button type="button" onClick={() => openTrial(i)} aria-label={"阅读章节 " + catalog.titles[i]} className="flex h-full min-w-0 flex-1 items-center gap-3 px-3 text-left">
+                <button type="button" onClick={() => openChapter(i)} aria-label={"阅读章节 " + catalog.titles[i]} className="flex h-full min-w-0 flex-1 items-center gap-3 px-3 text-left">
                   <span className={cn("w-10 shrink-0 text-right text-[11px] tabular-nums", i === currentIdx ? accent : muted)}>{i + 1}</span>
                   <span className={cn("min-w-0 flex-1 truncate text-sm", i === active && "font-semibold", i === active && accent)}>{catalog.titles[i]}</span>
                   {i === currentIdx && <span className="shrink-0 text-[11px] text-[var(--ux-accent)]">当前</span>}
@@ -228,15 +239,15 @@ export function CatalogPreviewSheet({
         </div>}
         <footer className="shrink-0 border-t border-[var(--ux-line)] px-4 pb-[max(18px,env(safe-area-inset-bottom))] pt-3">
           {trial === null ? <div className="flex items-center gap-3">
-            <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openTrial(active)}>
+            <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openChapter(active)}>
               <span className={cn("block text-[11px]", failed.has(active) ? "text-[var(--ux-danger)]" : muted)}>点击章节即可阅读</span>
               <span className="mt-1 block truncate text-sm font-semibold">{catalog.titles[active]}</span>
             </button>
-            <button type="button" className={primary} disabled={failed.has(active)} onClick={() => openTrial(active)}><BookOpen className="size-4" />阅读</button>
+            <button type="button" className={primary} disabled={failed.has(active)} onClick={() => openChapter(active)}><BookOpen className="size-4" />阅读</button>
           </div> : <div className="flex items-center justify-between gap-1">
-            <button type="button" className={pill} disabled={trial === 0} onClick={() => openTrial(trial - 1)}><ChevronLeft className="size-4" />上一章</button>
+            <button type="button" className={pill} disabled={trial === 0} onClick={() => openChapter(trial - 1)}><ChevronLeft className="size-4" />上一章</button>
             <button type="button" className={cn(primary, "px-4")} onClick={() => setTrial(null)}>返回目录</button>
-            <button type="button" className={pill} disabled={trial + 1 >= count} onClick={() => openTrial(trial + 1)}>下一章<ChevronRight className="size-4" /></button>
+            <button type="button" className={pill} disabled={trial + 1 >= count} onClick={() => openChapter(trial + 1)}>下一章<ChevronRight className="size-4" /></button>
           </div>}
         </footer>
       </>}
