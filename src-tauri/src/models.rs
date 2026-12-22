@@ -808,7 +808,7 @@ pub struct CacheJob {
     pub updated_at: i64,
 }
 
-/// 书架下拉刷新（全部书籍目录）的进度事件与结果
+/// 书架全部目录刷新（全部书籍目录）的进度事件与结果
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelfRefreshFailure {

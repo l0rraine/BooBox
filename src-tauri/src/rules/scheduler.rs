@@ -29,7 +29,7 @@ pub enum Priority {
     Interactive = 0,
     /// P1：阅读时自动预取后 N 章
     Prefetch = 1,
-    /// P2：刷新目录 / 书架下拉刷新
+    /// P2：刷新目录 / 书架全部目录刷新
     Refresh = 2,
     /// P3：整本批量缓存
     Bulk = 3,

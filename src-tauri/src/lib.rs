@@ -1386,7 +1386,7 @@ async fn get_overview(app: AppHandle, state: State<'_, AppState>) -> Result<AppO
         .map_err(|e| e.to_string())?
 }
 
-/// 书架下拉刷新：按域名分组、同站顺序、单本只刷目录页（1 个请求）。
+/// 书架全部目录刷新：按域名分组、同站顺序、单本只刷目录页（1 个请求）。
 /// 10 分钟内已经同步过且目录非空的书籍默认跳过（force 可强制）。
 async fn refresh_single_book(
     app: &AppHandle,

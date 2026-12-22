@@ -1,6 +1,5 @@
 import { isAndroid } from "@/lib/android";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import {
@@ -38,7 +37,6 @@ function progressPct(b: Book): number {
   return Math.min(100, Math.round(((b.currentChapterIdx + 1) / b.totalChapters) * 100));
 }
 
-const PULL_THRESHOLD = 56;
 const SHELF_REFRESH_KEY = "catalog:shelf-all";
 
 const useShelfRefresh = create<{ busy: boolean }>(() => ({ busy: false }));
@@ -46,60 +44,6 @@ function beginRefresh() {
   if (useShelfRefresh.getState().busy) return false;
   useShelfRefresh.setState({ busy: true });
   return true;
-}
-
-function usePullToRefresh(onRefresh: () => Promise<void>, disabled: boolean) {
-  // Only animate the floating indicator. The book grid stays out of the gesture loop.
-  const pull = useMotionValue(0);
-  const opacity = useTransform(pull, [0, 24], [0, 1]);
-  const start = useRef<{ x: number; y: number; main: HTMLElement } | null>(null);
-  const label = useRef<HTMLSpanElement>(null);
-  const busy = useRef(false);
-  const reset = useCallback(() => {
-    start.current = null;
-    if (pull.get()) animate(pull, 0, { duration: 0.16 });
-  }, [pull]);
-
-  useEffect(() => {
-    if (disabled) reset();
-  }, [disabled, reset]);
-
-  const handlers = {
-    onTouchStart: (e: React.TouchEvent<HTMLDivElement>) => {
-      const main = e.currentTarget.closest("main");
-      if (disabled || busy.current || !main || main.scrollTop > 1 || e.touches.length !== 1) {
-        reset();
-        return;
-      }
-      const touch = e.touches[0];
-      start.current = { x: touch.clientX, y: touch.clientY, main };
-      pull.jump(0);
-      if (label.current) label.current.textContent = "下拉刷新";
-    },
-    onTouchMove: (e: React.TouchEvent) => {
-      const origin = start.current;
-      if (!origin) return;
-      if (disabled || e.touches.length !== 1 || origin.main.scrollTop > 1) return reset();
-      const dy = e.touches[0].clientY - origin.y;
-      const dx = Math.abs(e.touches[0].clientX - origin.x);
-      if (dy < -6 || (dx > 8 && dx > dy)) return reset();
-      const next = Math.min(86, Math.max(0, dy - 6) * 0.5);
-      if (label.current && (next >= PULL_THRESHOLD) !== (pull.get() >= PULL_THRESHOLD)) {
-        label.current.textContent = next >= PULL_THRESHOLD ? "松开刷新" : "下拉刷新";
-      }
-      pull.set(next);
-    },
-    onTouchCancel: reset,
-    onTouchEnd: () => {
-      const ready = start.current && pull.get() >= PULL_THRESHOLD;
-      reset();
-      if (ready && !disabled && !busy.current) {
-        busy.current = true;
-        void onRefresh().finally(() => { busy.current = false; });
-      }
-    },
-  };
-  return { pull, opacity, label, handlers };
 }
 
 export function BookshelfPage() {
@@ -257,7 +201,6 @@ export function BookshelfPage() {
   );
 
   const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
-  const { pull, opacity, label, handlers } = usePullToRefresh(() => doRefresh(false), modalOpen || refreshing);
 
   const rememberShelfPosition = useCallback(() => {
     const main = shelfRef.current?.closest("main");
@@ -382,15 +325,7 @@ export function BookshelfPage() {
 
   return (
     <>
-      <div ref={shelfRef} className="page-enter relative" {...handlers}>
-      <motion.div
-        aria-hidden
-        className="pointer-events-none absolute inset-x-0 -top-10 z-40 mx-auto flex w-fit items-center rounded-full bg-[var(--ux-surface)] px-4 py-2 text-xs font-medium text-[var(--ux-accent)] shadow-md"
-        style={{ y: pull, opacity }}
-      >
-        <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-        <span ref={label}>下拉刷新</span>
-      </motion.div>
+      <div ref={shelfRef} className="page-enter relative">
 
       {/* 顶栏 */}
       <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">

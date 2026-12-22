@@ -152,7 +152,7 @@ export const api = {
   clearCache: (kind?: "all" | "text" | "covers") =>
     call<AppOverview>("clear_cache", { kind: kind ?? null }),
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
-  /** 书架下拉刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
+  /** 书架全部目录刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
   refreshShelf: (force = false, onProgress?: (event: ShelfRefreshEvent) => void) => {
     const progress = new Channel<ShelfRefreshEvent>();
     progress.onmessage = (event) => onProgress?.(event);
