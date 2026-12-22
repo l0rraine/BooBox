@@ -576,28 +576,31 @@ function TtsSection() {
         })}
       </section>
 
-      {isAndroid() && <section className="paper-card mb-3">
-        <div className="flex items-center gap-3 px-5 py-3.5">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
-            <Smartphone className="h-4 w-4" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
-            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
-          </span>
-          <Switch
-            checked={settings.ttsKeepAlive ?? true}
-            onCheckedChange={async (v) => {
-              try {
-                await persistSettings({ ttsKeepAlive: v });
-              } catch (e) {
-                toast.error("保存失败", cleanError(e));
-              }
-            }}
-          />
-        </div>
-      </section>}
-      <ReadingRules />
+      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">通用设置</p>
+      <section className="mb-6 flex flex-col gap-2.5">
+        {isAndroid() && <div className="paper-card">
+          <div className="flex items-center gap-3 px-5 py-3.5">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+              <Smartphone className="h-4 w-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
+              <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
+            </span>
+            <Switch
+              checked={settings.ttsKeepAlive ?? true}
+              onCheckedChange={async (v) => {
+                try {
+                  await persistSettings({ ttsKeepAlive: v });
+                } catch (e) {
+                  toast.error("保存失败", cleanError(e));
+                }
+              }}
+            />
+          </div>
+        </div>}
+        <ReadingRules />
+      </section>
 
       <Sheet open={configOpen} title={providerLabel(provider)+" 设置"}
         onClose={()=>{stopAudition();setShowKey(false);setConfigOpen(false);}}>

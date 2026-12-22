@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { SpellCheck } from "lucide-react";
 import { loadReadings, saveReadings, type ReadingRule } from "@/lib/pronunciation";
 import { toast } from "@/store/toast";
 
@@ -40,7 +41,16 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
   const input = "w-0 flex-1 rounded-lg border border-current/20 bg-transparent px-2 py-2";
   return (
     <>
-      {!onClose && <button className="w-full rounded-xl border border-current/15 p-3 text-left text-sm" onClick={() => {setRules(loadReadings());show(true);}}>多音字纠错 · {rules.length} 条 ›</button>}
+      {!onClose && <button type="button" className="paper-card flex w-full items-center gap-3 px-5 py-4 text-left" onClick={() => {setRules(loadReadings());show(true);}}>
+        <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+          <SpellCheck className="h-4 w-4" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">多音字纠错</span>
+          <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">适用于所有朗读方式，保存后立即生效</span>
+        </span>
+        <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{rules.length} 条 ›</span>
+      </button>}
       <Sheet open={open} title="多音字纠错" onClose={() => {show(false);onClose?.();}}>
         <p className="my-2 text-xs opacity-70">适用于所有朗读方式，保存后立即生效，当前句读音有变化时会重读。例：重庆 → 崇庆。</p>
         <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={regex} onChange={e=>setRegex(e.target.checked)}/>正则替换</label>
