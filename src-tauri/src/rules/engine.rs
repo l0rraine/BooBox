@@ -77,7 +77,14 @@ fn rows<'a>(doc: &'a Html, json: Option<&'a Value>, selector: &str) -> Vec<Row<'
     }
     if let Some(path) = selector.strip_prefix("json:").or_else(|| json.map(|_| selector)) {
         let mut values: Vec<_> = json.into_iter().collect();
-        for part in path.strip_suffix("[*]").unwrap_or(path).split("[*]") {
+        // A trailing [*] marks the final array; each additional [*] selects
+        // one more nested array level. Drop only the trailing empty split
+        // segment so `a[*][*]` becomes ["a", ""] and flattens twice.
+        let mut parts: Vec<_> = path.split("[*]").collect();
+        if parts.last() == Some(&"") {
+            parts.pop();
+        }
+        for part in parts {
             values = values
                 .into_iter()
                 .filter_map(|v| super::extract::json_path_get(v, part.trim_start_matches('.')))
@@ -157,6 +164,224 @@ pub struct FetchedContent {
     pub paragraphs: Vec<String>,
 }
 
+/// Error prefix consumed by the reader UI to open the source's login flow.
+pub const LOGIN_REQUIRED_PREFIX: &str = "bb-login::";
+/// Error prefix for a site that serves only a preview on the web even when
+/// the user is logged in (Fanqie after chapter 10).
+pub const WEB_PREVIEW_PREFIX: &str = "bb-web-preview::";
+
+/// Fanqie's own web login page. Some book sources only mention the login page
+/// inside an unextractable script, so the built-in Fanqie handler can always
+/// fall back to this address.
+pub const FANQIE_WEB_LOGIN_URL: &str = "https://fanqienovel.com/main/writer/login";
+
+fn login_required_error(detail: &str) -> String {
+    format!("{LOGIN_REQUIRED_PREFIX}{detail}")
+}
+
+fn web_preview_error(detail: &str) -> String {
+    format!("{WEB_PREVIEW_PREFIX}{detail}")
+}
+
+pub fn default_login_url(source: &BookSource) -> Option<&'static str> {
+    let host = url::Url::parse(&source.url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))?;
+    (host == "fanqienovel.com" || host.ends_with(".fanqienovel.com"))
+        .then_some(FANQIE_WEB_LOGIN_URL)
+}
+
+/// Older builds cached the short login-gated excerpt that a Fanqie book source
+/// appended to its text. That cache must not hide the current web-preview
+/// explanation, so the reader treats it as stale and fetches the chapter again.
+pub fn cached_content_is_login_gated(source: &BookSource, content: &str) -> bool {
+    if default_login_url(source).is_none() {
+        return false;
+    }
+    ["【未登录：番茄", "只返回片段", "本章是登录后才能阅读的章节"]
+        .iter()
+        .any(|marker| content.contains(marker))
+}
+
+/// Fanqie sets a few different auth-cookie names depending on the login route.
+/// Their presence, rather than the login page's ordinary visitor cookies,
+/// distinguishes a completed login from simply closing the login window.
+pub fn login_cookies_authenticated(source: &BookSource, cookies: &[SavedCookie]) -> bool {
+    if default_login_url(source).is_none() {
+        return !cookies.is_empty();
+    }
+    cookies.iter().any(|cookie| {
+        matches!(
+            cookie.name.as_str(),
+            "sessionid" | "sessionid_ss" | "sid_tt" | "sid_guard"
+        )
+    })
+}
+
+/// Always emit the prefix so the reader shows the login action, even when the
+/// source author did not expose a browser login address. Clicking it either
+/// opens Fanqie's built-in login page or reports that the address is missing.
+fn source_login_required_error(source: &BookSource, detail: &str) -> String {
+    if source.login_url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        || default_login_url(source).is_some()
+    {
+        login_required_error(detail)
+    } else {
+        login_required_error(&format!(
+            "{detail}；该书源尚未配置网页登录地址，请到书源详情填写登录页"
+        ))
+    }
+}
+
+fn json_flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::String(value)) => matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        ),
+        _ => false,
+    }
+}
+
+fn json_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(value) => value
+            .as_u64()
+            .or_else(|| value.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64)),
+        Value::String(value) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn json_positive_number(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|value| value > 0.0),
+        Some(Value::String(value)) => value.trim().parse::<f64>().is_ok_and(|value| value > 0.0),
+        _ => false,
+    }
+}
+
+fn find_chapter_payload(value: &Value) -> Option<&Value> {
+    if let Some(object) = value.as_object() {
+        if object.contains_key("isChapterLock") && object.contains_key("chapterWordNumber") {
+            return Some(value);
+        }
+        for child in object.values() {
+            if let Some(found) = find_chapter_payload(child) {
+                return Some(found);
+            }
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            if let Some(found) = find_chapter_payload(child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn embedded_chapter_payload(text: &str) -> Option<Value> {
+    const MARKER: &str = "__INITIAL_STATE__";
+    let mut cursor = 0;
+    while let Some(relative) = text[cursor..].find(MARKER) {
+        let marker_at = cursor + relative;
+        cursor = marker_at + MARKER.len();
+        let tail = &text[cursor..];
+        let Some(equals) = tail.find('=') else { break };
+        let after_equals = &tail[equals + 1..];
+        let Some(value_offset) = after_equals.find('{').or_else(|| after_equals.find('[')) else {
+            continue;
+        };
+        let start = cursor + equals + 1 + value_offset;
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = values.next() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn page_chapter_payload(text: &str) -> Option<Value> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with(['{', '[']) {
+        if let Ok(value) = serde_json::from_str(trimmed) {
+            return Some(value);
+        }
+    }
+    embedded_chapter_payload(text)
+}
+
+fn visible_html_char_count(html: &str) -> usize {
+    Html::parse_fragment(html)
+        .root_element()
+        .text()
+        .flat_map(str::chars)
+        .filter(|ch| !ch.is_whitespace())
+        .count()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChapterAccess {
+    WebPreview,
+    Paid,
+}
+
+/// Read the locking state issued by Fanqie's own reader payload instead of
+/// trusting text appended by a particular book-source script. The same page
+/// can be turned into many different rule outputs; the server flags and the
+/// declared chapter length are common to all of them.
+fn fanqie_chapter_access(text: &str) -> Option<ChapterAccess> {
+    let payload = page_chapter_payload(text)?;
+    let chapter = find_chapter_payload(&payload)?;
+    let object = chapter.as_object()?;
+    if !json_flag(object.get("isChapterLock")) {
+        return None;
+    }
+    let declared_chars = object.get("chapterWordNumber").and_then(json_u64)?;
+    if declared_chars == 0 {
+        return None;
+    }
+    let returned_chars = object
+        .get("content")
+        .and_then(Value::as_str)
+        .map(visible_html_char_count)
+        .unwrap_or(0);
+    // A chapter can keep isChapterLock=true after signing in while carrying
+    // the full text. Only treat it as a preview when the returned body is
+    // actually a fragment of the length declared by the server.
+    if returned_chars as f64 >= declared_chars as f64 * 0.6 {
+        return None;
+    }
+    let paid = json_positive_number(object.get("needPay"))
+        || json_flag(object.get("isPaidPublication"))
+        || json_flag(object.get("isPaidStory"))
+        || json_flag(object.get("isPaidChapter"));
+    Some(if paid {
+        ChapterAccess::Paid
+    } else {
+        ChapterAccess::WebPreview
+    })
+}
+
+fn is_login_landing_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed
+        .path()
+        .to_ascii_lowercase()
+        .split('/')
+        .any(|segment| {
+            matches!(
+                segment.split('.').next().unwrap_or(segment),
+                "login" | "signin" | "sign-in" | "sign_in" | "passport"
+            )
+        })
+}
+
 fn source_ua(source: &BookSource) -> String {
     source
         .header
@@ -175,6 +400,111 @@ fn encode_key(key: &str, charset: &str) -> String {
     let enc = encoding_rs::Encoding::for_label(charset.trim().as_bytes()).unwrap_or(encoding_rs::UTF_8);
     let (cow, _, _) = enc.encode(key);
     url::form_urlencoded::byte_serialize(&cow).collect()
+}
+
+/// Evaluate the deliberately tiny arithmetic subset accepted in URL templates.
+/// Only `page`, integer literals, parentheses and `+ - *` are allowed. Keep this
+/// parser local instead of evaluating arbitrary JavaScript: search URLs can come
+/// from imported third-party sources.
+fn evaluate_page_expression(input: &str, page: i64) -> Option<i64> {
+    struct Parser<'a> {
+        input: &'a [u8],
+        pos: usize,
+        page: i64,
+    }
+
+    impl Parser<'_> {
+        fn skip_ws(&mut self) {
+            while self.input.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
+                self.pos += 1;
+            }
+        }
+
+        fn add_sub(&mut self) -> Option<i64> {
+            let mut value = self.mul()?;
+            loop {
+                self.skip_ws();
+                match self.input.get(self.pos).copied() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        value = value.checked_add(self.mul()?)?;
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        value = value.checked_sub(self.mul()?)?;
+                    }
+                    _ => return Some(value),
+                }
+            }
+        }
+
+        fn mul(&mut self) -> Option<i64> {
+            let mut value = self.unary()?;
+            loop {
+                self.skip_ws();
+                if self.input.get(self.pos) == Some(&b'*') {
+                    self.pos += 1;
+                    value = value.checked_mul(self.unary()?)?;
+                } else {
+                    return Some(value);
+                }
+            }
+        }
+
+        fn unary(&mut self) -> Option<i64> {
+            self.skip_ws();
+            match self.input.get(self.pos).copied() {
+                Some(b'-') => {
+                    self.pos += 1;
+                    self.unary()?.checked_neg()
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    self.unary()
+                }
+                _ => self.primary(),
+            }
+        }
+
+        fn primary(&mut self) -> Option<i64> {
+            self.skip_ws();
+            if self.input.get(self.pos) == Some(&b'(') {
+                self.pos += 1;
+                let value = self.add_sub()?;
+                self.skip_ws();
+                if self.input.get(self.pos) != Some(&b')') {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(value);
+            }
+            if self.input[self.pos..].starts_with(b"page") {
+                let end = self.pos + 4;
+                if end == self.input.len()
+                    || !(self.input[end].is_ascii_alphanumeric() || self.input[end] == b'_')
+                {
+                    self.pos = end;
+                    return Some(self.page);
+                }
+            }
+            let start = self.pos;
+            while self.input.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if start == self.pos {
+                return None;
+            }
+            std::str::from_utf8(&self.input[start..self.pos])
+                .ok()?
+                .parse::<i64>()
+                .ok()
+        }
+    }
+
+    let mut parser = Parser { input: input.as_bytes(), pos: 0, page };
+    let value = parser.add_sub()?;
+    parser.skip_ws();
+    (parser.pos == parser.input.len()).then_some(value)
 }
 
 // Recognize the common Legado path template without evaluating arbitrary expressions.
@@ -200,6 +530,20 @@ fn render_template_with_key(tpl: &str, encoded_key: &str, key: &str, page: Optio
                 });
                 let suffix = if number > 1 { format!("/{number}") } else { String::new() };
                 out = PAGE_SUFFIX.replace_all(&out, suffix.as_str()).into_owned();
+            }
+        }
+        if let Ok(number) = p.parse::<i64>() {
+            if out.contains("{{") {
+                static PAGE_NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r"\{\{\s*([^{}]*?)\s*\}\}").unwrap()
+                });
+                out = PAGE_NUMBER
+                    .replace_all(&out, |caps: &regex::Captures| {
+                        evaluate_page_expression(&caps[1], number)
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| caps[0].to_string())
+                    })
+                    .into_owned();
             }
         }
     }
@@ -1282,6 +1626,16 @@ fn parse_content_page(
     title_hint: &str,
     js: &Session,
 ) -> Result<ContentPageParts, String> {
+    if let Some(access) = fanqie_chapter_access(&page.text) {
+        return Err(match access {
+            ChapterAccess::WebPreview => web_preview_error(
+                "番茄网页版第10章以后只提供试读片段，登录网页版也不能解锁。请换源阅读，或使用番茄 App。",
+            ),
+            ChapterAccess::Paid => {
+                "本章是付费章节，登录无法解锁；当前书源没有提供购买后的正文。".into()
+            }
+        });
+    }
     let doc = Html::parse_document(&page.text);
 
     let json = page_json(page);
@@ -1367,7 +1721,23 @@ async fn chapter_page(
     priority: Priority,
 ) -> Result<FetchedPage, String> {
     let Some(options) = &source.content.render else {
-        return get_html_with_priority(ctx, source, url, priority).await;
+        let page = match get_html_with_priority(ctx, source, url, priority).await {
+            Ok(page) => page,
+            Err(error)
+                if source.login_url.as_deref().is_some_and(|url| !url.trim().is_empty())
+                    && error.contains("HTTP 401") =>
+            {
+                return Err(login_required_error("本章需要登录后访问。"));
+            }
+            Err(error) => return Err(error),
+        };
+        if page.final_url != url && is_login_landing_url(&page.final_url) {
+            return Err(source_login_required_error(
+                source,
+                "本章跳转到了登录页，需要登录后阅读。",
+            ));
+        }
+        return Ok(page);
     };
     let _web = ctx.scheduler.web_slot().await;
     let permit = ctx.scheduler.acquire(url, priority).await?;
@@ -2082,10 +2452,20 @@ mod tests {
         let doc = Html::parse_document("");
         let v = serde_json::json!({"data":[{"title":"小城"},{"title":"大海"}]});
         let grouped = serde_json::json!({"volumes":[{"items":[1,2]},{"items":[3]}]});
+        let nested = serde_json::json!({"data":{"chapterListWithVolume":[[{"title":"一"},{"title":"二"}],[{"title":"三"}]]}});
         assert_eq!(
             rows(&doc, Some(&grouped), "json:$.volumes[*].items[*]").len(),
             3
         );
+        let chapters = rows(&doc, Some(&nested), "json:$.data.chapterListWithVolume[*][*]");
+        assert_eq!(chapters.len(), 3);
+        let title = FieldRule {
+            kind: ExtractKind::Json,
+            expr: "title".into(),
+            ..Default::default()
+        };
+        assert_eq!(chapters[0].field(&title, &doc, ""), "一");
+        assert_eq!(chapters[2].field(&title, &doc, ""), "三");
         let rows = rows(&doc, Some(&v), "json:$.data[*]");
         assert_eq!(rows.len(), 2);
         let rule = FieldRule {
@@ -2132,6 +2512,189 @@ mod tests {
         assert_eq!(render_template(tpl,"a",Some("3")), "/search/a/3.html");
         assert!(check_search_template(&render_template("{{unknown(key)}}", "x", Some("1"))).is_err());
         assert!(check_search_template(&render_template("{{key}}", "{{x}}", Some("1"))).is_ok());
+    }
+
+    #[test]
+    fn numeric_page_expressions_are_checked_and_rendered() {
+        assert_eq!(evaluate_page_expression("(page-1)*10", 1), Some(0));
+        assert_eq!(evaluate_page_expression(" (page - 1) * 10 + 5 ", 4), Some(35));
+        assert_eq!(evaluate_page_expression("-2 * (page + 1)", 2), Some(-6));
+        for bad in ["page / 2", "page % 2", "Math.max(page, 1)", "page + x", "1 ** 2", ""] {
+            assert_eq!(evaluate_page_expression(bad, 1), None, "{bad}");
+        }
+
+        let rendered = render_template(
+            "https://example.org/search?offset={{(page-1)*10}}&q={{key}}",
+            "番茄",
+            Some("1"),
+        );
+        assert_eq!(rendered, "https://example.org/search?offset=0&q=%E7%95%AA%E8%8C%84");
+        assert_eq!(render_template("?offset={{(page-1)*10}}", "x", Some("4")), "?offset=30");
+        assert!(check_search_template(&render_template("?offset={{page/2}}", "x", Some("1"))).is_err());
+    }
+
+    #[test]
+    fn reads_fanqie_chapter_access_from_page_data() {
+        let state = |lock: bool, paid: bool, returned: &str, declared: &str| {
+            format!(
+                "<html><script>window.__INITIAL_STATE__ = {};</script></html>",
+                serde_json::json!({
+                    "reader": {
+                        "chapterData": {
+                            "isChapterLock": lock,
+                            "chapterWordNumber": declared,
+                            "needPay": if paid { 1 } else { 0 },
+                            "isPaidPublication": false,
+                            "isPaidStory": false,
+                            "content": format!("<p>{returned}</p>"),
+                        }
+                    }
+                })
+            )
+        };
+
+        // Locked and visibly shorter than the length declared by the server:
+        // the count comes from the raw chapter payload, not a script message.
+        let excerpt = state(true, false, &"翻".repeat(40), "2321");
+        assert_eq!(
+            fanqie_chapter_access(&excerpt),
+            Some(ChapterAccess::WebPreview)
+        );
+        assert!(!excerpt.contains("只返回片段"));
+
+        // The same lock flag can remain set for a signed-in reader. A complete
+        // body must still pass, otherwise the reader would loop on login.
+        let complete = state(true, false, &"翻".repeat(2321), "2321");
+        assert_eq!(fanqie_chapter_access(&complete), None);
+        let public = state(false, false, &"翻".repeat(40), "2321");
+        assert_eq!(fanqie_chapter_access(&public), None);
+
+        let paid = state(true, true, &"翻".repeat(40), "2321");
+        assert_eq!(fanqie_chapter_access(&paid), Some(ChapterAccess::Paid));
+        // Site APIs sometimes serialize these fields as strings.
+        let string_flags = serde_json::json!({
+            "data": { "chapterData": {
+                "isChapterLock": "true",
+                "chapterWordNumber": "2321",
+                "needPay": "0",
+                "isPaidPublication": "false",
+                "isPaidStory": "false",
+                "content": format!("<p>{}</p>", "翻".repeat(40))
+            } }
+        })
+        .to_string();
+        assert_eq!(
+            fanqie_chapter_access(&string_flags),
+            Some(ChapterAccess::WebPreview)
+        );
+        assert_eq!(
+            fanqie_chapter_access("<p>【未登录：番茄网页端只返回片段】</p>"),
+            None
+        );
+    }
+
+    #[test]
+    fn login_action_works_with_builtin_fanqie_address_and_detects_redirects() {
+        let (source, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "需要登录的站点",
+            "bookSourceUrl": "https://example.org",
+            "loginUrl": "https://example.org/account/login"
+        }))
+        .unwrap();
+        assert!(
+            source_login_required_error(&source, "需要登录")
+                .starts_with(LOGIN_REQUIRED_PREFIX)
+        );
+
+        let (other, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "没有网页登录的站点",
+            "bookSourceUrl": "https://example.org"
+        }))
+        .unwrap();
+        let other_error = source_login_required_error(&other, "需要登录");
+        assert!(other_error.starts_with(LOGIN_REQUIRED_PREFIX));
+        assert!(other_error.contains("尚未配置网页登录地址"));
+
+        let (fanqie, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "没有写登录地址的番茄书源",
+            "bookSourceUrl": "https://fanqienovel.com"
+        }))
+        .unwrap();
+        assert_eq!(default_login_url(&fanqie), Some(FANQIE_WEB_LOGIN_URL));
+        assert!(source_login_required_error(&fanqie, "需要登录")
+            .starts_with(LOGIN_REQUIRED_PREFIX));
+        assert!(is_login_landing_url("https://example.org/user/login?next=/reader/1"));
+        assert!(is_login_landing_url("https://example.org/signin.php"));
+        assert!(!is_login_landing_url("https://example.org/reader/login-guide"));
+    }
+
+    #[test]
+    fn stale_fanqie_login_excerpts_are_not_served_from_cache() {
+        let (fanqie, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "番茄小说",
+            "bookSourceUrl": "https://fanqienovel.com"
+        }))
+        .unwrap();
+        assert!(cached_content_is_login_gated(
+            &fanqie,
+            "正文\n\n【未登录：番茄网页端第10章以后只返回片段。】"
+        ));
+        assert!(cached_content_is_login_gated(
+            &fanqie,
+            "本章是登录后才能阅读的章节，站点只返回了部分内容。"
+        ));
+        // Ordinary prose must not be mistaken for a stale login notice.
+        assert!(!cached_content_is_login_gated(
+            &fanqie,
+            "他笑着说：你登录后才能阅读这一章。"
+        ));
+
+        let (other, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "其他站点",
+            "bookSourceUrl": "https://example.org"
+        }))
+        .unwrap();
+        assert!(!cached_content_is_login_gated(
+            &other,
+            "【未登录：番茄网页端第10章以后只返回片段。】"
+        ));
+    }
+
+    #[test]
+    fn fanqie_login_requires_an_authentication_cookie() {
+        let (fanqie, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "番茄小说",
+            "bookSourceUrl": "https://fanqienovel.com"
+        }))
+        .unwrap();
+        let visitor = SavedCookie {
+            name: "ttwid".into(),
+            value: "visitor".into(),
+            domain: "fanqienovel.com".into(),
+            path: Some("/".into()),
+            origin: "login".into(),
+            saved_at: 1,
+        };
+        assert!(!login_cookies_authenticated(&fanqie, &[visitor.clone()]));
+        let mut session = visitor;
+        session.name = "sessionid".into();
+        session.value = "authenticated".into();
+        assert!(login_cookies_authenticated(&fanqie, &[session]));
+
+        let (other, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "其他站点",
+            "bookSourceUrl": "https://example.org"
+        }))
+        .unwrap();
+        let visitor = SavedCookie {
+            name: "sid".into(),
+            value: "1".into(),
+            domain: "example.org".into(),
+            path: Some("/".into()),
+            origin: "login".into(),
+            saved_at: 1,
+        };
+        assert!(login_cookies_authenticated(&other, &[visitor]));
     }
 
     #[test]

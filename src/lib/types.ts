@@ -141,6 +141,8 @@ export interface SavedCookie {
   name: string;
   value: string;
   domain?: string;
+  /** Cookie 的 Path；旧记录没有时按根路径处理 */
+  path?: string;
   /** login（网页登录）| cloudflare（Cloudflare 验证放行） */
   origin?: string;
   savedAt?: number;

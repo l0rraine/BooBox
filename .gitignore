@@ -8,6 +8,8 @@ dist-ssr
 
 # Rust / Tauri
 src-tauri/target
+src-tauri/fanqie-lite/target
+src-tauri/fanqie-lite/Cargo.lock
 src-tauri/gen/android/.gradle
 src-tauri/gen/android/build
 src-tauri/gen/android/app/build

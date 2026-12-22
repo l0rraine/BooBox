@@ -203,6 +203,9 @@ pub struct SavedCookie {
     /// 归属域名（host 或 .example.com）
     #[serde(default)]
     pub domain: String,
+    /// Cookie 的 Path。旧数据没有该字段时按 `/` 处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// 来源：login（网页登录）| cloudflare（Cloudflare 验证放行）
     #[serde(default)]
     pub origin: String,

@@ -28,9 +28,29 @@ export function unreadBadgeText(unread: number): string | null {
   return String(unread);
 }
 
+const LOGIN_REQUIRED_PREFIX = "bb-login::";
+const WEB_PREVIEW_PREFIX = "bb-web-preview::";
+
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err ?? "未知错误")).replace(/^Error:\s*/i, "").trim();
+}
+
+/** A chapter fetch explicitly reported that the source needs a fresh login. */
+export function loginRequiredMessage(err: unknown): string | null {
+  const text = errorText(err);
+  if (!text.startsWith(LOGIN_REQUIRED_PREFIX)) return null;
+  return text.slice(LOGIN_REQUIRED_PREFIX.length).trim() || "需要登录后才能继续阅读。";
+}
+
+/** The site serves only a preview on the web and logging in cannot unlock it. */
+export function webPreviewMessage(err: unknown): string | null {
+  const text = errorText(err);
+  if (!text.startsWith(WEB_PREVIEW_PREFIX)) return null;
+  return text.slice(WEB_PREVIEW_PREFIX.length).trim() || "该章节只提供网页试读片段，请换源阅读。";
+}
+
 export function cleanError(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err ?? "未知错误");
-  return text.replace(/^Error:\s*/i, "").trim() || "未知错误";
+  return loginRequiredMessage(err) ?? webPreviewMessage(err) ?? (errorText(err) || "未知错误");
 }
 
 export function clamp(n: number, min: number, max: number): number {

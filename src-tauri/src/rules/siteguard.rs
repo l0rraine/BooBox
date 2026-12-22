@@ -10,6 +10,7 @@ use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -34,6 +35,9 @@ pub struct GuardRuntime {
     /// 浏览器数据通道 fetch 结果（插件命令 guard_fetch_result 写入）
     pub fetch_result: Mutex<Option<Value>>,
     pub verification_wait: Mutex<Option<(u64, bool)>>,
+    /// Android login banner button: the page explicitly asked us to collect
+    /// cookies now instead of waiting for the user to press Back.
+    pub login_done: AtomicBool,
     /// 同一时间只允许一个登录 / 验证 / 数据抓取流程
     pub lock: tokio::sync::Mutex<()>,
 }
@@ -44,6 +48,7 @@ impl GuardRuntime {
             probe: Mutex::new(None),
             fetch_result: Mutex::new(None),
             verification_wait: Mutex::new(None),
+            login_done: AtomicBool::new(false),
             lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -141,6 +146,20 @@ pub fn domain_matches(cookie_domain: &str, host: &str) -> bool {
     host == d || host.ends_with(&format!(".{}", d))
 }
 
+pub(crate) fn normalized_cookie_path(path: Option<&str>) -> &str {
+    path.map(str::trim)
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or("/")
+}
+
+fn cookie_path_matches(path: Option<&str>, request_path: &str) -> bool {
+    let cookie_path = normalized_cookie_path(path);
+    request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+
 fn push_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
     let name = name.trim();
     if name.is_empty() {
@@ -184,7 +203,7 @@ pub fn cookie_header_for(jar: &Jar, source: &BookSource, url: &Url) -> String {
         if c.name.is_empty() {
             continue;
         }
-        if domain_matches(&c.domain, &host) {
+        if domain_matches(&c.domain, &host) && cookie_path_matches(c.path.as_deref(), url.path()) {
             push_pair(&mut pairs, &c.name, &c.value);
         }
     }
@@ -440,10 +459,60 @@ fn snapshot_from_cookies(
                 name: c.name().to_string(),
                 value: c.value().to_string(),
                 domain,
+                path: c.path().map(str::to_string),
                 origin: kind.as_str().to_string(),
                 saved_at: now,
             }
         })
+        .collect()
+}
+
+fn merge_cookie_snapshot(target: &mut Vec<SavedCookie>, incoming: impl IntoIterator<Item = SavedCookie>) {
+    for cookie in incoming {
+        let existing = target.iter_mut().find(|old| {
+            old.domain.eq_ignore_ascii_case(&cookie.domain)
+                && old.name.eq_ignore_ascii_case(&cookie.name)
+                && normalized_cookie_path(old.path.as_deref())
+                    == normalized_cookie_path(cookie.path.as_deref())
+        });
+        if let Some(existing) = existing {
+            *existing = cookie;
+        } else {
+            target.push(cookie);
+        }
+    }
+}
+
+fn snapshot_site_cookies(
+    view: &tauri::Webview,
+    host: &str,
+    url: &Url,
+    kind: GuardKind,
+) -> Vec<SavedCookie> {
+    #[cfg(desktop)]
+    {
+        if kind == GuardKind::Login {
+            // Login may finish on a different path or subdomain than the URL we
+            // opened. cookies_for_url(login_url) misses path-scoped cookies that
+            // the reader would use, so desktop reads the shared store and keeps
+            // every cookie belonging to this site.
+            if let Ok(list) = view.cookies() {
+                let mut all = snapshot_from_cookies(&list, host, kind);
+                all.retain(|cookie| domain_matches(&cookie.domain, host));
+                if !all.is_empty() {
+                    return all;
+                }
+            }
+        }
+    }
+    // Android's all-cookie API is unsupported. Collect the cookies visible to
+    // the current URL; the guard loop accumulates what it sees after redirects.
+    view.cookies_for_url(url.clone())
+        .ok()
+        .map(|list| snapshot_from_cookies(&list, host, kind))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cookie| domain_matches(&cookie.domain, host))
         .collect()
 }
 
@@ -497,6 +566,118 @@ const PROBE_SCRIPT: &str = r#"
   } catch (e) {}
 })();
 "#;
+
+/// Login-only page helper. The site's viewport is locked to `user-scalable=0`,
+/// so on narrow windows give the login form a way to fit and zoom. It also
+/// focuses the first visible input on desktop. Deliberately does not poll the
+/// DOM: the old probe continuously serialized the whole page and could stall
+/// the slider verification.
+const LOGIN_PAGE_SCRIPT: &str = r##"
+(function () {
+  try {
+    if (window.top !== window) return;
+    if (window.__bbLoginPageReady) return;
+    window.__bbLoginPageReady = true;
+    var zoom = 1;
+    var label = null;
+    var booted = false;
+
+    function applyZoom(value) {
+      if (!document.body) return;
+      zoom = Math.max(0.25, Math.min(2.5, Math.round(value * 100) / 100));
+      document.body.style.zoom = String(zoom);
+      if (label) label.textContent = Math.round(zoom * 100) + '%';
+    }
+
+    function fitToWidth() {
+      var body = document.body;
+      if (!body) return;
+      var previous = body.style.zoom;
+      body.style.zoom = '1';
+      var width = Math.max(document.documentElement.scrollWidth || 0, body.scrollWidth || 0, 1);
+      // Fanqie's login card has a fixed 428px width inside an overflow-hidden
+      // page: document.scrollWidth stays at the viewport width on phones even
+      // though the card is clipped. Measure the visible form itself too.
+      var forms = document.querySelectorAll('form');
+      for (var i = 0; i < forms.length; i++) {
+        var rect = forms[i].getBoundingClientRect();
+        if (rect.width > width && rect.height > 0) width = rect.width;
+      }
+      var viewport = document.documentElement.clientWidth || window.innerWidth || 1;
+      body.style.zoom = previous;
+      applyZoom(width > viewport + 1 ? viewport / width : 1);
+    }
+
+    function makeButton(root, text, title, handler) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      button.title = title;
+      button.setAttribute('aria-label', title);
+      button.addEventListener('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        handler();
+      });
+      root.appendChild(button);
+    }
+
+    function addControls() {
+      if (document.getElementById('bb-login-zoom-root')) return;
+      var host = document.createElement('div');
+      host.id = 'bb-login-zoom-root';
+      host.style.cssText = 'display:block!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;position:fixed;right:10px;bottom:calc(120px + env(safe-area-inset-bottom,0px));z-index:2147483647;';
+      var root = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+      var style = document.createElement('style');
+      style.textContent = '.wrap{display:flex;align-items:center;gap:2px;background:rgba(17,17,20,.92);color:#fff;border-radius:12px;padding:3px;box-shadow:0 4px 18px rgba(0,0,0,.28);font:600 12px system-ui,-apple-system,sans-serif;user-select:none}.wrap button{appearance:none;border:0;background:transparent;color:#fff;min-width:34px;height:34px;border-radius:9px;padding:0 8px;font:600 16px/1 system-ui;cursor:pointer}.wrap button:active{background:rgba(255,255,255,.18)}.pct{min-width:44px;text-align:center;font:600 12px system-ui;font-variant-numeric:tabular-nums}';
+      root.appendChild(style);
+      var wrap = document.createElement('div');
+      wrap.className = 'wrap';
+      makeButton(wrap, '−', '缩小', function () { applyZoom(zoom - 0.1); });
+      label = document.createElement('span');
+      label.className = 'pct';
+      label.textContent = '100%';
+      wrap.appendChild(label);
+      makeButton(wrap, '＋', '放大', function () { applyZoom(zoom + 0.1); });
+      makeButton(wrap, '适宽', '缩至屏幕宽度', fitToWidth);
+      root.appendChild(wrap);
+      (document.documentElement || document.body).appendChild(host);
+    }
+
+    function focusLogin() {
+      if (/Android|Mobi/i.test(navigator.userAgent || '')) return;
+      var inputs = document.querySelectorAll('input');
+      for (var i = 0; i < inputs.length; i++) {
+        var input = inputs[i];
+        var type = (input.type || 'text').toLowerCase();
+        if (type === 'hidden' || type === 'checkbox' || type === 'radio' || input.disabled) continue;
+        var rect = input.getBoundingClientRect();
+        if (rect.width < 24 || rect.height < 12) continue;
+        try { input.focus({ preventScroll: false }); } catch (e) { try { input.focus(); } catch (_) {} }
+        return;
+      }
+    }
+
+    function boot() {
+      if (booted || !document.body) return;
+      booted = true;
+      var viewport = document.querySelector('meta[name="viewport"]');
+      if (viewport) viewport.setAttribute('content', 'width=device-width,initial-scale=1,minimum-scale=0.5,maximum-scale=5,user-scalable=yes');
+      addControls();
+      fitToWidth();
+      setTimeout(focusLogin, 250);
+      setTimeout(focusLogin, 900);
+    }
+
+    if (document.readyState === 'complete' || document.readyState === 'interactive') {
+      setTimeout(boot, 120);
+    } else {
+      document.addEventListener('DOMContentLoaded', function () { setTimeout(boot, 120); }, { once: true });
+    }
+    setTimeout(boot, 2000);
+  } catch (e) {}
+})();
+"##;
 
 /// 从探针数据中计算 Turnstile 复选框的点击位置（CSS 像素，相对页面左上角）。
 /// 只在识别到标准尺寸的 Turnstile 挂件（约 300x65）时返回坐标，避免误点。
@@ -605,11 +786,27 @@ pub async fn run_guard(
     // 注意：不能用 .user_agent() 给守卫窗口单独设 UA —— WebView2 不允许同一用户数据目录下
     // 用不同的环境选项创建第二个环境（会报 0x8007139F）。守卫窗口沿用主窗口的
     // WebView2 环境（同一份默认 UA）与同一份浏览器参数，渲染进程复用后 Cookie 也落在同一存储里。
+    let page_script = if kind == GuardKind::Login { LOGIN_PAGE_SCRIPT } else { PROBE_SCRIPT };
     let mut builder = tauri::WebviewWindowBuilder::new(app, GUARD_LABEL, WebviewUrl::External(parsed.clone()))
         .title(&title)
         .inner_size(560.0, 800.0)
         .center()
-        .initialization_script(PROBE_SCRIPT);
+        .initialization_script(page_script);
+    if kind == GuardKind::Login {
+        // Desktop WebView2 supports browser-level zoom for the login page.
+        let app_for_popup = app.clone();
+        builder = builder.zoom_hotkeys_enabled(true).on_new_window(move |url, _| {
+            // Tauri's desktop window does not manage a script-opened popup for
+            // this short-lived guard. Keep a verification/login popup in the
+            // same WebView so its page remains observable and interactive.
+            if matches!(url.scheme(), "http" | "https") {
+                if let Some(win) = app_for_popup.get_webview_window(GUARD_LABEL) {
+                    let _ = win.navigate(url);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        });
+    }
     #[cfg(windows)]
     {
         let main_args = app
@@ -650,6 +847,16 @@ pub async fn run_guard(
         let Some(win) = app.get_webview_window(GUARD_LABEL) else {
             match kind {
                 GuardKind::Login => {
+                    // The guard window can disappear before its last cookie is
+                    // polled. The main window shares WebView2's cookie store,
+                    // so take one final all-path snapshot there.
+                    if let Some(main) = app.get_webview_window("main") {
+                        let main_view: &tauri::Webview = main.as_ref();
+                        merge_cookie_snapshot(
+                            &mut snapshot,
+                            snapshot_site_cookies(main_view, &host, &parsed, kind),
+                        );
+                    }
                     if snapshot.is_empty() {
                         return Err("登录窗口已关闭，但没有采集到任何 Cookie".into());
                     }
@@ -681,15 +888,10 @@ pub async fn run_guard(
         }
 
         let wv: &tauri::Webview = win.as_ref();
-        match wv.cookies_for_url(parsed.clone()) {
-            Ok(list) => {
-                let snap = snapshot_from_cookies(&list, &host, kind);
-                if !snap.is_empty() {
-                    snapshot = snap;
-                }
-            }
-            Err(_) => {}
-        }
+        merge_cookie_snapshot(
+            &mut snapshot,
+            snapshot_site_cookies(wv, &host, &parsed, kind),
+        );
 
         if matches!(kind, GuardKind::Cloudflare | GuardKind::Site) && cleared_at.is_none() {
             let probe = rt.probe.lock().ok().and_then(|p| p.clone());
@@ -791,6 +993,7 @@ pub async fn run_guard(
     _ua: &str,
 ) -> Result<GuardOutcome, String> {
     let _permit = rt.lock.lock().await;
+    rt.login_done.store(false, Ordering::SeqCst);
     let host = host_of(url);
     let main = app
         .get_webview_window("main")
@@ -830,20 +1033,34 @@ pub async fn run_guard(
     let mut snapshot: Vec<SavedCookie> = Vec::new();
     let mut cleared_at: Option<std::time::Instant> = None;
     let mut last_banner: Option<std::time::Instant> = None;
+    let mut last_login_script_url = String::new();
 
     let result: Result<Vec<SavedCookie>, String> = loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        // 定时注入浮动提示条（页面跳转后会丢失，所以循环注入）
-        if last_banner.map(|t| t.elapsed() > Duration::from_millis(1400)).unwrap_or(true) {
+        let cur = view.url().map(|u| u.to_string()).unwrap_or_default();
+        let cur_host = host_of(&cur);
+        if kind == GuardKind::Login {
+            // 登录页只注入一次说明和缩放控件。验证码弹出后不要再反复改 DOM，
+            // 否则拖拽中的滑块可能被重排或重复执行的脚本打断。
+            if same_site_host(&cur_host, &host) && cur != last_login_script_url {
+                let _ = view.eval(LOGIN_PAGE_SCRIPT);
+                let _ = view.eval(login_banner_script(
+                    "完成登录后点右侧按钮（或按返回键）",
+                ));
+                last_login_script_url = cur.clone();
+                last_banner = Some(std::time::Instant::now());
+            }
+        } else if last_banner.map(|t| t.elapsed() > Duration::from_millis(1400)).unwrap_or(true) {
+            // 定时注入浮动提示条（页面跳转后会丢失，所以循环注入）
             let msg = match kind {
-                GuardKind::Login => "请在当前页面完成登录，然后按系统返回键回到 BooBox，登录状态会自动保存",
                 GuardKind::Cloudflare => {
                     "正在等待 Cloudflare 验证通过，通过后会自动返回 BooBox；如出现验证框请点一下"
                 }
                 GuardKind::Site => {
                     "请在当前页面完成站点验证（拖动滑块 / 勾选复选框），通过后会自动返回 BooBox"
                 }
+                GuardKind::Login => unreachable!(),
             };
             let _ = view.eval(format!("{}", banner_script(msg)));
             last_banner = Some(std::time::Instant::now());
@@ -856,13 +1073,20 @@ pub async fn run_guard(
                 r#"(function(){try{if(window.top!==window)return;var html=document.documentElement?document.documentElement.innerHTML:'';var title=document.title||'';var challenge=title.toLowerCase().indexOf('just a moment')>=0||title.indexOf('请稍候')>=0||title.indexOf('稍等')>=0||html.indexOf('challenges.cloudflare.com')>=0||html.indexOf('cf-chl')>=0||html.indexOf('challenge-platform')>=0||html.indexOf('cf-turnstile')>=0;var rect=null;var ifr=document.querySelector('iframe[src*="challenges.cloudflare.com"]');if(ifr){var r=ifr.getBoundingClientRect();if(r.width>50&&r.height>20){rect={x:r.left,y:r.top,w:r.width,h:r.height};}}var payload={title:title,challenge:challenge,rect:rect,href:location.href,ua:navigator.userAgent||'',ts:Date.now()};try{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_probe',{payload:payload}).catch(function(){});}catch(e){}}catch(e){}})();"#,
             );
         }
-        let cur = view.url().map(|u| u.to_string()).unwrap_or_default();
-        let cur_host = host_of(&cur);
-        if let Ok(list) = view.cookies_for_url(parsed.clone()) {
-            let snap = snapshot_from_cookies(&list, &host, kind);
-            if !snap.is_empty() {
-                snapshot = snap;
+        if kind == GuardKind::Login {
+            if let Ok(current_url) = Url::parse(&cur) {
+                if same_site_host(&host_of(&cur), &host) {
+                    merge_cookie_snapshot(
+                        &mut snapshot,
+                        snapshot_site_cookies(view, &host, &current_url, kind),
+                    );
+                }
             }
+        } else {
+            merge_cookie_snapshot(
+                &mut snapshot,
+                snapshot_site_cookies(view, &host, &parsed, kind),
+            );
         }
         let back_in_app = cur_host == app_host && started.elapsed() > Duration::from_millis(1800);
 
@@ -891,6 +1115,12 @@ pub async fn run_guard(
                 }
             }
             GuardKind::Login => {
+                if rt.login_done.load(Ordering::SeqCst) {
+                    if snapshot.is_empty() {
+                        break Err("已请求获取登录状态，但没有采集到任何 Cookie".into());
+                    }
+                    break Ok(snapshot.clone());
+                }
                 if back_in_app {
                     if snapshot.is_empty() {
                         break Err("已返回应用，但没有采集到任何 Cookie".into());
@@ -1345,6 +1575,17 @@ fn banner_script(msg: &str) -> String {
     )
 }
 
+/// Android login banner with a button that asks Rust to collect cookies right
+/// away. Pressing Back still works as before.
+#[cfg(not(desktop))]
+fn login_banner_script(msg: &str) -> String {
+    let escaped = msg.replace('\\', "\\\\").replace('\'', "\\'");
+    format!(
+        r#"(function(){{try{{if(window.top!==window)return;var id='bb-guard-banner';var el=document.getElementById(id);if(!el){{el=document.createElement('div');el.id=id;el.style.cssText='position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:10px 12px;background:rgba(17,17,20,0.94);color:#fff;font:14px/1.5 system-ui,-apple-system,sans-serif;text-align:center;pointer-events:none;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;';if(document.body){{document.body.appendChild(el);}}}}el.style.pointerEvents='none';el.style.display='flex';var text=document.getElementById('bb-guard-banner-text');if(!text){{text=document.createElement('span');text.id='bb-guard-banner-text';el.appendChild(text);}}text.textContent='{}';var btn=document.getElementById('bb-guard-login-done');if(!btn){{btn=document.createElement('button');btn.id='bb-guard-login-done';btn.type='button';btn.textContent='获取登录状态';btn.style.cssText='pointer-events:auto;display:inline-flex;align-items:center;justify-content:center;appearance:none;border:0;border-radius:10px;padding:8px 14px;background:#fff;color:#18181b;font:600 13px/1.2 system-ui,-apple-system,sans-serif;cursor:pointer;';btn.addEventListener('click',function(event){{event.preventDefault();event.stopPropagation();if(btn.disabled)return;btn.disabled=true;btn.textContent='正在获取…';try{{window.__TAURI_INTERNALS__.invoke('plugin:bbguard|guard_login_done',{{}}).catch(function(){{btn.disabled=false;btn.textContent='获取登录状态';}});}}catch(e){{btn.disabled=false;btn.textContent='获取登录状态';}}}});el.appendChild(btn);}}}}catch(e){{}}}})();"#,
+        escaped
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,6 +1633,7 @@ mod tests {
             name: "cf_clearance".into(),
             value: "fresh".into(),
             domain: ".69shuba.com".into(),
+            path: Some("/".into()),
             origin: "cloudflare".into(),
             saved_at: 1,
         });
@@ -1399,11 +1641,27 @@ mod tests {
             name: "other".into(),
             value: "1".into(),
             domain: "example.com".into(),
+            path: Some("/".into()),
+            origin: "login".into(),
+            saved_at: 1,
+        });
+        source.cookies.push(SavedCookie {
+            name: "reader_session".into(),
+            value: "1".into(),
+            domain: ".69shuba.com".into(),
+            path: Some("/reader".into()),
             origin: "login".into(),
             saved_at: 1,
         });
         let header = cookie_header_for(&jar, &source, &url);
         assert_eq!(header, "cf_clearance=fresh");
+        let reader = Url::parse("https://www.69shuba.com/reader/123").unwrap();
+        assert_eq!(
+            cookie_header_for(&jar, &source, &reader),
+            "cf_clearance=fresh; reader_session=1"
+        );
+        let lookalike = Url::parse("https://www.69shuba.com/reader-guide").unwrap();
+        assert_eq!(cookie_header_for(&jar, &source, &lookalike), "cf_clearance=fresh");
     }
 
     #[test]
@@ -1438,6 +1696,7 @@ mod tests {
             name: "cf_clearance".into(),
             value: "old".into(),
             domain: ".69shuba.com".into(),
+            path: Some("/".into()),
             origin: "cloudflare".into(),
             saved_at: 1,
         }];

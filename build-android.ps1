@@ -23,6 +23,10 @@ $buildDir = Join-Path $root 'src-tauri\gen\android\app\build'
 # 时报 __gxx_personality_seh0 / _Unwind_Resume 未定义。别在这里加 CC_<target> 覆盖，
 # 那会连带污染 ring / libsqlite3-sys 真正的交叉编译。
 $env:CC = 'cl.exe'; $env:CXX = 'cl.exe'
+# Tauri/Gradle may change the generic CC/CXX while building Android. Pin the
+# host MSVC toolchain under its target-qualified names too, so build scripts
+# such as vswhom-sys do not fall back to g++ from the ambient PATH.
+$env:CC_x86_64_pc_windows_msvc = 'cl.exe'; $env:CXX_x86_64_pc_windows_msvc = 'cl.exe'
 if (!$env:ANDROID_HOME) { $env:ANDROID_HOME = 'D:\Android\Sdk' }
 $env:NDK_HOME = $ndk
 # QuickJS uses bindgen for Android. Use the NDK headers and the host libclang.

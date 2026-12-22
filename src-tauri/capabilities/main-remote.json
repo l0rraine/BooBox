@@ -6,5 +6,9 @@
   "remote": {
     "urls": ["https://*", "http://*", "http://*:*", "https://*:*"]
   },
-  "permissions": ["bbguard:allow-guard-probe", "bbguard:allow-guard-fetch-result"]
+  "permissions": [
+    "bbguard:allow-guard-probe",
+    "bbguard:allow-guard-login-done",
+    "bbguard:allow-guard-fetch-result"
+  ]
 }

@@ -2007,6 +2007,12 @@
           "markdownDescription": "Enables the guard_fetch_result command without any pre-configured scope."
         },
         {
+          "description": "Enables the guard_login_done command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:allow-guard-login-done",
+          "markdownDescription": "Enables the guard_login_done command without any pre-configured scope."
+        },
+        {
           "description": "Enables the guard_probe command without any pre-configured scope.",
           "type": "string",
           "const": "bbguard:allow-guard-probe",
@@ -2017,6 +2023,12 @@
           "type": "string",
           "const": "bbguard:deny-guard-fetch-result",
           "markdownDescription": "Denies the guard_fetch_result command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the guard_login_done command without any pre-configured scope.",
+          "type": "string",
+          "const": "bbguard:deny-guard-login-done",
+          "markdownDescription": "Denies the guard_login_done command without any pre-configured scope."
         },
         {
           "description": "Denies the guard_probe command without any pre-configured scope.",

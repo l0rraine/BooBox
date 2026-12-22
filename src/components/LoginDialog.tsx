@@ -131,14 +131,15 @@ export function LoginDialog({
             {isAndroid() ? (
               <>
                 点击后将临时打开登录页：请在页面里完成登录，然后
-                <b className="text-[var(--ux-ink)]">按系统返回键</b>
-                回到 BooBox，登录状态会自动保存。
+                点页面底部
+                <b className="text-[var(--ux-ink)]">「获取登录状态」</b>
+                （或按系统返回键）回到 BooBox，登录状态会自动保存。页面右下角可调整缩放。
               </>
             ) : (
               <>
                 点击后会弹出一个独立的登录窗口：请在窗口里完成登录，然后
                 <b className="text-[var(--ux-ink)]">直接关闭该窗口</b>
-                ，登录状态会自动保存。
+                ，登录状态会自动保存。可用窗口内右下角的缩放按钮或 Ctrl+滚轮调整大小。
               </>
             )}
           </div>
@@ -185,7 +186,7 @@ export function LoginDialog({
           {busy && (
             <p className="text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
               {isAndroid()
-                ? "正在打开登录页… 完成登录后按系统返回键回到应用。"
+                ? "正在打开登录页… 完成登录后点页面底部「获取登录状态」回到应用。"
                 : "登录窗口已打开：完成登录后关闭该窗口，这里会自动保存并关闭本提示。"}
             </p>
           )}

@@ -2,5 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if boobox_lib::relaunch_unelevated_if_needed() {
+        return;
+    }
     boobox_lib::run()
 }

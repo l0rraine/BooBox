@@ -4,11 +4,15 @@ Windows 和 Android 小说阅读器，支持多源搜索、离线缓存、语音
 
 在「书源」中导入并启用 BooBox（`boobox/v1`）或 Legado 书源，即可按完整书名搜索。书架内可按书名或作者筛选。
 
-在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖登录或搜索脚本的书源参见[兼容说明](docs/source-rules.md)。
+在「设置 → 备份与恢复」可导入 Legado-E 的 ZIP 备份。依赖登录或搜索脚本的书源参见[兼容说明](docs/source-rules.md)；番茄站点的调研、登录排障和踩坑记录见[番茄专项说明](docs/fanqienovel.md)。
 
 从 [GitHub Releases](https://github.com/l0rraine/BooBox/releases/latest) 下载 Windows x64 便携包或 Android ARM64 APK。每个版本附带 `SHA256SUMS.txt`。
 
 「设置 → 应用更新」每天首次启动时检查 GitHub，可关闭。确认下载后自动校验 SHA-256。Android 通过系统安装程序更新，Windows 退出应用后解压覆盖。
+
+## 桌面端启动
+
+Windows 版依赖 WebView2，而 WebView2 不支持在启用了管理员令牌的进程中运行。若从管理员身份的命令行或快捷方式启动，栖页会自动用受限的普通权限重新启动自身。如果仍无法打开，请在“更改用户账户控制设置”中把 UAC 恢复为默认通知级别，注销或重启后再启动，不建议对阅读器使用“以管理员身份运行”。
 
 ## 发布
 

@@ -793,6 +793,18 @@ fn parse_headers(value: &Value) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// Extract only the literal URL opened by `java.startBrowserAwait(...)`.
+/// The rest of a book-source login script is never executed: the native login
+/// window performs the login and collects the site's cookies.
+fn extract_browser_login_url(script: &str) -> Option<String> {
+    static CALL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"startBrowserAwait\s*\(\s*["'](https?://[^"']+)["']"#).unwrap()
+    });
+    let url = CALL.captures(script)?.get(1)?.as_str();
+    url::Url::parse(url).ok()?;
+    Some(url.to_string())
+}
+
 pub fn make_source_id(name: &str, url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
@@ -940,7 +952,7 @@ fn rule_object(value: &Value, key: &str) -> Value {
     }
 }
 
-pub const CONVERTER_VERSION: &str = "boobox/v1-js3";
+pub const CONVERTER_VERSION: &str = "boobox/v1-js4";
 
 pub fn old_chapter_render(url: &str, cfg: &RenderOptions) -> bool {
     url.trim_end_matches('/') == "https://www.deqixss.com"
@@ -1234,12 +1246,13 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     }
     // 登录：
     // - loginUrl 为 http(s) 地址：可直接在应用内嵌登录窗口打开，用户登录后自动采集 Cookie
-    // - loginUrl 为 JS 函数（配合 loginUi 自定义账号密码表单）：依赖 Legado JS 运行时，暂不支持
+    // - loginUrl 为 JS：只提取 startBrowserAwait 的字面量地址，不执行脚本
     let login_raw = req_str(value, "loginUrl");
     let mut login_url: Option<String> = None;
     if !login_raw.is_empty() && login_raw != "/" {
         let trimmed = login_raw.trim();
         let is_js = trimmed.starts_with('<') || trimmed.starts_with("@js:") || trimmed.contains("function") || trimmed.contains("java.");
+        let browser_login = is_js.then(|| extract_browser_login_url(trimmed)).flatten();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             login_url = Some(trimmed.to_string());
             report.summary.push(format!(
@@ -1270,6 +1283,22 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 converted: format!("网页登录地址：{}", resolved),
                 status: "converted".into(),
                 note: "相对登录地址已按 bookSourceUrl 解析".into(),
+            });
+        } else if let Some(browser_url) = browser_login {
+            login_url = Some(browser_url.clone());
+            report.summary.push(format!(
+                "已从登录脚本中提取网页登录地址：{}；登录时使用栖页的网页登录窗口，不执行书源登录脚本",
+                browser_url
+            ));
+            report.warnings.push(
+                "登录脚本本身不执行；书源自带的 loginUi 表单和按钮不会显示，网页登录成功后仍会保存站点 Cookie".into(),
+            );
+            report.field_mappings.push(FieldMapping {
+                field: "loginUrl".into(),
+                original: trimmed.chars().take(160).collect::<String>(),
+                converted: format!("网页登录地址：{}", browser_url),
+                status: "adapted".into(),
+                note: "只提取 startBrowserAwait 的字面量地址，由应用内登录窗口完成登录并采集 Cookie".into(),
             });
         } else {
             report.warnings.push(
@@ -1689,6 +1718,41 @@ mod tests {
         assert_eq!(rule.regex.as_deref(), Some("$"));
         assert_eq!(rule.replacement.as_deref(), Some(""));
         assert_eq!(rule.attr.as_deref(), Some("href"));
+    }
+
+    #[test]
+    fn extracts_browser_login_url_without_running_script() {
+        let script = r#"
+            function webLogin() {
+              java.startBrowserAwait("https://fanqienovel.com/main/writer/login", "登录");
+            }
+        "#;
+        assert_eq!(
+            extract_browser_login_url(script).as_deref(),
+            Some("https://fanqienovel.com/main/writer/login")
+        );
+        assert_eq!(extract_browser_login_url("function login() { java.toast('x'); }"), None);
+        assert_eq!(extract_browser_login_url("startBrowserAwait('file:///tmp/login')"), None);
+
+        let raw = serde_json::json!({
+            "bookSourceName": "番茄小说",
+            "bookSourceUrl": "https://fanqienovel.com",
+            "loginUrl": script,
+            "ruleSearch": {
+                "bookList": "$.data.list[*]",
+                "name": ".name",
+                "bookUrl": ".href"
+            }
+        });
+        let (source, report) = convert_legado(&raw).expect("convert");
+        assert_eq!(
+            source.login_url.as_deref(),
+            Some("https://fanqienovel.com/main/writer/login")
+        );
+        assert!(report
+            .field_mappings
+            .iter()
+            .any(|m| m.field == "loginUrl" && m.status == "adapted"));
     }
 
     #[test]

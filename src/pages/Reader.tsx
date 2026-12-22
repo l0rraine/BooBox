@@ -13,6 +13,7 @@ import {
   List,
   ListTree,
   Loader2,
+  LogIn,
   Minus,
   Pause,
   Play,
@@ -29,7 +30,7 @@ import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
-import { cleanError } from "@/lib/utils";
+import { cleanError, loginRequiredMessage, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { observeCacheJob } from "@/store/cacheTasks";
 import { toast } from "@/store/toast";
@@ -208,6 +209,9 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const layoutPending = !fontFamilyCss || !size.w || !size.h;
   const contentLoading = !booted || fetchingChapter || (layoutPending && !!content);
   const [contentError, setContentError] = useState<string | null>(null);
+  const [loginRequired, setLoginRequired] = useState(false);
+  const [webPreview, setWebPreview] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [showLoading, setShowLoading] = useState(false);
 
   const [tocOpen, setTocOpen] = useState(false);
@@ -215,6 +219,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestTokenRef = useRef(0);
+  const bookRef = useRef<Book | null>(null);
+  bookRef.current = book;
+  const loginInFlightRef = useRef(false);
+  const reloadAfterLoginRef = useRef<((idx: number) => void) | null>(null);
   // 仅保留当前书相邻的三章。换书、刷新和过期请求都不能复用旧结果。
   const chapterWindow = useRef(new Map<number, ChapterContent>());
   const chaptersRef = useRef<Chapter[]>([]);
@@ -311,6 +319,41 @@ export function ReaderPage({visible, entry, onPlayback}: {
     [bookId],
   );
 
+  const beginSourceLogin = useCallback(async (target: number) => {
+    if (loginInFlightRef.current) return;
+    const sourceId = bookRef.current?.sourceId;
+    if (!sourceId) {
+      toast.error("无法登录", "找不到当前书籍对应的书源");
+      return;
+    }
+    loginInFlightRef.current = true;
+    setLoginBusy(true);
+    try {
+      // Android uses the main WebView for the login page and reloads the
+      // previous URL afterwards. Keep the failing chapter in the hash so the
+      // reload returns here instead of the last successfully saved chapter.
+      try {
+        const rawHash = window.location.hash.replace(/^#/, "");
+        const queryAt = rawHash.indexOf("?");
+        const path = queryAt >= 0 ? rawHash.slice(0, queryAt) : rawHash;
+        const params = new URLSearchParams(queryAt >= 0 ? rawHash.slice(queryAt + 1) : "");
+        params.set("chapter", String(target));
+        params.delete("toc");
+        window.history.replaceState(window.history.state, "", `#${path}?${params.toString()}`);
+      } catch {
+        // A malformed URL must not prevent the login flow from opening.
+      }
+      await api.startSourceLogin(sourceId);
+      toast.success("已登录", "正在重新加载本章");
+      reloadAfterLoginRef.current?.(target);
+    } catch (e) {
+      toast.error("登录未完成", cleanError(e));
+    } finally {
+      loginInFlightRef.current = false;
+      setLoginBusy(false);
+    }
+  }, []);
+
   const loadChapter = useCallback(
     async (
       target: number,
@@ -335,6 +378,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
       setSpeakPara(-1);
       progressReadyRef.current = false;
       setContentError(null);
+      setLoginRequired(false);
+      setWebPreview(false);
       setShowLoading(false);
       if (force) chapterWindow.current.delete(target);
       const ready = chapterWindow.current.get(target);
@@ -401,12 +446,22 @@ export function ReaderPage({visible, entry, onPlayback}: {
         setWaitingForPosition(false);
         setPageIdx(0);
         setContent(null);
-        setContentError(cleanError(e));
+        const loginMessage = loginRequiredMessage(e);
+        const previewMessage = webPreviewMessage(e);
+        setContentError(loginMessage ?? previewMessage ?? cleanError(e));
+        setLoginRequired(Boolean(loginMessage));
+        setWebPreview(Boolean(previewMessage));
         setFetchingChapter(false);
       }
     },
-    [bookId],
+    [bookId, beginSourceLogin],
   );
+
+  useEffect(() => {
+    reloadAfterLoginRef.current = (idx) => {
+      if (currentIdxRef.current === idx) void loadChapter(idx, true);
+    };
+  }, [loadChapter]);
 
   // ---------- 初始化 ----------
   useEffect(() => {
@@ -417,6 +472,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
     setFatal(null);
     setContent(null);
     setContentError(null);
+    setLoginRequired(false);
+    setWebPreview(false);
     setFetchingChapter(false);
     setTocOpen(openTocParam === "1");
 
@@ -424,6 +481,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       try {
         const [b, chs] = await Promise.all([api.getBook(bookId), api.getChapters(bookId)]);
         if (cancelled) return;
+        bookRef.current = b;
         setBook(b);
         chaptersRef.current = chs;
         setChapters(chs);
@@ -1568,6 +1626,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
               <ChapterErrorPanel
                 chapterTitle={currentChapter?.title}
                 error={contentError}
+                loginRequired={loginRequired}
+                webPreview={webPreview}
+                loginBusy={loginBusy}
+                onLogin={() => { if (currentIdx >= 0) void beginSourceLogin(currentIdx); }}
                 hasPrev={hasPrev}
                 hasNext={hasNext}
                 onReload={() => reloadChapter(false)}
@@ -1790,6 +1852,10 @@ const ChapterText = memo(function ChapterText({ paragraphs, articleRef }: {
 function ChapterErrorPanel({
   chapterTitle,
   error,
+  loginRequired = false,
+  webPreview = false,
+  loginBusy = false,
+  onLogin,
   hasPrev,
   hasNext,
   onReload,
@@ -1799,6 +1865,10 @@ function ChapterErrorPanel({
 }: {
   chapterTitle?: string;
   error: string;
+  loginRequired?: boolean;
+  webPreview?: boolean;
+  loginBusy?: boolean;
+  onLogin?: () => void;
   hasPrev: boolean;
   hasNext: boolean;
   onReload: () => void;
@@ -1809,21 +1879,32 @@ function ChapterErrorPanel({
   return (
     <div className="mx-auto max-w-xl py-6">
       <div className="rounded-2xl border border-[rgb(var(--rd-accent-rgb)_/_0.35)] bg-[var(--rd-surface)] p-5 md:p-6">
-        <div className="flex items-start gap-3">
-          <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[rgb(var(--rd-accent-rgb)_/_0.14)] text-[var(--rd-accent)]">
-            <AlertCircle className="h-5 w-5" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h2 className="text-base font-semibold">本章正文加载失败</h2>
+        <div className="min-w-0">
+            <h2 className="text-base font-semibold">
+              {webPreview ? "网页版仅提供试读" : loginRequired ? "需要登录后继续阅读" : "本章正文加载失败"}
+            </h2>
             {chapterTitle && <p className="mt-1 text-xs text-[var(--rd-muted)]">{chapterTitle}</p>}
             <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-[rgb(var(--rd-ink-rgb)_/_0.05)] p-3 text-xs leading-relaxed opacity-85">
               {error}
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
+              {loginRequired && onLogin && (
+                <button
+                  type="button"
+                  onClick={onLogin}
+                  disabled={loginBusy}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {loginBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
+                  {loginBusy ? "等待登录…" : "登录并继续"}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onReload}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90"
+                className={loginRequired && onLogin
+                  ? "inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.06)]"
+                  : "inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90"}
               >
                 <RotateCw className="h-3.5 w-3.5" />
                 重新加载
@@ -1856,7 +1937,6 @@ function ChapterErrorPanel({
                 </button>
               )}
             </div>
-          </div>
         </div>
       </div>
     </div>

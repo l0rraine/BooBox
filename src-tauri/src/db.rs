@@ -679,6 +679,29 @@ impl Db {
         Ok(())
     }
 
+    /// A source just obtained a new login state. Remove chapter text cached
+    /// under the old state (for example, a login-required excerpt) so the next
+    /// read can fetch the complete chapter again. Returns affected book ids so
+    /// the caller can also cancel their bulk-cache jobs.
+    pub fn clear_source_chapter_cache(&self, source_id: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let book_ids = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM books WHERE source_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![source_id], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        conn.execute(
+            "DELETE FROM chapter_cache WHERE book_id IN (SELECT id FROM books WHERE source_id = ?1)",
+            params![source_id],
+        )
+        .map_err(|e| format!("清理书源正文缓存失败: {}", e))?;
+        Ok(book_ids)
+    }
+
     pub fn update_progress(
         &self,
         book_id: &str,
@@ -1131,6 +1154,44 @@ mod tests {
         assert!(after.created_at > before.created_at);
         assert!(after.updated_at > before.updated_at);
         assert_eq!(after.created_at, after.updated_at);
+    }
+
+    #[test]
+    fn clearing_source_cache_only_removes_that_sources_books() {
+        let db = Db::open_memory().unwrap();
+        let make_source = |name: &str| {
+            let raw = serde_json::json!({
+                "bookSourceName": name,
+                "bookSourceUrl": format!("https://{name}.example.org")
+            });
+            let (rule, report) = crate::rules::legado::convert_legado(&raw).unwrap();
+            db.save_source(&rule, &report, &raw).unwrap()
+        };
+        let fanqie = make_source("fanqie");
+        let other = make_source("other");
+        let add_book = |source_id: &str, url: &str| {
+            db.add_book(&AddBookInput {
+                source_id: source_id.to_string(),
+                book_url: url.to_string(),
+                name: "测试".into(),
+                author: String::new(),
+                cover: String::new(),
+                intro: String::new(),
+                kind: String::new(),
+                word_count: String::new(),
+                last_chapter: String::new(),
+            })
+            .unwrap()
+        };
+        let fanqie_book = add_book(&fanqie.id, "https://fanqie.example.org/book/1");
+        let other_book = add_book(&other.id, "https://other.example.org/book/2");
+        db.save_cached_content(&fanqie_book.id, 10, "第11章", "登录前片段").unwrap();
+        db.save_cached_content(&other_book.id, 0, "第1章", "完整正文").unwrap();
+
+        assert_eq!(db.clear_source_chapter_cache(&fanqie.id).unwrap(), vec![fanqie_book.id.clone()]);
+        assert!(db.get_cached_content(&fanqie_book.id, 10).unwrap().is_none());
+        assert_eq!(db.get_cached_content(&other_book.id, 0).unwrap().unwrap().1, "完整正文");
+        assert!(db.get_book(&fanqie_book.id).unwrap().is_some());
     }
 
     #[test]

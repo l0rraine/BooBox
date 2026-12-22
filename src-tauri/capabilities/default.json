@@ -10,6 +10,7 @@
     "fs:allow-read-text-file",
     "fs:allow-read-file",
     "fs:allow-write-text-file",
-    "bbguard:allow-guard-probe"
+    "bbguard:allow-guard-probe",
+    "bbguard:allow-guard-login-done"
   ]
 }

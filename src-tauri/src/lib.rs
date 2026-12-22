@@ -1,7 +1,9 @@
 mod cache;
 mod chapters;
+mod desktop_recovery;
 mod preview;
 mod db;
+mod fanqie_app;
 mod models;
 mod rules;
 mod system_fonts;
@@ -21,6 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+#[cfg(target_os = "windows")]
+pub use desktop_recovery::relaunch_unelevated_if_needed;
 
 static SOURCE_TEST_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CATALOG_REFRESH_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -113,6 +118,7 @@ pub struct AppState {
     pub(crate) siteguard: Arc<siteguard::GuardRuntime>,
     pub(crate) scheduler: HostScheduler,
     pub(crate) cache: CacheManager,
+    pub(crate) fanqie_app: fanqie_app::Manager,
 }
 
 impl AppState {
@@ -135,12 +141,19 @@ fn merge_source_cookies(
         .get_source(source_id)?
         .ok_or_else(|| "书源不存在".to_string())?;
     let mut rule = rec.rule.clone();
-    let incoming: std::collections::HashSet<(String, String)> = cookies
+    let cookie_key = |cookie: &SavedCookie| {
+        (
+            cookie.domain.to_ascii_lowercase(),
+            cookie.name.clone(),
+            siteguard::normalized_cookie_path(cookie.path.as_deref()).to_string(),
+        )
+    };
+    let incoming: std::collections::HashSet<(String, String, String)> = cookies
         .iter()
-        .map(|c| (c.domain.to_ascii_lowercase(), c.name.clone()))
+        .map(cookie_key)
         .collect();
     rule.cookies.retain(|c| {
-        !(c.origin == origin && incoming.contains(&(c.domain.to_ascii_lowercase(), c.name.clone())))
+        !(c.origin == origin && incoming.contains(&cookie_key(c)))
     });
     rule.cookies.extend(cookies.iter().cloned());
     if rule.cookies.len() > 300 {
@@ -1324,27 +1337,31 @@ async fn get_chapter_content(
         .db
         .get_chapter(&book_id, idx)?
         .ok_or_else(|| "章节不存在，请先刷新目录".to_string())?;
+    let cached_source = state.db.get_source(&book.source_id)?;
     if !force_refresh.unwrap_or(false) {
         if let Some((title, content)) = state.db.get_cached_content(&book_id, idx)? {
-            let paragraphs: Vec<String> = content
-                .lines()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            return Ok(ChapterContent {
-                book_id,
-                idx,
-                title: chapters::title(&title,&book.name),
-                content,
-                paragraphs,
-                cached: true,
-                ms: started.elapsed().as_millis() as u64,
+            let stale_login_excerpt = cached_source.as_ref().is_some_and(|source| {
+                engine::cached_content_is_login_gated(&source.rule, &content)
             });
+            if !stale_login_excerpt {
+                let paragraphs: Vec<String> = content
+                    .lines()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                return Ok(ChapterContent {
+                    book_id,
+                    idx,
+                    title: chapters::title(&title,&book.name),
+                    content,
+                    paragraphs,
+                    cached: true,
+                    ms: started.elapsed().as_millis() as u64,
+                });
+            }
         }
     }
-    let mut source = state
-        .db
-        .get_source(&book.source_id)?
+    let mut source = cached_source
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
     // 正文页：遇到 Cloudflare 挑战时自动验证并重试一次
@@ -1359,6 +1376,21 @@ async fn get_chapter_content(
         match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
             Ok(f) => break f,
             Err(e) => {
+                #[cfg(target_os = "android")]
+                if e.starts_with(engine::WEB_PREVIEW_PREFIX) {
+                    match state
+                        .fanqie_app
+                        .fetch_preview_chapter(&book.url, &chapter)
+                        .await
+                    {
+                        Ok(fetched) => break fetched,
+                        Err(app_error) => {
+                            return Err(format!(
+                                "{e}；App 正文回退失败：{app_error}"
+                            ))
+                        }
+                    }
+                }
                 if !content_retry {
                     if siteguard::parse_site_error(&e).is_some() {
                         content_retry = true;
@@ -2853,6 +2885,16 @@ async fn guard_probe(
     Ok(())
 }
 
+/// Android 登录页底部提示条里的「获取登录状态」按钮：立即结束等待并采集当前 Cookie。
+#[tauri::command]
+fn guard_login_done(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .siteguard
+        .login_done
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
 #[tauri::command]
 async fn guard_fetch_result(
     state: State<'_, AppState>,
@@ -2896,6 +2938,7 @@ async fn start_source_login(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| engine::default_login_url(&rec.rule).map(str::to_string))
         .ok_or_else(|| {
             "该书源没有配置登录地址，请填写网页登录地址（以 http:// 或 https:// 开头）".to_string()
         })?;
@@ -2916,13 +2959,32 @@ async fn start_source_login(
     if outcome.cookies.is_empty() {
         return Err("没有采集到任何 Cookie，请确认已在登录窗口中完成登录".into());
     }
-    apply_guard_result(
+    if !engine::login_cookies_authenticated(&rec.rule, &outcome.cookies) {
+        return Err("还没有检测到番茄登录状态，请重新打开登录页并完成登录后再返回".into());
+    }
+    let next = apply_guard_result(
         &state.db,
         &source_id,
         GuardKind::Login.as_str(),
         &outcome.cookies,
         &outcome.user_agent,
-    )
+    )?;
+    // A new login may unlock full chapters whose truncated text was cached
+    // earlier. Drop that text and stop work that could write old results back.
+    state.cache.stop_prefetch();
+    let cached_books = state.db.clear_source_chapter_cache(&source_id)?;
+    for book_id in cached_books {
+        cache::invalidate_job(&state, &book_id, "登录状态已更新，缓存正文已清空");
+    }
+    // Android uses the main WebView as the login page and returns to the
+    // previous route before the command persists cookies. Refresh that page
+    // once more after the cookie/source update so the waiting chapter loads
+    // with the new session and the cleared cache.
+    #[cfg(not(desktop))]
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.eval("window.location.reload()");
+    }
+    Ok(next)
 }
 
 /// 清除书源的登录态 / Cloudflare 放行 Cookie。kind 为 None 时清除全部，Some("login") 只清登录态。
@@ -3030,6 +3092,7 @@ pub fn run() {
                 siteguard: site_guard,
                 scheduler,
                 cache: CacheManager::new(),
+                fanqie_app: fanqie_app::Manager::new(data_dir.join("fanqie_app")),
             });
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
@@ -3037,7 +3100,11 @@ pub fn run() {
         })
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("bbguard")
-                .invoke_handler(tauri::generate_handler![guard_probe, guard_fetch_result])
+                .invoke_handler(tauri::generate_handler![
+                    guard_probe,
+                    guard_login_done,
+                    guard_fetch_result
+                ])
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
@@ -3283,6 +3350,61 @@ mod integration_tests {
         let result = run_source_test(&ctx, &source, "灵植").await;
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
         assert!(result.ok, "试跑失败: {}", result.summary);
+    }
+
+    /// Optional live check for the web Fanqie source. The source JSON contains
+    /// font maps that change upstream; point BOOBOX_FANQIE_SOURCE at a saved
+    /// copy. This only tests the public first-chapter path and never logs in.
+    #[tokio::test]
+    #[ignore]
+    async fn live_fanqie_web_source_chain() {
+        let path = std::env::var("BOOBOX_FANQIE_SOURCE").expect("set BOOBOX_FANQIE_SOURCE");
+        let raw = std::fs::read_to_string(path).expect("read Fanqie source");
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let item = if value.is_array() { value[0].clone() } else { value };
+        let (source, report) = convert_legado(&item).expect("convert Fanqie source");
+        assert_eq!(
+            source.login_url.as_deref(),
+            Some("https://fanqienovel.com/main/writer/login")
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("loginUi") || w.contains("筛选")),
+            "the source's unsupported UI should be reported"
+        );
+
+        let jar = Arc::new(Jar::default());
+        let client = engine::make_http_client(jar.clone()).unwrap();
+        let guard = GuardState::new(jar);
+        let settings = AppSettings::default();
+        let sched = HostScheduler::new(None);
+        let ctx = EngineContext {
+            client: &client,
+            guard: &guard,
+            settings: &settings,
+            scheduler: &sched,
+        };
+        let result = run_source_test(&ctx, &source, "十日终焉").await;
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        assert!(result.ok, "试跑失败: {}", result.summary);
+        let sample = result.chapter_sample.expect("first chapter preview");
+        assert!(
+            !sample.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)),
+            "font map left private-use glyphs: {sample}"
+        );
+        assert!(!sample.contains("字体映射"));
+
+        let locked = match engine::fetch_content(
+            &ctx,
+            &source,
+            "https://fanqienovel.com/reader/7175147347041911356",
+            "第11章",
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("locked chapter unexpectedly returned content"),
+        };
+        assert!(locked.starts_with(engine::WEB_PREVIEW_PREFIX));
     }
 
     /// 篱笆好文学全链路：POST 搜索 → 详情 → 目录（分页）→ 正文（分页拼接）。

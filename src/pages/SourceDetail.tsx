@@ -744,7 +744,7 @@ export function SourceDetailPage() {
                 })}
               </div>
             </div>
-            <SourceLoginNotice raw={source.raw} />
+            <SourceLoginNotice raw={source.raw} resolvedLoginUrl={source.rule.loginUrl} />
             <button
               type="button"
               onClick={() => setLoginOpen(true)}
@@ -969,12 +969,13 @@ export function SourceDetailPage() {
     </div>
   );
 }
-function SourceLoginNotice({ raw }: { raw: unknown }) {
+function SourceLoginNotice({ raw, resolvedLoginUrl }: { raw: unknown; resolvedLoginUrl?: string }) {
   if (!raw || typeof raw !== "object") return null;
   const { loginUi, loginUrl, searchUrl } = raw as Record<string, unknown>;
   const scriptedSearch = /^\s*(<js>|@js:)/i.test(String(searchUrl));
   const scriptedLogin = !/^https?:/i.test(String(loginUrl)) &&
     /function\s|java\.|<js>|@js:/i.test(String(loginUrl));
+  const extractedWebLogin = scriptedLogin && Boolean(resolvedLoginUrl?.trim());
   if (!scriptedSearch && !scriptedLogin) return null;
   let actions: string[] = [];
   try {
@@ -984,7 +985,9 @@ function SourceLoginNotice({ raw }: { raw: unknown }) {
   return <div className="border-t border-[var(--ux-line)] px-5 py-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
     <strong>脚本兼容性</strong>
     {scriptedSearch && <p>搜索脚本可计算同源地址。请校验书源，确认所需接口是否可用。</p>}
-    {scriptedLogin && <p>不执行书源登录脚本。普通网页登录可能无法替代脚本登录。</p>}
+    {scriptedLogin && (extractedWebLogin
+      ? <p>不执行书源登录脚本；已提取其中的网页登录地址，可使用上方「网页登录 / Cookie」完成登录。</p>
+      : <p>不执行书源登录脚本。普通网页登录可能无法替代脚本登录。</p>)}
     {actions.length > 0 && <details><summary>查看脚本操作</summary><p className="mt-1 text-[var(--ux-ink-2)]">书源提供的操作：{actions.join("、")}</p></details>}
   </div>;
 }

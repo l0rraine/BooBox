@@ -45,6 +45,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 anyhow = "1"
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 rquickjs = "0.15.0"
+fanqie-lite = { path = "fanqie-lite" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 rquickjs-sys = { version = "0.15.0", features = ["bindgen"] }
@@ -53,6 +54,7 @@ rquickjs-sys = { version = "0.15.0", features = ["bindgen"] }
 winreg = "0.56"
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
+    "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
