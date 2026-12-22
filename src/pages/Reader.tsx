@@ -928,6 +928,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       }
       if (next >= pageCount) {
         if (hasNext) goRelative(1);
+        else toast.info("已读完全部章节");
         return;
       }
       manualSeek.current = true;
@@ -948,6 +949,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
         const remain = max - el.scrollTop;
         if (remain <= 12) {
           if (hasNext) goRelative(1);
+          else toast.info("已读完全部章节");
           return;
         }
         scrollSeek.current = true;
