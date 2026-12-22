@@ -463,7 +463,7 @@ function TtsSection() {
     }
   };
 
-  const sampleText = "雨停了。她轻轻推开窗，笑着问：“你听，谁在唱歌？”";
+  const sampleText = "读 100 本书，行 1000 里路，从 A 到 Z，去遇见更大的世界……";
   const audit = async (voiceOverride?: string) => {
     stopAudition();
     setAuditioning(voiceOverride ?? settings.ttsVoice ?? "");
@@ -575,6 +575,28 @@ function TtsSection() {
           );
         })}
       </section>
+
+      {isAndroid() && <section className="paper-card mb-3">
+        <div className="flex items-center gap-3 px-5 py-3.5">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+            <Smartphone className="h-4 w-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
+            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
+          </span>
+          <Switch
+            checked={settings.ttsKeepAlive ?? true}
+            onCheckedChange={async (v) => {
+              try {
+                await persistSettings({ ttsKeepAlive: v });
+              } catch (e) {
+                toast.error("保存失败", cleanError(e));
+              }
+            }}
+          />
+        </div>
+      </section>}
       <ReadingRules />
 
       <Sheet open={configOpen} title={providerLabel(provider)+" 设置"}
@@ -683,27 +705,6 @@ function TtsSection() {
           </div>
         </section>
 
-        {isAndroid() && <section className="paper-card mb-3">
-        <div className="flex items-center gap-3 border-t border-[var(--ux-line)] px-5 py-3.5">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
-            <Smartphone className="h-4 w-4" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
-            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
-          </span>
-          <Switch
-            checked={settings.ttsKeepAlive ?? true}
-            onCheckedChange={async (v) => {
-              try {
-                await persistSettings({ ttsKeepAlive: v });
-              } catch (e) {
-                toast.error("保存失败", cleanError(e));
-              }
-            }}
-          />
-        </div>
-        </section>}
       </Sheet>
 
       {/* 音色选择底部弹层 */}
