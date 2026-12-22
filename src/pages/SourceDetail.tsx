@@ -525,19 +525,27 @@ export function SourceDetailPage() {
             onClick={() => void runTest()}
             aria-label={keyword ? `使用 ${keyword} 校验` : "选择书名并校验"}
             title={keyword ? `使用 ${keyword} 校验` : undefined}
-            className="inline-flex h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-3 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[340px]:text-sm"
+            className="inline-flex h-11 shrink-0 items-center justify-center rounded-full bg-[var(--ux-accent)] px-3 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[340px]:text-sm"
           >
-            {testing || activeId===source.id ? (
-              <>
-                <Loader2 className="hidden size-3.5 shrink-0 animate-spin @min-[280px]:block" />
+            <span className="inline-grid place-items-center">
+              <span aria-hidden="true" className="invisible col-start-1 row-start-1 inline-flex items-center justify-center gap-1">
+                <Loader2 className="hidden size-3.5 shrink-0 @min-[280px]:block" />
                 <span>校验中…</span>
-              </>
-            ) : (
-              <>
-                <Play className="hidden size-3.5 shrink-0 @min-[280px]:block" />
-                <span>校验</span>
-              </>
-            )}
+              </span>
+              <span className="col-start-1 row-start-1 inline-flex items-center justify-center gap-1">
+                {testing || activeId===source.id ? (
+                  <>
+                    <Loader2 className="hidden size-3.5 shrink-0 animate-spin @min-[280px]:block" />
+                    <span>校验中…</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="hidden size-3.5 shrink-0 @min-[280px]:block" />
+                    <span>校验</span>
+                  </>
+                )}
+              </span>
+            </span>
           </button>
           <button type="button"
             aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}

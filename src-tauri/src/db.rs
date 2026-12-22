@@ -282,7 +282,10 @@ impl Db {
         if name.is_empty() || name.chars().count() > 120 { return Err("书源名称限 1–120 字".into()); }
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute("UPDATE sources SET name=?1,rule_json=json_set(rule_json,'$.name',?1),
-            report_json=json_set(report_json,'$.sourceName',?1),updated_at=?2 WHERE id=?3",
+            report_json=json_set(report_json,'$.sourceName',?1),
+            raw_json=CASE WHEN json_extract(raw_json,'$.bookSourceName') IS NOT NULL
+                THEN json_set(raw_json,'$.bookSourceName',?1) ELSE raw_json END,
+            updated_at=?2 WHERE id=?3",
             params![name,now_ms(),id]).map_err(|e| e.to_string())?;
         drop(conn);
         self.get_source(id)?.ok_or_else(||"书源不存在".into())

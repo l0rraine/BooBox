@@ -511,7 +511,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
     };
     let mut pending = Vec::new();
     let mut conflicts = Vec::new();
-    for (idx, item) in list {
+    for (idx, mut item) in list {
         if !item.is_object() {
             result.skipped.push(format!("第 {} 项不是对象，已跳过", idx + 1));
             continue;
@@ -569,7 +569,8 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
             .to_string();
         match legado::convert_legado(&item) {
             Ok((mut source, mut report)) => {
-                // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie 与手动填写的登录地址
+                // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie、手动填写的登录地址与本地改名；
+                // 保留的 Legado 原规则里的 bookSourceName 也要与本地名称保持一致。
                 if let Some(existing) = state.db.get_source(&source.id)? {
                     if existing.url != source.url {
                         result.errors.push(format!("书源 {} 的标识已被其他网址占用", source.name));
@@ -577,10 +578,9 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
                     }
                     conflicts.push(existing.name.clone());
                     source.enabled = existing.enabled;
-                    if existing.raw.get("bookSourceName").and_then(|v| v.as_str()) != Some(existing.name.as_str()) {
-                        source.name = existing.name.clone();
-                        report.source_name = existing.name.clone();
-                    }
+                    source.name = existing.name.clone();
+                    report.source_name = existing.name.clone();
+                    item["bookSourceName"] = serde_json::Value::String(existing.name.clone());
                     if source.cookies.is_empty() {
                         source.cookies = existing.rule.cookies;
                     }
@@ -3133,10 +3133,12 @@ mod integration_tests {
         db.save_source(&rule,&report,&raw).unwrap();
         db.set_source_enabled(&rule.id,false).unwrap();
         db.rename_source(&rule.id,"kept").unwrap();
+        let mut renamed_raw = raw.clone();
+        renamed_raw["bookSourceName"] = serde_json::json!("kept");
         db.update_source_test(&rule.id,false,"old").unwrap();
         repair_outdated_sources(&db);
         let saved=db.get_source(&rule.id).unwrap().unwrap();
-        assert_eq!(saved.raw,raw);
+        assert_eq!(saved.raw,renamed_raw);
         assert_eq!(saved.name,"kept");
         assert!(!saved.enabled);
         assert_eq!(saved.rule.header["X-Custom"],"keep");
