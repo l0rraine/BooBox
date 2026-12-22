@@ -16,6 +16,7 @@ import type {
   ShelfRefreshEvent,
   ShelfRefreshResult,
   SourceRecord,
+  TestProgress,
   SourceTestResult,
 } from "./types";
 
@@ -101,8 +102,8 @@ export const api = {
   /** 按站点 host 保存检测器选择；detectors 传 null 表示删除单独配置、沿用全局开关 */
   setSiteGuardRule: (host: string, detectors: string[] | null) =>
     call<AppSettings>("set_site_guard_rule", { host, detectors }),
-  testSource: (id: string, keyword: string, background: boolean, update: (stage:string)=>void) => {
-    const progress = new Channel<string>();
+  testSource: (id: string, keyword: string, background: boolean, update: (event:TestProgress)=>void) => {
+    const progress = new Channel<TestProgress>();
     progress.onmessage = update;
     return call<SourceTestResult>("test_source", { id, background, keyword, progress });
   },

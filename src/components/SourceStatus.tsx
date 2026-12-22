@@ -1,36 +1,40 @@
-import { CheckCircle2 } from "lucide-react";
+import { CheckCircle2, Unlink2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-/** 书源状态图标：通过用圈内对号，其余情况用倾斜的字体感叹号。 */
+/** 书源状态图标：通过用圈内对号，未通过用横向的断链标志。 */
 export function SourceStatusIcon({ passed, className }: { passed: boolean; className?: string }) {
   if (passed) {
     return <CheckCircle2 aria-hidden="true" className={cn("shrink-0", className)} />;
   }
-  return (
-    <span aria-hidden="true" className={cn("inline-grid shrink-0 -rotate-45 place-items-center font-black leading-none", className)}>
-      !
-    </span>
-  );
+  return <Unlink2 aria-hidden="true" className={cn("shrink-0", className)} />;
 }
 
 /**
- * 书架上的断网角标：占据原未读角标的位置。
- * 直接使用字体里的感叹号，并从第二象限向第四象限倾斜。
+ * 书源未校验时盖在封面中央的断链标志。
+ * 黑白滤镜只作用于封面，未读角标仍保持原色。
  */
-export function BrokenSourceMark({ compact = false, className }: { compact?: boolean; className?: string }) {
+export function UnverifiedCoverMark({ compact = false, className }: { compact?: boolean; className?: string }) {
   return (
     <span
       role="img"
-      aria-label="书源未检测通过，网络可能中断"
-      title="书源未检测通过，网络可能中断"
+      aria-label="书源未校验"
+      title="书源未校验"
       className={cn(
-        "inline-grid -rotate-45 place-items-center rounded-[7px] bg-[var(--ux-danger)] text-[var(--ux-on-accent)] shadow-sm",
-        compact ? "h-6 w-6" : "h-7 w-7",
+        "pointer-events-none absolute inset-0 z-10 grid place-items-center",
         className,
       )}
     >
-      <span aria-hidden="true" className={cn("font-black leading-none", compact ? "text-[13px]" : "text-[15px]")}>
-        !
+      <span
+        className={cn(
+          "grid place-items-center rounded-full border border-white/25 bg-black/50 text-white shadow-[0_2px_10px_rgba(0,0,0,0.28)] backdrop-blur-[2px]",
+          compact ? "h-7 w-7" : "h-10 w-10",
+        )}
+      >
+        <Unlink2
+          aria-hidden="true"
+          strokeWidth={1.85}
+          className={compact ? "h-[15px] w-[15px]" : "h-5 w-5"}
+        />
       </span>
     </span>
   );

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api } from "@/lib/api";
-import type { SourceRecord, SourceTestResult } from "@/lib/types";
+import type { SourceRecord, SourceTestResult, TestProgress, TestStep } from "@/lib/types";
 import { cleanError } from "@/lib/utils";
 import { DEFAULT_TEST_WORD, DEFAULT_TEST_WORDS } from "../lib/sourceTestLabels";
 import { toast } from "./toast";
@@ -50,7 +50,7 @@ function loadWords(): string[] {
 
 export const useTests = create(()=>({
   words:loadWords(),
-  done:0, total:0, current:"", manual:false, activeId:"", stages:[] as string[]
+  done:0, total:0, current:"", manual:false, activeId:"", stages:[] as string[], liveSteps:[] as TestStep[]
 }));
 
 export function keywordFor(id:string) {
@@ -95,7 +95,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
   let timer: number | undefined;
   let running = true;
   try {
-    useTests.setState({activeId:id, stages:["开始校验"]});
+    useTests.setState({activeId:id, stages:["开始校验"], liveSteps:[]});
     // Mirror the native deadlines, with a little time for IPC delivery.
     const started = performance.now();
     let since = started;
@@ -114,8 +114,19 @@ export async function verifySource(id:string,keyword:string,background=false) {
       };
       arm();
     });
-    const request = api.testSource(id,keyword,background,stage=>{
+    const request = api.testSource(id,keyword,background,(event: TestProgress | string)=>{
       if (!running) return;
+      if (typeof event !== "string" && event.kind === "step") {
+        useTests.setState(s=>{
+          const index = s.liveSteps.findIndex(step=>step.key===event.step.key);
+          const liveSteps = index>=0
+            ? [...s.liveSteps.slice(0,index), event.step]
+            : [...s.liveSteps, event.step];
+          return {liveSteps};
+        });
+        return;
+      }
+      const stage = typeof event === "string" ? event : event.stage;
       if (stage === "已从 Legado 原规则更新转换结果") {
         // The newly compiled rule may now use a WebView. The native test owns its exact deadline.
         normalMs = Math.max(normalMs, 241500);
@@ -130,12 +141,17 @@ export async function verifySource(id:string,keyword:string,background=false) {
         waiting = next;
         arm();
       }
-      useTests.setState(s=>({stages:[...s.stages,stage]}));
+      useTests.setState(s=>({
+        stages:[...s.stages,stage],
+        liveSteps:/^1\/4\s/.test(stage) ? [] : s.liveSteps,
+      }));
     });
     const res = await Promise.race([request,fallback]);
     if (!res.steps.length && !res.ok) {
-      const stage = useTests.getState().stages.at(-1) ?? "开始校验";
-      res.steps.push({key:"timeout",label:stage,ok:false,ms:res.totalMs,message:res.summary,details:[]});
+      const state = useTests.getState();
+      const rawStage = state.stages.at(-1) ?? "开始校验";
+      const stage = rawStage === "等待人机验证" ? "人机验证" : rawStage.replace(/^\d+\/\d+\s+/, "");
+      res.steps = [...state.liveSteps, {key:"timeout",label:stage,ok:false,ms:res.totalMs,message:res.summary,details:[]}];
     }
     save("test-result:"+id,{...res,sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null,
       steps:res.steps.map(step=>({...step,details:step.details.slice(0,3).map(d=>d.slice(0,400))}))});
@@ -144,7 +160,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
   } finally {
     running = false;
     window.clearTimeout(timer);
-    useTests.setState({manual:false,activeId:"",stages:[]});
+    useTests.setState({manual:false,activeId:""});
   }
 }
 

@@ -29,7 +29,7 @@ import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import type { GuardMode, SourceRecord, SourceTestResult } from "@/lib/types";
+import type { GuardMode, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
 const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "inherit", label: "跟随全局" },
@@ -38,17 +38,37 @@ const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "off", label: "禁用" },
 ];
 
-function testStageRows(stages: string[]) {
-  const rows: { key: string; label: string; pending: boolean }[] = [];
+type TestLogItem = {
+  key: string;
+  label: string;
+  ok?: boolean;
+  ms?: number;
+  message?: string;
+  details?: string[];
+  pending?: boolean;
+};
+
+function rowsAfterFailure(steps: TestStep[]): TestLogItem[] {
+  const failed = steps.findIndex((step) => !step.ok);
+  return failed >= 0 ? steps.slice(0, failed + 1) : steps;
+}
+
+function runningLogRows(stages: string[], liveSteps: TestStep[]): TestLogItem[] {
+  let current = "";
   for (const stage of stages) {
-    if (/^\d+\/\d+\s+/.test(stage)) {
-      rows.push({ key: `stage-${rows.length}`, label: stage.replace(/^\d+\/\d+\s+/, ""), pending: true });
-    } else if (stage === "等待人机验证") {
-      rows.push({ key: `stage-${rows.length}`, label: "人机验证", pending: true });
-    }
+    if (stage === "开始校验") current = "开始校验";
+    else if (stage === "等待人机验证") current = "人机验证";
+    else if (stage.startsWith("验证窗口已关闭")) current = "校验中";
+    else if (/^\d+\/\d+\s+/.test(stage)) current = stage.replace(/^\d+\/\d+\s+/, "");
   }
-  if (rows.length === 0) rows.push({ key: "stage-0", label: "开始校验", pending: true });
-  return rows.map((row, index) => ({ ...row, pending: index === rows.length - 1 }));
+  const rows = rowsAfterFailure(liveSteps).map((step) => ({ ...step }));
+  const failed = rows.some((row) => row.ok === false);
+  const pendingLabel = failed ? "" : current;
+  if (pendingLabel && !rows.some((row) => row.label === pendingLabel)) {
+    rows.push({ key: `pending-${pendingLabel}`, label: pendingLabel, pending: true });
+  }
+  if (rows.length === 0) rows.push({ key: "pending-start", label: "开始校验", pending: true });
+  return rows;
 }
 
 function runningTestLabel(stage: string) {
@@ -115,7 +135,7 @@ export function SourceDetailPage() {
   const [choices,setChoices] = useState(false);
   const [expanded,setExpanded] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const {words,total,manual,activeId,stages} = useTests();
+  const {words,total,manual,activeId,stages,liveSteps} = useTests();
   const [testing, setTesting] = useState(false);
   const [timeoutBusy, setTimeoutBusy] = useState(false);
   const [testRes, setTestRes] = useState<SourceTestResult | null>(null);
@@ -547,10 +567,18 @@ export function SourceDetailPage() {
                 </p>
                 <div className="mt-3 space-y-2">
                   {runningTest
-                    ? testStageRows(stages).map((row) => (
-                        <TestLogRow key={row.key} label={row.label} pending={row.pending} />
+                    ? runningLogRows(stages, liveSteps).map((row) => (
+                        <TestLogRow
+                          key={row.key}
+                          label={row.label}
+                          ok={row.ok}
+                          pending={row.pending}
+                          ms={row.ms}
+                          message={row.message}
+                          details={row.details}
+                        />
                       ))
-                    : testRes?.steps.map((step) => (
+                    : rowsAfterFailure(testRes?.steps ?? []).map((step) => (
                         <TestLogRow
                           key={step.key}
                           label={step.label}
@@ -569,9 +597,9 @@ export function SourceDetailPage() {
                         .then(() => toast.success("已复制完整修复提示词", "分享前请检查规则内是否还有隐私信息"))
                         .catch((e) => toast.error("复制失败", cleanError(e)));
                     }}
-                    className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--ux-accent-soft)] px-3 text-[11px] font-medium text-[var(--ux-accent)] transition-colors hover:bg-[var(--ux-accent)] hover:text-[var(--ux-on-accent)]"
+                    className="mt-4 inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-4 text-sm font-semibold text-[var(--ux-on-accent)] shadow-sm transition-opacity hover:opacity-90"
                   >
-                    <Copy className="h-3 w-3" />
+                    <Copy className="h-4 w-4" />
                     复制修复提示词
                   </button>
                 )}

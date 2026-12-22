@@ -811,7 +811,7 @@ async fn test_source(
     state: State<'_, AppState>,
     id: String,
     keyword: Option<String>,
-    progress: tauri::ipc::Channel<String>,
+    progress: tauri::ipc::Channel<TestProgress>,
 ) -> Result<SourceTestResult, String> {
     let keyword = keyword
         .map(|k| k.trim().to_string())
@@ -821,7 +821,7 @@ async fn test_source(
     let previous = saved.report.engine.clone();
     let mut record = current_source(&state.db, saved)?;
     if previous != record.report.engine {
-        let _ = progress.send("已从 Legado 原规则更新转换结果".to_owned());
+        let _ = progress.send(TestProgress::Stage { stage: "已从 Legado 原规则更新转换结果".to_owned() });
     }
     let settings = state.settings();
     let request_ms = record.rule.timeout_ms.unwrap_or(settings.timeout_ms).clamp(3000, 120000);
@@ -902,7 +902,9 @@ async fn test_source(
             Ok(()) = wait_rx.changed() => {
                 *budget = budget.saturating_sub(since.elapsed());
                 waiting = *wait_rx.borrow_and_update();
-                let _ = progress.send(if waiting { "等待人机验证" } else { "验证窗口已关闭，继续检测" }.to_owned());
+                let _ = progress.send(TestProgress::Stage {
+                    stage: if waiting { "等待人机验证" } else { "验证窗口已关闭，继续检测" }.to_owned(),
+                });
             }
             _ = tokio::time::sleep(*budget) => break SourceTestResult {
                 ok: false, keyword: keyword.clone(), total_ms: 0, steps: vec![],

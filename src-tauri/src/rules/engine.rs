@@ -1525,7 +1525,7 @@ pub async fn test_with_ui(ctx: &EngineContext<'_>, source: &BookSource, keyword:
     TEST_INTERACTIVE.scope(interactive, test_steps(ctx,source,keyword,interactive)).await
 }
 
-tokio::task_local! { pub static TEST_PROGRESS: tauri::ipc::Channel<String>; }
+tokio::task_local! { pub static TEST_PROGRESS: tauri::ipc::Channel<TestProgress>; }
 tokio::task_local! { pub static TEST_WAIT: tokio::sync::watch::Sender<bool>; }
 
 pub struct VerificationWait;
@@ -1542,7 +1542,11 @@ impl Drop for VerificationWait {
 }
 
 fn report_stage(stage: &str) {
-    let _ = TEST_PROGRESS.try_with(|channel| channel.send(stage.to_owned()));
+    let _ = TEST_PROGRESS.try_with(|channel| channel.send(TestProgress::Stage { stage: stage.to_owned() }));
+}
+fn record_step(steps: &mut Vec<TestStep>, step: TestStep) {
+    let _ = TEST_PROGRESS.try_with(|channel| channel.send(TestProgress::Step { step: step.clone() }));
+    steps.push(step);
 }
 async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str, interactive: bool) -> SourceTestResult {
     let started = Instant::now();
@@ -1576,7 +1580,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             sample_author = if first.author.is_empty() { None } else { Some(first.author.clone()) };
             sample_intro = if first.intro.is_empty() { None } else { Some(first.intro.clone()) };
             first_item = Some(first);
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "search".into(),
                 label: "搜索".into(),
                 ok: true,
@@ -1587,7 +1591,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
         }
         Ok(_) => {
             let failure = diagnostics.unwrap_or_else(|| SearchFailure { message: "没有搜索结果".into(), details: vec![] });
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "search".into(),
                 label: "搜索".into(),
                 ok: false,
@@ -1597,7 +1601,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             });
         }
         Err(e) => {
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "search".into(),
                 label: "搜索".into(),
                 ok: false,
@@ -1612,16 +1616,6 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     }
 
     let Some(item) = first_item else {
-        for (key, label) in [("detail", "详情"), ("toc", "目录"), ("content", "正文")] {
-            steps.push(TestStep {
-                key: key.into(),
-                label: label.into(),
-                ok: false,
-                ms: 0,
-                message: "上一步搜索失败，已跳过".into(),
-                details: vec![],
-            });
-        }
         return SourceTestResult {
             ok: false,
             keyword: keyword.to_string(),
@@ -1658,7 +1652,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 details.push(format!("最新章节：{}", d.last_chapter));
             }
             details.push(format!("目录地址：{}", d.toc_url));
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "detail".into(),
                 label: "详情".into(),
                 ok: true,
@@ -1672,7 +1666,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             Some(d)
         }
         Err(e) => {
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "detail".into(),
                 label: "详情".into(),
                 ok: false,
@@ -1685,16 +1679,6 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     };
 
     let Some(detail) = detail else {
-        for (key, label) in [("toc", "目录"), ("content", "正文")] {
-            steps.push(TestStep {
-                key: key.into(),
-                label: label.into(),
-                ok: false,
-                ms: 0,
-                message: "上一步详情失败，已跳过".into(),
-                details: vec![],
-            });
-        }
         return SourceTestResult {
             ok: false,
             keyword: keyword.to_string(),
@@ -1724,7 +1708,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             if let Some(last) = t_data.chapters.last() {
                 details.push(format!("最后一章：{}", last.title));
             }
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "toc".into(),
                 label: "目录".into(),
                 ok: true,
@@ -1735,7 +1719,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             Some(t_data)
         }
         Err(e) => {
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "toc".into(),
                 label: "目录".into(),
                 ok: false,
@@ -1748,14 +1732,6 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     };
 
     let Some(toc) = toc else {
-        steps.push(TestStep {
-            key: "content".into(),
-            label: "正文".into(),
-            ok: false,
-            ms: 0,
-            message: "上一步目录失败，已跳过".into(),
-            details: vec![],
-        });
         return SourceTestResult {
             ok: false,
             keyword: keyword.to_string(),
@@ -1791,7 +1767,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 details.push("已使用原生 FrontGuard 适配（浏览器证明 / 签名 / 滑块验证码）".into());
             }
             chapter_sample = Some(preview);
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "content".into(),
                 label: "正文".into(),
                 ok: c.paragraphs.iter().any(|p| !p.trim().is_empty()),
@@ -1801,7 +1777,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             });
         }
         Err(e) => {
-            steps.push(TestStep {
+            record_step(&mut steps, TestStep {
                 key: "content".into(),
                 label: "正文".into(),
                 ok: false,

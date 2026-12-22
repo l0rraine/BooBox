@@ -460,6 +460,13 @@ pub struct TestStep {
     pub details: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TestProgress {
+    Stage { stage: String },
+    Step { step: TestStep },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceTestResult {

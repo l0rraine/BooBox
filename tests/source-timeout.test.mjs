@@ -9,7 +9,7 @@ const bundle = buildSync({
 }).outputFiles[0].text;
 
 function setup(){
-  let now=0, deadline, stage, finish;
+  let now=0, deadline, emit, finish;
   const ctx=vm.createContext({
     performance:{now:()=>now},
     window:{
@@ -23,12 +23,14 @@ function setup(){
         return {getState:()=>state,setState:change=>Object.assign(state,typeof change==="function"?change(state):change)};
       },
       useAppStore:{getState:()=>({sources:[],settings:{timeoutMs:30000}}),setState(){}},
-      api:{testSource:(_id,_word,_bg,callback)=>{stage=callback;return new Promise(resolve=>finish=resolve);}}
+      api:{testSource:(_id,_word,_bg,callback)=>{emit=callback;return new Promise(resolve=>finish=resolve);}}
     })
   });
   vm.runInContext(bundle,ctx);
   const result=ctx.tests.verifySource("test","书名");
-  return {result,stage,finish,state:ctx.tests.useTests.getState,
+  return {result,finish,state:ctx.tests.useTests.getState,
+    stage(value){emit({kind:"stage",stage:value});},
+    step(value){emit({kind:"step",step:value});},
     advance(ms){now+=ms;if(deadline && now>=deadline.at)deadline.fn();}};
 }
 
@@ -60,5 +62,36 @@ test("verification watchdog releases the test lock",async()=>{
   t.stage("等待人机验证");
   t.advance(181500);
   assert.equal((await t.result).summary,"人机验证等待超时");
+  assert.equal(t.state().manual,false);
+});
+
+test("completed steps stream to the log before the result arrives",async()=>{
+  const t=setup();
+  t.stage("1/4 搜索");
+  t.step({key:"search",label:"搜索",ok:true,ms:120,message:"搜索成功，共 1 条结果",details:["命中 1 本书"]});
+  let live=JSON.parse(JSON.stringify(t.state().liveSteps));
+  assert.equal(live.length,1);
+  assert.equal(live[0].message,"搜索成功，共 1 条结果");
+  assert.deepEqual(live[0].details,["命中 1 本书"]);
+
+  t.stage("2/4 详情");
+  t.step({key:"detail",label:"详情",ok:false,ms:400,message:"获取详情失败",details:[]});
+  t.finish({ok:false,keyword:"书名",totalMs:520,summary:"失败",steps:JSON.parse(JSON.stringify(t.state().liveSteps)),
+    sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null});
+  const res=await t.result;
+  assert.equal(res.steps.length,2);
+  assert.equal(t.state().manual,false);
+});
+
+test("a timed out verification keeps the completed log steps",async()=>{
+  const t=setup();
+  t.stage("1/4 搜索");
+  t.step({key:"search",label:"搜索",ok:true,ms:120,message:"搜索成功，共 1 条结果",details:["命中 1 本书"]});
+  t.stage("2/4 详情");
+  t.advance(31500);
+  const res=await t.result;
+  assert.equal(res.ok,false);
+  assert.deepEqual(JSON.parse(JSON.stringify(res.steps.map((step)=>step.key))),["search","timeout"]);
+  assert.equal(res.steps[0].message,"搜索成功，共 1 条结果");
   assert.equal(t.state().manual,false);
 });

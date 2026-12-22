@@ -300,6 +300,10 @@ export interface TestStep {
   details: string[];
 }
 
+export type TestProgress =
+  | { kind: "stage"; stage: string }
+  | { kind: "step"; step: TestStep };
+
 export interface SourceTestResult {
   ok: boolean;
   keyword: string;

@@ -25,7 +25,7 @@ import { SourcePreviewSheet } from "@/components/SourcePreviewSheet";
 import { CatalogPreviewSheet } from "@/components/CatalogPreviewSheet";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { SourceStatusIcon } from "@/components/SourceStatus";
+import { SourceStatusIcon, UnverifiedCoverMark } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { savedSearchItems } from "@/lib/searchCache";
@@ -593,11 +593,17 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
 
       {/* 书籍信息 Hero（移动端居中，桌面端左右排） */}
       <section className="flex flex-col items-center py-3 text-center md:paper-card md:flex-row md:items-start md:gap-6 md:p-7 md:text-left">
-        <BookCover
-          cover={book.cover}
-          name={book.name}
-          className="h-[190px] w-[142px] shrink-0 rounded-[14px] shadow-[0_16px_36px_rgba(0,0,0,0.18)] md:h-[180px] md:w-[135px]"
-        />
+        <div className="relative h-[190px] w-[142px] shrink-0 md:h-[180px] md:w-[135px]">
+          <BookCover
+            cover={book.cover}
+            name={book.name}
+            className={cn(
+              "h-full w-full rounded-[14px] shadow-[0_16px_36px_rgba(0,0,0,0.18)]",
+              !sourcePassed && "grayscale",
+            )}
+          />
+          {!sourcePassed && <UnverifiedCoverMark />}
+        </div>
         <div className="mt-4 w-full min-w-0 flex-1 md:mt-0">
           <div className="flex items-center justify-center gap-1.5 md:justify-start">
             <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">

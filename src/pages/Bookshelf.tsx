@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { BrokenSourceMark } from "@/components/SourceStatus";
+import { UnverifiedCoverMark } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
@@ -201,6 +201,7 @@ export function BookshelfPage() {
   }, [books, group, settings.shelfByAdded]);
 
   const hero = useMemo(() => books.find((b) => b.currentChapterIdx >= 0) ?? books[0], [books]);
+  const heroSourceOk = hero ? sourcePassedById.get(hero.sourceId) === true : true;
 
 
   const doRefresh = useCallback(
@@ -432,7 +433,15 @@ export function BookshelfPage() {
             className="paper-card group relative flex w-full cursor-pointer items-center gap-3.5 overflow-hidden rounded-[22px] p-3.5 text-left transition-transform active:scale-[0.99] sm:gap-4 sm:p-4 md:gap-6 md:p-6"
           >
             <div className="relative h-[104px] w-[78px] shrink-0 md:h-[144px] md:w-[108px]">
-              <BookCover cover={hero.cover} name={hero.name} className="cover-frame h-full w-full shadow-[0_10px_24px_-12px_rgb(var(--ux-ink-rgb)/0.4)]" />
+              <BookCover
+                cover={hero.cover}
+                name={hero.name}
+                className={cn(
+                  "cover-frame h-full w-full shadow-[0_10px_24px_-12px_rgb(var(--ux-ink-rgb)/0.4)]",
+                  !heroSourceOk && "grayscale",
+                )}
+              />
+              {!heroSourceOk && <UnverifiedCoverMark compact />}
             </div>
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
@@ -613,15 +622,16 @@ export function BookshelfPage() {
                 className="group relative text-left transition-transform active:scale-[0.98]"
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
-                  <BookCover cover={b.cover} name={b.name} className="h-full w-full rounded-[11px]" />
-                  {sourceOk ? (
-                    badge && (
-                      <span data-unread-badge className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
-                        {badge}
-                      </span>
-                    )
-                  ) : (
-                    <BrokenSourceMark className="absolute right-2 top-2 z-10" />
+                  <BookCover
+                    cover={b.cover}
+                    name={b.name}
+                    className={cn("h-full w-full rounded-[11px]", !sourceOk && "grayscale")}
+                  />
+                  {!sourceOk && <UnverifiedCoverMark />}
+                  {badge && (
+                    <span data-unread-badge className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
+                      {badge}
+                    </span>
                   )}
                 </div>
                 <p className="mt-2 line-clamp-1 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
@@ -652,18 +662,24 @@ export function BookshelfPage() {
                 }}
                 className="flex w-full items-center gap-3.5 rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-transform active:scale-[0.985]"
               >
-                <BookCover cover={b.cover} name={b.name} className="h-[70px] w-[52px] shrink-0 rounded-[8px] shadow-[var(--ux-shadow)]" />
+                <div className="relative h-[70px] w-[52px] shrink-0">
+                  <BookCover
+                    cover={b.cover}
+                    name={b.name}
+                    className={cn(
+                      "h-full w-full rounded-[8px] shadow-[var(--ux-shadow)]",
+                      !sourceOk && "grayscale",
+                    )}
+                  />
+                  {!sourceOk && <UnverifiedCoverMark compact />}
+                </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <p className="truncate text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
-                    {sourceOk ? (
-                      badge && (
-                        <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
-                          +{badge} 章
-                        </span>
-                      )
-                    ) : (
-                      <BrokenSourceMark compact className="shrink-0" />
+                    {badge && (
+                      <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
+                        +{badge} 章
+                      </span>
                     )}
                   </div>
                   <p className="mb-2 mt-1 truncate text-[12px] text-[var(--ux-ink-2)]">
