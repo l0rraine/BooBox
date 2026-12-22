@@ -393,6 +393,10 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if s.last_backup_at > 0 && s.last_backup_at > db::now_ms() + 60_000 {
         s.last_backup_at = 0;
     }
+    s.last_auto_backup_at = s.last_auto_backup_at.max(0);
+    if s.last_auto_backup_at > 0 && s.last_auto_backup_at > db::now_ms() + 60_000 {
+        s.last_auto_backup_at = 0;
+    }
     // 默认备份目录：只保留绝对路径形态的目录，避免非法值残留
     let bd = s.backup_dir.trim().to_string();
     s.backup_dir = if bd.is_empty() || bd.len() > 512 {
@@ -2266,8 +2270,12 @@ fn backup_file_name() -> String {
     format!("boobox-backup-{}.db", db::now_ms())
 }
 
-fn write_temp_backup(state: &AppState) -> Result<std::path::PathBuf, String> {
-    let dir = std::env::temp_dir().join("boobox-backup");
+fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("boobox-backup");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let name = format!("boobox-backup-{}.db", db::now_ms());
     let path = dir.join(name);
@@ -2413,38 +2421,119 @@ fn auto_dir(app: &AppHandle, settings: &AppSettings) -> Result<std::path::PathBu
         .join("backups"))
 }
 
-fn save_local_auto(app: &AppHandle, st: &AppState) -> Result<(), String> {
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().map_err(|e| e.to_string())?;
-    if cfg!(target_os = "android") && last.as_ref().is_some_and(|v| v.elapsed().as_secs() < 1800) {
-        return Ok(());
+const AUTO_BACKUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// 自动备份每天最多一次。时钟回拨时不重复触发。
+fn auto_backup_due(last: i64, now: i64) -> bool {
+    last <= 0 || now.saturating_sub(last) >= AUTO_BACKUP_INTERVAL_MS
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoBackupResult {
+    last_backup_at: i64,
+    last_auto_backup_at: i64,
+}
+
+fn auto_backup_result(st: &AppState) -> AutoBackupResult {
+    let s = st.settings();
+    AutoBackupResult {
+        last_backup_at: s.last_backup_at,
+        last_auto_backup_at: s.last_auto_backup_at,
     }
-    let mut s = st.settings();
-    if !s.local_auto_backup {
-        return Ok(());
-    }
-    let dir = auto_dir(app, &s)?;
+}
+
+fn write_local_snapshot(
+    app: &AppHandle,
+    st: &AppState,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = auto_dir(app, &st.settings())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
     let path = tmp.path().join("snapshot.db");
     st.db.export_to(&path)?;
-    std::fs::rename(path, dir.join(backup_file_name())).map_err(|e| e.to_string())?;
-    *last = Some(std::time::Instant::now());
-    s = st.settings();
-    s.last_backup_at = db::now_ms();
-    save_and_apply_settings(st, s)?;
-    Ok(())
+    let target = dir.join(name);
+    std::fs::rename(&path, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// 自动备份每天最多执行一次：本地优先，完成后再用同一份快照上传 WebDAV。
+async fn run_auto_backup(app: &AppHandle, st: &AppState) -> Result<AutoBackupResult, String> {
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = RUNNING.lock().await;
+    let s = st.settings();
+    let now = db::now_ms();
+    if !auto_backup_due(s.last_auto_backup_at, now) {
+        return Ok(auto_backup_result(st));
+    }
+    let local_due = s.local_auto_backup;
+    let remote_due = s.webdav_auto_backup && !s.webdav_url.trim().is_empty();
+    if !local_due && !remote_due {
+        return Ok(auto_backup_result(st));
+    }
+
+    let name = backup_file_name();
+    let mut snapshot: Option<std::path::PathBuf> = None;
+    if local_due {
+        let handle = app.clone();
+        let state = st.clone();
+        let file_name = name.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            write_local_snapshot(&handle, &state, &file_name)
+        })
+        .await
+        {
+            Ok(Ok(path)) => {
+                snapshot = Some(path);
+                let mut next = st.settings();
+                next.last_backup_at = db::now_ms();
+                if let Err(e) = save_and_apply_settings(st, next) {
+                    eprintln!("记录本地备份时间失败: {e}");
+                }
+            }
+            Ok(Err(e)) => eprintln!("自动本地备份失败: {e}"),
+            Err(e) => eprintln!("自动本地备份失败: {e}"),
+        }
+    }
+
+    if remote_due {
+        let bytes = match &snapshot {
+            Some(path) => std::fs::read(path).map_err(|e| format!("读取本地备份失败: {e}"))?,
+            None => {
+                let temp = write_temp_backup(app, st)?;
+                let result = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {e}"));
+                let _ = std::fs::remove_file(&temp);
+                result?
+            }
+        };
+        match put_webdav_backup(
+            st,
+            &s.webdav_url,
+            &s.webdav_user,
+            &s.webdav_pass,
+            &s.webdav_folder,
+            &name,
+            &bytes,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e) => eprintln!("自动 WebDAV 备份失败: {e}"),
+        }
+    }
+
+    // 无论某个目标是否成功，本次每日尝试都已结束，避免同一轮内反复重试。
+    let mut attempted = st.settings();
+    attempted.last_auto_backup_at = db::now_ms();
+    save_and_apply_settings(st, attempted)?;
+    Ok(auto_backup_result(st))
 }
 
 #[tauri::command]
-async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<i64, String> {
+async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<AutoBackupResult, String> {
     let st = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        save_local_auto(&app, &st)?;
-        Ok::<i64, String>(st.settings().last_backup_at)
-    })
-        .await
-        .map_err(|e| e.to_string())?
+    run_auto_backup(&app, &st).await
 }
 
 #[tauri::command]
@@ -2633,19 +2722,27 @@ fn lists_dav_snapshots_once_newest_first() {
     assert!(backup_stamp("../boobox-backup-1710000000000.db").is_none());
 }
 
+#[test]
+fn automatic_backup_is_due_at_most_once_per_day() {
+    let now = 1_800_000_000_000;
+    assert!(auto_backup_due(0, now));
+    assert!(!auto_backup_due(now - AUTO_BACKUP_INTERVAL_MS + 1, now));
+    assert!(auto_backup_due(now - AUTO_BACKUP_INTERVAL_MS, now));
+    // 时钟回拨时不重复触发。
+    assert!(!auto_backup_due(now, now - 1));
+}
+
 /// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件
-async fn upload_backup_to_webdav(
+async fn put_webdav_backup(
     state: &AppState,
     url: &str,
     user: &str,
     pass: &str,
     folder: &str,
+    name: &str,
+    bytes: &[u8],
 ) -> Result<BackupInfo, String> {
     let base = dav_dir(state,url,user,pass,folder).await?;
-    let temp = write_temp_backup(state)?;
-    let bytes = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {}", e))?;
-    let _ = std::fs::remove_file(&temp);
-    let name = backup_file_name();
     let latest = format!("{}/boobox-backup-latest.db", base);
     let remote = format!("{}/{}", base, name);
     for target in [&remote, &latest] {
@@ -2655,7 +2752,7 @@ async fn upload_backup_to_webdav(
             .basic_auth(user.trim(), if pass.is_empty() { None } else { Some(pass) })
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .timeout(std::time::Duration::from_secs(120))
-            .body(bytes.clone())
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|e| format!("上传失败: {}", e))?;
@@ -2670,7 +2767,7 @@ async fn upload_backup_to_webdav(
         }
     }
     Ok(BackupInfo {
-        name: name.clone(),
+        name: name.to_string(),
         path: remote.clone(),
         size: bytes.len() as i64,
         created_at: db::now_ms(),
@@ -2678,21 +2775,38 @@ async fn upload_backup_to_webdav(
     })
 }
 
+async fn upload_backup_to_webdav(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+    user: &str,
+    pass: &str,
+    folder: &str,
+) -> Result<BackupInfo, String> {
+    let temp = write_temp_backup(app, state)?;
+    let bytes = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {}", e))?;
+    let _ = std::fs::remove_file(&temp);
+    let name = backup_file_name();
+    put_webdav_backup(state, url, user, pass, folder, &name, &bytes).await
+}
+
 #[tauri::command]
 async fn webdav_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     user: String,
     pass: String,
     folder: String,
 ) -> Result<BackupInfo, String> {
-    upload_backup_to_webdav(&state, &url, &user, &pass, &folder).await
+    upload_backup_to_webdav(&app, &state, &url, &user, &pass, &folder).await
 }
 
 /// 从 WebDAV 拉取选定的备份并恢复
 #[tauri::command]
 async fn webdav_restore(
     folder:String, name:String,
+    app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     user: String,
@@ -2720,7 +2834,11 @@ async fn webdav_restore(
         return Err(format!("下载失败：HTTP {}", code));
     }
     let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {}", e))?;
-    let dir = std::env::temp_dir().join("boobox-backup");
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("boobox-backup");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("restore-{}.db", db::now_ms()));
     std::fs::write(&path, &bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
@@ -3192,15 +3310,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building BooBox")
         .run(|app, event| {
-            // 退出时自动备份到 WebDAV：拦一次退出，上传完成（或失败）后再真正退出
+            // 退出时检查每日自动备份：先本地后 WebDAV，完成（或失败）后再退出
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 if code.is_some() {
                     return;
                 }
                 let state = app.state::<AppState>();
                 let s = state.settings();
-                let remote = s.webdav_auto_backup && !s.webdav_url.trim().is_empty();
-                if !remote && !s.local_auto_backup {
+                let auto_enabled =
+                    s.local_auto_backup || (s.webdav_auto_backup && !s.webdav_url.trim().is_empty());
+                if !auto_enabled || !auto_backup_due(s.last_auto_backup_at, db::now_ms()) {
                     return;
                 }
                 api.prevent_exit();
@@ -3209,17 +3328,8 @@ pub fn run() {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = handle.state::<AppState>();
-                    let s = st.settings();
-                    if s.local_auto_backup {
-                        let result = save_local_auto(&handle,&st);
-                        if let Err(e) = result { eprintln!("退出本地备份失败 {e}"); }
-                    }
-                    if remote {
-                        if let Err(e) = upload_backup_to_webdav(
-                            &st, &s.webdav_url, &s.webdav_user, &s.webdav_pass, &s.webdav_folder
-                        ).await {
-                            eprintln!("退出自动备份失败: {}", e);
-                        }
+                    if let Err(e) = run_auto_backup(&handle, &st).await {
+                        eprintln!("退出自动备份失败: {e}");
                     }
                     handle.exit(0);
                 });

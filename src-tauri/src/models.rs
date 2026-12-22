@@ -668,6 +668,9 @@ pub struct AppSettings {
     /// 上次本地备份时间（毫秒时间戳，0 = 从未备份）
     #[serde(default)]
     pub last_backup_at: i64,
+    /// 上次自动备份尝试时间（毫秒时间戳，0 = 从未自动备份）
+    #[serde(default)]
+    pub last_auto_backup_at: i64,
     /// 默认本地备份目录（供下次直接使用）
     #[serde(default)]
     pub backup_dir: String,
@@ -780,6 +783,7 @@ impl Default for AppSettings {
             tts_voices: Default::default(),
             prefetch_wifi_only: true,
             last_backup_at: 0,
+            last_auto_backup_at: 0,
             backup_dir: String::new(),
             webdav_auto_backup: false,
             webdav_url: String::new(),

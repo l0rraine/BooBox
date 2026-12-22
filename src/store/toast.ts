@@ -101,6 +101,7 @@ export const defaultSettings: AppSettings = {
   ttsVoices: {},
   prefetchWifiOnly: true,
   lastBackupAt: 0,
+  lastAutoBackupAt: 0,
   backupDir: "",
   webdavAutoBackup: false,
   webdavUrl: "",

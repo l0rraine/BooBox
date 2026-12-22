@@ -1634,7 +1634,10 @@ function BackupSection() {
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="备份与恢复" />
+      <SubHeader
+        title="备份与恢复"
+        desc="自动备份每天最多一次：切到后台或退出时检查；同时开启时先保存本地，再上传 WebDAV。"
+      />
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
       {/* 本地备份 */}
@@ -1646,7 +1649,7 @@ function BackupSection() {
             <p className="mt-1 text-xs text-[var(--ux-ink-2)]">{lastText}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2 text-xs">
-            自动备份
+            每日自动备份
             <Switch checked={!!settings.localAutoBackup} onCheckedChange={localAutoBackup=>
               void persistSettings({localAutoBackup}).catch(e=>toast.error("保存本地备份设置失败",cleanError(e)))}/>
           </div>
@@ -1702,7 +1705,7 @@ function BackupSection() {
       <section className="paper-card p-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm">
-            退出时自动备份
+            每日自动备份
             <Switch checked={!!settings.webdavAutoBackup} onCheckedChange={enabled=>{
               if (enabled && !url) {setDavOpen(true);return;}
               void persistSettings({webdavAutoBackup:enabled}).catch(e=>toast.error("保存云端备份设置失败",cleanError(e)));

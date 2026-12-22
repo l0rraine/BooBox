@@ -437,9 +437,11 @@ export interface AppSettings {
   prefetchWifiOnly?: boolean;
   /** 上次本地备份时间（毫秒时间戳） */
   lastBackupAt?: number;
+  /** 上次自动备份尝试时间（毫秒时间戳） */
+  lastAutoBackupAt?: number;
   /** 默认本地备份目录 */
   backupDir?: string;
-  /** 退出时自动备份到 WebDAV */
+  /** 每日自动备份到 WebDAV（先本地后云端） */
   webdavAutoBackup?: boolean;
   webdavUrl: string;
   webdavUser: string;

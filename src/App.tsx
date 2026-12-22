@@ -158,19 +158,25 @@ export default function App() {
     // 页面重新加载时清掉上一次 WebView 留下的保活登记（旧的任务已无法继续）。
     resetBackgroundActivity();
   }, []);
-  useEffect(()=>{
-    if (!isAndroid()) return;
-    const onHidden=()=>{
-      if (document.hidden && useAppStore.getState().settings.localAutoBackup) {
-        void invoke<number>("backup_on_hide").then(lastBackupAt=>{
-          const store=useAppStore.getState();
-          if (lastBackupAt > (store.settings.lastBackupAt ?? 0)) store.updateSettingsLocal({lastBackupAt});
-        }).catch(e=>console.warn("自动备份失败",e));
-      }
+  useEffect(() => {
+    const onHidden = () => {
+      if (!document.hidden) return;
+      const settings = useAppStore.getState().settings;
+      const remote = Boolean(settings.webdavAutoBackup && settings.webdavUrl.trim());
+      if (!settings.localAutoBackup && !remote) return;
+      void invoke<{ lastBackupAt: number; lastAutoBackupAt: number }>("backup_on_hide")
+        .then((result) => {
+          const store = useAppStore.getState();
+          store.updateSettingsLocal({
+            lastBackupAt: Math.max(store.settings.lastBackupAt ?? 0, result.lastBackupAt ?? 0),
+            lastAutoBackupAt: Math.max(store.settings.lastAutoBackupAt ?? 0, result.lastAutoBackupAt ?? 0),
+          });
+        })
+        .catch((e) => console.warn("自动备份失败", e));
     };
-    document.addEventListener("visibilitychange",onHidden);
-    return ()=>document.removeEventListener("visibilitychange",onHidden);
-  },[]);
+    document.addEventListener("visibilitychange", onHidden);
+    return () => document.removeEventListener("visibilitychange", onHidden);
+  }, []);
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   useEffect(() => {
