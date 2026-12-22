@@ -830,7 +830,7 @@ pub struct ShelfRefreshResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelfRefreshEvent {
-    /// start | progress | done
+    /// start | book（开始更新某本书）| progress（某本书更新完成）| done
     pub phase: String,
     pub total: usize,
     pub done: usize,

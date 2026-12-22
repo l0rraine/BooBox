@@ -1583,6 +1583,7 @@ async fn refresh_catalog(
         let app2 = app.clone();
         let state2 = state.clone();
         let host2 = host.clone();
+        let progress2 = progress.clone();
         handles.push(tauri::async_runtime::spawn(async move {
             let mut cooldown_err: Option<String> = None;
             for book in group {
@@ -1592,6 +1593,24 @@ async fn refresh_catalog(
                 let outcome = if let Some(err) = &cooldown_err {
                     Err(err.clone())
                 } else {
+                    // 提前告知前端正在更新哪本书，供书卡在未读数位置显示“更新中”。
+                    emit_catalog_refresh(
+                        &app2,
+                        progress2.as_ref(),
+                        ShelfRefreshEvent {
+                            phase: "book".into(),
+                            total,
+                            done: 0,
+                            refreshed: 0,
+                            skipped: 0,
+                            failed: 0,
+                            book_id: Some(book.id.clone()),
+                            book_name: Some(book.name.clone()),
+                            ok: None,
+                            error: None,
+                            host: Some(host2.clone()),
+                        },
+                    );
                     let r = tokio::select! {
                         biased;
                         _ = wait_for_cancel(&CATALOG_REFRESH_CANCEL) => {
@@ -1703,7 +1722,7 @@ async fn refresh_shelf(
     refresh_catalog(app, state, books, force, Some(progress)).await
 }
 
-/// 只刷新指定书籍的目录，供书源详情页批量更新使用。
+/// 只刷新指定书籍的目录，供书架的“更新分类”和书源详情页批量更新使用。
 #[tauri::command]
 async fn refresh_books(
     app: AppHandle,

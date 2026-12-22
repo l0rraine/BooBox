@@ -158,7 +158,7 @@ export const api = {
     progress.onmessage = (event) => onProgress?.(event);
     return call<ShelfRefreshResult>("refresh_shelf", { force, progress });
   },
-  /** 只刷新指定书籍的目录，可接收逐本进度事件 */
+  /** 只刷新指定书籍的目录，可接收逐本进度事件（书架的“更新分类”也走这里） */
   refreshBooks: (bookIds: string[], force = true, onProgress?: (event: ShelfRefreshEvent) => void) => {
     const progress = new Channel<ShelfRefreshEvent>();
     progress.onmessage = (event) => onProgress?.(event);

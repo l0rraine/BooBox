@@ -472,7 +472,8 @@ export interface ShelfRefreshResult {
 }
 
 export interface ShelfRefreshEvent {
-  phase: "start" | "progress" | "done" | string;
+  /** start | book（开始更新某本书）| progress（某本书更新完成）| done */
+  phase: "start" | "book" | "progress" | "done" | string;
   total: number;
   done: number;
   refreshed: number;

@@ -5,6 +5,7 @@ import { create } from "zustand";
 import {
   Minus, Plus, BookOpen,
   Check,
+  ChevronDown,
   ChevronRight,
   FolderPlus,
   Headphones,
@@ -22,9 +23,9 @@ import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { enqueueBackgroundTask } from "@/store/backgroundTasks";
 import { toast } from "@/store/toast";
-import type { Book, ShelfRefreshResult } from "@/lib/types";
+import type { Book, ShelfRefreshEvent, ShelfRefreshResult } from "@/lib/types";
 
 const ALL = "全部";
 const UNGROUPED = "未分组";
@@ -37,13 +38,35 @@ function progressPct(b: Book): number {
   return Math.min(100, Math.round(((b.currentChapterIdx + 1) / b.totalChapters) * 100));
 }
 
-const SHELF_REFRESH_KEY = "catalog:shelf-all";
+const SHELF_REFRESH_KEY = "catalog:shelf";
 
-const useShelfRefresh = create<{ busy: boolean }>(() => ({ busy: false }));
+type ShelfUpdateScope = "category" | "all";
+
+interface ShelfRefreshState {
+  /** 长按单本书“刷新目录”时的忙碌状态 */
+  busy: boolean;
+  /** 书架批量更新的范围，null 表示当前没有批量更新 */
+  scope: ShelfUpdateScope | null;
+  label: string;
+  done: number;
+  total: number;
+  updatingBookIds: string[];
+}
+
+const SHELF_REFRESH_IDLE = { scope: null, label: "", done: 0, total: 0, updatingBookIds: [] as string[] };
+
+const useShelfRefresh = create<ShelfRefreshState>(() => ({ busy: false, ...SHELF_REFRESH_IDLE }));
 function beginRefresh() {
-  if (useShelfRefresh.getState().busy) return false;
+  const state = useShelfRefresh.getState();
+  if (state.busy || state.scope !== null) return false;
   useShelfRefresh.setState({ busy: true });
   return true;
+}
+function beginShelfUpdate(scope: ShelfUpdateScope, label: string, total: number) {
+  useShelfRefresh.setState({ scope, label, done: 0, total, updatingBookIds: [] });
+}
+function finishShelfUpdate() {
+  useShelfRefresh.setState({ ...SHELF_REFRESH_IDLE });
 }
 
 export function BookshelfPage() {
@@ -76,9 +99,12 @@ export function BookshelfPage() {
   const gridStyle = columns >= 2 && columns <= 8
     ? {gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`} : undefined;
   const localRefreshing = useShelfRefresh(s => s.busy);
-  const backgroundRefreshing = useBackgroundTasks((s) =>
-    s.tasks.some((task) => task.key === SHELF_REFRESH_KEY && isActiveBackgroundTask(task)));
-  const refreshing = localRefreshing || backgroundRefreshing;
+  const updateScope = useShelfRefresh((s) => s.scope);
+  const updateLabel = useShelfRefresh((s) => s.label);
+  const updateDone = useShelfRefresh((s) => s.done);
+  const updateTotal = useShelfRefresh((s) => s.total);
+  const updatingBookIds = useShelfRefresh((s) => s.updatingBookIds);
+  const refreshing = localRefreshing || updateScope !== null;
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [actionBook, setActionBook] = useState<Book | null>(null);
@@ -86,6 +112,8 @@ export function BookshelfPage() {
   const [sourcePickFor, setSourcePickFor] = useState<Book | null>(null);
   const [removeTarget, setRemoveTarget] = useState<Book | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
+  const refreshMenuRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<number | null>(null);
   const pressOrigin = useRef({ x: 0, y: 0 });
   const cancelPress = useCallback(() => {
@@ -93,6 +121,22 @@ export function BookshelfPage() {
     longPress.current = null;
   }, []);
   useEffect(() => cancelPress, [cancelPress]);
+
+  useEffect(() => {
+    if (!refreshMenuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!refreshMenuRef.current?.contains(event.target as Node)) setRefreshMenuOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setRefreshMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOutside, true);
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [refreshMenuOpen]);
 
   const customGroups = settings.shelfGroups ?? [];
   const sourcePassedById = useMemo(
@@ -154,50 +198,105 @@ export function BookshelfPage() {
 
 
   const doRefresh = useCallback(
-    async (force = false) => {
-      if (books.length === 0) {
-        toast.info("书架是空的", "先添加几本书再刷新");
+    async (scope: ShelfUpdateScope) => {
+      const current = useShelfRefresh.getState();
+      if (current.busy || current.scope !== null) {
+        const currentText = current.scope === "all"
+          ? "全部"
+          : current.scope === "category"
+            ? `分类「${current.label}」`
+            : "书籍";
+        toast.info("正在更新中", `${currentText}的更新尚未完成`);
         return;
       }
+      const scopeText = scope === "all" ? "全部" : `分类「${group}」`;
+      const targetBooks = scope === "all" ? books : visible;
+      if (targetBooks.length === 0) {
+        toast.info(scope === "all" ? "书架是空的" : `${scopeText}里还没有书`, "先添加几本书再更新");
+        return;
+      }
+      const targetIds = targetBooks.map((book) => book.id);
+      beginShelfUpdate(scope, group, targetIds.length);
       const handle = enqueueBackgroundTask<ShelfRefreshResult>({
         kind: "catalog",
         key: SHELF_REFRESH_KEY,
-        title: "刷新全部目录",
-        detail: "正在准备刷新书架目录",
-        total: books.length,
+        title: scope === "all" ? "更新全部书籍" : `更新${scopeText}`,
+        detail: "正在准备更新目录",
+        total: targetIds.length,
         cancel: () => api.cancelCatalogRefresh(),
         run: async (ctx) => {
-          toast.info("正在刷新书架", "同一站点的书籍会排队刷新");
-          const res = await api.refreshShelf(force, (event) => {
-            if (event.phase === "start" || event.phase === "progress") {
-              ctx.progress(event.done, event.total, event.bookName ? `正在刷新：${event.bookName}` : "正在刷新目录");
+          const onProgress = (event: ShelfRefreshEvent) => {
+            if (event.phase === "book") {
+              const bookId = event.bookId;
+              if (!bookId) return;
+              useShelfRefresh.setState((state) => (
+                state.updatingBookIds.includes(bookId)
+                  ? state
+                  : { updatingBookIds: [...state.updatingBookIds, bookId] }
+              ));
+              return;
             }
-          });
+            if (event.phase === "done") {
+              useShelfRefresh.setState((state) => ({
+                done: event.done,
+                total: event.total || state.total,
+                updatingBookIds: [],
+              }));
+              return;
+            }
+            if (event.phase !== "start" && event.phase !== "progress") return;
+            ctx.progress(event.done, event.total, event.bookName ? `正在更新：${event.bookName}` : "正在更新目录");
+            const bookId = event.bookId;
+            useShelfRefresh.setState((state) => ({
+              done: event.done,
+              total: event.total || state.total,
+              updatingBookIds: event.phase === "progress" && bookId
+                ? state.updatingBookIds.filter((id) => id !== bookId)
+                : state.updatingBookIds,
+            }));
+          };
+          toast.info(
+            scope === "all" ? "正在更新全部书籍" : `正在更新${scopeText}`,
+            "同一站点的书籍会排队更新",
+          );
+          const res = scope === "all"
+            ? await api.refreshShelf(true, onProgress)
+            : await api.refreshBooks(targetIds, true, onProgress);
           if (ctx.cancelled) return res;
           if (res.failed.length > 0) {
             toast.error(
-              `有 ${res.failed.length} 本刷新失败`,
+              scope === "all"
+                ? `全部有 ${res.failed.length} 本更新失败`
+                : `${scopeText}有 ${res.failed.length} 本更新失败`,
               res.failed
                 .slice(0, 2)
                 .map((f) => `${f.name}：${f.error}`)
                 .join("；"),
             );
           } else if (res.refreshed === 0 && res.skipped > 0) {
-            toast.info("目录已是最新", `最近 10 分钟内已同步 ${res.skipped} 本，已跳过`);
+            toast.info(
+              scope === "all" ? "全部书籍目录已是最新" : `${scopeText}目录已是最新`,
+              `最近 10 分钟内已同步 ${res.skipped} 本，已跳过`,
+            );
           } else {
-            toast.success(`已刷新 ${res.refreshed} 本`, `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`);
+            toast.success(
+              scope === "all" ? `已更新全部 ${res.refreshed} 本` : `已更新${scopeText} ${res.refreshed} 本`,
+              `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`,
+            );
           }
           await refreshBookshelf();
           return res;
         },
       });
       if (!handle) {
-        toast.info("全部目录正在刷新", "任务已在后台队列中");
+        finishShelfUpdate();
+        toast.info("正在更新中", "请等待当前更新完成");
         return;
       }
       await handle.done;
+      finishShelfUpdate();
     },
-    [books.length, refreshBookshelf],
+    [books, visible, group, refreshBookshelf],
   );
 
   const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
@@ -331,6 +430,16 @@ export function BookshelfPage() {
 
   const started = books.filter((b) => b.currentChapterIdx >= 0).length;
   const unreadBooksCount = books.filter((b) => b.unread > 0).length;
+  const updateScopeText = updateScope === "all"
+    ? "全部"
+    : updateScope === "category"
+      ? `分类「${updateLabel}」`
+      : null;
+  const refreshLabel = refreshing
+    ? updateScope
+      ? `正在更新${updateScopeText} ${updateDone}/${updateTotal}`
+      : "正在更新目录"
+    : `更新当前分类「${group}」`;
 
   return (
     <>
@@ -351,16 +460,98 @@ export function BookshelfPage() {
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            aria-label="刷新全部目录"
-            title="刷新全部目录"
-            onClick={() => void doRefresh(true)}
-            disabled={refreshing}
-            className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)] disabled:opacity-50"
-          >
-            <RefreshCw className="h-[17px] w-[17px]" />
-          </button>
+          <div ref={refreshMenuRef} className="relative">
+            <div
+              className={cn(
+                "flex h-10 items-center overflow-hidden rounded-full border bg-[var(--ux-surface)] transition-colors",
+                refreshing
+                  ? "border-[rgb(var(--ux-accent-rgb)/0.45)] text-[var(--ux-accent)]"
+                  : "border-[var(--ux-line)] text-[var(--ux-ink-2)]",
+              )}
+            >
+              <button
+                type="button"
+                aria-label={refreshLabel}
+                title={refreshLabel}
+                onClick={() => {
+                  setRefreshMenuOpen(false);
+                  void doRefresh("category");
+                }}
+                disabled={refreshing}
+                className={cn(
+                  "inline-flex h-10 items-center gap-1.5 pl-3 transition-colors",
+                  refreshing ? "pr-3" : "pr-2.5",
+                  !refreshing && "hover:text-[var(--ux-ink)]",
+                )}
+              >
+                <RefreshCw className={cn("h-[17px] w-[17px] shrink-0", refreshing && "animate-spin")} />
+                {refreshing && updateScope && (
+                  <span className="whitespace-nowrap text-[11.5px] font-medium leading-none tabular-nums">
+                    {updateScope === "all" ? "更新全部" : "更新分类"} {updateDone}/{updateTotal}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="选择更新范围"
+                title="选择更新范围"
+                aria-haspopup="menu"
+                aria-expanded={refreshMenuOpen}
+                disabled={refreshing}
+                onClick={() => setRefreshMenuOpen((open) => !open)}
+                className={cn(
+                  "grid h-10 w-7 shrink-0 place-items-center border-l transition-colors",
+                  refreshing
+                    ? "cursor-default border-[rgb(var(--ux-accent-rgb)/0.25)]"
+                    : "border-[var(--ux-line)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
+                )}
+              >
+                <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", refreshMenuOpen && "rotate-180")} />
+              </button>
+            </div>
+            {refreshMenuOpen && !refreshing && (
+              <div
+                role="menu"
+                aria-label="选择更新范围"
+                className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setRefreshMenuOpen(false);
+                    void doRefresh("category");
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
+                >
+                  <RefreshCw className="h-4 w-4 shrink-0 text-[var(--ux-accent)]" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[13px] font-medium text-[var(--ux-ink)]">更新分类</span>
+                    <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">
+                      {group} · {visible.length} 本
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setRefreshMenuOpen(false);
+                    void doRefresh("all");
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
+                >
+                  <RefreshCw className="h-4 w-4 shrink-0 text-[var(--ux-accent)]" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[13px] font-medium text-[var(--ux-ink)]">更新全部</span>
+                    <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">
+                      全部书籍 · {books.length} 本
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             aria-label="书架显示设置"
@@ -558,6 +749,7 @@ export function BookshelfPage() {
         <div style={gridStyle} className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
+            const updating = updatingBookIds.includes(b.id);
             const sourceOk = sourcePassedById.get(b.sourceId) === true;
             return (
               <button
@@ -591,11 +783,15 @@ export function BookshelfPage() {
                     className={cn("h-full w-full rounded-[11px]", !sourceOk && "grayscale")}
                   />
                   {!sourceOk && <UnverifiedCoverMark />}
-                  {badge && (
+                  {updating ? (
+                    <span data-updating-badge className="absolute right-1.5 top-1.5 z-10 grid place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
+                      更新中
+                    </span>
+                  ) : badge ? (
                     <span data-unread-badge className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
                       {badge}
                     </span>
-                  )}
+                  ) : null}
                 </div>
                 <p className="mt-2 line-clamp-1 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
                   {b.name || "未命名"}
@@ -611,6 +807,7 @@ export function BookshelfPage() {
         <div className="flex flex-col gap-2.5">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
+            const updating = updatingBookIds.includes(b.id);
             const sourceOk = sourcePassedById.get(b.sourceId) === true;
             const pct = progressPct(b);
             return (
@@ -639,11 +836,15 @@ export function BookshelfPage() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <p className="truncate text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
-                    {badge && (
+                    {updating ? (
+                      <span data-updating-badge className="shrink-0 rounded-full bg-[var(--ux-accent)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-on-accent)]">
+                        更新中
+                      </span>
+                    ) : badge ? (
                       <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
                         +{badge} 章
                       </span>
-                    )}
+                    ) : null}
                   </div>
                   <p className="mb-2 mt-1 truncate text-[12px] text-[var(--ux-ink-2)]">
                     {b.author || "未知作者"} · {b.lastChapter || b.sourceName || "未知书源"}
@@ -749,7 +950,7 @@ export function BookshelfPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    setGroup(g);
+                    selectGroup(g);
                     setManageOpen(false);
                   }}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
