@@ -12,3 +12,26 @@ export function fallbackBackPath(pathname: string): string {
   if (pathname.startsWith("/settings/")) return "/settings";
   return "/";
 }
+
+type BackInterceptor = () => boolean;
+const backInterceptors: BackInterceptor[] = [];
+
+/**
+ * 页面内弹层优先消费站内返回手势；返回 true 表示这次返回已被处理，
+ * 不再继续走 history 或页面层级回退。后注册的处理器优先。
+ */
+export function registerBackInterceptor(handler: BackInterceptor): () => void {
+  backInterceptors.push(handler);
+  return () => {
+    const index = backInterceptors.lastIndexOf(handler);
+    if (index >= 0) backInterceptors.splice(index, 1);
+  };
+}
+
+/** @returns 是否有弹层消费了这次返回 */
+export function runBackInterceptors(): boolean {
+  for (let index = backInterceptors.length - 1; index >= 0; index -= 1) {
+    if (backInterceptors[index]()) return true;
+  }
+  return false;
+}

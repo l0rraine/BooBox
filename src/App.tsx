@@ -1,6 +1,6 @@
 import { isAndroid, setBackAtRoot } from "@/lib/android";
 import { resetBackgroundActivity } from "@/lib/backgroundActivity";
-import { fallbackBackPath } from "@/lib/backNavigation";
+import { fallbackBackPath, runBackInterceptors } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
 import { useReleaseCheck } from "@/components/AppUpdate";
 import { BackgroundTaskCenter } from "@/components/BackgroundTaskCenter";
@@ -52,6 +52,7 @@ function AndroidBackBridge() {
     if (!isAndroid()) return;
     const w = window as Window & { __BBAndroidBack?: () => boolean };
     const handleBack = () => {
+      if (runBackInterceptors()) return true;
       const current = pathname.current;
       if (current === "/") return false;
       const historyIndex = Number(window.history.state?.idx ?? 0);

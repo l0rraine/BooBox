@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ArrowDownToLine, ArrowLeft, ArrowUpToLine, BookOpen, ChevronLeft, ChevronRight, Crosshair, Loader2, Search, X } from "lucide-react";
 import { motion } from "motion/react";
 import { api } from "@/lib/api";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { cleanError, cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
@@ -116,6 +117,15 @@ export function CatalogPreviewSheet({
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
+  }, [open, trial, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    return registerBackInterceptor(() => {
+      if (trial !== null) setTrial(null);
+      else onClose();
+      return true;
+    });
   }, [open, trial, onClose]);
 
   const ordered = useMemo(() => {
