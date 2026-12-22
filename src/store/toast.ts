@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { friendlyToastError } from "@/lib/errorToast";
 import type { AppSettings } from "@/lib/types";
 
 interface ToastItem {
@@ -14,14 +15,37 @@ interface ToastState {
   dismiss: (id: number) => void;
 }
 
+const TOAST_DURATION_MS: Record<ToastItem["kind"], number> = {
+  success: 3600,
+  info: 3600,
+  // 报错需要更多时间读完，稍后手动关闭也可以。
+  error: 8000,
+};
+
 export const useToastStore = create<ToastState>((set) => ({
   toasts: [],
   push: (kind, title, description) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, title, description }] }));
+    // release 里不再把原始异常、堆栈和代码片段直接丢给用户；开发时保留完整信息。
+    const safeTitle = kind === "error" ? friendlyToastError(title, import.meta.env.PROD) : title;
+    const safeDescription =
+      kind === "error" && description
+        ? friendlyToastError(description, import.meta.env.PROD)
+        : description;
+    set((s) => ({
+      toasts: [
+        ...s.toasts.slice(-3),
+        {
+          id,
+          kind,
+          title: safeTitle,
+          description: safeDescription && safeDescription !== safeTitle ? safeDescription : undefined,
+        },
+      ],
+    }));
     window.setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3600);
+    }, TOAST_DURATION_MS[kind]);
   },
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 }));
