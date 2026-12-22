@@ -88,7 +88,7 @@ export function SourcesPage() {
   const listRef = useRef<HTMLDivElement>(null);
   const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
   const [pending,setPending] = useState<{body:string;message:string}|null>(null);
-  const [status,setStatus] = useState(restore?.status ?? 0);
+  const [status,setStatus] = useState(restore?.status ?? 1);
   const tests = useTests();
   const sourceTestTask = useBackgroundTasks((s) =>
     [...s.tasks].reverse().find((task) => task.key === SOURCE_TEST_ALL_KEY && isActiveBackgroundTask(task)));
@@ -348,14 +348,17 @@ export function SourcesPage() {
                 aria-pressed={status === value}
                 title={status === value ? "再次点击取消筛选" : undefined}
                 className={cn(
-                  "rounded-full px-3 py-2 transition-colors",
+                  "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 text-[13px] transition-colors",
                   status === value
-                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
-                    : "bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
+                    ? "bg-[var(--ux-ink)] font-semibold text-[var(--ux-page)]"
+                    : "bg-transparent font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
                 )}
                 onClick={() => setStatus(status === value ? 0 : value)}
               >
-                {label} {count}
+                {label}
+                <span className={cn("text-[11px] tabular-nums", status === value ? "opacity-65" : "opacity-55")}>
+                  {count}
+                </span>
               </button>
             ))}
             <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!sourceTestTask || tests.manual || busy} onClick={()=>void verifyAll()}>
@@ -393,7 +396,9 @@ export function SourcesPage() {
           </button>
         </div>
       ) : visible.length === 0 ? (
-        <div className="paper-card px-6 py-10 text-center text-sm text-[var(--ux-ink-2)]">没有匹配「{filter}」的书源</div>
+        <div className="paper-card px-6 py-10 text-center text-sm text-[var(--ux-ink-2)]">
+          {filter.trim() ? `没有匹配「${filter}」的书源` : "当前分类下没有书源"}
+        </div>
       ) : (
         <div className="grid gap-2.5 md:grid-cols-2">
           {visible.map((s, index) => {
