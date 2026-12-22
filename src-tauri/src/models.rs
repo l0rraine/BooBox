@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 pub enum ExtractKind {
     Css,
     Json,
+    Template,
     Const,
     Regex,
 }
@@ -101,8 +102,31 @@ fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default = "RenderOptions::webview")]
+pub struct RenderOptions {
+    pub mode: String,
+    pub wait_for: String,
+    pub min_text_length: usize,
+    pub stable_ms: u64,
+    pub timeout_ms: u64,
+    pub auto_scroll: bool,
+    /// A heading that displays (第 N/M 页). Only follow the same chapter's page parameter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_info: Option<String>,
+}
+
+impl RenderOptions {
+    pub fn webview() -> Self {
+        Self { mode: "webview".into(), wait_for: String::new(), min_text_length: 1,
+            stable_ms: 1500, timeout_ms: 20000, auto_scroll: false, page_info: None }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<RenderOptions>,
     #[serde(default)]
     pub title: Option<FieldRule>,
     pub content: FieldRule,
@@ -172,6 +196,8 @@ pub struct SavedCookie {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<ScriptPlan>,
     #[serde(default = "default_format")]
     pub format: String,
     pub id: String,
@@ -207,6 +233,40 @@ pub struct BookSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_mode: Option<String>,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScriptPlan {
+    pub library: String,
+    pub fields: BTreeMap<String, ScriptStep>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptStep {
+    pub code: String,
+    pub use_raw: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EngineMode {
+    Saver,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl EngineMode {
+    pub fn limits(self) -> (usize, usize, usize, usize) {
+        // Network, JS, static prefetch, rendered prefetch.
+        match self {
+            Self::Saver => (4, 1, 1, 0),
+            Self::Balanced => (8, 2, 3, 1),
+            Self::Performance => (16, 4, 5, 2),
+        }
+    }
+}
+
 fn default_format() -> String { "boobox/v1".into() }
 fn default_true() -> bool { true }
 
@@ -442,6 +502,10 @@ impl Default for TtsModelParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub engine_mode: EngineMode,
+    #[serde(default)]
+    pub script_get_sources: Vec<String>,
     /// dark | light | system
     pub theme: String,
     /// paper | sepia | green | night
@@ -528,19 +592,7 @@ pub struct AppSettings {
     /// 每个本地模型各自的采样参数（键 = 模型 id，缺省用官方默认）
     #[serde(default)]
     pub tts_model_params: std::collections::BTreeMap<String, TtsModelParams>,
-    /// 朗读耗电：累计毫瓦时 / 累计秒数
-    #[serde(default)]
-    pub tts_power_mwh: f64,
-    #[serde(default)]
-    pub tts_power_secs: f64,
-    /// 纯阅读耗电：累计毫瓦时 / 累计秒数
-    #[serde(default)]
-    pub read_power_mwh: f64,
-    #[serde(default)]
-    pub read_power_secs: f64,
-    /// 上次采样的时间戳（毫秒）
-    #[serde(default)]
-    pub power_updated_at: i64,
+
 
     // ---- 书架 / 站点守卫 / 朗读扩展 / 备份 ----
     /// 自定义书架分组（不含「全部」；「未分组」以空字符串表示，不在此列表里）
@@ -548,6 +600,12 @@ pub struct AppSettings {
     pub shelf_groups: Vec<String>,
     #[serde(default)]
     pub hide_all_group: bool,
+    #[serde(default)]
+    pub shelf_by_added: bool,
+    #[serde(default)]
+    pub shelf_list_view: bool,
+    #[serde(default)]
+    pub shelf_columns: u8,
     #[serde(default)]
     pub webdav_folder: String,
     #[serde(default)]
@@ -644,6 +702,8 @@ impl Default for AppSettings {
             timeout_ms: 30000,
             max_retries: 0,
             cache_retries: None,
+            engine_mode: EngineMode::default(),
+            script_get_sources: Vec::new(),
             prefetch_chapters: 3,
             font_weight: 400,
             letter_spacing: 0.01,
@@ -666,13 +726,12 @@ impl Default for AppSettings {
             tts_style: String::new(),
             tts_highlight: true,
             tts_model_params: Default::default(),
-            tts_power_mwh: 0.0,
-            tts_power_secs: 0.0,
-            read_power_mwh: 0.0,
-            read_power_secs: 0.0,
-            power_updated_at: 0,
+
             shelf_groups: Vec::new(),
             hide_all_group: false,
+            shelf_by_added: false,
+            shelf_list_view: false,
+            shelf_columns: 0,
             webdav_folder: String::new(),
             local_auto_backup: false,
             global_guard_mode: "auto".into(),

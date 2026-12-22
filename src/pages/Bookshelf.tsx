@@ -1,21 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isAndroid } from "@/lib/android";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { animate, motion, useMotionValue, useTransform } from "motion/react";
 import { useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import {
-  BookOpen,
+  Minus, Plus, BookOpen,
   Check,
   ChevronRight,
   FolderPlus,
   Headphones,
   LayoutGrid,
   List,
+  SlidersHorizontal,
   RefreshCw,
   Search,
   Trash2,
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { BrokenSourceMark } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
@@ -25,6 +28,9 @@ import type { Book } from "@/lib/types";
 
 const ALL = "全部";
 const UNGROUPED = "未分组";
+
+// 返回书架时恢复离开前的分组与滚动位置（详情、阅读等站内返回共用）。
+const shelfMemory = { group: ALL, scrollTop: 0, restoreScroll: false };
 
 function progressPct(b: Book): number {
   if (b.totalChapters <= 0 || b.currentChapterIdx < 0) return 0;
@@ -100,11 +106,29 @@ export function BookshelfPage() {
   const booksLoaded = useAppStore((s) => s.booksLoaded);
   const sources = useAppStore((s) => s.sources);
   const settings = useAppStore((s) => s.settings);
+  const settingsLoaded = useAppStore((s) => s.settingsLoaded);
   const refreshBookshelf = useAppStore((s) => s.refreshBookshelf);
   const persistSettings = useAppStore((s) => s.persistSettings);
 
-  const [group, setGroup] = useState<string>(ALL);
-  const [view, setView] = useState<"grid" | "list">("grid");
+  const shelfRef = useRef<HTMLDivElement>(null);
+  const restoredRef = useRef(false);
+  const [group, setGroup] = useState<string>(() => shelfMemory.group || ALL);
+  const [displayOpen, setDisplayOpen] = useState(false);
+  const view = settings.shelfListView ? "list" : "grid";
+  const columns = settings.shelfColumns ?? 0;
+  const setColumns = (n:number) => void persistSettings({shelfColumns:n}).catch(err=>toast.error("保存失败",cleanError(err)));
+  const [autoColumns, setAutoColumns] = useState(3);
+  useEffect(()=>{
+    if(!displayOpen) return;
+    const update = () => setAutoColumns(matchMedia("(min-width:64rem)").matches ? 7
+      : matchMedia("(min-width:48rem)").matches ? 6 : matchMedia("(min-width:40rem)").matches ? 4 : 3);
+    update();
+    window.addEventListener("resize",update);
+    return ()=>window.removeEventListener("resize",update);
+  },[displayOpen]);
+  const effectiveColumns = columns || autoColumns;
+  const gridStyle = columns >= 2 && columns <= 8
+    ? {gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`} : undefined;
   const refreshing = useShelfRefresh(s => s.busy);
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
@@ -122,6 +146,10 @@ export function BookshelfPage() {
   useEffect(() => cancelPress, [cancelPress]);
 
   const customGroups = settings.shelfGroups ?? [];
+  const sourcePassedById = useMemo(
+    () => new Map(sources.map((s) => [s.id, s.testOk === true])),
+    [sources],
+  );
   const groups = useMemo(() => {
     const list: string[] = settings.hideAllGroup ? [...customGroups] : [ALL, ...customGroups];
     if (books.some((b) => !b.group)) list.push(UNGROUPED);
@@ -129,14 +157,48 @@ export function BookshelfPage() {
   }, [books, customGroups, settings.hideAllGroup]);
 
   useEffect(() => {
-    if (!groups.includes(group)) setGroup(groups[0]);
+    if (!groups.includes(group)) {
+      shelfMemory.group = groups[0];
+      shelfMemory.scrollTop = 0;
+      setGroup(groups[0]);
+    }
   }, [group, groups]);
 
+  useEffect(() => {
+    shelfMemory.group = group;
+  }, [group]);
+
+  useLayoutEffect(() => {
+    if (restoredRef.current || !booksLoaded || !settingsLoaded || !groups.includes(group)) return;
+    const main = shelfRef.current?.closest("main");
+    if (!main) return;
+    restoredRef.current = true;
+    if (shelfMemory.restoreScroll) {
+      main.scrollTop = shelfMemory.scrollTop;
+      shelfMemory.restoreScroll = false;
+    } else {
+      main.scrollTop = 0;
+    }
+  }, [booksLoaded, settingsLoaded, group, groups]);
+
+  useEffect(() => {
+    const main = shelfRef.current?.closest("main");
+    if (!main) return;
+    const saveScroll = () => {
+      // 进入详情等子页时会先把主滚动区归零；返回前的这次归零不能覆盖书架原位置。
+      if (shelfMemory.restoreScroll) return;
+      shelfMemory.scrollTop = main.scrollTop;
+    };
+    main.addEventListener("scroll", saveScroll, { passive: true });
+    return () => main.removeEventListener("scroll", saveScroll);
+  }, []);
+
   const visible = useMemo(() => {
-    if (group === ALL) return books;
-    if (group === UNGROUPED) return books.filter((b) => !b.group);
-    return books.filter((b) => b.group === group);
-  }, [books, group]);
+    const filtered = books.filter((b) =>
+      group === ALL || (group === UNGROUPED ? !b.group : b.group === group)
+    );
+    return settings.shelfByAdded ? filtered.sort((a, b) => b.createdAt - a.createdAt) : filtered;
+  }, [books, group, settings.shelfByAdded]);
 
   const hero = useMemo(() => books.find((b) => b.currentChapterIdx >= 0) ?? books[0], [books]);
 
@@ -174,17 +236,37 @@ export function BookshelfPage() {
     [books.length, refreshBookshelf],
   );
 
-  const modalOpen = !!(manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
+  const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
   const { pull, opacity, label, handlers } = usePullToRefresh(() => doRefresh(false), modalOpen || refreshing);
-  const shelfRef = useRef<HTMLDivElement>(null);
+
+  const rememberShelfPosition = useCallback(() => {
+    const main = shelfRef.current?.closest("main");
+    shelfMemory.group = group;
+    shelfMemory.scrollTop = main?.scrollTop ?? 0;
+    shelfMemory.restoreScroll = true;
+  }, [group]);
+
+  const openBookDetail = useCallback((book: Book) => {
+    rememberShelfPosition();
+    navigate(`/book/${book.id}`);
+  }, [navigate, rememberShelfPosition]);
+
+  const openReader = useCallback((book: Book, tts = false) => {
+    rememberShelfPosition();
+    navigate(`/read/${book.id}${tts ? "?tts=1" : ""}`);
+  }, [navigate, rememberShelfPosition]);
 
   useEffect(() => {
     if (!modalOpen) return;
     const main = shelfRef.current?.closest("main");
     if (!main) return;
     const overflow = main.style.overflowY;
+    const padding = main.style.paddingRight;
+    const width = main.clientWidth;
     main.style.overflowY = "hidden";
-    return () => { main.style.overflowY = overflow; };
+    const delta = main.clientWidth - width;
+    if (delta > 0) main.style.paddingRight = (parseFloat(getComputedStyle(main).paddingRight) + delta) + "px";
+    return () => { main.style.overflowY = overflow; main.style.paddingRight = padding; };
   }, [modalOpen]);
 
   const createGroup = async () => {
@@ -283,7 +365,7 @@ export function BookshelfPage() {
       <div ref={shelfRef} className="page-enter relative" {...handlers}>
       <motion.div
         aria-hidden
-        className="pointer-events-none absolute inset-x-0 -top-10 z-20 mx-auto flex w-fit items-center rounded-full bg-[var(--ux-surface)] px-4 py-2 text-xs font-medium text-[var(--ux-accent)] shadow-md"
+        className="pointer-events-none absolute inset-x-0 -top-10 z-40 mx-auto flex w-fit items-center rounded-full bg-[var(--ux-surface)] px-4 py-2 text-xs font-medium text-[var(--ux-accent)] shadow-md"
         style={{ y: pull, opacity }}
       >
         <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
@@ -317,16 +399,17 @@ export function BookshelfPage() {
           </button>
           <button
             type="button"
-            aria-label="切换网格/列表视图"
-            title={view === "grid" ? "切换为列表视图" : "切换为网格视图"}
-            onClick={() => setView((v) => (v === "grid" ? "list" : "grid"))}
+            aria-label="书架显示设置"
+            title="排序与视图"
+            aria-expanded={displayOpen}
+            onClick={() => setDisplayOpen(true)}
             className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)]"
           >
-            {view === "grid" ? <List className="h-[17px] w-[17px]" /> : <LayoutGrid className="h-[17px] w-[17px]" />}
+            <SlidersHorizontal className="h-[17px] w-[17px]" />
           </button>
           <button
             type="button"
-            onClick={() => navigate("/search")}
+            onClick={() => navigate("/search", { replace: isAndroid() })}
             className="hidden h-10 items-center gap-2 rounded-full bg-[var(--ux-accent)] px-4 text-sm font-medium text-[var(--ux-on-accent)] transition-opacity hover:opacity-90 md:inline-flex"
           >
             <Search className="h-4 w-4" />
@@ -342,9 +425,9 @@ export function BookshelfPage() {
           <div
             role="button"
             tabIndex={0}
-            onClick={() => navigate(`/read/${hero.id}`)}
+            onClick={() => openReader(hero)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") navigate(`/read/${hero.id}`);
+              if (e.key === "Enter") openReader(hero);
             }}
             className="paper-card group relative flex w-full cursor-pointer items-center gap-3.5 overflow-hidden rounded-[22px] p-3.5 text-left transition-transform active:scale-[0.99] sm:gap-4 sm:p-4 md:gap-6 md:p-6"
           >
@@ -378,7 +461,7 @@ export function BookshelfPage() {
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    navigate(`/read/${hero.id}`);
+                    openReader(hero);
                   }}
                   className="inline-flex h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--ux-accent)] px-3.5 text-[12.5px] font-medium text-[var(--ux-on-accent)] transition-transform active:scale-95"
                 >
@@ -389,7 +472,7 @@ export function BookshelfPage() {
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    navigate(`/read/${hero.id}?tts=1`);
+                    openReader(hero, true);
                   }}
                   className="inline-flex h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-[12.5px] font-medium text-[var(--ux-ink)] transition-colors hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]"
                 >
@@ -403,7 +486,7 @@ export function BookshelfPage() {
       )}
 
       {/* 自定义分组：单行横向滚动 + 右侧管理按钮 */}
-      <div className="mb-4 flex items-center gap-2 md:mb-5">
+      <div className="sticky top-0 z-30 mb-4 flex items-center gap-2 bg-[var(--ux-page)] py-2 md:mb-5">
         <div
           className={cn(
             "no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 pl-0.5",
@@ -430,6 +513,7 @@ export function BookshelfPage() {
               <button
                 key={g}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setGroup(g)}
                 className={cn(
                   "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 text-[13px] transition-colors",
@@ -459,7 +543,7 @@ export function BookshelfPage() {
 
       {/* 书籍区域 */}
       {!booksLoaded ? (
-        <div className="grid grid-cols-3 gap-x-3 gap-y-6 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7">
+        <div style={gridStyle} className="grid grid-cols-3 gap-x-3 gap-y-6 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7">
           {Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="animate-pulse">
               <div className="aspect-[3/4] rounded-[10px] bg-[var(--ux-surface-3)]" />
@@ -479,14 +563,14 @@ export function BookshelfPage() {
           <div className="mt-5 flex gap-2">
             <button
               type="button"
-              onClick={() => navigate("/sources")}
+              onClick={() => navigate("/sources", { replace: isAndroid() })}
               className="h-10 rounded-full border border-[var(--ux-line)] px-5 text-sm font-medium text-[var(--ux-ink)] hover:bg-[var(--ux-surface-2)]"
             >
               去管理书源
             </button>
             <button
               type="button"
-              onClick={() => navigate("/search")}
+              onClick={() => navigate("/search", { replace: isAndroid() })}
               className="h-10 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-medium text-[var(--ux-on-accent)]"
             >
               开始搜索
@@ -499,14 +583,16 @@ export function BookshelfPage() {
           <p className="mt-1 text-xs text-[var(--ux-ink-3)]">长按或右键任意一本书，把它加入这个分组。</p>
         </div>
       ) : view === "grid" ? (
-        <div className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
+        <div style={gridStyle} className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
+            const sourceOk = sourcePassedById.get(b.sourceId) === true;
             return (
               <button
                 key={b.id}
                 type="button"
-                onClick={() => navigate(`/book/${b.id}`)}
+                data-book-id={b.id}
+                onClick={() => openBookDetail(b)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setActionBook(b);
@@ -528,10 +614,14 @@ export function BookshelfPage() {
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
                   <BookCover cover={b.cover} name={b.name} className="h-full w-full rounded-[11px]" />
-                  {badge && (
-                    <span className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
-                      {badge}
-                    </span>
+                  {sourceOk ? (
+                    badge && (
+                      <span data-unread-badge className="absolute right-1.5 top-1.5 z-10 grid min-w-[20px] place-items-center rounded-full bg-[var(--ux-accent)] px-1.5 py-[2px] text-[10.5px] font-bold leading-[1.2] text-[var(--ux-on-accent)] shadow-sm">
+                        {badge}
+                      </span>
+                    )
+                  ) : (
+                    <BrokenSourceMark className="absolute right-2 top-2 z-10" />
                   )}
                 </div>
                 <p className="mt-2 line-clamp-1 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
@@ -548,12 +638,14 @@ export function BookshelfPage() {
         <div className="flex flex-col gap-2.5">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
+            const sourceOk = sourcePassedById.get(b.sourceId) === true;
             const pct = progressPct(b);
             return (
               <button
                 key={b.id}
                 type="button"
-                onClick={() => navigate(`/book/${b.id}`)}
+                data-book-id={b.id}
+                onClick={() => openBookDetail(b)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setActionBook(b);
@@ -564,10 +656,14 @@ export function BookshelfPage() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
                     <p className="truncate text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
-                    {badge && (
-                      <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
-                        +{badge} 章
-                      </span>
+                    {sourceOk ? (
+                      badge && (
+                        <span className="shrink-0 rounded-full bg-[var(--ux-accent-soft)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-accent)]">
+                          +{badge} 章
+                        </span>
+                      )
+                    ) : (
+                      <BrokenSourceMark compact className="shrink-0" />
                     )}
                   </div>
                   <p className="mb-2 mt-1 truncate text-[12px] text-[var(--ux-ink-2)]">
@@ -588,6 +684,45 @@ export function BookshelfPage() {
       </div>
 
       {/* 弹层独立于书架手势区和入场动画，固定到视口。 */}
+      <Sheet open={displayOpen} onClose={() => setDisplayOpen(false)} title="书架显示设置">
+        <div className="space-y-5 pb-3">
+          {([
+            ["排序方式", "shelfByAdded", ["最近阅读优先", "最新入库优先"]],
+            ["书架视图", "shelfListView", ["网格", "列表"]],
+          ] as const).map(([title, key, options]) => (
+            <fieldset key={key}>
+              <legend className="mb-2 text-sm text-[var(--ux-ink-2)]">{title}</legend>
+              <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[var(--ux-surface-2)] p-1">
+                {options.map((name, i) => {
+                  const selected = !!settings[key] === (i === 1);
+                  const Icon = key === "shelfListView" ? (i ? List : LayoutGrid) : selected ? Check : null;
+                  return (
+                    <button key={name} type="button" aria-pressed={selected}
+                      onClick={() => !selected && void persistSettings({ [key]: i === 1 })
+                        .catch(e => toast.error("保存失败", cleanError(e)))}
+                      className={cn("flex h-11 items-center justify-center gap-1 rounded-xl text-sm",
+                        selected ? "bg-[var(--ux-surface)] font-medium text-[var(--ux-accent)] shadow-sm" : "text-[var(--ux-ink-2)]")}>
+                      {Icon && <Icon className="h-4 w-4" />}
+                      {name}
+                    </button>
+                  );
+                })}
+              </div>
+            </fieldset>
+          ))}
+          {view === "grid" && <div className="flex items-center justify-between gap-2 text-sm">
+            每行列数
+            <div className="flex items-center gap-2">
+              <button aria-pressed={!columns} onClick={()=>setColumns(0)} className="h-11 px-3 text-[var(--ux-ink-2)] aria-pressed:text-[var(--ux-accent)]">自动</button>
+              <div className="flex items-center rounded-2xl bg-[var(--ux-surface-2)]">
+                <button aria-label="减少列数" disabled={effectiveColumns<=2} onClick={()=>setColumns(effectiveColumns-1)} className="grid size-11 place-items-center disabled:opacity-30"><Minus size={17}/></button>
+                <output className="w-10 text-center tabular-nums">{effectiveColumns} 列</output>
+                <button aria-label="增加列数" disabled={effectiveColumns>=8} onClick={()=>setColumns(effectiveColumns+1)} className="grid size-11 place-items-center disabled:opacity-30"><Plus size={17}/></button>
+              </div>
+            </div>
+          </div>}
+        </div>
+      </Sheet>
       <Sheet
         open={manageOpen}
         onClose={() => setManageOpen(false)}
@@ -671,7 +806,7 @@ export function BookshelfPage() {
       >
         {actionBook && (
           <div className="flex flex-col gap-1.5 pb-1">
-            <ActionRow icon={<BookOpen className="h-4 w-4" />} label="阅读" onClick={() => navigate(`/read/${actionBook.id}`)} />
+            <ActionRow icon={<BookOpen className="h-4 w-4" />} label="阅读" onClick={() => { rememberShelfPosition(); navigate(`/read/${actionBook.id}`); }} />
             <ActionRow icon={<RefreshCw className="h-4 w-4" />} label="刷新目录" onClick={() => void refreshOne(actionBook)} />
             <ActionRow
               icon={<FolderPlus className="h-4 w-4" />}

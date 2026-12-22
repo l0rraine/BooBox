@@ -11,7 +11,10 @@ function noticeText(line:string) {
 }
 const siteLine = /^(?:天才一秒记住本站地址[：:](?:[【\[][^【】\[\]]{1,32}[】\]])?|(?:最新|本书最新)(?:网址|地址|域名)[：:](?:https?:\/\/)?(?:[\w-]+\.)+[\w-]+\/?[!。.,]?|(?:https?:\/\/)?(?:[\w-]+\.)+[\w-]+\/?最快更新[!！,，。]*无广告[!！。]*|章节错误[,，]?点此报送[(（]免注册[)）][,，。]?|报送后维护人员会在两分钟内校正章节内容[,，]请耐心等待[。.!！]?)$/u;
 
-export function readingParagraphs(chapter: ChapterContent) {
+const chapterNotice = /^(?:[（(【]?(?:本章完|全章完|本章结束|本章未完[,，。…]*(?:请)?(?:点击|翻到|前往)?下一页(?:继续阅读|继续|阅读)?)[）)】]?[。.!！…]*|↑?返回顶部↑?|上一章[|｜·]目录[|｜·]下一章|请(?:记住|收藏)本站(?:域名|网址|地址)?[:：](?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}\/?[。.!！]*)$/iu;
+const headingKey = (s:string) => noticeText(s).replace(/[：:、]/g,"");
+export function readingParagraphs(chapter: Pick<ChapterContent, "content" | "paragraphs"> & { title?: string }) {
+  const title = headingKey(chapter.title || "");
   const lines = chapter.paragraphs?.length ? chapter.paragraphs : [chapter.content];
   const result: string[] = [];
   let pending = "";
@@ -19,7 +22,9 @@ export function readingParagraphs(chapter: ChapterContent) {
     for (const part of line.split(/[\r\n\u2028\u2029]+/)) {
       let value = part.trim();
       if (!value) continue;
-      const plain = value.length <= 240 && (pending || /[最天报章]/.test(value)) ? noticeText(value) : "";
+      const plain = value.length <= 240 ? noticeText(value) : "";
+      if (plain && chapterNotice.test(plain)) continue;
+      if (!result.length && title && plain && headingKey(value)===title) continue;
       if (pending) {
         const label = pending;
         pending = "";

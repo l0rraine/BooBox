@@ -13,6 +13,7 @@ import type {
   ImportResult,
   SchedulerStatus,
   SearchResponse,
+  ShelfRefreshEvent,
   ShelfRefreshResult,
   SourceRecord,
   SourceTestResult,
@@ -58,15 +59,24 @@ export const api = {
   /** 设置书源验证策略：inherit / auto / ask / off */
   setSourceGuardMode: (id: string, mode: "inherit" | "auto" | "ask" | "off") =>
     call<SourceRecord>("set_source_guard_mode", { id, mode }),
+  /** 设置书源请求超时；null 表示跟随系统设置 */
+  setSourceTimeout: (id: string, timeoutMs: number | null) =>
+    call<SourceRecord>("set_source_timeout", { id, timeoutMs }),
   /** 修改单本书的自定义分组（空字符串 = 未分组） */
   setBookGroup: (bookId: string, group: string) =>
     call<Book>("set_book_group", { bookId, group }),
   /** 批量更换书籍归属书源（只改归属字段） */
   batchChangeBookSource: (bookIds: string[], sourceId: string) =>
     call<number>("batch_change_book_source", { bookIds, sourceId }),
-  /** 缓存换源：迁移到目标书源的新地址（清空旧目录/进度，之后需 refreshBook） */
-  switchBookSource: (bookId: string, sourceId: string, bookUrl: string) =>
-    call<Book>("switch_book_source", { bookId, sourceId, bookUrl }),
+  previewSource: (token:string,bookId:string,sourceId:string,bookUrl:string,bookmarks:number[]) =>
+    call<import("./types").SourcePreview>("preview_source",{token,bookId,sourceId,bookUrl,bookmarks}),
+  previewCatalog: (token:string,sourceId:string,bookUrl:string) =>
+    call<import("./types").SourcePreview>("preview_catalog",{token,sourceId,bookUrl}),
+  previewLocalCatalog: (token:string,bookId:string) =>
+    call<import("./types").SourcePreview>("preview_local_catalog",{token,bookId}),
+  previewContent: (token:string,idx:number) => call<string[]>("preview_content",{token,idx}),
+  discardPreview: (token:string) => call<void>("discard_preview",{token}),
+  confirmSource: (token:string,idx:number) => call<void>("confirm_source",{token,idx}),
   /** 导出备份到目录 */
   inspectBackup: (path: string) => call<"zip" | "db">("inspect_backup", { path }),
   exportDocument: (path: string) => call<import("./types").BackupInfo>("export_document", { path }),
@@ -91,8 +101,11 @@ export const api = {
   /** 按站点 host 保存检测器选择；detectors 传 null 表示删除单独配置、沿用全局开关 */
   setSiteGuardRule: (host: string, detectors: string[] | null) =>
     call<AppSettings>("set_site_guard_rule", { host, detectors }),
-  testSource: (id: string, keyword?: string, background=false) =>
-    call<SourceTestResult>("test_source", { id, background, keyword: keyword ?? null }),
+  testSource: (id: string, keyword: string, background: boolean, update: (stage:string)=>void) => {
+    const progress = new Channel<string>();
+    progress.onmessage = update;
+    return call<SourceTestResult>("test_source", { id, background, keyword, progress });
+  },
   /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
   startSourceLogin: (sourceId: string, loginUrl?: string) =>
     call<SourceRecord>("start_source_login", { sourceId, loginUrl: loginUrl ?? null }),
@@ -135,7 +148,14 @@ export const api = {
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
   /** 书架下拉刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
   refreshShelf: (force = false) => call<ShelfRefreshResult>("refresh_shelf", { force }),
+  /** 只刷新指定书籍的目录，可接收逐本进度事件 */
+  refreshBooks: (bookIds: string[], force = true, onProgress?: (event: ShelfRefreshEvent) => void) => {
+    const progress = new Channel<ShelfRefreshEvent>();
+    progress.onmessage = (event) => onProgress?.(event);
+    return call<ShelfRefreshResult>("refresh_books", { bookIds, force, progress });
+  },
   /** 阅读时自动预取后 N 章（P1 低优先级） */
+  stopPrefetch: () => call<void>("stop_prefetch"),
   prefetchChapters: (bookId: string, fromIdx: number, count?: number | null) =>
     call<ChapterContent | null>("prefetch_chapters", { bookId, fromIdx, count: count ?? null }),
   startBulkCache: (bookId: string, fromIdx?: number | null, toIdx?: number | null) =>

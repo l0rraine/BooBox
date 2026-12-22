@@ -9,6 +9,7 @@ import android.util.Log
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -24,6 +25,33 @@ class MainActivity : TauriActivity() {
   private var ttsKeepAlive: Boolean = false
   private var downloadingUpdate = false
   private var ttsWakeLock: PowerManager.WakeLock? = null
+  /** 当前是否已在书架首页：此时关闭回调，让系统直接处理返回手势。 */
+  private var backAtRoot = false
+
+  /**
+   * 站内返回。非书架页交给前端按站内历史/页面层级返回；
+   * 前端认为无路可退时，再交还系统（退出应用）。
+   */
+  private val backCallback = object : OnBackPressedCallback(true) {
+    override fun handleOnBackPressed() {
+      val webView = mainWebView
+      if (webView == null) {
+        handBackToSystem()
+        return
+      }
+      webView.evaluateJavascript(
+        "(function(){try{return window.__BBAndroidBack ? window.__BBAndroidBack() === true : false}catch(e){return false}})()"
+      ) { result ->
+        if (result != "true") handBackToSystem()
+      }
+    }
+  }
+
+  private fun handBackToSystem() {
+    backCallback.isEnabled = false
+    onBackPressedDispatcher.onBackPressed()
+    backCallback.isEnabled = !backAtRoot
+  }
 
   /**
    * 前端期望的状态栏状态。
@@ -46,6 +74,7 @@ class MainActivity : TauriActivity() {
     ttsBridge = SystemTtsBridge(this)
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    onBackPressedDispatcher.addCallback(this, backCallback)
     // 背景延伸到屏幕顶部，文字和菜单由 WebView 按安全区域避让
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       window.attributes = window.attributes.apply {
@@ -255,6 +284,15 @@ class MainActivity : TauriActivity() {
     fun setTtsKeepAlive(active: Boolean) {
       runOnUiThread { this@MainActivity.setTtsKeepAlive(active) }
     }
+
+    /** 由前端路由通知：书架首页由系统处理返回，其余页面由站内逐级返回。 */
+    @JavascriptInterface
+    fun setBackAtRoot(atRoot: Boolean) {
+      runOnUiThread {
+        backAtRoot = atRoot
+        backCallback.isEnabled = !atRoot
+      }
+    }
   }
 
   /** 按 [statusBarHidden] 应用状态栏显隐。隐藏后仍可下拉临时唤出，松开后自动收回。 */
@@ -304,10 +342,7 @@ class MainActivity : TauriActivity() {
       webView.settings.mediaPlaybackRequiresUserGesture = false
     } catch (_: Throwable) {
     }
-    try {
-      webView.addJavascriptInterface(PowerJsInterface(applicationContext), "__BBPower")
-    } catch (_: Throwable) {
-    }
+
     try {
       ttsBridge?.let { webView.addJavascriptInterface(it, "__BBTts") }
     } catch (_: Throwable) {

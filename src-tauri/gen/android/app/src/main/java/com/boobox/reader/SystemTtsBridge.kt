@@ -1,6 +1,7 @@
 package com.boobox.reader
 
 import android.content.Intent
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +38,24 @@ class SystemTtsBridge(private val activity: MainActivity) {
     @Volatile private var initError: String? = null
     @Volatile private var infoCache: String = ""
     @Volatile private var speakingId: String? = null
+    private data class Speech(val id: String, val text: String, val voice: String, val rate: Float, val pitch: Float)
+    private val pending = java.util.ArrayDeque<Speech>()
+    private var submitted = 0
+    private var active: Speech? = null
+    private var retried = false
+
+    // Keep several utterances inside the system engine, including while JS is suspended.
+    private fun fillQueue() {
+        val engine = tts ?: return
+        while (submitted < 4 && submitted < pending.size) {
+            val next = pending.elementAt(submitted)
+            val status = try {
+                engine.speak(next.text, TextToSpeech.QUEUE_ADD, Bundle(), next.id)
+            } catch (_: RuntimeException) { TextToSpeech.ERROR }
+            if (status != TextToSpeech.SUCCESS) break
+            submitted++
+        }
+    }
 
     /** 同一时间只保留一个初始化流程；初始化是异步的，期间来的请求先排队 */
     private var initStarted = false
@@ -63,8 +82,25 @@ class SystemTtsBridge(private val activity: MainActivity) {
         override fun onDone(utteranceId: String?) {
             main.post {
                 if (utteranceId != null && utteranceId == speakingId) {
-                    speakingId = null
-                    emitEvent("done", utteranceId, null)
+                    val next = pending.pollFirst()
+                    if (next == null) {
+                        speakingId = null
+                        active = null
+                        emitEvent("done", utteranceId, null)
+                    } else {
+                        offsets.remove(utteranceId)
+                        baseOffsets.remove(utteranceId)
+                        retried = false
+                        if (submitted > 0) {
+                            submitted--
+                            speakingId = next.id
+                            active = next
+                            startedId = null
+                            fillQueue()
+                        } else {
+                            doSpeak(next.id, next.text, next.voice, next.rate, 0, next.pitch)
+                        }
+                    }
                 }
             }
         }
@@ -84,7 +120,20 @@ class SystemTtsBridge(private val activity: MainActivity) {
         }
 
         override fun onStop(utteranceId: String?, interrupted: Boolean) {
-            // 主动 stop / QUEUE_FLUSH 造成的停止不回报，前端自己知道
+            main.post {
+                val current = active ?: return@post
+                // Explicit pause/stop/seek already invalidated the old id.
+                if (utteranceId != current.id || speakingId != current.id) return@post
+                if (retried) {
+                    speakingId = null
+                    pending.clear()
+                    emitEvent("error", current.id, "系统中断了朗读，请检查后台运行权限")
+                    return@post
+                }
+                retried = true
+                submitted = 0
+                doSpeak(current.id, current.text, current.voice, current.rate, offsets[current.id] ?: 0, current.pitch)
+            }
         }
 
         override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
@@ -215,12 +264,35 @@ class SystemTtsBridge(private val activity: MainActivity) {
 
     @JavascriptInterface
     fun speak(id: String, text: String, voice: String, rate: Float, offset: Int, pitch: Float) {
-        main.post { doSpeak(id, text, voice, rate, offset, pitch) }
+        main.post {
+            pending.clear()
+            submitted = 0
+            retried = false
+            doSpeak(id, text, voice, rate, offset, pitch)
+        }
+    }
+
+    @JavascriptInterface
+    fun speakChapter(id: String, texts: String, voice: String, rate: Float, offset: Int, pitch: Float) {
+        val lines = try { JSONArray(texts) } catch (_: Exception) { return }
+        val queue = (1 until lines.length()).map { i ->
+            Speech("$id:$i", lines.optString(i), voice, rate, pitch)
+        }
+        main.post {
+            pending.clear()
+            pending.addAll(queue)
+            submitted = 0
+            retried = false
+            doSpeak(id, lines.optString(0), voice, rate, offset, pitch)
+        }
     }
 
     @JavascriptInterface
     fun stop() {
         main.post {
+            pending.clear()
+            submitted = 0
+            active = null
             speakingId = null
             try {
                 tts?.stop()
@@ -294,7 +366,13 @@ class SystemTtsBridge(private val activity: MainActivity) {
             return
         }
         speakingId = id
+        active = Speech(id, text, voice, rate, pitch)
         startedId = null
+        try {
+            t.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        } catch (_: RuntimeException) { }
         if (offsets.size > 64) {
             offsets.clear()
             baseOffsets.clear()
@@ -357,7 +435,9 @@ class SystemTtsBridge(private val activity: MainActivity) {
         } catch (_: Throwable) {
             TextToSpeech.ERROR
         }
-        if (r != TextToSpeech.SUCCESS) {
+        if (r == TextToSpeech.SUCCESS) {
+            fillQueue()
+        } else {
             speakingId = null
             emitEvent("error", id, "系统 TTS 拒绝了朗读请求（code=$r）")
         }

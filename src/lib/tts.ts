@@ -93,7 +93,7 @@ export async function ttsDelete(model: string): Promise<void> {
 export async function ttsSynth(text: string, cfg: TtsConfig): Promise<SynthOut> {
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
-      text,
+      text: correctReading(text, loadReadings()),
       provider: cfg.provider,
       voice: cfg.voice || null,
       speed: cfg.speed,
@@ -183,6 +183,10 @@ export function buildSpeakItems(
         }
       }
       if (cut <= 0) cut = max;
+      if ((/\d/.test(rest[cut-1]) && rest[cut] === ".") || rest[cut-1] === ".") {
+        const numberStart = rest.slice(0,cut).search(/\d+\.?$/);
+        if (numberStart > 0) cut = numberStart;
+      }
       if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
       const head = rest.slice(0, cut).trim();
       if (head) chunks.push(head);
@@ -286,8 +290,14 @@ export class TtsPlayer implements TtsPlayerLike {
       this.cache.set(text, hit);
       return hit;
     }
-    const spoken = this.cfg.provider === "hojo40" ? correctReading(text, this.readings) : text;
-    const request = ttsSynth(spoken, this.cfg).then(out => {
+    const online = this.cfg.provider === "mimo";
+    const cfg = this.cfg;
+    const request: Promise<SynthOut> = ttsSynth(text, cfg).catch(async error => {
+      if (!online || !/请求 MiMo 失败|读取响应失败|MiMo 接口 5\d\d/.test(String(error))) throw error;
+      await new Promise(resolve=>setTimeout(resolve, 1200));
+      if (this.cache.get(text) !== request) throw error;
+      return ttsSynth(text, cfg);
+    }).then(out => {
       this.synthMs = 0.7 * this.synthMs + 0.3 * out.synthMs;
       return out;
     }).catch(error => {
@@ -295,7 +305,7 @@ export class TtsPlayer implements TtsPlayerLike {
       throw error;
     });
     this.cache.set(text, request);
-    if (this.cache.size > 24) this.cache.delete(this.cache.keys().next().value!);
+    if (this.cache.size > (online ? 128 : 24)) this.cache.delete(this.cache.keys().next().value!);
     return request;
   }
 
@@ -304,10 +314,10 @@ export class TtsPlayer implements TtsPlayerLike {
   }
 
   private async prefetch(token: number) {
-    // 按实际合成耗时维持 8–24 秒的待播音频，短句最多提前 8 条。
-    const target = Math.min(24000, Math.max(8000, this.synthMs * 3));
+    const online = this.cfg.provider === "mimo";
+    const target = online ? 120000 : Math.min(24000, Math.max(8000, this.synthMs * 3));
     let buffered = 0;
-    for (const item of this.items.slice(this.idx + 1, this.idx + 9)) {
+    for (const item of this.items.slice(this.idx + 1, this.idx + (online ? 121 : 9))) {
       if (token !== this.token || buffered >= target || this.state === "paused") return;
       try {
         const out = await this.synth(item.text);
@@ -318,9 +328,24 @@ export class TtsPlayer implements TtsPlayerLike {
     }
     if (token === this.token && this.items.length - this.idx <= 2) this.onNearEnd?.();
   }
+  private refreshRules = () => {
+    const text = this.items[this.idx]?.text;
+    const before = text && correctReading(text,this.readings);
+    this.setConfig(this.cfg);
+    if (text && before !== correctReading(text,this.readings)) {
+      this.audioToken = -1;
+      if (this.audio) {
+        this.audio.onended = null;
+        this.audio.pause();
+      }
+      if (this.state !== "paused") void this.playCurrent();
+    } else if (this.state === "playing") void this.prefetch(this.token);
+  };
 
   start(items: SpeakItem[], from = 0) {
     this.stop();
+    this.setConfig(this.cfg);
+    window.addEventListener("boobox-readings", this.refreshRules);
     this.items = items;
     this.idx = Math.max(0, from);
     document.addEventListener("visibilitychange", this.recover);
@@ -351,6 +376,7 @@ export class TtsPlayer implements TtsPlayerLike {
 
   stop() {
     this.token++;
+    window.removeEventListener("boobox-readings", this.refreshRules);
     document.removeEventListener("visibilitychange", this.recover);
     window.removeEventListener("pageshow", this.recover);
     window.removeEventListener("focus", this.recover);

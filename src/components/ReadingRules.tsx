@@ -23,8 +23,10 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
   const [rules, setRules] = useState(loadReadings);
   const [word, setWord] = useState(initialWord);
   const [replacement, setReplacement] = useState("");
+  const [regex, setRegex] = useState(false);
   function commit(next: ReadingRule[]) {
     try {
+      for (const r of next) if (r.regex) new RegExp(r.word, "gu");
       saveReadings(next);
       setRules(next);
       toast.success("已更新多音字");
@@ -32,7 +34,7 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
       setWord("");
       setReplacement("");
     } catch {
-      toast.error("多音字列表保存失败");
+      toast.error("请检查正则表达式或设备存储空间");
     }
   }
   const input = "w-0 flex-1 rounded-lg border border-current/20 bg-transparent px-2 py-2";
@@ -40,13 +42,15 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
     <>
       {!onClose && <button className="w-full rounded-xl border border-current/15 p-3 text-left text-sm" onClick={() => {setRules(loadReadings());show(true);}}>多音字纠错 · {rules.length} 条 ›</button>}
       <Sheet open={open} title="多音字纠错" onClose={() => {show(false);onClose?.();}}>
-      <p className="my-2 text-xs opacity-70">用同音字指定读法，例如「重庆」读作「崇庆」。仅影响 Hojo 40M，重新开始朗读后生效。</p>
+        <p className="my-2 text-xs opacity-70">适用于所有朗读方式，保存后立即生效，当前句读音有变化时会重读。例：重庆 → 崇庆。</p>
+        <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={regex} onChange={e=>setRegex(e.target.checked)}/>正则替换</label>
+        {regex && <p className="mb-2 text-xs">小数示例：<code>{String.raw`(\d+)\.(\d+)`}</code> → $1点$2</p>}
       <div className="flex items-center gap-2">
         <input className={input} aria-label="原词" placeholder="原词" value={word} onChange={e => { setWord(e.target.value); setReplacement(""); }} />
         <span>→</span>
         <input className={input} aria-label="同音字" placeholder="同音字" value={replacement} onChange={e => setReplacement(e.target.value)} />
         <button type="button" className="p-2 disabled:opacity-40" disabled={!word.trim() || !replacement.trim()}
-          onClick={() => commit([{ word: word.trim(), replacement: replacement.trim() }, ...rules.filter(r => r.word !== word.trim())])}>
+          onClick={() => commit([{ regex, word: word.trim(), replacement: replacement.trim() }, ...rules.filter(r => r.word !== word.trim())])}>
           保存
         </button>
       </div>
@@ -62,8 +66,8 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
       <div className="max-h-[42dvh] overflow-y-auto text-sm">
       {rules.filter(r => r.word.includes(query) || r.replacement.includes(query)).map(r => (
         <div key={r.word} className="mt-2 flex items-center gap-2 border-t border-current/10 pt-2">
-          <button type="button" className="min-w-0 flex-1 break-all text-left" onClick={() => { setWord(r.word); setReplacement(r.replacement); }}>
-            {r.word} → {r.replacement}
+          <button type="button" className="min-w-0 flex-1 break-all text-left" onClick={() => { setRegex(!!r.regex); setWord(r.word); setReplacement(r.replacement); }}>
+            {r.regex && "正则 · "}{r.word} → {r.replacement}
           </button>
           <button type="button" className="p-2 text-red-500" onClick={() => commit(rules.filter(item => item !== r))}>删除</button>
         </div>

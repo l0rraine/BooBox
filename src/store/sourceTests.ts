@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api } from "@/lib/api";
 import type { SourceRecord, SourceTestResult } from "@/lib/types";
 import { cleanError } from "@/lib/utils";
+import { DEFAULT_TEST_WORD, DEFAULT_TEST_WORDS } from "../lib/sourceTestLabels";
 import { toast } from "./toast";
 import { useAppStore } from "./app";
 
@@ -12,14 +13,56 @@ function save(key:string,data:unknown) {
   try {localStorage.setItem(key, JSON.stringify(data));} catch {toast.info("设备空间不足，无法保存检测记录");}
 }
 
+const WORD_DEFAULT_MIGRATION = "test-words-default:guimi";
+
+function loadWords(): string[] {
+  const storedRaw = read<unknown>("test-words", []);
+  const stored = Array.isArray(storedRaw)
+    ? storedRaw.filter((word): word is string => typeof word === "string" && word.trim().length > 0)
+    : [];
+  try {
+    if (!localStorage.getItem(WORD_DEFAULT_MIGRATION)) {
+      // 新版默认书名置顶；旧的默认值只保留为候选项，同时把旧默认检测书名迁移一次。
+      const next = stored.length
+        ? [DEFAULT_TEST_WORD, ...stored.filter((word) => word !== DEFAULT_TEST_WORD)]
+        : [...DEFAULT_TEST_WORDS];
+      localStorage.setItem("test-words", JSON.stringify(next));
+      const keys: string[] = [];
+      if (typeof localStorage.key === "function") {
+        for (let index = 0; index < localStorage.length; index++) {
+          const key = localStorage.key(index);
+          if (key) keys.push(key);
+        }
+      } else {
+        keys.push(...Object.keys(localStorage));
+      }
+      for (const key of keys) {
+        if (key.startsWith("manual-word:") && read<string>(key, "") === "斗破苍穹") {
+          localStorage.setItem(key, JSON.stringify(DEFAULT_TEST_WORD));
+        }
+      }
+      localStorage.setItem(WORD_DEFAULT_MIGRATION, "1");
+      return next;
+    }
+  } catch { /* 存储不可用时使用内存中的默认书名 */ }
+  return stored.length ? stored : [...DEFAULT_TEST_WORDS];
+}
+
 export const useTests = create(()=>({
-  words:read<string[]>("test-words",["斗破苍穹","诡秘之主"]),
-  done:0, total:0, current:"", manual:false
+  words:loadWords(),
+  done:0, total:0, current:"", manual:false, activeId:"", stages:[] as string[]
 }));
 
 export function keywordFor(id:string) {
   const {words} = useTests.getState();
-  return read<string>("manual-word:"+id,"") || words[0] || "斗破苍穹";
+  return read<string>("manual-word:"+id,"") || words[0] || DEFAULT_TEST_WORD;
+}
+
+export function selectWord(id:string,word:string) {
+  const words = [...new Set([word, ...useTests.getState().words])];
+  save("manual-word:"+id,word);
+  save("test-words",words);
+  useTests.setState({words});
 }
 
 export function deleteWord(word:string) {
@@ -44,13 +87,65 @@ export async function verifySource(id:string,keyword:string,background=false) {
     save("manual-word:"+id,keyword);
     useTests.setState({words,manual:true});
   }
+  const {sources,settings} = useAppStore.getState();
+  const rule = sources.find(s=>s.id===id)?.rule;
+  const render = rule?.content?.render;
+  const limit = Math.min(120000,Math.max(3000,rule?.timeoutMs ?? settings.timeoutMs ?? 30000)) +
+    (render ? Math.min(120000,Math.max(1000,render.timeoutMs ?? 20000)) : 0);
+  let timer: number | undefined;
+  let running = true;
   try {
-    const res = await api.testSource(id,keyword,background);
+    useTests.setState({activeId:id, stages:["开始校验"]});
+    // Mirror the native deadlines, with a little time for IPC delivery.
+    const started = performance.now();
+    let since = started;
+    let waiting = false;
+    let normalMs = limit + 1500;
+    let verificationMs = 181500;
+    let arm!: () => void;
+    const fallback = new Promise<SourceTestResult>(resolve=>{
+      arm = () => {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(()=>resolve({
+          ok:false, keyword, totalMs:Math.round(performance.now()-started),
+          summary:waiting?"人机验证等待超时":"校验超时", steps:[],
+          sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null
+        }),waiting ? verificationMs : normalMs);
+      };
+      arm();
+    });
+    const request = api.testSource(id,keyword,background,stage=>{
+      if (!running) return;
+      if (stage === "已从 Legado 原规则更新转换结果") {
+        // The newly compiled rule may now use a WebView. The native test owns its exact deadline.
+        normalMs = Math.max(normalMs, 241500);
+        arm();
+      }
+      const next = stage==="等待人机验证";
+      if (next!==waiting) {
+        const now = performance.now();
+        if (waiting) verificationMs -= now-since;
+        else normalMs -= now-since;
+        since = now;
+        waiting = next;
+        arm();
+      }
+      useTests.setState(s=>({stages:[...s.stages,stage]}));
+    });
+    const res = await Promise.race([request,fallback]);
+    if (!res.steps.length && !res.ok) {
+      const stage = useTests.getState().stages.at(-1) ?? "开始校验";
+      res.steps.push({key:"timeout",label:stage,ok:false,ms:res.totalMs,message:res.summary,details:[]});
+    }
     save("test-result:"+id,{...res,sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null,
       steps:res.steps.map(step=>({...step,details:step.details.slice(0,3).map(d=>d.slice(0,400))}))});
     useAppStore.setState(s=>({sources:s.sources.map(source=>source.id===id ? {...source,testOk:res.ok,testMsg:res.summary} : source)}));
     return res;
-  } finally { if (!background) useTests.setState({manual:false}); }
+  } finally {
+    running = false;
+    window.clearTimeout(timer);
+    useTests.setState({manual:false,activeId:"",stages:[]});
+  }
 }
 
 export async function verifyAll() {
@@ -62,8 +157,8 @@ export async function verifyAll() {
     for (const [index,source] of sources.entries()) {
       useTests.setState({current:source.name,done:index});
       try { if ((await verifySource(source.id,keywordFor(source.id),true)).ok) ok++; }
-      catch(e) {console.warn("书源检测失败",cleanError(e));}
+      catch(e) {console.warn("书源校验失败",cleanError(e));}
     }
-    toast.info("书源检测完成", "搜索可用 "+ok+" 个，异常 "+(sources.length-ok)+" 个");
+    toast.info("书源校验完成", "校验通过 "+ok+" 个，异常 "+(sources.length-ok)+" 个");
   } finally { useTests.setState({done:0,total:0,current:""}); }
 }

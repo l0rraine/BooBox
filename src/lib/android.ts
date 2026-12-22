@@ -19,6 +19,8 @@ interface AndroidUi {
   setStatusBarHidden: (hidden: boolean) => void;
   setStatusBarLightBackground?: (light: boolean) => void;
   statusBarHeight: () => number;
+  /** 当前是否已在书架首页；是则把系统返回手势交还给 Android。 */
+  setBackAtRoot?: (atRoot: boolean) => void;
   /** 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏不中断 */
   setUpdateActive?: (active:boolean) => void;
   setTtsKeepAlive?: (active: boolean) => void;
@@ -161,4 +163,9 @@ export function installUpdate() {
 
 export function setUpdateActive(active:boolean) {
   try { bridge()?.setUpdateActive?.(active); } catch { /* Native transfer remains usable. */ }
+}
+
+/** 告诉原生层当前是否在书架首页，决定系统返回手势是否继续交给系统。 */
+export function setBackAtRoot(atRoot: boolean) {
+  try { bridge()?.setBackAtRoot?.(atRoot); } catch { /* 旧版本桥没有该能力时忽略。 */ }
 }

@@ -58,7 +58,8 @@ pub async fn synthesize(
     });
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(35))
         .build()
         .map_err(|e| format!("网络初始化失败: {e}"))?;
 

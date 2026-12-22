@@ -6,6 +6,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { isAndroid } from "@/lib/android";
 import {
+  Settings as SettingsIcon,
   ArrowLeft,
   BookText,
   Check,
@@ -36,7 +37,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
 import { Switch } from "@/components/ui/controls";
-import { adjacentStep, storageSteps, timeoutLabel } from "@/lib/storageSteps";
+import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
@@ -110,7 +111,10 @@ function SubHeader({ title, desc }: { title: string; desc?: string }) {
     <div className="mb-5">
       <button
         type="button"
-        onClick={() => navigate("/settings")}
+        onClick={() => {
+          if (isAndroid() && window.history.state?.idx > 0) navigate(-1);
+          else navigate("/settings", { replace: isAndroid() });
+        }}
         className="mb-3 inline-flex items-center gap-1.5 text-sm font-medium text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]"
       >
         <ArrowLeft className="h-4 w-4" />
@@ -271,25 +275,6 @@ function SettingsHome() {
             {providerLabel(settings.ttsProvider)} ›
           </span>
         </button>
-        <div className="flex items-center gap-3 border-t border-[var(--ux-line)] px-5 py-3.5">
-          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
-            <Smartphone className="h-4 w-4" />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
-            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">Android 前台服务常驻，锁屏后继续朗读</span>
-          </span>
-          <Switch
-            checked={settings.ttsKeepAlive ?? true}
-            onCheckedChange={async (v) => {
-              try {
-                await persistSettings({ ttsKeepAlive: v });
-              } catch (e) {
-                toast.error("保存失败", cleanError(e));
-              }
-            }}
-          />
-        </div>
       </section>
 
       {/* 网络与缓存 */}
@@ -374,12 +359,15 @@ function TtsSection() {
   const [info, setInfo] = useState<TtsInfo | null>(null);
   const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(() => systemTtsInfo());
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [configOpen, setConfigOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceQuery, setVoiceQuery] = useState("");
   const [voiceTag, setVoiceTag] = useState<"all" | "女声" | "男声" | "旁白">("all");
   const [auditioning, setAuditioning] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [mimoKey, setMimoKey] = useState(settings.ttsMimoKey ?? "");
+  const [mimoStyle,setMimoStyle] = useState(settings.ttsStyle ?? "");
+  useEffect(()=>setMimoStyle(settings.ttsStyle ?? ""),[settings.ttsStyle]);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   const sysAvail = systemTtsAvailable();
 
@@ -408,7 +396,7 @@ function TtsSection() {
     };
   }, [refreshInfo, sysAvail]);
 
-  const provider = settings.ttsProvider || info?.provider || "hojo40";
+  const provider = settings.ttsProvider || "";
   const models = info?.models ?? [];
   const currentModel = models.find((m) => m.id === provider);
 
@@ -449,7 +437,7 @@ function TtsSection() {
     speed: settings.ttsSpeed ?? 1,
     pitch: settings.ttsPitch ?? 1,
     apiKey: mimoKey.trim(),
-    style: settings.ttsStyle ?? "",
+    style: mimoStyle.trim(),
     params: (settings.ttsModelParams ?? {})[provider],
   });
 
@@ -535,33 +523,17 @@ function TtsSection() {
   };
 
   const KNOWN: Record<string, { name: string; desc: string }> = {
-    hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读，支持多音字纠错。" },
-    hojo80: { name: "Hojo 80M 本地", desc: "下载后可离线朗读，对手机性能要求较高。" },
+    hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读。" },
     mimo: { name: "MiMo 2.5 在线", desc: "使用预置音色，填入 API Key 后可试听" },
     system: { name: "系统 TTS", desc: "使用手机自带的语音服务，可以单独调整音调。" },
   };
 
-  const providerCards: { id: string; name: string; desc: string }[] = [];
-  for (const id of ["hojo40", "hojo80"]) {
-    const m = models.find((x) => x.id === id);
-    if (m || !info) {
-      providerCards.push({ id, name: KNOWN[id].name, desc: KNOWN[id].desc });
-    }
-  }
-  for (const m of models) {
-    if (providerCards.some((c) => c.id === m.id)) continue;
-    providerCards.push({ id: m.id, name: m.name || providerLabel(m.id), desc: KNOWN[m.id]?.desc || m.hint || "本地离线合成" });
-  }
-  if (!providerCards.some((c) => c.id === "mimo")) {
-    providerCards.push({ id: "mimo", name: KNOWN.mimo.name, desc: KNOWN.mimo.desc });
-  }
-  if (sysAvail || provider === SYSTEM_TTS_ID) {
-    providerCards.push({ id: SYSTEM_TTS_ID, name: KNOWN.system.name, desc: KNOWN.system.desc });
-  }
+  const providerCards = ["hojo40", "mimo", SYSTEM_TTS_ID]
+    .map(id => ({ id, ...KNOWN[id] }));
 
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
   const previewHint = isLocal && !currentModel?.installed ? "请先下载所选模型。"
-    : provider === "mimo" && !mimoKey.trim() ? "请先在下方填写 MiMo 密钥。"
+    : provider === "mimo" && !mimoKey.trim() ? "请先填写 MiMo 密钥。"
     : provider === SYSTEM_TTS_ID && !sysInfo?.ready ? "正在等待系统语音服务就绪。"
     : "";
   const savePlayback = (patch: {ttsSpeed?: number; ttsPitch?: number}) => {
@@ -571,176 +543,168 @@ function TtsSection() {
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="朗读" desc="选好声音后，点「试听当前设置」听听效果。" />
+      <SubHeader title="朗读" desc="选择引擎后，点右侧齿轮调整声音和试听。" />
 
       {/* 引擎 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">选择引擎</p>
       <section className="mb-6 flex flex-col gap-2.5">
         {providerCards.map((p) => {
-          const active = provider === p.id;
-          const model = p.id === "mimo" || p.id === SYSTEM_TTS_ID ? undefined : models.find((m) => m.id === p.id);
+          const unavailable = p.id === SYSTEM_TTS_ID && !sysAvail;
+          const active = !unavailable && provider === p.id;
           return (
-            <div
-              key={p.id}
-              role="button"
-              tabIndex={0}
-              onClick={() => void pickProvider(p.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && e.target === e.currentTarget) void pickProvider(p.id);
-              }}
-              className={cn(
-                "cursor-pointer rounded-[22px] border p-4 transition-colors",
-                active ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]" : "border-[var(--ux-line)] bg-[var(--ux-surface)]",
-              )}
-            >
-              <div className="flex items-start gap-3">
-                <span
-                  className={cn(
-                    "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border",
-                    active ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "border-[var(--ux-line-2)]",
-                  )}
-                >
-                  {active && <Check className="h-3 w-3" />}
+            <div key={p.id} className={cn("flex items-center rounded-[22px] border transition-colors",
+              active ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]" : "border-[var(--ux-line)] bg-[var(--ux-surface)]")}>
+              <button type="button" disabled={unavailable} aria-pressed={active}
+                onClick={()=>{if (settings.ttsProvider !== p.id) void pickProvider(p.id);}}
+                className="flex min-w-0 flex-1 items-center gap-3 rounded-[22px] p-4 text-left disabled:opacity-60">
+                <span className={cn("grid size-5 shrink-0 place-items-center rounded-full border",
+                  active ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "border-[var(--ux-line-2)]")}>
+                  {active && <Check size={13}/>}
                 </span>
-                <div className="min-w-0 flex-1">
-                  <p className="flex flex-wrap items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-                    {p.name}
-                    {model?.installed && (
-                      <span className="rounded-full bg-[rgb(var(--ux-mint-rgb)/0.14)] px-2 py-0.5 text-[10px] font-medium text-[var(--ux-mint)]">
-                        已下载 · {formatBytes(model.bytes)}
-                      </span>
-                    )}
-                  </p>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">{p.desc}</p>
-                </div>
-              </div>
-              {model && !model.installed && p.id !== SYSTEM_TTS_ID && (
-                <div className="mt-3 flex flex-wrap items-center gap-2 sm:pl-8">
-                  <button
-                    type="button"
-                    disabled={downloading !== null}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void download(model.id);
-                    }}
-                    className="inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-full bg-[var(--ux-ink)] px-3.5 text-xs font-medium text-[var(--ux-page)] disabled:opacity-50"
-                  >
-                    {downloading === model.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                    {downloading === model.id ? "下载中…" : `下载模型（${formatBytes(model.bytes)}）`}
-                  </button>
-                </div>
-              )}
-              {model && model.installed && active && (
-                <div className="mt-3 flex items-center gap-2 pl-8">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void removeModel(model.id);
-                    }}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--ux-danger)]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    删除模型文件
-                  </button>
-                </div>
-              )}
+                <span className="min-w-0">
+                  <span className="block text-[15px] font-semibold">{p.name}</span>
+                  <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">{unavailable ? "仅 Android 设备可用" : p.desc}</span>
+                </span>
+              </button>
+              {active && <button type="button" aria-label={p.name+" 设置"} aria-haspopup="dialog"
+                className="mr-3 grid size-11 shrink-0 place-items-center rounded-full bg-[var(--ux-surface)] text-[var(--ux-accent)] active:scale-95"
+                onClick={()=>setConfigOpen(true)}>
+                <SettingsIcon size={20}/>
+              </button>}
             </div>
           );
         })}
       </section>
+      <ReadingRules />
 
-      {/* 音色与语速 */}
-      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">音色与语速</p>
-      <section className="paper-card mb-4 overflow-hidden">
-        {provider === SYSTEM_TTS_ID ? <button className="w-full p-5 text-left text-sm" onClick={()=>{if(!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>
-          更多 · 系统语音设置 ›<span className="mt-1 block text-xs opacity-70">跟随默认引擎，发音人请在 MultiTTS 等引擎中选择。</span>
-        </button> : <button
-          type="button"
-          onClick={() => {
-            stopAudition();
-            setVoiceQuery("");
-            setVoiceTag("all");
-            setVoiceOpen(true);
-          }}
-          className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
-        >
-          <span className="min-w-0">
-            <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">发音人</span>
-            <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-              {voices.length > 0 ? `${voices.length} 个音色可选 · 支持搜索与试听` : "该引擎暂无可选音色"}
-            </span>
-          </span>
-          <span className="flex min-w-0 max-w-[45%] items-center gap-1 text-xs font-medium text-[var(--ux-accent)]">
-            <span className="break-all">{activeVoice}</span>
-            <ChevronRight className="h-3.5 w-3.5" />
-          </span>
-        </button>}
-
-        <div className="space-y-4 border-t border-[var(--ux-line)] p-4 sm:p-5">
-          <SpeechSpeed provider={provider} value={settings.ttsSpeed ?? 1} onChange={ttsSpeed => savePlayback({ttsSpeed})}/>
-          {provider === SYSTEM_TTS_ID && (
-            <SpeechPitch value={settings.ttsPitch ?? 1} onChange={ttsPitch => savePlayback({ttsPitch})}/>
-          )}
-          {((settings.ttsSpeed ?? 1) !== 1 || (provider === SYSTEM_TTS_ID && (settings.ttsPitch ?? 1) !== 1)) &&
-            <button type="button" className="text-xs font-medium text-[var(--ux-accent)]"
-              onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {ttsSpeed:1, ttsPitch:1} : {ttsSpeed:1})}>
-              {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
+      <Sheet open={configOpen} title={providerLabel(provider)+" 设置"}
+        onClose={()=>{stopAudition();setShowKey(false);setConfigOpen(false);}}>
+        {isLocal && <section className="paper-card mb-4 flex items-center justify-between gap-2 p-4 text-sm">
+          <span>{currentModel ? (currentModel.installed ? "已下载" : "离线模型")+" · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
+          {currentModel?.installed ?
+            <button type="button" className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-danger)]"
+              onClick={()=>{stopAudition();void removeModel(currentModel.id);}}>
+              <Trash2 size={15}/>删除模型文件
+            </button> :
+            <button type="button" disabled={!!downloading} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
+              onClick={()=>currentModel ? void download(currentModel.id) : void refreshInfo()}>
+              {downloading ? <Loader2 className="animate-spin" size={15}/> : <Download size={15}/>}
+              {downloading ? "下载中…" : currentModel ? "下载模型" : "重试"}
             </button>}
-          {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
-          <div className="space-y-2 border-t border-[var(--ux-line)] pt-4">
-            <p className="text-[13px] leading-relaxed text-[var(--ux-ink-2)]">{sampleText}</p>
-            <button type="button" disabled={!!previewHint}
-              onClick={() => auditioning !== null ? stopAudition() : void audit()}
-              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-3 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50">
-              {auditioning === null && <Play size={15}/>}
-              {auditioning !== null ? "停止试听" : "试听当前设置"}
-            </button>
-            <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              {previewHint || (provider === "mimo" ? "试听会调用 MiMo 在线服务。" : "调整后再试听同一句，比较声音的变化。")}
-            </p>
+        </section>}
+        {provider === "mimo" && (
+            <section className="paper-card mb-4 p-5">
+              <label className="block">
+                <span className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">API Key</span>
+                <div className="flex items-center gap-2">
+                  <input
+                    type={showKey ? "text" : "password"}
+                    value={mimoKey}
+                    onChange={(e) => setMimoKey(e.target.value)}
+                    onBlur={() => {
+                      const v = mimoKey.trim();
+                      if (v !== (settings.ttsMimoKey ?? "")) {
+                        void persistSettings({ ttsMimoKey: v }).catch((e) => toast.error("保存失败", cleanError(e)));
+                      }
+                    }}
+                    placeholder="粘贴 MiMo API Key"
+                    autoComplete="off"
+                    className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+                  />
+                  <button
+                    type="button"
+                    aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
+                    onClick={() => setShowKey((v) => !v)}
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
+                  >
+                    {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </label>
+              <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">仅保存在本机设置里，用于在线合成语音。</p>
+              <label className="mt-4 block text-xs text-[var(--ux-ink-2)]">朗读风格
+                <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
+                  placeholder="例如，语气轻松，像在讲故事"
+                  onBlur={()=>{if(mimoStyle.trim()!==(settings.ttsStyle??"")) void persistSettings({ttsStyle:mimoStyle.trim()}).catch(e=>toast.error("保存失败",cleanError(e)));}}
+                  className="mt-2 w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3 text-sm"/>
+              </label>
+            </section>
+        )}
+        {/* 音色与语速 */}
+        <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">音色与语速</p>
+        <section className="paper-card mb-4 overflow-hidden">
+          {provider === SYSTEM_TTS_ID ? <button className="w-full p-5 text-left text-sm" onClick={()=>{if(!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>
+            更多 · 系统语音设置 ›<span className="mt-1 block text-xs opacity-70">跟随默认引擎，发音人请在 MultiTTS 等引擎中选择。</span>
+          </button> : <button
+            type="button"
+            onClick={() => {
+              stopAudition();
+              setVoiceQuery("");
+              setVoiceTag("all");
+              setVoiceOpen(true);
+            }}
+            className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
+          >
+            <span className="min-w-0">
+              <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">发音人</span>
+              <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
+                {voices.length > 0 ? `${voices.length} 个音色可选 · 支持搜索与试听` : "该引擎暂无可选音色"}
+              </span>
+            </span>
+            <span className="flex min-w-0 max-w-[45%] items-center gap-1 text-xs font-medium text-[var(--ux-accent)]">
+              <span className="break-all">{activeVoice}</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </span>
+          </button>}
+
+          <div className="space-y-4 border-t border-[var(--ux-line)] p-4 sm:p-5">
+            <SpeechSpeed provider={provider} value={settings.ttsSpeed ?? 1} onChange={ttsSpeed => savePlayback({ttsSpeed})}/>
+            {provider === SYSTEM_TTS_ID && (
+              <SpeechPitch value={settings.ttsPitch ?? 1} onChange={ttsPitch => savePlayback({ttsPitch})}/>
+            )}
+            {((settings.ttsSpeed ?? 1) !== 1 || (provider === SYSTEM_TTS_ID && (settings.ttsPitch ?? 1) !== 1)) &&
+              <button type="button" className="text-xs font-medium text-[var(--ux-accent)]"
+                onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {ttsSpeed:1, ttsPitch:1} : {ttsSpeed:1})}>
+                {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
+              </button>}
+            {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
+            <div className="space-y-2 border-t border-[var(--ux-line)] pt-4">
+              <p className="text-[13px] leading-relaxed text-[var(--ux-ink-2)]">{sampleText}</p>
+              <button type="button" disabled={!!previewHint}
+                onClick={() => auditioning !== null ? stopAudition() : void audit()}
+                className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-3 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50">
+                {auditioning === null && <Play size={15}/>}
+                {auditioning !== null ? "停止试听" : "试听当前设置"}
+              </button>
+              <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                {previewHint || (provider === "mimo" ? "试听会调用 MiMo 在线服务。" : "调整后再试听同一句，比较声音的变化。")}
+              </p>
+            </div>
           </div>
+        </section>
+
+        {isAndroid() && <section className="paper-card mb-3">
+        <div className="flex items-center gap-3 border-t border-[var(--ux-line)] px-5 py-3.5">
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+            <Smartphone className="h-4 w-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
+            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
+          </span>
+          <Switch
+            checked={settings.ttsKeepAlive ?? true}
+            onCheckedChange={async (v) => {
+              try {
+                await persistSettings({ ttsKeepAlive: v });
+              } catch (e) {
+                toast.error("保存失败", cleanError(e));
+              }
+            }}
+          />
         </div>
-      </section>
-
-      {provider === "hojo40" && <ReadingRules />}
-
-      {/* MiMo 在线配置 */}
-      {provider === "mimo" && (
-        <>
-          <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">MiMo 在线配置</p>
-          <section className="paper-card mb-4 p-5">
-            <label className="block">
-              <span className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">API Key</span>
-              <div className="flex items-center gap-2">
-                <input
-                  type={showKey ? "text" : "password"}
-                  value={mimoKey}
-                  onChange={(e) => setMimoKey(e.target.value)}
-                  onBlur={() => {
-                    const v = mimoKey.trim();
-                    if (v !== (settings.ttsMimoKey ?? "")) {
-                      void persistSettings({ ttsMimoKey: v }).catch((e) => toast.error("保存失败", cleanError(e)));
-                    }
-                  }}
-                  placeholder="粘贴 MiMo API Key"
-                  autoComplete="off"
-                  className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-                />
-                <button
-                  type="button"
-                  aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                  onClick={() => setShowKey((v) => !v)}
-                  className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
-                >
-                  {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-            </label>
-            <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">仅保存在本机设置里，用于在线合成语音。</p>
-          </section>
-        </>
-      )}
+        </section>}
+      </Sheet>
 
       {/* 音色选择底部弹层 */}
       <Sheet
@@ -888,13 +852,40 @@ function StorageSection() {
   const timeout = settings.timeoutMs ?? 30000;
   const retries = Math.min(4,settings.maxRetries ?? 0);
   const cacheRetries = Math.min(5,settings.cacheRetries ?? 3);
-  const prefetch = settings.prefetchChapters ?? 3;
+  const prefetch = (settings.prefetchChapters ?? 3) > 0;
+  const engineMode = settings.engineMode ?? "balanced";
+  const [http, js, normal, dynamic] = engineLimits[engineMode];
   const textBytes = overview.cacheTextBytes ?? 0;
   const coverBytes = overview.coverBytes ?? 0;
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="正文与缓存" desc="已缓存的正文可离线阅读；封面缩略图会随浏览自动缓存。清理不会影响书架、书源与阅读进度。" />
+
+      <section className="paper-card mb-5 px-5 py-4">
+        <h3 className="text-sm font-medium text-[var(--ux-ink)]">书源运行模式</h3>
+        <div className="mt-3 flex gap-2" role="group" aria-label="书源运行模式">
+          {([["saver", "省电"], ["balanced", "均衡"], ["performance", "高性能"]] as const).map(([mode,label]) =>
+            <button key={mode} type="button" aria-pressed={engineMode === mode}
+              className={"flex-1 rounded-xl py-2 text-sm " + (engineMode === mode
+                ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                : "bg-[var(--ux-bg)] text-[var(--ux-ink-2)]")}
+              onClick={() => save({ engineMode: mode, prefetchChapters: prefetch ? engineLimits[mode][2] : 0 })}>{label}</button>)}
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          最多同时处理 {http} 个请求、{js} 个脚本任务。同一网站仍按顺序请求。
+          {!prefetch ? "已关闭自动预取。" : "普通章节最多预取 " + normal + " 章，" +
+            (dynamic ? "动态网页最多预取 " + dynamic + " 章。" : "动态网页仅在阅读时加载。")}
+        </p>
+        <div className="mt-3 flex items-center justify-between gap-3 border-t border-[var(--ux-line)] pt-3 text-sm">
+          自动预取后续章节
+          <Switch checked={prefetch} onCheckedChange={enabled=>save({prefetchChapters:enabled ? normal : 0})}/>
+        </div>
+        {prefetch && <div className="mt-3 flex items-center justify-between gap-3 text-sm">
+          仅 Wi-Fi 自动预取
+          <Switch checked={settings.prefetchWifiOnly ?? true} onCheckedChange={prefetchWifiOnly=>save({prefetchWifiOnly})}/>
+        </div>}
+      </section>
 
       {/* 请求策略 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">请求策略</p>
@@ -908,19 +899,6 @@ function StorageSection() {
         <StorageStepper label="离线缓存重试次数" hint="失败章节延后重试"
           values={storageSteps.cacheRetries} value={cacheRetries} display={cacheRetries+" 次"}
           onChange={cacheRetries=>save({cacheRetries})}/>
-        <StorageStepper label="自动预取后续章节" hint="提前缓存后续正文"
-          values={storageSteps.prefetchChapters} value={prefetch} display={prefetch ? prefetch+" 章" : "关闭"}
-          onChange={prefetchChapters=>save({prefetchChapters})}/>
-        <div className="flex items-center justify-between gap-3 px-5 py-3.5">
-          <div className="min-w-0">
-            <p className="text-[14px] font-medium text-[var(--ux-ink)]">仅 Wi-Fi 自动预取</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-2)]">移动网络下跳过自动预取，节省流量</p>
-          </div>
-          <Switch
-            checked={settings.prefetchWifiOnly ?? true}
-            onCheckedChange={(v) => save({ prefetchWifiOnly: v })}
-          />
-        </div>
       </section>
 
       {/* 缓存管理 */}

@@ -1,4 +1,4 @@
-export type ExtractKind = "css" | "json" | "const" | "regex";
+export type ExtractKind = "css" | "json" | "template" | "const" | "regex";
 
 export interface FieldRule {
   kind: ExtractKind;
@@ -43,6 +43,16 @@ export interface TocRule {
 }
 
 export interface ContentRule {
+  nextUrl?: FieldRule;
+  render?: {
+    mode: "webview";
+    waitFor?: string;
+    minTextLength?: number;
+    stableMs?: number;
+    timeoutMs?: number;
+    autoScroll?: boolean;
+    pageInfo?: string;
+  };
   title?: FieldRule;
   content: FieldRule;
 }
@@ -59,6 +69,7 @@ export interface FrontGuardConfig {
 }
 
 export interface BookSource {
+  scripts?: { library: string; fields: Record<string, { code: string; useRaw: boolean }> };
   format: string;
   id: string;
   name: string;
@@ -240,6 +251,15 @@ export interface AddBookInput {
   lastChapter?: string;
 }
 
+export interface SourcePreview {
+  name: string;
+  author: string;
+  titles: string[];
+  aligned: number | null;
+  previous: number | null;
+  bookmarks: (number | null)[];
+}
+
 export interface Chapter {
   idx: number;
   title: string;
@@ -318,6 +338,8 @@ export const TTS_PARAMS_DEFAULT: TtsModelParams = {
 };
 
 export interface AppSettings {
+  scriptGetSources?: string[];
+  engineMode?: "saver" | "balanced" | "performance";
   theme: "dark" | "light" | "system";
   readerTheme: "paper" | "sepia" | "green" | "night";
   /** serif | sans | kai | custom:<字体 id> */
@@ -333,7 +355,7 @@ export interface AppSettings {
   timeoutMs: number;
   maxRetries: number;
   cacheRetries?: number | null;
-  /** 阅读时自动预取后 N 章（0–5，默认 3） */
+  /** 0 关闭自动预取，正值按运行模式决定预取量 */
   prefetchChapters: number;
   /** 正文字重 400 / 500 / 600 */
   fontWeight: number;
@@ -374,17 +396,13 @@ export interface AppSettings {
   ttsHighlight: boolean;
   /** 每个本地模型各自的采样参数，键为模型 id；缺省用 TTS_PARAMS_DEFAULT */
   ttsModelParams?: Record<string, TtsModelParams>;
-  /** 朗读累计耗电（毫瓦时）与累计时长（秒） */
-  ttsPowerMwh: number;
-  ttsPowerSecs: number;
-  /** 纯阅读累计耗电（毫瓦时）与累计时长（秒） */
-  readPowerMwh: number;
-  readPowerSecs: number;
-  /** 上次采样时间戳（毫秒） */
-  powerUpdatedAt: number;
+
   /** 自定义书架分组 */
   shelfGroups: string[];
   hideAllGroup?: boolean;
+  shelfByAdded?: boolean;
+  shelfListView?: boolean;
+  shelfColumns?: number;
   webdavFolder?: string;
   localAutoBackup?: boolean;
   /** 全局站点验证策略 */

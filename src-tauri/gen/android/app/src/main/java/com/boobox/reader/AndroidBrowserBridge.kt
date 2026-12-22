@@ -126,6 +126,10 @@ class AndroidBrowserBridge(private val activity: MainActivity) {
         val task = FetchTask(id, host, origin, fetchScript, probeScript, timeoutMs)
         active = task
         try {
+            if (obj.optBoolean("render")) {
+                renderChapter(task)
+                return
+            }
             createHiddenWebView(task)
         } catch (e: Throwable) {
             finishError(task, "创建浏览器通道失败：${e.message ?: e.javaClass.simpleName}")
@@ -139,6 +143,71 @@ class AndroidBrowserBridge(private val activity: MainActivity) {
             }
         }, 15_000L)
         hidden?.loadUrl(task.origin)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun renderChapter(task: FetchTask) {
+        val uri = Uri.parse(task.origin)
+        if (uri.scheme !in listOf("https", "http") || uri.host == null || uri.userInfo != null) {
+            finishError(task, "无效的章节地址")
+            return
+        }
+        task.stage = "RENDER"
+        // No JavaScript interface is exposed to chapter pages.
+        val view = WebView(activity)
+        hidden = view
+        view.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+        val root = FrameLayout(activity)
+        overlay = root
+        root.visibility = View.INVISIBLE
+        root.addView(view, -1, -1)
+        activity.addContentView(root, ViewGroup.LayoutParams(-1, -1))
+        var reason = "页面尚未就绪"
+        val poll = object : Runnable {
+            override fun run() {
+                if (active !== task) return
+                view.evaluateJavascript(task.fetchScript) { raw ->
+                    if (active !== task) return@evaluateJavascript
+                    val result = runCatching { JSONObject(raw) }.getOrNull()
+                    if (result != null && result.has("ok")) {
+                        result.put("id", task.id)
+                        finishPayload(task, result)
+                    } else {
+                        reason = result?.optString("pending", reason) ?: reason
+                        mainHandler.postDelayed(this, 250)
+                    }
+                }
+            }
+        }
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(v: WebView, request: android.webkit.WebResourceRequest): Boolean {
+                val target = request.url
+                if (sameOrigin(uri, target)) return false
+                if (request.isForMainFrame) {
+                    finishError(task, "章节跳转到其他来源（${target.scheme}://${target.authority}），已停止读取")
+                }
+                return true
+            }
+            override fun onReceivedHttpError(v: WebView, request: android.webkit.WebResourceRequest, response: android.webkit.WebResourceResponse) {
+                if (request.isForMainFrame) finishError(task, "动态章节 HTTP " + response.statusCode)
+            }
+        }
+        overallTimeout = Runnable { finishError(task, "动态正文渲染超时：$reason") }
+        mainHandler.postDelayed(overallTimeout!!, task.timeoutMs.coerceIn(1000L, 120000L))
+        view.loadUrl(task.origin)
+        mainHandler.postDelayed(poll, 250)
+    }
+
+    private fun sameOrigin(a: Uri, b: Uri): Boolean {
+        if (!a.scheme.equals(b.scheme, ignoreCase = true) || a.host != b.host) return false
+        val fallback = if (a.scheme.equals("https", ignoreCase = true)) 443 else 80
+        return (a.port.takeIf { it >= 0 } ?: fallback) == (b.port.takeIf { it >= 0 } ?: fallback)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -258,6 +327,7 @@ class AndroidBrowserBridge(private val activity: MainActivity) {
             root.visibility = View.VISIBLE
             root.bringToFront()
             if (task.originClickStarted == 0L) {
+                reportVerificationWait(task, true)
                 task.originClickStarted = System.currentTimeMillis()
                 task.originLastClick = 0L
                 task.originAttempts = 0
@@ -397,6 +467,7 @@ class AndroidBrowserBridge(private val activity: MainActivity) {
         val wv = hidden ?: return
         val root = overlay ?: return
         task.gateTried = true
+        reportVerificationWait(task, true)
         task.stage = "GATE"
         task.sawChallenge = false
         task.gateStarted = System.currentTimeMillis()
@@ -517,8 +588,13 @@ class AndroidBrowserBridge(private val activity: MainActivity) {
         }
     }
 
+    private fun reportVerificationWait(task: FetchTask, waiting: Boolean) {
+        deliverToMain(JSONObject().put("id", task.id).put("verificationWait", waiting))
+    }
+
     private fun onGateVerified(task: FetchTask) {
         if (active !== task) return
+        reportVerificationWait(task, false)
         if (task.stage == "ORIGIN") {
             stopPoll()
             task.originSawChallenge = false

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { api } from "@/lib/api";
 import type { SearchItem, SourceTiming } from "@/lib/types";
+import { saveSearchItems } from "@/lib/searchCache";
 import { cleanError } from "@/lib/utils";
 import { toast } from "@/store/toast";
 
@@ -44,6 +45,7 @@ export async function searchAll(keyword: string, total: number) {
     });
     if (id !== generation) return;
     const timings = result.timings ?? [];
+    saveSearchItems(keyword, result.items);
     useSearchSession.setState({ items: result.items, timings, completed: timings.length, total: timings.length, loading: false });
   } catch (e) {
     if (id !== generation) return;
@@ -61,13 +63,16 @@ export async function retrySource(sourceId: string) {
     if (generation !== id) return;
     const timing = result.timings.find(t => t.sourceId === sourceId);
     if (!timing) return;
+    const current = useSearchSession.getState();
+    const items = timing.error ? current.items : [
+      ...current.items.filter(item => item.sourceId !== sourceId), ...result.items,
+    ];
     useSearchSession.setState(state => ({
       timings: state.timings.map(t => t.sourceId === sourceId ? timing : t),
-      items: timing.error ? state.items : [
-        ...state.items.filter(item => item.sourceId !== sourceId), ...result.items,
-      ],
+      items: timing.error ? state.items : items,
     }));
     if (timing.error) toast.error("此书源暂时不可用", timing.error);
+    else saveSearchItems(useSearchSession.getState().lastQuery, items);
   } catch (e) {
     if (generation === id) toast.error("重试失败", cleanError(e));
   } finally {

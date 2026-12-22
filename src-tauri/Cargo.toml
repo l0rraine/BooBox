@@ -33,7 +33,7 @@ rand = "0.8"
 url = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ego-tree = "0.9"
-tokio = { version = "1", features = ["sync", "time", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "net"] }
 futures = "0.3"
 
 # 本地朗读（Hojo 40M / 80M）用的 ONNX 推理栈
@@ -44,6 +44,10 @@ tokenizers = { version = "0.22", default-features = false, features = ["fancy-re
 zip = { version = "9", default-features = false, features = ["deflate"] }
 anyhow = "1"
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+rquickjs = "0.15.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs-sys = { version = "0.15.0", features = ["bindgen"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

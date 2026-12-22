@@ -1,9 +1,20 @@
+import {correctReading} from "../src/lib/pronunciation.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import {adjacentStep, storageSteps, timeoutLabel} from "../src/lib/storageSteps.ts";
+import {adjacentStep, storageSteps, timeoutLabel, prefetchForMode} from "../src/lib/storageSteps.ts";
 import {pageSwipe} from "../src/lib/pageSwipe.ts";
 import {readingParagraphs} from "../src/lib/cleanParagraphs.ts";
 import {repairPrompt} from "../src/lib/repairPrompt.ts";
+import {savedSearchItems, saveSearchItems} from "../src/lib/searchCache.ts";
+test("pronunciation handles decimal captures, original literal rules and longest phrases",()=>{
+  const rules = [
+    {word:String.raw`(\d+)\.(\d+)`,replacement:"$1点$2",regex:true},
+    {word:"重",replacement:"仲"},{word:"重庆",replacement:"崇庆"}
+  ];
+  assert.equal(correctReading("重庆5.56毫米，0.25米。",rules),"崇庆5点56毫米，0点25米。");
+  assert.equal(correctReading("重庆",rules),"崇庆");
+});
+
 
 test("remove stand-alone site notices while preserving dialogue and the raw text",()=>{
   const content=[
@@ -68,7 +79,7 @@ test("filter escaped, split and merged biqusa notices in the shared reading and 
 });
 
 test("cache controls respect individual limits and every step is reversible",()=>{
-  const bounds={timeoutMs:[3000,120000], maxRetries:[0,4], cacheRetries:[0,5], prefetchChapters:[0,10]};
+  const bounds={timeoutMs:[3000,120000], maxRetries:[0,4], cacheRetries:[0,5]};
   for(const [key,steps] of Object.entries(storageSteps)) {
     assert.deepEqual([steps[0],steps.at(-1)],bounds[key]);
     for(const [i,current] of steps.entries()){
@@ -79,4 +90,37 @@ test("cache controls respect individual limits and every step is reversible",()=
   assert.equal(adjacentStep(storageSteps.timeoutMs,40000,-1),30000);
   assert.equal(adjacentStep(storageSteps.timeoutMs,40000,1),45000);
   assert.deepEqual(storageSteps.timeoutMs.filter(v=>v%60000===0).map(timeoutLabel),["1 分钟","2 分钟"]);
+});
+
+test("automatic prefetch follows the mode while preserving the off switch",()=>{
+  assert.equal(prefetchForMode("saver",10),1);
+  assert.equal(prefetchForMode("balanced",1),3);
+  assert.equal(prefetchForMode("performance",3),5);
+  assert.equal(prefetchForMode("performance",0),0);
+});
+
+test("remove duplicate heading and pagination notices but preserve dialogue",()=>{
+  const paragraphs=["第138章勃勃生机","开头。","本章未完，请点击下一页继续阅读。","“本章完。”他读道。","结尾。","（本章完）"];
+  assert.deepEqual(readingParagraphs({paragraphs,title:"第138章 勃勃生机"}),["开头。","“本章完。”他读道。","结尾。"]);
+});
+
+test("completed source searches persist for the book switch dialog",()=>{
+  const previous = globalThis.localStorage;
+  const stored = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => stored.get(key) ?? null,
+    setItem: (key, value) => stored.set(key, value),
+  };
+  try {
+    const first = {sourceId:"a",sourceName:"甲",bookUrl:"/a",name:" 斗破苍穹 ",author:"",cover:"",kind:"",wordCount:"",lastChapter:"",intro:""};
+    const second = {sourceId:"b",sourceName:"乙",bookUrl:"/b",name:"斗破苍穹",author:"",cover:"",kind:"",wordCount:"",lastChapter:"",intro:""};
+    saveSearchItems(" 斗破苍穹 ", [first, second, second]);
+    assert.deepEqual(savedSearchItems("斗破苍穹"), [first, second]);
+    assert.equal(savedSearchItems("别的书").length, 0);
+    saveSearchItems("", [first]);
+    assert.equal(savedSearchItems("").length, 0);
+  } finally {
+    if (previous === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previous;
+  }
 });

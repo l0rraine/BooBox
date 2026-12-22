@@ -95,6 +95,12 @@ impl Db {
                 updated_at INTEGER NOT NULL,
                 UNIQUE(source_id, url)
             );
+            CREATE TABLE IF NOT EXISTS source_positions (
+                book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL, book_url TEXT NOT NULL, chapter_url TEXT NOT NULL,
+                chapter_title TEXT NOT NULL, page INTEGER NOT NULL, scroll REAL NOT NULL,
+                PRIMARY KEY(book_id,source_id,book_url)
+            );
             CREATE TABLE IF NOT EXISTS chapters (
                 book_id TEXT NOT NULL,
                 idx INTEGER NOT NULL,
@@ -159,6 +165,7 @@ impl Db {
             names
         };
         for (col, ddl) in [
+            ("last_read_at", "INTEGER NOT NULL DEFAULT 0"),
             ("toc_synced_at", "INTEGER NOT NULL DEFAULT 0"),
             ("current_page_idx", "INTEGER NOT NULL DEFAULT 0"),
             ("current_scroll_pct", "REAL NOT NULL DEFAULT 0"),
@@ -209,6 +216,8 @@ impl Db {
         let raw_json: String = row.get(6)?;
         let enabled: i64 = row.get(3)?;
         let test_ok: Option<i64> = row.get(8)?;
+        let msg: Option<String> = row.get(9)?;
+        let stale = test_ok == Some(1) && !msg.as_deref().is_some_and(|s| s.starts_with("全部阶段通过"));
         Ok(SourceRecord {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -227,7 +236,7 @@ impl Db {
                 book_info: Default::default(),
                 toc: Default::default(),
                 content: Default::default(),
-                front_guard: None,
+                scripts: None, front_guard: None,
                 login_url: None,
                 cookies: Vec::new(),
                 needs_guard: false,
@@ -235,8 +244,8 @@ impl Db {
             }),
             report: serde_json::from_str(&report_json).unwrap_or_default(),
             raw: serde_json::from_str(&raw_json).unwrap_or(serde_json::Value::Null),
-            test_ok: test_ok.map(|v| v != 0),
-            test_msg: row.get(9)?,
+            test_ok: test_ok.filter(|_| !stale).map(|v| v != 0),
+            test_msg: msg.filter(|_| !stale),
             created_at: row.get(7)?,
             updated_at: row.get(10)?,
         })
@@ -350,22 +359,23 @@ impl Db {
     "#;
 
     fn row_to_book(row: &Row<'_>) -> rusqlite::Result<Book> {
+        let name=crate::chapters::book_title(&row.get::<_, String>(4)?);
         Ok(Book {
             id: row.get(0)?,
             source_id: row.get(1)?,
             source_name: row.get(2)?,
             url: row.get(3)?,
-            name: row.get(4)?,
+            name: name.clone(),
             author: row.get(5)?,
             cover: row.get(6)?,
             intro: row.get(7)?,
             kind: row.get(8)?,
             word_count: row.get(9)?,
-            last_chapter: row.get(10)?,
+            last_chapter: crate::chapters::title(&row.get::<_,String>(10)?,&name),
             toc_url: row.get(11)?,
             total_chapters: row.get(12)?,
             current_chapter_idx: row.get(13)?,
-            current_chapter_title: row.get(14)?,
+            current_chapter_title: crate::chapters::title(&row.get::<_,String>(14)?,&name),
             current_page_idx: row.get(15)?,
             current_scroll_pct: row.get(16)?,
             unread: row.get(17)?,
@@ -408,7 +418,7 @@ impl Db {
                 ],
             )
             .map_err(|e| format!("加入书架失败: {}", e))?;
-            conn.execute("UPDATE sources SET test_ok=1,test_msg='已成功加入书架' WHERE id=?1 AND test_ok IS NULL",params![input.source_id]).map_err(|e|e.to_string())?;
+
         }
         self.get_book(&id)?
             .ok_or_else(|| "加入书架后读取失败".to_string())
@@ -440,30 +450,6 @@ impl Db {
         Ok(changed)
     }
 
-    /// 换源并指定新源里的书籍地址（缓存换源用）：清空旧目录/缓存/进度，之后重新拉取目录。
-    pub fn switch_book_source(
-        &self,
-        book_id: &str,
-        source_id: &str,
-        book_url: &str,
-    ) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE books SET source_id = ?1, url = ?2, toc_url = '', total_chapters = 0,
-                 current_chapter_idx = -1, current_chapter_title = '', current_page_idx = 0,
-                 current_scroll_pct = 0, toc_synced_at = 0, updated_at = ?3 WHERE id = ?4",
-            params![source_id, book_url, now_ms(), book_id],
-        )
-        .map_err(|e| format!("换源失败: {}", e))?;
-        tx.execute("DELETE FROM chapters WHERE book_id = ?1", params![book_id])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     pub fn get_book(&self, id: &str) -> Result<Option<Book>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let sql = format!("{} WHERE b.id = ?1", Self::BOOK_SELECT);
@@ -475,7 +461,7 @@ impl Db {
     pub fn list_books(&self) -> Result<Vec<Book>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let sql = format!(
-            "{} ORDER BY CASE WHEN b.current_chapter_idx >= 0 THEN 0 ELSE 1 END, b.updated_at DESC",
+            "{} ORDER BY CASE WHEN b.current_chapter_idx >= 0 THEN 0 ELSE 1 END, b.last_read_at DESC, b.created_at DESC, b.rowid DESC",
             Self::BOOK_SELECT
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -543,8 +529,36 @@ impl Db {
     /// 仅在末尾追加新章节时保留已缓存正文（批量缓存依赖这一点）。
     /// 返回 true 表示目录映射发生变化、旧缓存已清空。
     pub fn save_chapters(&self, book_id: &str, toc_url: &str, chapters: &[Chapter]) -> Result<bool, String> {
+        self.commit_catalog(book_id,toc_url,chapters,None)
+    }
+
+    pub fn source_position(&self, id:&str, source:&str, url:&str)->Result<Option<(String,String,i64,f64)>,String>{
+        let conn=self.conn.lock().map_err(|_|"数据库锁失败")?;
+        conn.query_row("SELECT chapter_url,chapter_title,page,scroll FROM source_positions WHERE book_id=?1 AND source_id=?2 AND book_url=?3",
+            params![id,source,url],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional().map_err(|e|e.to_string())
+    }
+
+    /// When switching sources, commit only after obtaining the entire new table
+    /// of contents. Reject stale work if the user read or refreshed meanwhile.
+    pub fn commit_catalog(&self,book_id:&str,toc_url:&str,chapters:&[Chapter],switch:Option<&Book>) -> Result<bool,String> {
         let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if let Some(b) = switch {
+            if chapters.is_empty() || b.current_chapter_idx >= chapters.len() as i64 {return Err("换源目录或进度无效".into());}
+            tx.execute("INSERT OR REPLACE INTO source_positions
+                (book_id,source_id,book_url,chapter_url,chapter_title,page,scroll)
+                SELECT b.id,b.source_id,b.url,COALESCE(c.url,''),COALESCE(c.title,b.current_chapter_title),b.current_page_idx,b.current_scroll_pct
+                FROM books b LEFT JOIN chapters c ON c.book_id=b.id AND c.idx=b.current_chapter_idx
+                WHERE b.id=?1 AND b.current_chapter_idx>=0",params![book_id]).map_err(|e|e.to_string())?;
+            let changed = tx.execute(
+                "UPDATE books SET source_id=?2,url=?3,current_chapter_idx=?4,current_chapter_title=?5,
+                 cover=?6,intro=?7,kind=?8,word_count=?9,last_chapter=?10,author=?11,current_page_idx=?13,current_scroll_pct=?14
+                 WHERE id=?1 AND updated_at=?12 AND EXISTS (SELECT 1 FROM sources WHERE id=?2)",
+                params![book_id,b.source_id,b.url,b.current_chapter_idx,b.current_chapter_title,
+                        b.cover,b.intro,b.kind,b.word_count,b.last_chapter,b.author,b.updated_at,b.current_page_idx,b.current_scroll_pct],
+            ).map_err(|e|format!("保存换源失败：{e}"))?;
+            if changed!=1 {return Err("书籍进度或目标书源已变化，请重新选择".into());}
+        }
         let old_pairs: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare("SELECT idx, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
@@ -563,7 +577,7 @@ impl Db {
             .map(|c| (c.idx, c.url.clone()))
             .collect();
         // 旧目录是新目录的前缀（例如只追加了新章节）则保留缓存；否则视为目录重排
-        let mapping_changed = !(new_pairs.len() >= old_pairs.len()
+        let mapping_changed = switch.is_some() || !(new_pairs.len() >= old_pairs.len()
             && old_pairs
                 .iter()
                 .zip(new_pairs.iter())
@@ -604,13 +618,13 @@ impl Db {
     pub fn get_chapters(&self, book_id: &str) -> Result<Vec<Chapter>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT idx, title, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
+            .prepare("SELECT c.idx,c.title,c.url,b.name FROM chapters c JOIN books b ON b.id=c.book_id WHERE c.book_id = ?1 ORDER BY idx ASC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![book_id], |row| {
                 Ok(Chapter {
                     idx: row.get(0)?,
-                    title: row.get(1)?,
+                    title: crate::chapters::title(&row.get::<_,String>(1)?,&crate::chapters::book_title(row.get_ref(3)?.as_str()?)),
                     url: row.get(2)?,
                 })
             })
@@ -625,12 +639,12 @@ impl Db {
     pub fn get_chapter(&self, book_id: &str, idx: i64) -> Result<Option<Chapter>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.query_row(
-            "SELECT idx, title, url FROM chapters WHERE book_id = ?1 AND idx = ?2",
+            "SELECT c.idx,c.title,c.url,b.name FROM chapters c JOIN books b ON b.id=c.book_id WHERE c.book_id = ?1 AND idx = ?2",
             params![book_id, idx],
             |row| {
                 Ok(Chapter {
                     idx: row.get(0)?,
-                    title: row.get(1)?,
+                    title: crate::chapters::title(&row.get::<_,String>(1)?,&crate::chapters::book_title(row.get_ref(3)?.as_str()?)),
                     url: row.get(2)?,
                 })
             },
@@ -674,7 +688,7 @@ impl Db {
             "UPDATE books SET current_chapter_idx = ?2, current_chapter_title = ?3,
                  current_page_idx = COALESCE(?4, current_page_idx),
                  current_scroll_pct = COALESCE(?5, current_scroll_pct),
-                 updated_at = ?6 WHERE id = ?1",
+                 last_read_at = ?6, updated_at = ?6 WHERE id = ?1",
             params![book_id, idx, title, page_idx, scroll_pct, now_ms()],
         )
         .map_err(|e| e.to_string())?;
@@ -1020,6 +1034,7 @@ impl Db {
             let failures_expr = if conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs','bak') WHERE name='failures_json')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
                 "failures_json"
             } else { "'[]'" };
+            let read_expr = if backup_books_cols.iter().any(|c| c == "last_read_at") { "last_read_at" } else { "0" };
             let group_expr = if backup_books_cols.iter().any(|c| c == "group_name") {
                 "COALESCE(group_name, '')"
             } else {
@@ -1037,22 +1052,24 @@ impl Db {
                     SELECT id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg FROM bak.sources;
                 INSERT INTO books (id, source_id, url, name, author, cover, intro, kind, word_count, last_chapter, toc_url,
                                    total_chapters, current_chapter_idx, current_chapter_title, current_page_idx, current_scroll_pct,
-                                   toc_synced_at, created_at, updated_at, group_name)
+                                   toc_synced_at, created_at, updated_at, group_name, last_read_at)
                     SELECT id, source_id, url, COALESCE(name,''), COALESCE(author,''), COALESCE(cover,''), COALESCE(intro,''),
                            COALESCE(kind,''), COALESCE(word_count,''), COALESCE(last_chapter,''), COALESCE(toc_url,''),
                            COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
                            COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
-                           created_at, updated_at, {group_expr} FROM bak.books;
+                           created_at, updated_at, {group_expr}, {read_expr} FROM bak.books;
                 INSERT INTO chapters (book_id, idx, title, url) SELECT book_id, idx, title, url FROM bak.chapters;
                 INSERT INTO chapter_cache (book_id, idx, title, content, updated_at) SELECT book_id, idx, title, content, updated_at FROM bak.chapter_cache;
                 INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, failures_json)
                     SELECT book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, {failures_expr} FROM bak.cache_jobs;
-                INSERT INTO settings (key, value) SELECT key, value FROM bak.settings;
-                INSERT OR REPLACE INTO settings (key, value) VALUES ('app_settings', (SELECT value FROM bak.settings WHERE key = 'app_settings'));
+            INSERT OR REPLACE INTO settings (key, value) SELECT key, value FROM bak.settings;
                 "#
             );
             tx.execute_batch(&script)
                 .map_err(|e| format!("恢复备份失败: {}", e))?;
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='source_positions')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
+                tx.execute("INSERT INTO source_positions SELECT book_id,source_id,book_url,chapter_url,chapter_title,page,scroll FROM bak.source_positions",[]).map_err(|e|e.to_string())?;
+            }
             tx.commit().map_err(|e| e.to_string())?;
             Ok(())
         })();
@@ -1064,6 +1081,22 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_overwrites_existing_settings_repeatedly() {
+        let db = Db::open_memory().unwrap();
+        let path = std::env::temp_dir().join(format!("boobox-restore-{}.sqlite", std::process::id()));
+        let mut settings = db.get_settings();
+        settings.shelf_columns = 5;
+        db.save_settings(&settings).unwrap();
+        db.export_to(&path).unwrap();
+        settings.shelf_columns = 2;
+        db.save_settings(&settings).unwrap();
+        db.import_from(&path).unwrap();
+        db.import_from(&path).unwrap();
+        assert_eq!(db.get_settings().shelf_columns, 5);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn book_unread_computation() {
@@ -1081,7 +1114,7 @@ mod tests {
             book_info: Default::default(),
             toc: Default::default(),
             content: Default::default(),
-            front_guard: None,
+            scripts: None, front_guard: None,
             login_url: None,
             cookies: Vec::new(),
             needs_guard: false, guard_mode: None,
@@ -1123,6 +1156,46 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_shorter_catalog_is_atomic_and_retains_both_positions() {
+        let db=Db::open_memory().unwrap();
+        let make=|name:&str|{
+            let raw=serde_json::json!({"bookSourceName":name,"bookSourceUrl":format!("https://{name}.example.org")});
+            let (rule,report)=crate::rules::legado::convert_legado(&raw).unwrap();
+            db.save_source(&rule,&report,&raw).unwrap()
+        };
+        let a=make("short");
+        let b=make("long");
+        let input=AddBookInput{source_id:b.id.clone(),book_url:b.url.clone(),name:"廓晋".into(),author:String::new(),cover:String::new(),intro:String::new(),kind:String::new(),word_count:String::new(),last_chapter:String::new()};
+        let id=db.add_book(&input).unwrap().id;
+        let toc:Vec<Chapter>=(0..200).map(|i|Chapter{idx:i,title:format!("廓晋>第{}章故事",i+1),url:format!("/book/{i}")}).collect();
+        db.save_chapters(&id,"/toc",&toc).unwrap();
+        db.update_progress(&id,137,"第138章 故事",Some(4),Some(0.72)).unwrap();
+        db.save_cached_content(&id,137,"第138章","旧正文").unwrap();
+        let mut target=db.get_book(&id).unwrap().unwrap();
+        target.source_id=a.id.clone();target.url=a.url.clone();
+        target.current_chapter_idx=99;target.current_chapter_title="第100章 故事".into();
+        target.current_page_idx=0;target.current_scroll_pct=0.;
+        assert!(db.commit_catalog(&id,"/short",&[],Some(&target)).is_err());
+        let mut stale=target.clone();stale.updated_at-=1;
+        assert!(db.commit_catalog(&id,"/short",&toc[..100],Some(&stale)).is_err());
+        assert_eq!(db.get_book(&id).unwrap().unwrap().current_chapter_idx,137);
+        assert!(db.get_cached_content(&id,137).unwrap().is_some());
+        assert!(db.source_position(&id,&b.id,&b.url).unwrap().is_none());
+        assert!(db.commit_catalog(&id,"/short",&toc[..100],Some(&target)).unwrap());
+        let saved=db.source_position(&id,&b.id,&b.url).unwrap().unwrap();
+        assert_eq!((saved.0.as_str(),saved.2,saved.3),("/book/137",4,0.72));
+        let mut restored=db.get_book(&id).unwrap().unwrap();
+        assert_eq!(restored.current_chapter_idx,99);
+        assert_eq!(db.get_chapters(&id).unwrap()[99].title,"第100章 故事");
+        restored.source_id=b.id;restored.url=b.url;restored.current_chapter_idx=137;
+        restored.current_chapter_title="第138章 故事".into();restored.current_page_idx=saved.2;restored.current_scroll_pct=saved.3;
+        db.commit_catalog(&id,"/toc",&toc,Some(&restored)).unwrap();
+        let result=db.get_book(&id).unwrap().unwrap();
+        assert_eq!((result.current_chapter_idx,result.current_page_idx,result.current_scroll_pct),(137,4,0.72));
+        assert_eq!(db.source_position(&id,&a.id,&a.url).unwrap().unwrap().0,"/book/99");
+    }
+
+    #[test]
     fn save_chapters_keeps_cache_on_append_and_clears_on_reorder() {
         let db = Db::open_memory().unwrap();
         let src = BookSource {
@@ -1138,7 +1211,7 @@ mod tests {
             book_info: Default::default(),
             toc: Default::default(),
             content: Default::default(),
-            front_guard: None,
+            scripts: None, front_guard: None,
             login_url: None,
             cookies: Vec::new(),
             needs_guard: false, guard_mode: None,

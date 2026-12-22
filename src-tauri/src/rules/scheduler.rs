@@ -1,7 +1,7 @@
 //! 礼貌抓取调度器（HostScheduler）
 //!
 //! 所有书源请求统一经过这里，按站点（可注册域名）分桶：
-//! - 单站同一时刻只允许 1 个在途请求，全局并发上限默认 3；
+//! - 单站同一时刻只允许 1 个在途请求，全局并发上限按运行模式调整；
 //! - 基线间隔约 1.3 秒，并叠加 ±30% 随机抖动；
 //! - 四级优先级：P0 当前章 > P1 预取 > P2 刷新目录 > P3 整本批量缓存，
 //!   低优先级在等待间隔时会让高优先级先走；
@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -127,10 +127,74 @@ struct HostEntry {
     notify: Notify,
 }
 
+// Changing the cap never cancels active requests or creates a second pool.
+struct Limit {
+    state: Mutex<(usize, usize)>,
+    changed: Notify,
+}
+
+impl Limit {
+    fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((0, cap.max(1))),
+            changed: Notify::new(),
+        })
+    }
+    fn resize(&self, cap: usize) {
+        lock(&self.state).1 = cap;
+        self.changed.notify_waiters();
+    }
+    async fn acquire(self: &Arc<Self>) -> Slot {
+        loop {
+            let wait = self.changed.notified();
+            {
+                let mut state = lock(&self.state);
+                if state.0 < state.1 {
+                    state.0 += 1;
+                    return Slot(self.clone());
+                }
+            }
+            wait.await;
+        }
+    }
+}
+
+pub(super) struct Slot(Arc<Limit>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.0.state).0 -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+struct QueueGuard {
+    entry: Arc<HostEntry>,
+    id: u64,
+    reserved: bool,
+    transferred: bool,
+}
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        let mut rt = lock(&self.entry.runtime);
+        rt.waiters.retain(|w| w.id != self.id);
+        if self.reserved {
+            rt.busy = false;
+        }
+        drop(rt);
+        self.entry.notify.notify_waiters();
+    }
+}
+
 struct Inner {
     cfg: SchedulerConfig,
     hosts: Mutex<HashMap<String, Arc<HostEntry>>>,
-    global: Arc<Semaphore>,
+    global: Arc<Limit>,
+    js: Arc<Limit>,
+    web: Arc<Limit>,
+    script_get_sources: Mutex<Vec<String>>,
     db: Option<Db>,
 }
 
@@ -215,7 +279,10 @@ impl HostScheduler {
         let inner = Arc::new(Inner {
             cfg,
             hosts: Mutex::new(HashMap::new()),
-            global: Arc::new(Semaphore::new(cfg.max_global_concurrency.max(1))),
+            global: Limit::new(cfg.max_global_concurrency),
+            js: Limit::new(2),
+            web: Limit::new(1),
+            script_get_sources:Mutex::new(Vec::new()),
             db,
         });
         let scheduler = Self { inner };
@@ -274,8 +341,40 @@ impl HostScheduler {
         }
     }
 
+    pub fn apply_settings(&self, settings: &crate::models::AppSettings) {
+        self.apply_mode(settings.engine_mode);
+        *lock(&self.inner.script_get_sources) = settings.script_get_sources.clone();
+    }
+    pub(super) fn allows_script_get(&self, id: &str) -> bool {
+        lock(&self.inner.script_get_sources).iter().any(|s| s == id)
+    }
+
+    pub fn apply_mode(&self, mode: crate::models::EngineMode) {
+        let (network, js, _, _) = mode.limits();
+        self.inner.global.resize(network);
+        self.inner.js.resize(js);
+        self.inner.web.resize(
+            if cfg!(desktop) && mode == crate::models::EngineMode::Performance {
+                2
+            } else {
+                1
+            },
+        );
+    }
+
+    pub(super) async fn web_slot(&self) -> Slot {
+        self.inner.web.acquire().await
+    }
+
+    pub(super) async fn js_slot(&self) -> Slot {
+        self.inner.js.acquire().await
+    }
+
     pub fn config(&self) -> SchedulerConfig {
-        self.inner.cfg
+        SchedulerConfig {
+            max_global_concurrency: lock(&self.inner.global.state).1,
+            ..self.inner.cfg
+        }
     }
 
     fn host_entry(&self, host: &str) -> Arc<HostEntry> {
@@ -310,6 +409,7 @@ impl HostScheduler {
         let entry = self.host_entry(&host);
         let id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
         let mut registered = false;
+        let mut queue = QueueGuard {entry:entry.clone(),id,reserved:false,transferred:false};
 
         loop {
             let notified = entry.notify.notified();
@@ -372,16 +472,9 @@ impl HostScheduler {
             }
 
             if granted {
-                let global = match self.inner.global.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => {
-                        let mut rt = lock(&entry.runtime);
-                        rt.busy = false;
-                        drop(rt);
-                        entry.notify.notify_waiters();
-                        return Err("请求调度器已关闭".into());
-                    }
-                };
+                queue.reserved=true;
+                let global = self.inner.global.acquire().await;
+                queue.transferred=true;
                 return Ok(RequestPermit {
                     scheduler: self.clone(),
                     host,
@@ -470,7 +563,7 @@ impl HostScheduler {
         SchedulerStatus {
             hosts,
             base_interval_ms: cfg.base_interval_ms,
-            max_global_concurrency: cfg.max_global_concurrency,
+            max_global_concurrency: self.config().max_global_concurrency,
             max_interval_ms: cfg.max_interval_ms,
             cooldown_base_ms: cfg.cooldown_base_ms,
         }
@@ -525,7 +618,7 @@ pub struct RequestPermit {
     scheduler: HostScheduler,
     host: String,
     entry: Arc<HostEntry>,
-    global: Option<OwnedSemaphorePermit>,
+    global: Option<Slot>,
     started: Instant,
     finished: bool,
 }
@@ -859,5 +952,26 @@ mod tests {
         });
         let remaining = sched.cooldown_remaining("retry.example.com").unwrap();
         assert!(remaining >= Duration::from_millis(120), "remaining={:?}", remaining);
+    }
+}
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::models::EngineMode;
+    #[tokio::test]
+    async fn active_limits_and_cancellation() {
+        let s=HostScheduler::new(None);
+        s.apply_mode(EngineMode::Saver);
+        assert_eq!(s.config().max_global_concurrency,4);
+        let _first=s.js_slot().await;
+        assert!(tokio::time::timeout(Duration::from_millis(10),s.js_slot()).await.is_err());
+        s.apply_mode(EngineMode::Balanced);
+        let _second=s.js_slot().await;
+        assert_eq!(s.config().max_global_concurrency,8);
+        s.inner.global.resize(1);
+        let p=s.acquire("a.org",Priority::Interactive).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(15),s.acquire("b.org",Priority::Prefetch)).await.is_err());
+        drop(p);
+        let _b=tokio::time::timeout(Duration::from_secs(1),s.acquire("b.org",Priority::Interactive)).await.unwrap().unwrap();
     }
 }

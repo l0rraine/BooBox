@@ -1,0 +1,39 @@
+{
+  "ruleSearch": {
+    "author": ".author@text||.booktag a.red@text##^作者[：:]\\s*",
+    "bookList": ".bookbox||html:has(.booktitle)",
+    "bookUrl": ".bookname a@href||link[rel=canonical]@href",
+    "coverUrl": ".bookcover img@src||.bookintro img@src",
+    "intro": ".update@textNodes||.bookintro@textNodes##^简介[：:]\\s*",
+    "lastChapter": ".cat a@text||.bookchapter@text",
+    "name": ".bookname a@text||.booktitle@text",
+    "wordCount": ".author:contains(字数)@text##^字数[：:]\\s*"
+  },
+  "ruleBookInfo": {
+    "author": "@css:meta[property=\"og:novel:author\"]@content",
+    "coverUrl": "@css:meta[property=\"og:image\"]@content",
+    "intro": "@css:meta[property=\"og:description\"]@content",
+    "kind": "@css:meta[property=\"og:novel:category\"]@content",
+    "lastChapter": "@css:meta[property=\"og:novel:latest_chapter_name\"]@content",
+    "name": "@css:meta[property=\"og:novel:book_name\"]@content"
+  },
+  "ruleToc": {
+    "chapterList": "@css:#list-chapterAll dd a[href]",
+    "chapterName": "text",
+    "chapterUrl": "href"
+  },
+  "ruleContent": {
+    "content": "@css:#chapter-content@textNodes",
+    "title": "@css:h1.pt10@text##[（(]第.*$",
+    "render": {
+      "mode": "webview",
+      "waitFor": "#chapter-content",
+      "minTextLength": 1,
+      "stableMs": 900,
+      "timeoutMs": 45000,
+      "autoScroll": true,
+      "pageInfo": "h1.pt10"
+    }
+  },
+  "searchUrl": "https://www.deqixss.com/modules/article/search.php,{\n  \"charset\": \"utf-8\",\n  \"method\": \"POST\",\n  \"body\": \"action=login&searchkey={{key}}&searchtype=all\"\n}"
+}

@@ -25,6 +25,7 @@ struct CacheInner {
     controls: Mutex<HashMap<String, Arc<JobControl>>>,
     reading_until: Mutex<Option<Instant>>,
     prefetch_inflight: Mutex<HashSet<(String, i64)>>,
+    stop_prefetch: tokio::sync::watch::Sender<()>,
 }
 
 pub struct JobControl {
@@ -39,6 +40,7 @@ impl CacheManager {
                 controls: Mutex::new(HashMap::new()),
                 reading_until: Mutex::new(None),
                 prefetch_inflight: Mutex::new(HashSet::new()),
+                stop_prefetch: tokio::sync::watch::channel(()).0,
             }),
         }
     }
@@ -63,7 +65,10 @@ impl CacheManager {
         *guard = None;
     }
 
+    pub fn stop_prefetch(&self) { self.inner.stop_prefetch.send_replace(()); }
+
     pub fn cancel_all(&self) {
+        self.stop_prefetch();
         let controls = lock(&self.inner.controls);
         for ctrl in controls.values() {
             ctrl.cancelled.store(true, Ordering::SeqCst);
@@ -589,9 +594,12 @@ async fn run_job_inner(
                     Some(current) if current.url == chapter.url => {}
                     _ => return Ok(RunEnd::Cancelled),
                 }
-                state
-                    .db
-                    .save_cached_content(book_id, idx, &f.title, &f.content)?;
+                state.db.save_cached_content(
+                    book_id,
+                    idx,
+                    &crate::chapters::title(&f.title, &book.name),
+                    &f.content,
+                )?;
                 job.cursor_idx = job.cursor_idx.max(idx + 1);
                 job.failures.retain(|f| f.idx != idx);
                 job.failed = legacy_failed + job.failures.len() as i64;
@@ -651,10 +659,16 @@ pub fn spawn_prefetch(
     if count == 0 || from_idx < 0 {
         return;
     }
+    let mut stopped=state.cache.inner.stop_prefetch.subscribe();
     tauri::async_runtime::spawn(async move {
         // 只按索引读取所需章节；第一章完成即可交给阅读页，不必等待其余预取。
         let mut first = Some(first);
-        for idx in from_idx..from_idx.saturating_add(count as i64) {
+        let Ok(Some(book)) = state.db.get_book(&book_id) else {return};
+        let Ok(Some(source)) = state.db.get_source(&book.source_id) else {return};
+        let (_,_,normal,dynamic)=state.settings().engine_mode.limits();
+        let cap=if source.rule.content.render.is_some(){dynamic}else{normal};
+        for idx in from_idx..from_idx.saturating_add(count.min(cap) as i64) {
+            if stopped.has_changed().unwrap_or(true){break;}
             let Ok(Some(chapter)) = state.db.get_chapter(&book_id, idx) else { break; };
             let key = (book_id.clone(), idx);
             {
@@ -667,7 +681,12 @@ pub fn spawn_prefetch(
             let result: Result<(), String> = async {
                 if let Some(cached) = state.db.get_cached_content(&book_id, idx)? {
                     if idx == from_idx {
-                        if let Some(tx) = first.take() { let _ = tx.send(cached); }
+                        if let Some(tx) = first.take() {
+                            let _ = tx.send((
+                                crate::chapters::title(&cached.0, &book.name),
+                                cached.1,
+                            ));
+                        }
                     }
                     return Ok(());
                 }
@@ -689,23 +708,28 @@ pub fn spawn_prefetch(
                     settings: &settings,
                     scheduler: &state.scheduler,
                 };
-                let f = engine::fetch_content_with_priority(
-                    &ctx,
-                    &source.rule,
-                    &chapter.url,
-                    &chapter.title,
-                    Priority::Prefetch,
-                )
-                .await?;
+                let f = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => return Err("已停止自动预取".into()),
+                    result = engine::fetch_content_with_priority(&ctx,&source.rule,&chapter.url,&chapter.title,Priority::Prefetch) => result?,
+                };
                 match state.db.get_chapter(&book_id, idx)? {
                     Some(current) if current.url == chapter.url => {}
                     _ => return Err("目录已变化，放弃预取".into()),
                 }
-                state
-                    .db
-                    .save_cached_content(&book_id, idx, &f.title, &f.content)?;
+                state.db.save_cached_content(
+                    &book_id,
+                    idx,
+                    &crate::chapters::title(&f.title, &book.name),
+                    &f.content,
+                )?;
                 if idx == from_idx {
-                    if let Some(tx) = first.take() { let _ = tx.send((f.title, f.content)); }
+                    if let Some(tx) = first.take() {
+                        let _ = tx.send((
+                            crate::chapters::title(&f.title, &book.name),
+                            f.content,
+                        ));
+                    }
                 }
                 Ok(())
             }

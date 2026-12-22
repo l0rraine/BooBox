@@ -5,7 +5,6 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
   ChevronDown,
-  CheckCircle2,
   ClipboardPaste,
   Globe,
   ImageUp,
@@ -13,8 +12,8 @@ import {
   Loader2,
   Plus,
   QrCode,
-  XCircle,
 } from "lucide-react";
+import { SourceStatusIcon } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/controls";
 import { api } from "@/lib/api";
@@ -117,9 +116,6 @@ export function SourcesPage() {
   const [qrNote, setQrNote] = useState("");
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const qrInputRef = useRef<HTMLInputElement>(null);
-
-  const enabledCount = sources.filter((s) => s.enabled).length;
-  const okCount = sources.filter((s) => s.testOk === true).length;
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -283,9 +279,6 @@ export function SourcesPage() {
       <header className="mb-4 flex items-start justify-between gap-3 md:mb-8">
         <div>
           <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">书源</h1>
-          <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">
-            <span className="text-[16px] font-semibold tabular-nums text-[var(--ux-accent)]">{enabledCount}</span> 个已启用 · 共 {sources.length} 个 · {okCount} 个搜索可用
-          </p>
         </div>
         <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
           <button
@@ -340,9 +333,27 @@ export function SourcesPage() {
             className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] md:max-w-sm"
           />
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-            {["全部","搜索可用","搜索异常","未检测"].map((title,i)=><button key={i} aria-pressed={status===i}
-              className={cn("rounded-full px-3 py-2",status===i?"bg-[var(--ux-accent)] text-[var(--ux-on-accent)]":"bg-[var(--ux-surface)]")}
-              onClick={()=>setStatus(i)}>{title} {i?sources.filter(s=>s.testOk===[null,true,false,null][i]).length:sources.length}</button>)}
+            {([
+              { value: 1, label: "校验通过", count: sources.filter((s) => s.testOk === true).length },
+              { value: 2, label: "校验失败", count: sources.filter((s) => s.testOk === false).length },
+              { value: 3, label: "未检测", count: sources.filter((s) => s.testOk === null).length },
+            ] as const).map(({ value, label, count }) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={status === value}
+                title={status === value ? "再次点击取消筛选" : undefined}
+                className={cn(
+                  "rounded-full px-3 py-2 transition-colors",
+                  status === value
+                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                    : "bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
+                )}
+                onClick={() => setStatus(status === value ? 0 : value)}
+              >
+                {label} {count}
+              </button>
+            ))}
             <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!tests.total || tests.manual || busy} onClick={()=>void verifyAll()}>
               {tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
           </div>
@@ -402,15 +413,20 @@ export function SourcesPage() {
                     {s.enabled &&
                       (s.testOk === true ? (
                         <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-mint)]">
-                          <CheckCircle2 className="h-2.5 w-2.5" />
-                          搜索可用
+                          <SourceStatusIcon passed className="h-2.5 w-2.5" />
+                          校验通过
                         </span>
                       ) : s.testOk === false ? (
                         <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-danger)]">
-                          <XCircle className="h-2.5 w-2.5" />
-                          搜索异常
+                          <SourceStatusIcon passed={false} className="h-2.5 w-2.5" />
+                          校验失败
                         </span>
-                      ) : null)}
+                      ) : (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-[rgb(var(--ux-warn-rgb)/0.12)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ux-warn)]">
+                          <SourceStatusIcon passed={false} className="h-2.5 w-2.5" />
+                          未检测
+                        </span>
+                      ))}
                   </div>
                   <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">{hostOf(s.url)}</p>
                   <p className="mt-0.5 text-[10px] text-[var(--ux-ink-3)]">{new Date(s.createdAt).toLocaleDateString()} 导入</p>

@@ -55,6 +55,31 @@ fn parse_contains(selector: &str) -> (String, Option<String>) {
     (selector.to_string(), None)
 }
 
+fn indexed_step(selector: &str) -> Option<(&str, i32, &str)> {
+    let (base, rest) = selector.split_once(":eq(")?;
+    let (index, tail) = rest.split_once(')')?;
+    if base.is_empty() || base.contains(":eq(") || (!tail.is_empty() && !tail.starts_with(' ')) {return None;}
+    Some((base,index.parse().ok()?,tail.trim()))
+}
+
+pub(super) fn valid_selector(mut selector: &str) -> bool {
+    while let Some((base,_,tail))=indexed_step(selector) {
+        if Selector::parse(base).is_err(){return false;}
+        if tail.is_empty(){return true;}
+        selector=tail;
+    }
+    Selector::parse(selector).is_ok()
+}
+
+fn indexed_result<'a>(items:Vec<ElementRef<'a>>, index:i32, tail:&str) -> Vec<ElementRef<'a>> {
+    let i=if index<0 {items.len().checked_sub(index.unsigned_abs() as usize)} else {Some(index as usize)};
+    match i.and_then(|n| items.get(n)).copied() {
+        Some(node) if tail.is_empty()=>vec![node],
+        Some(node)=>select_elements(node,tail),
+        None=>vec![],
+    }
+}
+
 fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
     if selector.contains("||") {
         for alt in selector.split("||") {
@@ -64,6 +89,10 @@ fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'
             }
         }
         return Vec::new();
+    }
+    if selector.matches(":eq(").count() > 32 {return vec![];}
+    if let Some((base,index,tail))=indexed_step(selector) {
+        return indexed_result(select_elements(root,base),index,tail);
     }
     let (base, needle) = parse_contains(selector);
     let Ok(sel) = Selector::parse(&base) else {
@@ -99,6 +128,10 @@ fn select_doc_elements<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>>
             }
         }
         return Vec::new();
+    }
+    if selector.matches(":eq(").count() > 32 {return vec![];}
+    if let Some((base,index,tail))=indexed_step(selector) {
+        return indexed_result(select_doc_elements(doc,base),index,tail);
     }
     let (base, needle) = parse_contains(selector);
     let Ok(sel) = Selector::parse(&base) else {
@@ -154,10 +187,11 @@ fn text_nodes(el: &ElementRef) -> String {
 
 /// 从某个列表项元素中提取字段。
 pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>, base_url: &str) -> String {
-    if !matches!(rule.kind, ExtractKind::Css | ExtractKind::Const | ExtractKind::Regex) {
-        return String::new();
-    }
     let raw = match rule.kind {
+        ExtractKind::Template => {
+            let Some(value) = super::template::expand(&rule.expr, None, base_url, false) else {return String::new()};
+            value
+        }
         ExtractKind::Const => rule.expr.clone(),
         ExtractKind::Regex => {
             let hay = el
@@ -190,8 +224,15 @@ pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>
     if value.starts_with("//") {
         value = format!("https:{}", value);
     }
-    let _ = base_url;
     value.trim().to_string()
+}
+
+// A chapter selector may refer to one container or to all paragraph nodes.
+pub(super) fn chapter_text(rule: &FieldRule, doc: &Html) -> String {
+    let attr = rule.attr.as_deref().unwrap_or("text");
+    let raw = select_doc_elements(doc, &rule.expr).iter()
+        .map(|el| extract_attr(el, attr)).collect::<Vec<_>>().join("\n");
+    apply_regex(&raw,rule).trim().to_owned()
 }
 
 /// 从整个文档中提取字段。
@@ -200,8 +241,18 @@ pub fn extract_from_doc(rule: &FieldRule, doc: &Html, base_url: &str) -> String 
 }
 
 /// 从 JSON 中按点路径提取字段。
-pub fn extract_from_json(rule: &FieldRule, json: &Value) -> String {
+pub fn extract_from_json(rule: &FieldRule, json: &Value, base_url: &str) -> String {
     let raw = match rule.kind {
+        // Legado also accepts bare relative keys for JSON rows.
+        ExtractKind::Css if !rule.expr.is_empty() && rule.expr.chars().all(|c| c.is_alphanumeric() || "_.-".contains(c)) => {
+            let mut key=rule.clone();
+            key.kind=ExtractKind::Json;
+            return extract_from_json(&key,json,base_url);
+        }
+        ExtractKind::Template => {
+            let Some(value) = super::template::expand(&rule.expr, Some(json), base_url, false) else {return String::new()};
+            value
+        }
         ExtractKind::Json => json_path_get(json, &rule.expr)
             .map(|v| match v {
                 Value::String(s) => s.clone(),
@@ -217,7 +268,7 @@ pub fn extract_from_json(rule: &FieldRule, json: &Value) -> String {
     apply_regex(&raw, rule).trim().to_string()
 }
 
-fn json_path_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+pub(super) fn json_path_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = root;
     let trimmed = path.trim().trim_start_matches("$.").trim_start_matches('$');
     if trimmed.is_empty() {
@@ -233,11 +284,7 @@ fn json_path_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
             name = &seg[..bracket];
             let rest = &seg[bracket..];
             for part in rest.split('[').skip(1) {
-                if let Some(num) = part.strip_suffix(']') {
-                    if let Ok(idx) = num.parse::<usize>() {
-                        indices.push(idx);
-                    }
-                }
+                indices.push(part.strip_suffix(']')?.parse::<usize>().ok()?);
             }
         }
         if !name.is_empty() {
@@ -412,6 +459,6 @@ mod tests {
             regex: None,
             replacement: None,
         };
-        assert_eq!(extract_from_json(&rule, &json), "<p>正文</p>");
+        assert_eq!(extract_from_json(&rule, &json, ""), "<p>正文</p>");
     }
 }

@@ -1,7 +1,8 @@
-import { isAndroid } from "@/lib/android";
+import { isAndroid, setBackAtRoot } from "@/lib/android";
+import { fallbackBackPath } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
 import { useReleaseCheck } from "@/components/AppUpdate";
-import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import {
   HashRouter, useLocation, matchPath,
   Navigate,
@@ -28,6 +29,41 @@ function ShellLayout() {
       <Outlet />
     </AppShell>
   );
+}
+
+/**
+ * Android 返回手势：有站内历史就一路返回，没有历史时按层级返回；
+ * 只有回到书架首页才关闭原生回调，把返回手势交给系统。
+ */
+function AndroidBackBridge() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const pathname = useRef(location.pathname);
+  pathname.current = location.pathname;
+
+  useEffect(() => {
+    if (!isAndroid()) return;
+    setBackAtRoot(location.pathname === "/");
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!isAndroid()) return;
+    const w = window as Window & { __BBAndroidBack?: () => boolean };
+    const handleBack = () => {
+      const current = pathname.current;
+      if (current === "/") return false;
+      const historyIndex = Number(window.history.state?.idx ?? 0);
+      if (historyIndex > 0) navigate(-1);
+      else navigate(fallbackBackPath(current), { replace: true });
+      return true;
+    };
+    w.__BBAndroidBack = handleBack;
+    return () => {
+      if (w.__BBAndroidBack === handleBack) delete w.__BBAndroidBack;
+    };
+  }, [navigate]);
+
+  return null;
 }
 
 function NotFound() {
@@ -106,7 +142,7 @@ function ReadingSessions() {
     const visible = session.pathname === location.pathname;
     return <div key={session.pathname} className={visible ? "h-full" : "invisible opacity-0 pointer-events-none fixed inset-0"} aria-hidden={!visible}>
       <Routes location={session}>
-        <Route path="/read/:bookId" element={<ReaderPage visible={visible} entry={visible ? location : session} metered={!owner || owner.pathname === session.pathname}
+        <Route path="/read/:bookId" element={<ReaderPage visible={visible} entry={visible ? location : session}
           onPlayback={active => setOwner(current => active ? session : current?.pathname === session.pathname ? null : current)} />} />
       </Routes>
     </div>;
@@ -139,6 +175,7 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <HashRouter>
+        <AndroidBackBridge />
         <ReadingSessions />
         <Routes>
           <Route path="/read/:bookId" element={<></>} />

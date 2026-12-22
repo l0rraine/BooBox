@@ -33,6 +33,7 @@ pub struct GuardRuntime {
     pub probe: Mutex<Option<Value>>,
     /// 浏览器数据通道 fetch 结果（插件命令 guard_fetch_result 写入）
     pub fetch_result: Mutex<Option<Value>>,
+    pub verification_wait: Mutex<Option<(u64, bool)>>,
     /// 同一时间只允许一个登录 / 验证 / 数据抓取流程
     pub lock: tokio::sync::Mutex<()>,
 }
@@ -42,6 +43,7 @@ impl GuardRuntime {
         Self {
             probe: Mutex::new(None),
             fetch_result: Mutex::new(None),
+            verification_wait: Mutex::new(None),
             lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -65,6 +67,22 @@ pub struct BrowserFetchOutcome {
     pub final_url: String,
     pub text: String,
     pub server: String,
+}
+
+pub(super) async fn render_chapter(
+    url: &str,
+    script: &str,
+    timeout: u64,
+) -> Result<BrowserFetchOutcome, String> {
+    let b = bridge().ok_or("当前环境缺少 WebView 正文渲染能力")?;
+    #[cfg(not(desktop))]
+    let _serial = b.rt.lock.lock().await;
+    #[cfg(desktop)]
+    return super::render::desktop(&b.app, url, script, timeout).await;
+    #[cfg(target_os = "android")]
+    return android_request(b, url, script, timeout, true).await;
+    #[cfg(all(not(desktop), not(target_os = "android")))]
+    Err("当前平台暂不支持动态正文".into())
 }
 
 fn bridge() -> Option<&'static BrowserBridge> {
@@ -1033,14 +1051,22 @@ fn next_fetch_id() -> u64 {
 }
 
 async fn wait_fetch_result(rt: &GuardRuntime, id: u64, deadline: tokio::time::Instant) -> Result<Value, String> {
+    let mut verification = None;
     loop {
         if let Ok(mut guard) = rt.fetch_result.lock() {
-            if let Some(v) = guard.as_ref() {
-                let got_id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-                if got_id == id {
-                    let v = guard.take().unwrap_or(Value::Null);
-                    *guard = None;
-                    return Ok(v);
+            if guard.as_ref().and_then(|v| v.get("id")).and_then(Value::as_u64) == Some(id) {
+                return Ok(guard.take().unwrap_or(Value::Null));
+            }
+        }
+        if let Ok(mut status) = rt.verification_wait.lock() {
+            if let Some((request_id, waiting)) = *status {
+                if request_id == id {
+                    *status = None;
+                    if waiting {
+                        verification.get_or_insert_with(super::engine::VerificationWait::start);
+                    } else {
+                        verification.take();
+                    }
                 }
             }
         }
@@ -1051,7 +1077,7 @@ async fn wait_fetch_result(rt: &GuardRuntime, id: u64, deadline: tokio::time::In
     }
 }
 
-fn decode_browser_fetch_payload(v: &Value) -> Result<BrowserFetchOutcome, String> {
+pub(super) fn decode_browser_fetch_payload(v: &Value) -> Result<BrowserFetchOutcome, String> {
     if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
         let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("浏览器 fetch 失败");
         return Err(format!("浏览器通道请求失败：{}", e));
@@ -1132,7 +1158,7 @@ async fn browser_fetch_impl(
     let result: Result<BrowserFetchOutcome, String> = async {
         let start = std::time::Instant::now();
         let landing_timeout = Duration::from_millis(timeout_ms.max(45_000));
-        let mut shown = false;
+        let mut verification = None;
         loop {
             if app.get_webview_window(FETCH_LABEL).is_none() {
                 return Err(format!("{} 验证窗口已关闭，验证未完成", host));
@@ -1146,8 +1172,8 @@ async fn browser_fetch_impl(
                 .and_then(|p| p.get("challenge"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if challenge && !shown {
-                shown = true;
+            if challenge && verification.is_none() {
+                verification = Some(super::engine::VerificationWait::start());
                 let _ = win.show();
                 let _ = win.set_title(&format!("{} · 请在验证页完成验证", host));
             }
@@ -1157,6 +1183,7 @@ async fn browser_fetch_impl(
             tokio::time::sleep(Duration::from_millis(220)).await;
         }
 
+        drop(verification);
         let wv: &tauri::Webview = win.as_ref();
         let mut fetch_try = 0u32;
         loop {
@@ -1175,6 +1202,7 @@ async fn browser_fetch_impl(
             if fetch_try < 2 {
                 if let Ok(o) = &decoded {
                     if is_site_turnstile_gate(&o.text) {
+                        let _waiting = super::engine::VerificationWait::start();
                         let _ = win.show();
                         let _ = win.set_title(&format!("{} · 请完成人机验证", host));
                         if let Ok(mut p) = rt.probe.lock() {
@@ -1261,23 +1289,29 @@ async fn browser_fetch_impl(
     let parsed = Url::parse(url).map_err(|e| format!("无效的地址：{}", e))?;
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let origin = origin_url_of(&parsed);
-    let app = &bridge.app;
-    let rt = &bridge.rt;
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| "主 WebView 不可用".to_string())?;
-    if let Ok(mut r) = rt.fetch_result.lock() {
-        *r = None;
-    }
     let id = next_fetch_id();
     let fetch_script = build_fetch_script(id, url, method, headers, body);
+    android_send(bridge, id, &host, &origin, &fetch_script, timeout_ms, false).await
+}
+
+#[cfg(target_os="android")]
+async fn android_request(bridge: &BrowserBridge, url: &str, script: &str, timeout: u64, render: bool) -> Result<BrowserFetchOutcome, String> {
+    android_send(bridge, next_fetch_id(), "", url, script, timeout, render).await
+}
+
+#[cfg(not(desktop))]
+async fn android_send(bridge: &BrowserBridge, id: u64, host: &str, origin: &str, fetch_script: &str, timeout_ms: u64, render: bool) -> Result<BrowserFetchOutcome, String> {
+    let rt = &bridge.rt;
+    let main = bridge.app.get_webview_window("main").ok_or("主 WebView 不可用")?;
+    if let Ok(mut r) = rt.fetch_result.lock() { *r = None; }
     let request = serde_json::json!({
+        "render": render,
         "id": id,
         "host": host,
         "origin": origin,
         "fetchScript": fetch_script,
         "probeScript": PROBE_ONCE_SCRIPT,
-        "timeoutMs": timeout_ms.max(30_000),
+        "timeoutMs": if render { timeout_ms } else { timeout_ms.max(30_000) },
     });
     let req_json = serde_json::to_string(&request).map_err(|e| format!("构造浏览器通道请求失败：{}", e))?;
     // Android @JavascriptInterface 只可靠接收字符串/基本类型：这里把请求 JSON 作为 JS 字符串字面量传入
@@ -1290,7 +1324,14 @@ async fn browser_fetch_impl(
         .map_err(|e| format!("注入 Android 浏览器桥脚本失败：{}", e))?;
     // Kotlin 内部最多等待一次人机验证（120s），Rust 侧留足余量；正常超时由 Kotlin 的 timeoutMs 控制并回报错误。
     let deadline = tokio::time::Instant::now()
-        + Duration::from_millis(timeout_ms.max(30_000) + 140_000);
+        + Duration::from_millis(if render { timeout_ms + 2000 } else { timeout_ms.max(30_000) + 140_000 });
+    struct CancelFetch<'a>(&'a tauri::Webview, u64);
+    impl Drop for CancelFetch<'_> {
+        fn drop(&mut self) {
+            let _=self.0.eval(format!("window.__BBAndroidFetch?.cancel({})", self.1));
+        }
+    }
+    let _cancel = CancelFetch(wv, id);
     let payload = wait_fetch_result(rt, id, deadline).await?;
     decode_browser_fetch_payload(&payload)
 }

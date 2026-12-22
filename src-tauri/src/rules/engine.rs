@@ -1,4 +1,5 @@
 use crate::models::*;
+use super::script::{self,Session};
 use crate::rules::extract::{
     extract_from_doc, extract_from_element, extract_from_json, html_to_paragraphs, resolve_url,
     select_list,
@@ -33,6 +34,104 @@ pub struct FetchedPage {
     pub ms: u64,
     /// 响应头（验证检测器需要读取 cf-mitigated / x-browser-renew 等信号）
     pub headers: reqwest::header::HeaderMap,
+}
+
+// Keep JSON rows relative to their own item, just like HTML result elements.
+enum Row<'a> {
+    Html(scraper::ElementRef<'a>),
+    Json(&'a Value),
+}
+
+impl Row<'_> {
+    fn raw(&self) -> String {
+        match self {
+            Self::Html(el) => el.html(),
+            Self::Json(value) => value.to_string(),
+        }
+    }
+
+    fn field(&self, rule: &FieldRule, doc: &Html, url: &str) -> String {
+        match self {
+            Self::Html(el) => extract_from_element(rule, doc, Some(*el), url),
+            Self::Json(value) => extract_from_json(rule, value, url),
+        }
+    }
+}
+
+fn page_json(page: &FetchedPage) -> Option<Value> {
+    let s = page.text.trim_start_matches('\u{feff}').trim_start();
+    if s.starts_with(['{', '[']) {
+        serde_json::from_str(s).ok()
+    } else {
+        None
+    }
+}
+
+fn rows<'a>(doc: &'a Html, json: Option<&'a Value>, selector: &str) -> Vec<Row<'a>> {
+    if selector.contains("||") {
+        for alt in selector.split("||") {
+            let items = rows(doc, json, alt.trim());
+            if !items.is_empty() { return items; }
+        }
+        return vec![];
+    }
+    if let Some(path) = selector.strip_prefix("json:").or_else(|| json.map(|_| selector)) {
+        let mut values: Vec<_> = json.into_iter().collect();
+        for part in path.strip_suffix("[*]").unwrap_or(path).split("[*]") {
+            values = values
+                .into_iter()
+                .filter_map(|v| super::extract::json_path_get(v, part.trim_start_matches('.')))
+                .filter_map(Value::as_array)
+                .flatten()
+                .collect();
+        }
+        return values.into_iter().map(Row::Json).collect();
+    }
+    select_list(doc, selector)
+        .into_iter()
+        .map(Row::Html)
+        .collect()
+}
+
+fn list_input(
+    js: &Session,
+    path: &str,
+    page: &FetchedPage,
+    selector: &str,
+) -> Result<(Html, Option<Value>, String), String> {
+    let doc = Html::parse_document(&page.text);
+    let json = page_json(page);
+    if !js.has(path) {
+        return Ok((doc, json, selector.into()));
+    }
+    let raw = if js.raw_input(path) {
+        Vec::new()
+    } else {
+        rows(&doc, json.as_ref(), selector)
+            .iter()
+            .map(Row::raw)
+            .collect::<Vec<_>>()
+    };
+    let output = js.field(path, serde_json::to_string(&raw).unwrap_or_default())?;
+    let data: Value =
+        serde_json::from_str(&output).map_err(|_| format!("{path} JS 需要返回数组"))?;
+    let array = data
+        .as_array()
+        .ok_or_else(|| format!("{path} JS 需要返回数组"))?;
+    if array.iter().all(Value::is_string) {
+        let html = array.iter().filter_map(Value::as_str).collect::<String>();
+        return Ok((Html::parse_document(&html), None, "body > *".into()));
+    }
+    Ok((doc, Some(data), "json:$".into()))
+}
+
+fn page_field(rule: &FieldRule, doc: &Html, json: Option<&Value>, url: &str) -> String {
+    if let Some(data) = json {
+        if matches!(rule.kind, ExtractKind::Template | ExtractKind::Json | ExtractKind::Css) {
+            return extract_from_json(rule, data, url);
+        }
+    }
+    extract_from_doc(rule, doc, url)
 }
 
 pub struct BookInfoData {
@@ -78,14 +177,40 @@ fn encode_key(key: &str, charset: &str) -> String {
     url::form_urlencoded::byte_serialize(&cow).collect()
 }
 
-fn render_template_with_key(tpl: &str, encoded_key: &str, page: Option<&str>) -> String {
+// Recognize the common Legado path template without evaluating arbitrary expressions.
+fn render_template_with_key(tpl: &str, encoded_key: &str, key: &str, page: Option<&str>) -> String {
     let mut out = tpl
         .replace("{{key}}", encoded_key)
         .replace("{{searchKey}}", encoded_key);
+    if out.contains("{{encodeURIComponent(") {
+        // JS uses UTF-8 and %20 even when the source's form charset is GBK.
+        let component = encode_key(key, "utf-8")
+            .replace('+', "%20")
+            .replace("%21", "!").replace("%27", "'")
+            .replace("%28", "(").replace("%29", ")").replace("%7E", "~");
+        out = out.replace("{{encodeURIComponent(key)}}", &component)
+            .replace("{{encodeURIComponent(searchKey)}}", &component);
+    }
     if let Some(p) = page {
         out = out.replace("{{page}}", p);
+        if let Ok(number) = p.parse::<u32>() {
+            if out.contains("{{") {
+                static PAGE_SUFFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#"\{\{\s*page\s*>\s*1\s*\?\s*(?:'/'|"/")\s*\+\s*page\s*:\s*(?:''|"")\s*\}\}"#).unwrap()
+                });
+                let suffix = if number > 1 { format!("/{number}") } else { String::new() };
+                out = PAGE_SUFFIX.replace_all(&out, suffix.as_str()).into_owned();
+            }
+        }
     }
     out
+}
+
+fn check_search_template(value: &str) -> Result<(), String> {
+    if value.contains("{{") && value.contains("}}") {
+        return Err("搜索模板包含暂不支持的表达式，请检查 searchUrl 或请求体，未发送请求".into());
+    }
+    Ok(())
 }
 
 /// 构造交给验证窗口打开的 URL：对于 POST 表单搜索，把表单字段拼到查询串，
@@ -109,9 +234,20 @@ fn guard_nav_url(url: &str, method: &str, body: Option<&str>) -> String {
     url.to_string()
 }
 
+fn diagnostic_search_url(source: &BookSource, keyword: &str) -> String {
+    if source
+        .scripts
+        .as_ref()
+        .is_some_and(|p| p.fields.contains_key("searchUrl"))
+    {
+        return "JS 动态计算（不展示脚本和运行参数）".into();
+    }
+    render_template(&source.search.url, keyword, Some("1"))
+}
+
 fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
     let encoded_key = encode_key(key, "utf-8");
-    render_template_with_key(tpl, &encoded_key, page)
+    render_template_with_key(tpl, &encoded_key, key, page)
 }
 
 fn charset_from_content_type(ct: &str) -> Option<String> {
@@ -480,71 +616,258 @@ pub async fn search_source(
     search_with_ui(ctx, source, keyword, true).await
 }
 
+#[derive(Default)]
+struct SearchRows {
+    items: Vec<SearchItem>,
+    matched: usize,
+    missing_name: usize,
+    missing_url: usize,
+}
+
+struct SearchFailure {
+    message: String,
+    details: Vec<String>,
+}
+
+// Keep URLs with query credentials, page text and headers out of the repair prompt.
+fn empty_search(source: &BookSource, page: &FetchedPage, keyword: &str, result: &SearchRows) -> SearchFailure {
+    let html = Html::parse_document(&page.text);
+    let count = |css| select_list(&html,css).len();
+    let title = select_list(&html,"title").first()
+        .map(|e| e.text().collect::<String>()).unwrap_or_default();
+    let final_host = url::Url::parse(&page.final_url).ok()
+        .and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_default();
+    let body = page.text.trim_start_matches('\u{feff}').trim_start();
+    let kind = if body.starts_with(['{','[']) {"JSON"}
+        else if body.starts_with('<') {"网页"}
+        else if body.contains('\u{fffd}') {"疑似编码或压缩异常"}
+        else {"文本"};
+    let has = |words: &[&str]| words.iter().any(|word| title.contains(word));
+    let reason = if has(&["安全验证","人机验证","验证码","Just a moment","访问验证"]) || count("iframe[src*='captcha'],#challenge-form") > 0 {
+        "搜索返回了验证页"
+    } else if has(&["请登录","用户登录","账号登录"]) || (result.matched == 0 && count("input[type=password]") > 0 && count("a[href]") < 5) {
+        "搜索返回了登录页"
+    } else if has(&["访问频繁","请求频繁","访问过于频繁","Too Many Requests"]) {
+        "搜索疑似被限流"
+    } else if result.matched == 0 && ["没有找到","暂无搜索结果","搜索结果为空","未搜索到"].iter().any(|s| title.contains(s) || html.root_element().text().any(|v|v.trim().starts_with(s))) {
+        "网站提示没有搜索结果"
+    } else if result.matched == 0 {
+        "搜索列表规则没有匹配到记录"
+    } else if result.missing_name == result.matched {
+        "匹配到了搜索记录，但书名均为空"
+    } else if result.missing_name == 0 {
+        "匹配到了书名，但书籍链接均为空"
+    } else {
+        "搜索记录缺少书名或书籍链接"
+    };
+    let rule = &source.search;
+    let selector = |s:&str| {
+        if s.is_empty() {return "当前行".to_owned();}
+        if s.len()>100 || s.contains(['?', '=', '{', '}', '\n', '/']) { return "复杂选择器".to_owned(); }
+        s.to_owned()
+    };
+    let hit = if page.text.contains(keyword) { "是" } else { "否" };
+    let details = vec![
+        format!("HTTP {} · {} · {} · 解码后 {} 字节 · 链接 {} 个 · 含关键词 {}",page.status,final_host,kind,page.text.len(),count("a[href]"),hit),
+        format!("匹配 {} 条 · 书名为空 {} 条 · 链接为空 {} 条",result.matched,result.missing_name,result.missing_url),
+        format!("列表 {} · 书名 {} · 链接 {}",selector(&rule.list),selector(&rule.name.expr),selector(&rule.book_url.expr)),
+    ];
+    SearchFailure {message: reason.into(),details}
+}
+
 pub async fn search_with_ui(
     ctx: &EngineContext<'_>,
     source: &BookSource,
     keyword: &str,
     interactive: bool,
 ) -> Result<Vec<SearchItem>, String> {
+    search_run(ctx, source, keyword, interactive, None).await
+}
+
+async fn search_run(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    keyword: &str,
+    interactive: bool,
+    diagnostics: Option<&mut Option<SearchFailure>>,
+) -> Result<Vec<SearchItem>, String> {
     if source.search.url.is_empty() {
         return Err("书源未配置 searchUrl".into());
     }
     let charset = source.search.charset.as_deref().unwrap_or("utf-8");
     let encoded_key = encode_key(keyword, charset);
-    let rendered = render_template_with_key(&source.search.url, &encoded_key, Some("1"));
+    let rendered = if source
+        .scripts
+        .as_ref()
+        .is_some_and(|p| p.fields.contains_key("searchUrl"))
+    {
+        let input = FetchedPage {
+            final_url: source.url.clone(),
+            text: keyword.to_owned(),
+            status: 0,
+            attempts: 0,
+            ms: 0,
+            headers: Default::default(),
+        };
+        let (_, target) = script::parse(
+            ctx.scheduler,
+            source,
+            "searchUrl",
+            input,
+            keyword,
+            |source, page, js| {
+                let template = source.search.url.split("@js:").next().unwrap_or_default();
+                let input = render_template_with_key(
+                    template,
+                    &encode_key(
+                        &page.text,
+                        source.search.charset.as_deref().unwrap_or("utf-8"),
+                    ),
+                    &page.text,
+                    Some("1"),
+                );
+                js.url("searchUrl", input, source, &page.final_url)
+            },
+        )
+        .await?;
+        if target.is_empty() {
+            return Err("搜索脚本返回空地址".into());
+        }
+        target
+    } else {
+        render_template_with_key(&source.search.url, &encoded_key, keyword, Some("1"))
+    };
+    check_search_template(&rendered)?;
     let url = if rendered.starts_with("http://") || rendered.starts_with("https://") {
         rendered
     } else {
         resolve_url(&source.url, &rendered)
     };
-    let method = source.search.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
+    let method = source
+        .search
+        .method
+        .as_deref()
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
     let page = if method == "POST" {
         let body_tpl = source.search.body.clone().unwrap_or_default();
-        let body = render_template_with_key(&body_tpl, &encoded_key, Some("1"));
-        request_page(ctx, source, "POST", &url, Some(&body), Priority::Interactive, interactive).await?
+        let body = render_template_with_key(&body_tpl, &encoded_key, keyword, Some("1"));
+        check_search_template(&body)?;
+        request_page(
+            ctx,
+            source,
+            "POST",
+            &url,
+            Some(&body),
+            Priority::Interactive,
+            interactive,
+        )
+        .await?
     } else {
-        request_page(ctx, source, "GET", &url, None, Priority::Interactive, interactive).await?
+        request_page(
+            ctx,
+            source,
+            "GET",
+            &url,
+            None,
+            Priority::Interactive,
+            interactive,
+        )
+        .await?
     };
-    let doc = Html::parse_document(&page.text);
-    let list = select_list(&doc, &source.search.list);
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    for el in list {
-        let name = extract_from_element(&source.search.name, &doc, Some(el), &page.final_url);
-        if name.is_empty() {
-            continue;
-        }
-        let raw_url = extract_from_element(&source.search.book_url, &doc, Some(el), &page.final_url);
-        let book_url = resolve_url(&page.final_url, &raw_url);
-        if book_url.is_empty() || !seen.insert(book_url.clone()) {
-            continue;
-        }
-        let field = |rule: &Option<FieldRule>| -> String {
-            rule.as_ref()
-                .map(|r| extract_from_element(r, &doc, Some(el), &page.final_url))
-                .unwrap_or_default()
-        };
-        let cover_raw = field(&source.search.cover_url);
-        items.push(SearchItem {
-            source_id: source.id.clone(),
-            source_name: source.name.clone(),
-            book_url,
-            name,
-            author: field(&source.search.author),
-            cover: resolve_url(&page.final_url, &cover_raw),
-            kind: field(&source.search.kind),
-            word_count: field(&source.search.word_count),
-            last_chapter: field(&source.search.last_chapter),
-            intro: field(&source.search.intro),
-        });
-    }
-    if items.is_empty() {
+    let (page, result) = script::parse(
+        ctx.scheduler,
+        source,
+        "ruleSearch",
+        page,
+        keyword,
+        parse_search_rows,
+    )
+    .await?;
+    if result.items.is_empty() {
         // 搜索 0 条本身可能是正常情况，但书源声明「有验证」时先让检测器判断是否被拦
         if let Some(e) = guard_verdict(ctx, source, &url, &page) {
             return Err(e);
         }
+        if let Some(details) = diagnostics {
+            *details = Some(empty_search(source, &page, keyword, &result));
+        }
     }
-    Ok(items)
+    Ok(result.items)
+}
+
+#[cfg(test)]
+fn parse_search(
+    source: &BookSource,
+    page: &FetchedPage,
+    js: &Session<'_>,
+) -> Result<Vec<SearchItem>, String> {
+    Ok(parse_search_rows(source, page, js)?.items)
+}
+
+fn parse_search_rows(
+    source: &BookSource,
+    page: &FetchedPage,
+    js: &Session,
+) -> Result<SearchRows, String> {
+    let (doc, json, selector) = list_input(js, "ruleSearch.bookList", page, &source.search.list)?;
+    let list = rows(&doc, json.as_ref(), &selector);
+    let mut result = SearchRows { matched: list.len(), ..Default::default() };
+    let mut seen = HashSet::new();
+    for el in list {
+        if js.active() {
+            js.set_row(el.raw());
+        }
+        let name = js.field(
+            "ruleSearch.name",
+            el.field(&source.search.name, &doc, &page.final_url),
+        )?;
+        let name=crate::chapters::book_title(&name);
+        if name.trim().is_empty() {
+            result.missing_name += 1;
+            continue;
+        }
+        let raw_url = js.url(
+            "ruleSearch.bookUrl",
+            el.field(&source.search.book_url, &doc, &page.final_url),
+            source,
+            &page.final_url,
+        )?;
+        let book_url = resolve_url(&page.final_url, &raw_url);
+        if book_url.is_empty() {
+            result.missing_url += 1;
+            continue;
+        }
+        if !seen.insert(book_url.clone()) {
+            continue;
+        }
+        let field = |path: &str, rule: &Option<FieldRule>| -> String {
+            let value = rule
+                .as_ref()
+                .map(|r| el.field(r, &doc, &page.final_url))
+                .unwrap_or_default();
+            if path == "ruleSearch.coverUrl" {
+                js.url(path, value, source, &page.final_url)
+                    .unwrap_or_default()
+            } else {
+                js.field(path, value).unwrap_or_default()
+            }
+        };
+        let cover_raw = field("ruleSearch.coverUrl", &source.search.cover_url);
+        result.items.push(SearchItem {
+            source_id: source.id.clone(),
+            source_name: source.name.clone(),
+            book_url,
+            name,
+            author: field("ruleSearch.author", &source.search.author),
+            cover: resolve_url(&page.final_url, &cover_raw),
+            kind: field("ruleSearch.kind", &source.search.kind),
+            word_count: field("ruleSearch.wordCount", &source.search.word_count),
+            last_chapter: field("ruleSearch.lastChapter", &source.search.last_chapter),
+            intro: field("ruleSearch.intro", &source.search.intro),
+        });
+    }
+    Ok(result)
 }
 
 pub async fn fetch_detail(
@@ -562,33 +885,64 @@ pub async fn fetch_detail_with_priority(
     priority: Priority,
 ) -> Result<BookInfoData, String> {
     let page = get_html_with_priority(ctx, source, book_url, priority).await?;
-    let doc = Html::parse_document(&page.text);
-    let f = |rule: &Option<FieldRule>| -> String {
-        rule.as_ref()
-            .map(|r| extract_from_doc(r, &doc, &page.final_url))
-            .unwrap_or_default()
-    };
-    let name = f(&source.book_info.name);
-    let author = f(&source.book_info.author);
-    let kind = f(&source.book_info.kind);
-    let word_count = f(&source.book_info.word_count);
-    let last_chapter = f(&source.book_info.last_chapter);
-    let intro = f(&source.book_info.intro);
-    let cover_raw = f(&source.book_info.cover_url);
-    let cover = resolve_url(&page.final_url, &cover_raw);
-    let toc_raw = f(&source.book_info.toc_url);
-    let toc_url = if toc_raw.is_empty() {
-        page.final_url.clone()
-    } else {
-        resolve_url(&page.final_url, &toc_raw)
-    };
+    let (page, (name, author, kind, word_count, last_chapter, intro, cover, toc_url)) =
+        script::parse(
+            ctx.scheduler,
+            source,
+            "ruleBookInfo",
+            page,
+            "",
+            |source, page, js| {
+                let doc = Html::parse_document(&page.text);
+                let json = page_json(&page);
+                let f = |path: &str, rule: &Option<FieldRule>| -> Result<String, String> {
+                    let value = rule
+                        .as_ref()
+                        .map(|r| page_field(r, &doc, json.as_ref(), &page.final_url))
+                        .unwrap_or_default();
+                    if path.ends_with("Url") {
+                        js.url(path, value, source, &page.final_url)
+                    } else {
+                        js.field(path, value)
+                    }
+                };
+                let name = f("ruleBookInfo.name", &source.book_info.name)?;
+                let author = f("ruleBookInfo.author", &source.book_info.author).unwrap_or_default();
+                let kind = f("ruleBookInfo.kind", &source.book_info.kind).unwrap_or_default();
+                let word_count =
+                    f("ruleBookInfo.wordCount", &source.book_info.word_count).unwrap_or_default();
+                let last_chapter = f("ruleBookInfo.lastChapter", &source.book_info.last_chapter)
+                    .unwrap_or_default();
+                let intro = f("ruleBookInfo.intro", &source.book_info.intro).unwrap_or_default();
+                let cover_raw =
+                    f("ruleBookInfo.coverUrl", &source.book_info.cover_url).unwrap_or_default();
+                let cover = resolve_url(&page.final_url, &cover_raw);
+                let toc_raw = f("ruleBookInfo.tocUrl", &source.book_info.toc_url)?;
+                let toc_url = if toc_raw.is_empty() {
+                    page.final_url.clone()
+                } else {
+                    resolve_url(&page.final_url, &toc_raw)
+                };
+                Ok((
+                    name,
+                    author,
+                    kind,
+                    word_count,
+                    last_chapter,
+                    intro,
+                    cover,
+                    toc_url,
+                ))
+            },
+        )
+        .await?;
     if name.trim().is_empty() {
         if let Some(e) = guard_verdict(ctx, source, book_url, &page) {
             return Err(e);
         }
     }
     Ok(BookInfoData {
-        name,
+        name: crate::chapters::book_title(&name),
         author,
         cover,
         intro,
@@ -605,6 +959,56 @@ pub async fn fetch_toc(
     toc_url: &str,
 ) -> Result<TocData, String> {
     fetch_toc_with_priority(ctx, source, toc_url, Priority::Interactive).await
+}
+
+fn parse_toc_page(
+    source: &BookSource,
+    page: &FetchedPage,
+    js: &Session,
+) -> Result<(Vec<(String, String)>, String), String> {
+    let (doc, json, selector) = list_input(js, "ruleToc.chapterList", page, &source.toc.list)?;
+    let list = rows(&doc, json.as_ref(), &selector);
+    let fallback = FieldRule {
+        expr: "a".into(),
+        attr: Some("href".into()),
+        ..Default::default()
+    };
+    let link = source
+        .toc
+        .url
+        .as_ref()
+        .filter(|r| !r.expr.is_empty() || r.attr.is_some())
+        .unwrap_or(&fallback);
+    let mut entries = Vec::with_capacity(list.len());
+    for el in list {
+        if js.active() {
+            js.set_row(el.raw());
+        }
+        let title = js.field(
+            "ruleToc.chapterName",
+            el.field(&source.toc.name, &doc, &page.final_url),
+        )?;
+        let url = js.url(
+            "ruleToc.chapterUrl",
+            el.field(link, &doc, &page.final_url),
+            source,
+            &page.final_url,
+        )?;
+        entries.push((title, url));
+    }
+    if js.active() {
+        js.set_row(page.text.clone());
+    }
+    let next = source
+        .toc
+        .next_url
+        .as_ref()
+        .map(|r| page_field(r, &doc, json.as_ref(), &page.final_url))
+        .unwrap_or_default();
+    Ok((
+        entries,
+        js.url("ruleToc.nextTocUrl", next, source, &page.final_url)?,
+    ))
 }
 
 pub async fn fetch_toc_with_priority(
@@ -626,8 +1030,7 @@ pub async fn fetch_toc_with_priority(
         }
         let page = get_html_with_priority(ctx, source, &current, priority).await?;
         pages += 1;
-        let doc = Html::parse_document(&page.text);
-        let list = select_list(&doc, &source.toc.list);
+        let (page,(list,next_raw))=script::parse(ctx.scheduler,source,"ruleToc",page,"",parse_toc_page).await?;
         if list.is_empty() && pages == 1 && chapters.is_empty() {
             if let Some(e) = guard_verdict(ctx, source, &current, &page) {
                 return Err(e);
@@ -637,48 +1040,12 @@ pub async fn fetch_toc_with_priority(
                 source.toc.list
             ));
         }
-        for el in list {
-            let title = extract_from_element(&source.toc.name, &doc, Some(el), &page.final_url);
-            let title = if title.is_empty() {
-                format!("第 {} 章", chapters.len() + 1)
-            } else {
-                title
-            };
-            let raw_url = match &source.toc.url {
-                Some(rule) if !rule.expr.is_empty() || rule.attr.is_some() => {
-                    extract_from_element(rule, &doc, Some(el), &page.final_url)
-                }
-                _ => {
-                    let fallback = FieldRule {
-                        kind: ExtractKind::Css,
-                        expr: "a".into(),
-                        attr: Some("href".into()),
-                        regex: None,
-                        replacement: None,
-                    };
-                    extract_from_element(&fallback, &doc, Some(el), &page.final_url)
-                }
-            };
-            let url = resolve_url(&page.final_url, &raw_url);
-            if url.is_empty()
-                || url.starts_with("javascript")
-                || url == "#"
-                || !seen_urls.insert(url.clone())
-            {
-                continue;
-            }
-            chapters.push(Chapter {
-                idx: chapters.len() as i64,
-                title,
-                url,
-            });
+        for (title,raw_url) in list {
+            let url=resolve_url(&page.final_url,&raw_url);
+            if url.is_empty() || url.starts_with("javascript") || url=="#" || !seen_urls.insert(url.clone()){continue;}
+            let title=if title.is_empty(){format!("第 {} 章",chapters.len()+1)}else{title};
+            chapters.push(Chapter{idx:chapters.len() as i64,title,url});
         }
-        let next_raw = source
-            .toc
-            .next_url
-            .as_ref()
-            .map(|r| extract_from_doc(r, &doc, &page.final_url))
-            .unwrap_or_default();
         let next = resolve_url(&page.final_url, &next_raw);
         // 末页的「下一页」常是 javascript:void(0) 之类的假链接，必须过滤，否则会当成地址去请求
         if next.is_empty()
@@ -792,26 +1159,32 @@ fn parse_content_page(
     source: &BookSource,
     page: &FetchedPage,
     title_hint: &str,
-) -> ContentPageParts {
+    js: &Session,
+) -> Result<ContentPageParts, String> {
     let doc = Html::parse_document(&page.text);
 
-    // 正文规则若是 JSON 规则，则尝试把页面作为 JSON 解析
-    let content_value = if matches!(source.content.content.kind, ExtractKind::Json) {
-        match serde_json::from_str::<Value>(&page.text) {
-            Ok(json) => extract_from_json(&source.content.content, &json),
-            Err(_) => String::new(),
-        }
+    let json = page_json(page);
+    let content_value = if json.is_none() && source.content.content.kind == ExtractKind::Css {
+        super::extract::chapter_text(&source.content.content, &doc)
     } else {
-        extract_from_doc(&source.content.content, &doc, &page.final_url)
+        page_field(
+            &source.content.content,
+            &doc,
+            json.as_ref(),
+            &page.final_url,
+        )
     };
+    let content_value = js.field("ruleContent.content", content_value)?;
+    let content_value = js.field("ruleContent.replaceRegex", content_value)?;
     let paragraphs = html_fragment_to_paragraphs(&content_value);
 
     let mut title = source
         .content
         .title
         .as_ref()
-        .map(|r| extract_from_doc(r, &doc, &page.final_url))
+        .map(|r| page_field(r, &doc, json.as_ref(), &page.final_url))
         .unwrap_or_default();
+    title = js.field("ruleContent.title", title)?;
     if title.trim().is_empty() {
         let fallback = FieldRule {
             kind: ExtractKind::Css,
@@ -832,14 +1205,62 @@ fn parse_content_page(
         .content
         .next_url
         .as_ref()
-        .map(|r| extract_from_doc(r, &doc, &page.final_url))
+        .map(|r| page_field(r, &doc, json.as_ref(), &page.final_url))
         .unwrap_or_default();
 
-    ContentPageParts {
+    let next_raw = js.url(
+        "ruleContent.nextContentUrl",
+        next_raw,
+        source,
+        &page.final_url,
+    )?;
+    Ok(ContentPageParts {
         paragraphs,
         title,
         next_raw,
-    }
+    })
+}
+
+async fn parse_chapter(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    page: FetchedPage,
+    hint: &str,
+) -> Result<(FetchedPage, ContentPageParts), String> {
+    let title = hint.to_string();
+    script::parse(
+        ctx.scheduler,
+        source,
+        "ruleContent",
+        page,
+        hint,
+        move |source, page, js| parse_content_page(source, page, &title, js),
+    )
+    .await
+}
+
+async fn chapter_page(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+    priority: Priority,
+) -> Result<FetchedPage, String> {
+    let Some(options) = &source.content.render else {
+        return get_html_with_priority(ctx, source, url, priority).await;
+    };
+    let _web = ctx.scheduler.web_slot().await;
+    let permit = ctx.scheduler.acquire(url, priority).await?;
+    let started = Instant::now();
+    let result = super::render::load(source, url, options).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    permit.finish(match &result {
+        Ok(_) => RequestOutcome::Success {
+            status: 200,
+            latency_ms,
+        },
+        Err(msg) => classify_fetch_error(msg, latency_ms),
+    });
+    result
 }
 
 pub async fn fetch_content_with_priority(
@@ -882,24 +1303,38 @@ pub async fn fetch_content_with_priority(
         });
     }
 
-    let page = get_html_with_priority(ctx, source, chapter_url, priority).await?;
-    let first = parse_content_page(source, &page, title_hint);
+    let page = chapter_page(ctx, source, chapter_url, priority).await?;
+    let (page,first) = parse_chapter(ctx,source,page,title_hint).await?;
     let mut paragraphs = first.paragraphs;
     if paragraphs.is_empty() {
         if let Some(e) = guard_verdict(ctx, source, chapter_url, &page) {
             return Err(e);
         }
-        return Err(format!(
-            "未提取到正文内容（规则：{}）",
-            source.content.content.expr
-        ));
+        return Err(super::render::diagnose(source, &page.text));
     }
     let title = first.title;
 
     // 正文分页：跟随 nextContentUrl 继续抓取并拼接（章节被站点拆成多页时必须补齐）。
     // scraper::Html 不是 Send，不能跨 await 持有，因此所有解析都放在同步函数里，
     // 跨 await 只保留 String。
-    if source.content.next_url.is_some() {
+    if let Some(info) = source.content.render.as_ref().and_then(|r| r.page_info.as_deref()) {
+        let (start, total) = super::render::page_numbers(&page.text, info)?;
+        if start != 1 || total > MAX_CONTENT_PAGES {
+            return Err(format!("正文页码异常（第 {start}/{total} 页），未保存不完整章节"));
+        }
+        for expected in 2..=total {
+            let next = super::render::page_url(&page.final_url, expected)?;
+            let response = chapter_page(ctx, source, &next, priority).await?;
+            if super::render::page_numbers(&response.text, info)? != (expected, total) {
+                return Err(format!("正文第 {expected}/{total} 页返回的页码不符，未保存不完整章节"));
+            }
+            let (_, parts) = parse_chapter(ctx, source, response, title_hint).await?;
+            if parts.paragraphs.is_empty() {
+                return Err(format!("正文第 {expected}/{total} 页为空，未保存不完整章节"));
+            }
+            paragraphs.extend(parts.paragraphs);
+        }
+    } else if source.content.next_url.is_some() {
         let mut current_url = page.final_url.clone();
         let mut next_raw = first.next_raw;
         let mut visited: Vec<String> = vec![current_url.clone()];
@@ -912,12 +1347,13 @@ pub async fn fetch_content_with_priority(
             {
                 break;
             }
-            let next_page = match get_html_with_priority(ctx, source, &next, priority).await {
+            let next_page = match chapter_page(ctx, source, &next, priority).await {
+                Err(e) if source.content.render.is_some() => return Err(e),
                 Ok(p) => p,
                 // 后续页拿不到时保留已抓到的正文，不让整章失败
                 Err(_) => break,
             };
-            let parts = parse_content_page(source, &next_page, title_hint);
+            let (next_page,parts) = parse_chapter(ctx,source,next_page,title_hint).await?;
             if parts.paragraphs.is_empty() {
                 break;
             }
@@ -947,6 +1383,25 @@ pub async fn test_with_ui(ctx: &EngineContext<'_>, source: &BookSource, keyword:
     TEST_INTERACTIVE.scope(interactive, test_steps(ctx,source,keyword,interactive)).await
 }
 
+tokio::task_local! { pub static TEST_PROGRESS: tauri::ipc::Channel<String>; }
+tokio::task_local! { pub static TEST_WAIT: tokio::sync::watch::Sender<bool>; }
+
+pub struct VerificationWait;
+impl VerificationWait {
+    pub fn start() -> Self {
+        let _ = TEST_WAIT.try_with(|tx| tx.send_replace(true));
+        Self
+    }
+}
+impl Drop for VerificationWait {
+    fn drop(&mut self) {
+        let _ = TEST_WAIT.try_with(|tx| tx.send_replace(false));
+    }
+}
+
+fn report_stage(stage: &str) {
+    let _ = TEST_PROGRESS.try_with(|channel| channel.send(stage.to_owned()));
+}
 async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str, interactive: bool) -> SourceTestResult {
     let started = Instant::now();
     let mut steps: Vec<TestStep> = Vec::new();
@@ -957,8 +1412,10 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     let mut first_item: Option<SearchItem> = None;
 
     // 搜索
+    report_stage("1/4 搜索");
     let t = Instant::now();
-    let search_res = search_with_ui(ctx, source, keyword, interactive).await;
+    let mut diagnostics = None;
+    let search_res = search_run(ctx, source, keyword, interactive, Some(&mut diagnostics)).await;
     match search_res {
         Ok(items) if !items.is_empty() => {
             let ms = t.elapsed().as_millis() as u64;
@@ -987,16 +1444,14 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             });
         }
         Ok(_) => {
+            let failure = diagnostics.unwrap_or_else(|| SearchFailure { message: "没有搜索结果".into(), details: vec![] });
             steps.push(TestStep {
                 key: "search".into(),
                 label: "搜索".into(),
                 ok: false,
                 ms: t.elapsed().as_millis() as u64,
-                message: "搜索成功但结果列表为空".into(),
-                details: vec![format!(
-                    "搜索地址：{}",
-                    render_template(&source.search.url, keyword, Some("1"))
-                )],
+                message: failure.message,
+                details: failure.details,
             });
         }
         Err(e) => {
@@ -1008,7 +1463,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 message: e,
                 details: vec![format!(
                     "搜索地址：{}",
-                    render_template(&source.search.url, keyword, Some("1"))
+                    diagnostic_search_url(source,keyword)
                 )],
             });
         }
@@ -1039,6 +1494,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     };
 
     // 详情
+    report_stage("2/4 详情");
     let t = Instant::now();
     let detail_res = fetch_detail(ctx, source, &item.book_url).await;
     let detail = match detail_res {
@@ -1098,12 +1554,11 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             });
         }
         return SourceTestResult {
-            // 搜索已经有结果就说明这个源能用；详情失败只提示，不改可用状态
-            ok: true,
+            ok: false,
             keyword: keyword.to_string(),
             total_ms: started.elapsed().as_millis() as u64,
             steps,
-            summary: "搜索可用；详情阶段未通过（进书详情可能缺简介/封面）".into(),
+            summary: "校验失败；详情阶段未通过（进书详情可能缺简介/封面）".into(),
             sample_cover,
             sample_author,
             sample_intro,
@@ -1112,6 +1567,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     };
 
     // 目录
+    report_stage("3/4 目录");
     let t = Instant::now();
     let toc_res = fetch_toc(ctx, source, &detail.toc_url).await;
     let toc = match toc_res {
@@ -1159,12 +1615,11 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             details: vec![],
         });
         return SourceTestResult {
-            // 同上：目录失败也保留搜索可用，避免整源被标异常后搜索被跳过
-            ok: true,
+            ok: false,
             keyword: keyword.to_string(),
             total_ms: started.elapsed().as_millis() as u64,
             steps,
-            summary: "搜索可用；目录阶段未通过（打开书可能拿不到章节列表）".into(),
+            summary: "校验失败；目录阶段未通过（打开书可能拿不到章节列表）".into(),
             sample_cover,
             sample_author,
             sample_intro,
@@ -1173,6 +1628,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     };
 
     // 正文
+    report_stage("4/4 正文");
     let t = Instant::now();
     let first_chapter = toc.chapters[0].clone();
     let content_res = fetch_content(ctx, source, &first_chapter.url, &first_chapter.title).await;
@@ -1186,6 +1642,9 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 format!("正文地址：{}", first_chapter.url),
                 format!("预览：{}…", preview),
             ];
+            if source.content.render.is_some() && source.front_guard.is_none() {
+                details.push("正文使用 WebView 动态渲染，请核对章节末尾是否完整".into());
+            }
             if source.front_guard.is_some() {
                 details.push("已使用原生 FrontGuard 适配（浏览器证明 / 签名 / 滑块验证码）".into());
             }
@@ -1193,9 +1652,9 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             steps.push(TestStep {
                 key: "content".into(),
                 label: "正文".into(),
-                ok: true,
+                ok: c.paragraphs.iter().any(|p| !p.trim().is_empty()),
                 ms: t.elapsed().as_millis() as u64,
-                message: format!("正文解析成功，共 {} 字", char_count),
+                message: if c.paragraphs.iter().all(|p| p.trim().is_empty()) { "正文为空".into() } else { format!("正文解析成功，共 {} 字", char_count) },
                 details,
             });
         }
@@ -1211,25 +1670,9 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
         }
     }
 
-    let search_ok = steps
-        .iter()
-        .find(|s| s.key == "search")
-        .map(|s| s.ok)
-        .unwrap_or(false);
-    // 判定书源「可用」只看搜索能否出结果；详情/目录/正文的失败在步骤里可见，
-    // 但不再把整个源打成异常（否则搜索时会被跳过）。
-    let ok = search_ok;
+    let ok = steps.iter().all(|s| s.ok) && steps.iter().any(|s| s.key == "content");
     let summary = if ok {
-        let failed = steps
-            .iter()
-            .filter(|s| !s.ok)
-            .map(|s| s.label.clone())
-            .collect::<Vec<_>>();
-        if failed.is_empty() {
-            "全部阶段通过：搜索 → 详情 → 目录 → 正文".to_string()
-        } else {
-            format!("搜索可用；{} 阶段未通过", failed.join("、"))
-        }
+        "全部阶段通过：搜索 → 详情 → 目录 → 正文".to_string()
     } else {
         let failed = steps
             .iter()
@@ -1325,6 +1768,217 @@ pub fn headers_placeholder() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn js_test_page(html: &str) -> FetchedPage {
+        FetchedPage {
+            final_url: "https://test.invalid/books/".into(),
+            text: html.into(),
+            status: 200,
+            attempts: 1,
+            ms: 0,
+            headers: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "BOOBOX_REPLAY points to a local sanitized HTML fixture folder"]
+    async fn replay_static_source() {
+        let dir = std::path::PathBuf::from(std::env::var_os("BOOBOX_REPLAY").unwrap());
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let raw = serde_json::from_str(&read("repaired.json")).unwrap();
+        let (source, _) = crate::rules::legado::convert_legado(&raw).unwrap();
+        assert!(source.scripts.is_none(), "offline replay only accepts native rules");
+        let scheduler = HostScheduler::new(None);
+        let page = |stage: &str| FetchedPage {
+            final_url: read(&format!("{stage}.url")),
+            text: read(&format!("{stage}.html")),
+            ..js_test_page("")
+        };
+        let (_, items) = script::parse(&scheduler, &source, "ruleSearch", page("search"), "", parse_search).await.unwrap();
+        let first = items.first().expect("empty search");
+        println!("search count {} name {} author {} link {} count {}", items.len(), first.name, first.author, first.book_url, first.word_count);
+        let detail = page("detail");
+        let doc = Html::parse_document(&detail.text);
+        let field = |rule: &Option<FieldRule>| rule.as_ref().map(|r|page_field(r,&doc,None,&detail.final_url)).unwrap_or_default();
+        let info = &source.book_info;
+        assert_eq!(first.book_url, detail.final_url);
+        assert_eq!(first.name,field(&info.name));
+        assert_eq!(first.author,field(&info.author));
+        assert!(!first.author.is_empty() && !field(&info.intro).is_empty());
+        let url = field(&info.toc_url);
+        let mut next = if url.is_empty() {detail.final_url} else {resolve_url(&detail.final_url, &url)};
+        let mut links = HashSet::new();
+        for i in 1..=10 {
+            let stage = if i==1 {"toc".to_owned()} else {format!("toc{i}")};
+            let p = page(&stage);
+            assert_eq!(p.final_url, next);
+            let (p,(entries,more)) = script::parse(&scheduler,&source,"ruleToc",p,"",parse_toc_page).await.unwrap();
+            assert!(!entries.is_empty());
+            if i==1 { assert_eq!(resolve_url(&p.final_url,&entries[0].1),read("content.url")); }
+            for (name,url) in entries {
+                assert!(!name.trim().is_empty() && !url.is_empty());
+                links.insert(resolve_url(&p.final_url,&url));
+            }
+            next = resolve_url(&p.final_url,&more);
+            if next.is_empty() {break;}
+        }
+        assert!(next.is_empty());
+        println!("unique chapters {}",links.len());
+        for stage in ["content","chapter1"] {
+            if !dir.join(format!("{stage}.html")).is_file(){continue;}
+            let p=page(stage);
+            assert!(links.contains(&p.final_url));
+            let (_, part) = script::parse(&scheduler,&source,"ruleContent",p,"",|s,p,js|parse_content_page(s,p,"",js)).await.unwrap();
+            let expected = read(&format!("{stage}.txt"));
+            let ps: Vec<_> = expected.lines().map(|line|line.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+            println!("{} paragraphs {} expected {} render requested {}",stage,part.paragraphs.len(),ps.len(),source.content.render.is_some());
+            assert!(source.content.render.is_some() || !ps.is_empty());
+            assert_eq!(ps.len(),part.paragraphs.len());
+            assert!(ps == part.paragraphs, "paragraph text differs");
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_toc_chapter() {
+        let data = serde_json::json!({
+            "bookSourceUrl":"https://test.invalid","bookSourceName":"demo",
+            "jsLib":"function clean(s) {return s.trim().toUpperCase()}",
+            "ruleSearch":{"bookList":"li","name":"b@text@js:clean(result)","bookUrl":"a@href",
+                "author":"<js>java.getString('i@text') + key</js>"},
+            "ruleToc":{"chapterList":"#chapters@a","chapterName":"text@js:java.put('last', result); result.toUpperCase()",
+                "chapterUrl":"href@js:result + '?chapter=' + java.get('last')"},
+            "ruleContent":{"content":"<js>java.getString('#article@text')</js>","replaceRegex":"@js:const a = result.replace('bad',''); clean(a)"}
+        });
+        let (source, _) = crate::rules::legado::convert_legado(&data).unwrap();
+        let scheduler = HostScheduler::new(None);
+        let html="<ul><li><b>title</b><a href='/book'></a><i>name</i></li><li><b>more</b><a href='/second'></a><i>other</i></li></ul>";
+        let (_, items) = script::parse(
+            &scheduler,
+            &source,
+            "ruleSearch",
+            js_test_page(html),
+            "!",
+            parse_search,
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "TITLE");
+        assert_eq!(items[1].author, "other!");
+        let (_, (chapters, _)) = script::parse(
+            &scheduler,
+            &source,
+            "ruleToc",
+            js_test_page("<div id='chapters'><a href='/c'>one</a></div>"),
+            "",
+            parse_toc_page,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            chapters[0],
+            ("ONE".into(), "https://test.invalid/c?chapter=one".into())
+        );
+        let (_, chapter) = script::parse(
+            &scheduler,
+            &source,
+            "ruleContent",
+            js_test_page("<div id='article'>bad first</div>"),
+            "heading",
+            |s, p, js| parse_content_page(s, p, "heading", js),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chapter.paragraphs, ["FIRST"]);
+    }
+
+    #[test]
+    fn multiple_paragraphs() {
+        let doc = Html::parse_document("<p>开头</p><p>结尾</p>");
+        let rule = FieldRule {
+            expr: "p".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::super::extract::chapter_text(&rule, &doc),
+            "开头\n结尾"
+        );
+    }
+
+    #[test]
+    fn imported_json_templates_follow_the_current_row() {
+        let doc = Html::parse_document("");
+        let data = serde_json::json!({"data":{"list":[{"id":13,"book":{"id":"abc"}},{"id":2}]}});
+        let report = &mut crate::models::ConversionReport::default();
+        let list = super::super::legado::parse_list_selector("missing||data.list[*]", "list", report);
+        let rule = super::super::legado::parse_field_rule(
+            "{{baseUrl}}/books/{{$.book.id}}/chapters/{{$.chapterId||$.id}}",
+            "ruleToc.chapterUrl", report
+        ).unwrap();
+        let records = rows(&doc, Some(&data), &list);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].field(&rule, &doc, "https://example.org"), "https://example.org/books/abc/chapters/13");
+        assert_eq!(records[1].field(&rule, &doc, "https://example.org"), "");
+        let body = super::super::legado::parse_field_rule("content", "ruleContent.content", report).unwrap();
+        assert_eq!(page_field(&body, &doc, Some(&serde_json::json!({"content":"正文"})), ""), "正文");
+    }
+
+    #[test]
+    fn json_rows_and_fields() {
+        let doc = Html::parse_document("");
+        let v = serde_json::json!({"data":[{"title":"小城"},{"title":"大海"}]});
+        let grouped = serde_json::json!({"volumes":[{"items":[1,2]},{"items":[3]}]});
+        assert_eq!(
+            rows(&doc, Some(&grouped), "json:$.volumes[*].items[*]").len(),
+            3
+        );
+        let rows = rows(&doc, Some(&v), "json:$.data[*]");
+        assert_eq!(rows.len(), 2);
+        let rule = FieldRule {
+            kind: ExtractKind::Json,
+            expr: "title".into(),
+            ..Default::default()
+        };
+        assert_eq!(rows[1].field(&rule, &doc, ""), "大海");
+        let bare = FieldRule {
+            expr: "title".into(),
+            ..Default::default()
+        };
+        assert_eq!(rows[0].field(&bare, &doc, ""), "小城");
+    }
+
+    #[tokio::test]
+    async fn explain_empty_search_without_exposing_response() {
+        let (source, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName":"demo","bookSourceUrl":"https://example.org",
+            "ruleSearch":{"bookList":"li","name":"a@text","bookUrl":"a@href"}
+        })).unwrap();
+        let scheduler=HostScheduler::new(None);
+        for (body, reason) in [
+            ("<title>安全验证</title>", "验证页"),
+            ("<main>SECRET</main>", "列表规则"),
+            ("<li>SECRET</li>", "书名均为空"),
+            ("<li><a>SECRET</a></li>", "链接均为空"),
+            ("<li></li><li><a>SECRET</a></li>", "缺少书名或书籍链接")
+        ] {
+            let mut input=js_test_page(body);
+            input.final_url.push_str("?token=SECRET");
+            let (page,rows)=script::parse(&scheduler,&source,"ruleSearch",input,"a",parse_search_rows).await.unwrap();
+            assert!(rows.items.is_empty());
+            let failure=empty_search(&source,&page,"a",&rows);
+            assert!(failure.message.contains(reason),"{}",failure.message);
+            assert!(!failure.details.join("").contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn path_keywords_and_optional_page_suffix() {
+        let tpl = "/search/{{encodeURIComponent(key)}}{{page > 1 ? '/' + page : ''}}.html";
+        assert_eq!(render_template(tpl,"书 /+!",Some("1")), "/search/%E4%B9%A6%20%2F%2B!.html");
+        assert_eq!(render_template(tpl,"a",Some("3")), "/search/a/3.html");
+        assert!(check_search_template(&render_template("{{unknown(key)}}", "x", Some("1"))).is_err());
+        assert!(check_search_template(&render_template("{{key}}", "{{x}}", Some("1"))).is_ok());
+    }
 
     #[test]
     fn renders_keyword_template() {

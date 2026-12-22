@@ -330,6 +330,7 @@ export function TtsSetupDialog({
           )}
 
           <div className="flex flex-col gap-2 px-4 md:px-6">
+            <ReadingRules />
             {editing && (
               <div className="flex flex-col gap-3">
                 <div className="flex items-start justify-between gap-2">
@@ -350,7 +351,7 @@ export function TtsSetupDialog({
                   )}
                 </div>
 
-                {editing === "hojo40" && <ReadingRules />}
+
                 {editing === "mimo" ? (
                   <textarea
                     value={draftStyle}

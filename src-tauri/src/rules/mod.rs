@@ -1,8 +1,12 @@
 pub mod captcha;
 pub mod engine;
+mod render;
 pub mod extract;
 pub mod front_guard;
 pub mod legado;
+mod script;
+mod script_get;
+mod template;
 pub mod scheduler;
 pub mod siteguard;
 pub mod verify;

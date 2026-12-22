@@ -25,6 +25,17 @@ $buildDir = Join-Path $root 'src-tauri\gen\android\app\build'
 $env:CC = 'cl.exe'; $env:CXX = 'cl.exe'
 if (!$env:ANDROID_HOME) { $env:ANDROID_HOME = 'D:\Android\Sdk' }
 $env:NDK_HOME = $ndk
+# QuickJS uses bindgen for Android. Use the NDK headers and the host libclang.
+if (!$env:LIBCLANG_PATH) {
+    $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($clang -and (Test-Path (Join-Path (Split-Path $clang.Source) 'libclang.dll'))) {
+        $env:LIBCLANG_PATH = Split-Path $clang.Source
+    }
+}
+$sysroot = Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\sysroot'
+$sysroot = $sysroot.Replace('\','/')
+$env:BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = "--target=aarch64-linux-android24 --sysroot=""$sysroot"""
+$env:BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android = "--target=x86_64-linux-android24 --sysroot=""$sysroot"""
 Push-Location $root
 cmd /c "`"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && npx tauri android build --apk --debug --target $cliTarget > `"$root\build-tauri-$Abi.log`" 2>&1"
 Pop-Location

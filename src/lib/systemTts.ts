@@ -10,6 +10,7 @@
  * 系统引擎没有「暂停」接口：暂停 = stop()，记住当前句的字位（onRangeStart），
  * 继续时从该字位用 speak(offset) 续念。
  */
+import { correctReading, loadReadings } from "./pronunciation";
 import type { PlayerState, SpeakItem, TtsConfig, TtsPlayerLike } from "./tts";
 
 export interface SystemVoiceInfo {
@@ -39,6 +40,7 @@ interface NativeTtsBridge {
   info(): string;
   retry?(): void;
   speak(id: string, text: string, voice: string, rate: number, offset: number, pitch?: number): void;
+  speakChapter?(id:string, texts:string, voice:string, rate:number, offset:number, pitch:number):void;
   stop(): void;
   offsetOf(id: string): number;
   openSettings?(): void;
@@ -65,7 +67,7 @@ function bridge(): NativeTtsBridge | null {
     eventHooked = true;
     window.__bbTtsEvent = (ev) => {
       if (!ev || !ev.id) return;
-      const fn = listeners.get(ev.id);
+      const fn = listeners.get(ev.id.split(":")[0]);
       if (fn) fn(ev);
     };
   }
@@ -187,6 +189,23 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   readonly isSystem = true;
 
+  private readings = loadReadings();
+  private refreshRules = () => {
+    const text = this.items[this.idx]?.text;
+    const next = loadReadings();
+    const changed = text && correctReading(text,this.readings) !== correctReading(text,next);
+    const upcoming = this.items.slice(this.idx+1).some(({text})=>
+      correctReading(text,this.readings)!==correctReading(text,next));
+    this.readings = next;
+    if (changed) this.offset = 0;
+    if ((!changed && !upcoming) || this.phase === "paused" || !this.curId) return;
+    if (!changed) this.offset = bridge()?.offsetOf(this.curId) ?? 0;
+    listeners.delete(this.curId.split(":")[0]);
+    this.speakCurrent();
+  };
+
+  private queueStart = 0;
+
   setConfig(cfg: TtsConfig) {
     this.cfg = cfg;
   }
@@ -197,6 +216,8 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   start(items: SpeakItem[], from = 0) {
     this.stop();
+    this.readings = loadReadings();
+    window.addEventListener("boobox-readings", this.refreshRules);
     this.items = items;
     this.idx = Math.max(0, from);
     this.offset = 0;
@@ -215,7 +236,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
       } catch {
         // 拿不到字位就从头续读本句
       }
-      listeners.delete(this.curId);
+      listeners.delete(this.curId.split(":")[0]);
       this.curId = "";
     }
     try {
@@ -233,10 +254,11 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   }
 
   stop() {
+    window.removeEventListener("boobox-readings", this.refreshRules);
     this.token += 1;
     this.clearWatchdog();
     if (this.curId) {
-      listeners.delete(this.curId);
+      listeners.delete(this.curId.split(":")[0]);
       this.curId = "";
     }
     try {
@@ -273,6 +295,14 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   private handleEvent(my: number, id: string, ev: TtsEvent) {
     if (my !== this.token) return;
+    const offset = Number(ev.id.split(":")[1] || 0);
+    const current = this.queueStart + offset;
+    if (current > this.idx && current < this.items.length) {
+      this.idx = current;
+      this.offset = 0;
+      this.curId = ev.id;
+      this.onIndex?.(this.items[current]);
+    }
     if (ev.type === "start") {
       this.clearWatchdog();
       if (this.phase !== "playing") this.setPhase("playing");
@@ -282,11 +312,12 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     if (ev.type === "done") {
       this.clearWatchdog();
       listeners.delete(id);
-      if (this.curId === id) this.curId = "";
+      this.curId = "";
       this.idx += 1;
       this.offset = 0;
       if (this.idx >= this.items.length) {
         this.setPhase("idle");
+        window.removeEventListener("boobox-readings", this.refreshRules);
         this.onEnd?.();
       } else {
         this.speakCurrent();
@@ -300,10 +331,11 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   private fail(my: number, msg: string) {
     if (my !== this.token) return;
+    window.removeEventListener("boobox-readings", this.refreshRules);
     this.token += 1;
     this.clearWatchdog();
     if (this.curId) {
-      listeners.delete(this.curId);
+      listeners.delete(this.curId.split(":")[0]);
       this.curId = "";
     }
     try {
@@ -327,29 +359,38 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     }
     if (this.idx >= this.items.length) {
       this.setPhase("idle");
+      window.removeEventListener("boobox-readings", this.refreshRules);
       this.onEnd?.();
       return;
     }
     let item = this.items[this.idx];
     // 暂停前刚好念完这一句（游标停在末尾）→ 直接进入下一句
-    if (this.offset >= item.text.length) {
+    if (this.offset >= correctReading(item.text, loadReadings()).length) {
       this.idx += 1;
       this.offset = 0;
       if (this.idx >= this.items.length) {
         this.setPhase("idle");
+        window.removeEventListener("boobox-readings", this.refreshRules);
         this.onEnd?.();
         return;
       }
       item = this.items[this.idx];
     }
     const id = `t${my}-${Date.now().toString(36)}-${this.idx}`;
+    this.queueStart = this.idx;
     this.curId = id;
     listeners.set(id, (ev) => this.handleEvent(my, id, ev));
     this.setPhase("buffering");
     this.onIndex?.(item);
     this.armWatchdog(my);
     try {
-      b.speak(id, item.text, this.cfg.voice || "", this.cfg.speed || 1, this.offset, this.cfg.pitch ?? 1);
+      const {voice, speed, pitch} = this.cfg;
+      if (b.speakChapter) {
+        const texts = this.items.slice(this.idx).map(it=>correctReading(it.text,this.readings));
+        b.speakChapter(id,JSON.stringify(texts),voice || "",speed || 1,this.offset,pitch ?? 1);
+      } else {
+        b.speak(id,correctReading(item.text,this.readings),voice || "",speed || 1,this.offset,pitch ?? 1);
+      }
     } catch (e) {
       this.fail(my, `调用系统 TTS 失败：${e instanceof Error ? e.message : String(e)}`);
     }

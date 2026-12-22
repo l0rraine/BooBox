@@ -553,8 +553,18 @@ button {
 .scroll-area {
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* 始终为纵向滚动条预留槽位，内容增减时页面宽度不跳动。 */
+  scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: rgb(var(--ux-ink-3-rgb) / 0.19) transparent;
+}
+
+/* 页面内其他纵向滚动容器也保持相同的稳定留白。 */
+.scroll-area,
+.overflow-y-auto,
+.overflow-y-scroll,
+.overflow-auto {
+  scrollbar-gutter: stable;
 }
 
 .scroll-area::-webkit-scrollbar {

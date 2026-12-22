@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpDown,
   Bookmark,
   BookmarkCheck,
   Check,
@@ -17,15 +18,22 @@ import {
   Play,
   RefreshCw,
   Repeat2,
+  Search as SearchIcon,
+  X,
 } from "lucide-react";
+import { SourcePreviewSheet } from "@/components/SourcePreviewSheet";
+import { CatalogPreviewSheet } from "@/components/CatalogPreviewSheet";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { SourceStatusIcon } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
+import { savedSearchItems } from "@/lib/searchCache";
 import { cleanError, cn, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { toast } from "@/store/toast";
-import type { Book, CacheJob, Chapter, SearchItem } from "@/lib/types";
+import type { Book, CacheJob, Chapter, SearchItem, SourcePreview } from "@/lib/types";
 
 const UNGROUPED = "未分组";
 const BOOKMARK_KEY = "bb_bookmarks_v1";
@@ -35,6 +43,7 @@ interface Bookmark {
   bookId: string;
   chapterIdx: number;
   chapterTitle: string;
+  origin?: string;
   at: number;
 }
 type SwitchCache = Record<string, Record<string, SearchItem>>;
@@ -77,12 +86,19 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [refreshing, setRefreshing] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
   const [chapterLimit, setChapterLimit] = useState(4);
+  const [chapterReverse, setChapterReverse] = useState(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogStart, setCatalogStart] = useState<number | undefined>(undefined);
 
   const [groupOpen, setGroupOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
-  const [sourceResults, setSourceResults] = useState<{ sourceId: string; sourceName: string; items: SearchItem[] } | null>(null);
-  const [sourceSearching, setSourceSearching] = useState<string | null>(null);
-  const [switching, setSwitching] = useState(false);
+  const [sourceSearchMode, setSourceSearchMode] = useState(false);
+  const {
+    keyword: sourceKeyword, lastQuery: searchedQuery, loading: searchingSources,
+    items: sourceItems, timings: sourceTimings, completed: searchCompleted,
+    total: searchTotal, retrying: retryingSource, error: sourceSearchError,
+  } = useSearchSession();
+  const candidate = (location.state as { switchCandidate?: SearchItem } | null)?.switchCandidate;
   const [removeOpen, setRemoveOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
 
@@ -145,7 +161,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   }, [id]);
 
   const currentBookmark = useMemo(
-    () => (book && book.currentChapterIdx >= 0 ? bookmarks.find((b) => b.chapterIdx === book.currentChapterIdx) ?? null : null),
+    () => (book && book.currentChapterIdx >= 0 ? bookmarks.find((b) => !b.origin && b.chapterIdx === book.currentChapterIdx) ?? null : null),
     [book, bookmarks],
   );
   useEffect(() => setBookmark(currentBookmark), [currentBookmark]);
@@ -156,10 +172,10 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       return;
     }
     const all = readJson<Bookmark[]>(BOOKMARK_KEY, []);
-    const cur = all.find((b) => b.bookId === book.id && b.chapterIdx === book.currentChapterIdx);
+    const cur = all.find((b) => b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx);
     let next: Bookmark[];
     if (cur) {
-      next = all.filter((b) => !(b.bookId === book.id && b.chapterIdx === book.currentChapterIdx));
+      next = all.filter((b) => !(b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx));
       toast.success("已移除书签");
     } else {
       const bm: Bookmark = {
@@ -168,7 +184,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         chapterTitle: book.currentChapterTitle || chapters[book.currentChapterIdx]?.title || "",
         at: Date.now(),
       };
-      next = [bm, ...all.filter((b) => !(b.bookId === book.id && b.chapterIdx === book.currentChapterIdx))];
+      next = [bm, ...all.filter((b) => !(b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx))];
       toast.success("已加入书签", bm.chapterTitle || `第 ${bm.chapterIdx + 1} 章`);
     }
     writeJson(BOOKMARK_KEY, next);
@@ -231,58 +247,47 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     }
   };
 
-  const doSwitch = async (sourceId: string, bookUrl: string, label: string) => {
-    if (!book) return;
-    setSwitching(true);
-    try {
-      await api.switchBookSource(book.id, sourceId, bookUrl);
-      setSourceOpen(false);
-      setSourceResults(null);
-      toast.success("已切换到新书源", `正在从「${label}」重新拉取目录…`);
-      await load();
-      try {
-        await api.refreshBook(book.id);
-        await load();
-        toast.success("新书源目录已就绪");
-      } catch (e) {
-        toast.error("新书源拉取目录失败", cleanError(e));
-      }
-      await refreshBookshelf();
-    } catch (e) {
-      toast.error("换源失败", cleanError(e));
-    } finally {
-      setSwitching(false);
-    }
-  };
+  function chooseSwitchResult(it: SearchItem) {
+    navigate(location.pathname + location.search, {state:{...location.state, switchCandidate:it}});
+  }
 
-  const pickSource = async (s: { id: string; name: string }) => {
+  const switched = async (item: SearchItem, result: SourcePreview, idx: number) => {
     if (!book) return;
     const cache = readJson<SwitchCache>(SWITCH_CACHE_KEY, {});
-    const cached = cache[book.id]?.[s.id];
-    if (cached) {
-      void doSwitch(s.id, cached.bookUrl, s.name);
-      return;
-    }
-    setSourceSearching(s.id);
-    setSourceResults({ sourceId: s.id, sourceName: s.name, items: [] });
-    try {
-      const res = await api.searchBooks(book.name, s.id, { interactive: true });
-      if (res.timings?.[0]?.error) throw new Error(res.timings[0].error);
-      setSourceResults({ sourceId: s.id, sourceName: s.name, items: res.items });
-    } catch (e) {
-      toast.error("搜索失败", cleanError(e));
-      setSourceResults(null);
-    } finally {
-      setSourceSearching(null);
-    }
-  };
-
-  const chooseSwitchResult = async (it: SearchItem) => {
-    if (!book) return;
-    const cache = readJson<SwitchCache>(SWITCH_CACHE_KEY, {});
-    cache[book.id] = { ...(cache[book.id] ?? {}), [it.sourceId]: it };
+    cache[book.id] = { ...(cache[book.id] ?? {}), [item.sourceId]: item };
     writeJson(SWITCH_CACHE_KEY, cache);
-    await doSwitch(it.sourceId, it.bookUrl, it.sourceName);
+    const mapped = readJson<Bookmark[]>(BOOKMARK_KEY, []).map(mark => {
+      if (mark.bookId !== book.id) return mark;
+      const original = bookmarks.findIndex(m=>m.at===mark.at);
+      // A parked bookmark from an earlier source can return home only when
+      // the normalized title identifies one chapter. Never pick the first of
+      // several equal titles (卷名/通用“上架感言”/重复章节).
+      const parkedMatches = mark.origin && mark.origin===item.sourceId
+        ? result.titles.flatMap((title,i)=>title===mark.chapterTitle?[i]:[])
+        : [];
+      const newIdx = mark.origin
+        ? (parkedMatches.length===1 ? parkedMatches[0] : null)
+        : result.bookmarks[original];
+      return newIdx == null || newIdx<0 ? {...mark,origin:mark.origin ?? book.sourceId} :
+        {...mark,chapterIdx:newIdx,chapterTitle:result.titles[newIdx],origin:undefined};
+    });
+    writeJson(BOOKMARK_KEY,mapped);
+    setBookmarks(mapped.filter(m=>m.bookId===book.id));
+    setSourceOpen(false);
+    setSourceSearchMode(false);
+    editSearch("");
+    toast.success("已切换到"+item.sourceName,result.titles[idx]);
+    await Promise.all([load(),refreshBookshelf(),refreshOverview()]);
+  };
+
+  const startSwitchSearch = (raw?: string) => {
+    if (!book) return;
+    const q = (raw ?? sourceKeyword).trim();
+    if (!q) return;
+    if (searchingSources && searchedQuery === q) return;
+    setSourceSearchMode(true);
+    editSearch(q);
+    void searchAll(q, sources.filter((s) => s.enabled).length);
   };
 
   const removeBook = async () => {
@@ -437,6 +442,14 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                 加入书架
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setCatalogOpen(true)}
+              className="inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] px-5 text-sm font-medium text-[var(--ux-accent)] transition-transform active:scale-95"
+            >
+              <List className="h-4 w-4" />
+              目录
+            </button>
           </div>
         </div>
 
@@ -490,6 +503,18 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
             </div>
           </div>
         </Sheet>
+        <CatalogPreviewSheet
+          open={catalogOpen}
+          onClose={() => setCatalogOpen(false)}
+          bookName={it.name}
+          sourceName={it.sourceName}
+          author={it.author}
+          bookId={existing?.id}
+          sourceId={existing ? undefined : it.sourceId}
+          bookUrl={existing ? undefined : it.bookUrl}
+          currentIdx={existing?.currentChapterIdx}
+          closeLabel="返回书籍预览"
+        />
       </div>
     );
   }
@@ -532,11 +557,22 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const totalForCache = job?.total ?? chapters.length;
   const cacheActive = job && (job.status === "running" || job.status === "paused");
   const cachePct = job && job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
-  const shownChapters = chapters.slice(0, chapterLimit);
-  const otherSources = sources.filter((s) => s.enabled && s.id !== book.sourceId);
+  const orderedChapters = chapterReverse ? [...chapters].reverse() : chapters;
+  const shownChapters = orderedChapters.slice(0, chapterLimit);
+  const sourcePassed = sources.find((s) => s.id === book.sourceId)?.testOk === true;
+  const enabledSources = sources.filter((s) => s.enabled);
+  const otherSources = enabledSources.filter((s) => s.id !== book.sourceId);
+  const switchItems = sourceItems.filter((it) => it.sourceId !== book.sourceId);
+  const switchTimings = sourceTimings.filter((t) => t.sourceId !== book.sourceId);
+  const switchPendingVerification = switchTimings.filter((t) => t.needsVerification);
   const switchCache = readJson<SwitchCache>(SWITCH_CACHE_KEY, {})[book.id] ?? {};
-  const cachedCandidates = Object.values(switchCache).filter(
-    (it) => it.name.trim() === book.name.trim() && it.sourceId !== book.sourceId && otherSources.some((s) => s.id === it.sourceId),
+  // Prefer the latest completed source search, whether it ran on the Search
+  // page or inside this switch sheet. Older confirmed picks remain available
+  // for sources missing from that latest result set.
+  const bySource = new Map(Object.values(switchCache).map((it) => [it.sourceId, it]));
+  for (const it of savedSearchItems(book.name)) bySource.set(it.sourceId, it);
+  const cachedCandidates = [...bySource.values()].filter(
+    (it) => it.sourceId !== book.sourceId && otherSources.some((s) => s.id === it.sourceId),
   );
   const groups = settings.shelfGroups ?? [];
 
@@ -583,9 +619,14 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
             <button
               type="button"
               onClick={() => navigate(`/sources/${book.sourceId}`)}
-              className="transition-colors hover:text-[var(--ux-accent)]"
+              title={sourcePassed ? "书源校验通过" : "书源未检测通过"}
+              className="inline-flex items-center gap-1 align-middle transition-colors hover:text-[var(--ux-accent)]"
             >
-              {book.sourceName || "未知书源"}
+              <span>{book.sourceName || "未知书源"}</span>
+              <SourceStatusIcon
+                passed={sourcePassed}
+                className={sourcePassed ? "h-3.5 w-3.5 text-[var(--ux-mint)]" : "h-3.5 w-3.5 text-[var(--ux-danger)]"}
+              />
             </button>
           </p>
           <div className="mt-3 flex items-center justify-center gap-1 md:justify-start">
@@ -651,7 +692,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </button>
         <button
           type="button"
-          onClick={() => navigate(`/read/${book.id}?toc=1`)}
+          onClick={() => { setCatalogStart(hasStarted ? book.currentChapterIdx : 0); setCatalogOpen(true); }}
           className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96]"
         >
           <List className="h-[17px] w-[17px]" />
@@ -767,13 +808,14 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           <div className="flex flex-col gap-1.5">
             {bookmarks.map((bm) => (
               <button
-                key={bm.chapterIdx}
+                key={bm.at}
+                disabled={!!bm.origin}
                 type="button"
                 onClick={() => navigate(`/read/${book.id}?chapter=${bm.chapterIdx}`)}
                 className="flex items-center justify-between rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-left"
               >
                 <span className="min-w-0 truncate text-[13px] text-[var(--ux-ink)]">
-                  第 {bm.chapterIdx + 1} 章 · {bm.chapterTitle}
+                  {bm.origin ? "原书源书签 · " : ""}{bm.chapterTitle}
                 </span>
                 <span className="ml-3 shrink-0 text-[11px] text-[var(--ux-ink-3)]">{formatRelativeTime(bm.at)}</span>
               </button>
@@ -786,7 +828,20 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       <section className="paper-card mt-3.5 overflow-hidden rounded-[18px]">
         <div className="flex items-center justify-between px-4 pb-2 pt-4 md:px-5">
           <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
-          <span className="text-xs text-[var(--ux-ink-3)]">{chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}</span>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-[var(--ux-ink-3)]">{chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}</span>
+            {chapters.length > 1 && (
+              <button
+                type="button"
+                aria-label={chapterReverse ? "切换为正序" : "切换为倒序"}
+                onClick={() => setChapterReverse((v) => !v)}
+                className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--ux-surface-2)] px-2.5 text-[11px] font-medium text-[var(--ux-accent)]"
+              >
+                <ArrowUpDown className="h-3.5 w-3.5" />
+                {chapterReverse ? "倒序" : "正序"}
+              </button>
+            )}
+          </div>
         </div>
         {chapters.length === 0 ? (
           <div className="px-4 pb-5 text-sm text-[var(--ux-ink-2)] md:px-5">
@@ -805,7 +860,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                   <button
                     key={ch.idx}
                     type="button"
-                    onClick={() => navigate(`/read/${book.id}?chapter=${ch.idx}`)}
+                    onClick={() => { setCatalogStart(ch.idx); setCatalogOpen(true); }}
                     className={cn(
                       "flex w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-[13.5px] last:border-0",
                       active ? "font-semibold text-[var(--ux-accent)]" : "text-[var(--ux-ink)] hover:text-[var(--ux-accent)]",
@@ -830,7 +885,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigate(`/read/${book.id}?toc=1`)}
+                  onClick={() => { setCatalogStart(hasStarted ? book.currentChapterIdx : 0); setCatalogOpen(true); }}
                   className="py-3 text-xs font-semibold text-[var(--ux-accent)] hover:bg-[var(--ux-surface-2)]"
                 >
                   打开完整目录
@@ -890,119 +945,184 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         open={sourceOpen}
         onClose={() => {
           setSourceOpen(false);
-          setSourceResults(null);
         }}
         title="换源"
-        description={sourceResults ? `在「${sourceResults.sourceName}」中查找《${book.name}》` : "优先使用已缓存过的书源；选择新书源会先搜索同名书籍"}
+        description={
+          sourceSearchMode && searchedQuery
+            ? `在已启用书源中搜索《${searchedQuery}》`
+            : cachedCandidates.length > 0
+              ? "上次搜索结果 · 点击预览目录和试读"
+              : "先查看目录和试读，确认后再换源"
+        }
       >
-        {switching ? (
-          <div className="flex flex-col items-center py-10 text-center">
-            <Loader2 className="h-6 w-6 animate-spin text-[var(--ux-accent)]" />
-            <p className="mt-3 text-sm text-[var(--ux-ink-2)]">正在迁移到新书源并拉取目录…</p>
-          </div>
-        ) : sourceResults ? (
-          <div className="flex flex-col gap-2">
-            <button
-              type="button"
-              onClick={() => setSourceResults(null)}
-              className="self-start text-xs font-medium text-[var(--ux-accent)]"
-            >
-              ← 返回书源列表
-            </button>
-            {sourceSearching ? (
-              <div className="flex items-center gap-2 py-8 text-sm text-[var(--ux-ink-2)]">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                正在搜索…
-              </div>
-            ) : sourceResults.items.length === 0 ? (
-              <p className="py-8 text-center text-sm text-[var(--ux-ink-2)]">没有搜到同名书籍</p>
-            ) : (
-              sourceResults.items.map((it) => (
-                <button
-                  key={`${it.sourceId}|${it.bookUrl}`}
-                  type="button"
-                  onClick={() => void chooseSwitchResult(it)}
-                  className="flex items-center gap-3 rounded-[16px] bg-[var(--ux-surface-2)] p-2.5 text-left"
-                >
-                  <BookCover cover={it.cover} name={it.name} className="cover-frame h-[62px] w-[46px] shrink-0" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium text-[var(--ux-ink)]">{it.name}</span>
-                    <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">{it.author || "未知作者"}</span>
-                    <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">{it.lastChapter || "—"}</span>
-                  </span>
+        {sourceSearchMode ? (
+          <div className="flex flex-col gap-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setSourceSearchMode(false)}
+                className="self-start text-xs font-medium text-[var(--ux-accent)]"
+              >
+                ← 返回
+              </button>
+              <span className="text-[11px] text-[var(--ux-ink-3)]">与搜索页相同的全部已启用书源检索</span>
+            </div>
+            <div className="flex h-11 items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] pl-3.5 pr-1.5 focus-within:border-[var(--ux-accent)]">
+              <input
+                autoFocus
+                aria-label="换源搜索书名"
+                value={sourceKeyword}
+                onChange={(e) => editSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) startSwitchSearch();
+                }}
+                placeholder="输入完整书名或作者"
+                className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ux-ink-3)]"
+              />
+              {sourceKeyword && (
+                <button type="button" aria-label="清空换源搜索" onClick={() => editSearch("")} className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)]">
+                  <X className="h-4 w-4" />
                 </button>
-              ))
+              )}
+              <button
+                type="button"
+                aria-label="搜索换源"
+                onClick={() => startSwitchSearch()}
+                disabled={searchingSources || !sourceKeyword.trim()}
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-[var(--ux-accent)] text-[var(--ux-on-accent)] disabled:opacity-40"
+              >
+                {searchingSources ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-4 w-4" />}
+              </button>
+            </div>
+            {searchingSources && (
+              <div className="flex items-center gap-3 rounded-[18px] border border-[var(--ux-line)] px-4 py-3">
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--ux-accent)]" />
+                <p role="status" className="text-[13px] text-[var(--ux-ink-2)]">正在搜索书源 · 已完成 <span className="tabular-nums">{searchCompleted}/{searchTotal || "…"}</span></p>
+              </div>
+            )}
+            {sourceSearchError && <p role="alert" className="p-4 text-sm text-[var(--ux-danger)]">搜索失败，{sourceSearchError}</p>}
+            {!searchingSources && !sourceSearchError && searchedQuery && (
+              <>
+                {switchPendingVerification.length > 0 && (
+                  <details className="rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs">
+                    <summary className="cursor-pointer py-1">有 {switchPendingVerification.length} 个书源需要验证</summary>
+                    {switchPendingVerification.map((t) => (
+                      <div key={t.sourceId} className="flex items-center justify-between gap-3 py-2">
+                        <span className="min-w-0 break-all">{t.sourceName}</span>
+                        <button type="button" className="shrink-0 rounded-xl bg-[var(--ux-surface)] px-3 py-2 disabled:opacity-60"
+                          disabled={!!retryingSource} onClick={() => void retrySource(t.sourceId)}>
+                          {retryingSource === t.sourceId ? "正在重试…" : "验证并重试"}
+                        </button>
+                      </div>
+                    ))}
+                  </details>
+                )}
+                {sourceTimings.length > 0 && (
+                  <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-0.5">
+                    {switchTimings.map((t) => (
+                      <span key={t.sourceId} title={t.error ? `失败：${t.error}` : `返回 ${t.count} 条`}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]">
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: t.error ? "var(--ux-danger)" : "var(--ux-mint)" }} />
+                        <span>{t.sourceName}</span>
+                        <span className="tabular-nums opacity-75">{t.error ? "失败" : `${t.ms}ms`}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <p className="px-1 text-xs font-semibold text-[var(--ux-ink-2)]">
+                  已完成 {switchTimings.length}/{Math.max(switchTimings.length, otherSources.length)} 个其他书源 · {switchItems.length} 条结果
+                </p>
+                {switchItems.length === 0 ? (
+                  <div className="py-8 text-center">
+                    <p className="text-sm text-[var(--ux-ink)]">没有找到可换源的「{searchedQuery}」</p>
+                    <p className="mt-1.5 text-xs text-[var(--ux-ink-2)]">可尝试修改书名，或返回检查书源是否启用。</p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {switchItems.map((it) => (
+                      <button
+                        key={`${it.sourceId}|${it.bookUrl}`}
+                        type="button"
+                        onClick={() => chooseSwitchResult(it)}
+                        className="flex items-center gap-3 rounded-[16px] bg-[var(--ux-surface-2)] p-2.5 text-left transition-colors hover:bg-[var(--ux-accent-soft)]"
+                      >
+                        <BookCover cover={it.cover} name={it.name} className="cover-frame h-[62px] w-[46px] shrink-0" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium text-[var(--ux-ink)]">{it.name}</span>
+                          <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">{it.author || "未知作者"} · {it.sourceName}</span>
+                          <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">{it.lastChapter || "—"}</span>
+                        </span>
+                        <span className="shrink-0 text-xs font-medium text-[var(--ux-accent)]">预览换源 ›</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </div>
         ) : (
-          <div className="flex flex-col gap-2">
-            {otherSources.length === 0 && (
+          <div className="flex flex-col gap-2.5">
+            {otherSources.length === 0 ? (
               <p className="py-6 text-center text-sm text-[var(--ux-ink-2)]">
                 没有其他已启用的书源可选，请先到「书源」页导入并启用更多书源。
               </p>
-            )}
-            {otherSources.length > 0 && (
+            ) : (
               <>
                 {cachedCandidates.length > 0 && (
-                  <div className="mb-1">
+                  <div>
                     <p className="mb-1.5 px-1 text-[11px] font-semibold text-[var(--ux-ink-2)]">上次搜索结果</p>
                     <div className="flex flex-col gap-1.5">
                       {cachedCandidates.map((it) => (
                         <button
                           key={`${it.sourceId}|${it.bookUrl}`}
                           type="button"
-                          onClick={() => void chooseSwitchResult(it)}
+                          onClick={() => chooseSwitchResult(it)}
                           className="flex items-center gap-3 rounded-[16px] bg-[var(--ux-accent-soft)] p-2.5 text-left"
                         >
                           <BookCover cover={it.cover} name={it.name} className="cover-frame h-[56px] w-[42px] shrink-0" />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-sm font-medium text-[var(--ux-ink)]">{it.name}</span>
-                            <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">
-                              {it.sourceName} · {it.author || "未知作者"}
-                            </span>
+                            <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-2)]">{it.sourceName} · {it.author || "未知作者"}</span>
                             <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">{it.lastChapter || "—"}</span>
                           </span>
-                          <span className="shrink-0 rounded-full bg-[var(--ux-accent)] px-2.5 py-1 text-[10px] font-medium text-[var(--ux-on-accent)]">切换</span>
+                          <span className="shrink-0 rounded-full bg-[var(--ux-accent)] px-2.5 py-1 text-[10px] font-medium text-[var(--ux-on-accent)]">预览切换</span>
                         </button>
                       ))}
                     </div>
                   </div>
                 )}
-                <p className="px-1 text-[11px] font-semibold text-[var(--ux-ink-2)]">
-                  {cachedCandidates.length > 0 ? "其他书源（点击搜索同名书）" : "选择书源搜索同名书"}
+                <button
+                  type="button"
+                  onClick={() => startSwitchSearch(book.name)}
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] text-sm font-semibold text-[var(--ux-accent)] transition-transform active:scale-[0.98]"
+                >
+                  <SearchIcon className="h-4 w-4" />
+                  重新搜索
+                </button>
+                <p className="px-3 text-center text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                  直接搜索全部已启用书源，可修改书名，结果先查看目录和试读再确认换源。
                 </p>
-                {otherSources
-                  .filter((s) => !switchCache[s.id])
-                  .map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => void pickSource({ id: s.id, name: s.name })}
-                      className="flex items-center justify-between gap-3 rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left"
-                    >
-                      <span className="min-w-0">
-                        <span className="block truncate text-sm font-medium text-[var(--ux-ink)]">{s.name}</span>
-                        <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">尚未缓存结果 · 点击搜索</span>
-                      </span>
-                      <ChevronDown className="h-4 w-4 shrink-0 -rotate-90 text-[var(--ux-ink-3)]" />
-                    </button>
-                  ))}
               </>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setSourceOpen(false);
-                navigate(`/search?q=${encodeURIComponent(book.name)}&run=1`);
-              }}
-              className="mt-2 inline-flex h-11 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] text-sm font-medium text-[var(--ux-accent)]"
-            >
-              <RefreshCw className="h-4 w-4" />
-              重新搜索
-            </button>
           </div>
         )}
       </Sheet>
+      {sourceOpen && candidate && <SourcePreviewSheet
+        key={candidate.sourceId + candidate.bookUrl} item={candidate} book={book}
+        bookmarks={bookmarks} onConfirmed={switched}
+        backLabel={sourceSearchMode && searchedQuery ? "返回搜索结果" : "返回书源列表"} />}
+
+      <CatalogPreviewSheet
+        open={catalogOpen}
+        onClose={() => setCatalogOpen(false)}
+        bookName={book.name}
+        sourceName={book.sourceName}
+        author={book.author}
+        bookId={book.id}
+        currentIdx={book.currentChapterIdx}
+        startIdx={catalogStart}
+        closeLabel="返回书籍详情"
+      />
 
       <ConfirmDialog
         open={removeOpen}

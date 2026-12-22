@@ -52,6 +52,17 @@ if ($Target -ne 'arm64') {
 }
 if ($Target -eq 'exe') { return }
 
+# QuickJS uses bindgen for Android. Use the NDK headers and the host libclang.
+if (!$env:LIBCLANG_PATH) {
+    $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($clang -and (Test-Path (Join-Path (Split-Path $clang.Source) 'libclang.dll'))) {
+        $env:LIBCLANG_PATH = Split-Path $clang.Source
+    }
+}
+$sysroot = Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\sysroot'
+$sysroot = $sysroot.Replace('\','/')
+$env:BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = "--target=aarch64-linux-android24 --sysroot=""$sysroot"""
+$env:BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android = "--target=x86_64-linux-android24 --sysroot=""$sysroot"""
 $tools = Join-Path $env:NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\bin'
 $env:TARGET_CC = Join-Path $tools 'aarch64-linux-android24-clang.cmd'
 $env:TARGET_CXX = Join-Path $tools 'aarch64-linux-android24-clang++.cmd'

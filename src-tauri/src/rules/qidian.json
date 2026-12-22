@@ -1,0 +1,31 @@
+{
+  "ruleSearch": {
+    "author": "@css:div > div > p@text",
+    "bookList": "@css:.y-list__item > a[data-bid]",
+    "bookUrl": "@css:a[data-bid]@data-bid##^([0-9]+)$##/book/$1/",
+    "coverUrl": "@css:img@data-src",
+    "intro": "@css:h2 + p@text",
+    "kind": "@css:div > div > div > p:first-child@text",
+    "name": "@css:h2@text",
+    "wordCount": "@css:div > div > div > p:nth-child(3)@text"
+  },
+  "ruleBookInfo": {
+    "author": "@css:meta[property=\"og:novel:author\"]@content",
+    "coverUrl": "@css:meta[property=\"og:image\"]@content",
+    "intro": "@css:meta[property=\"og:description\"]@content",
+    "kind": "@css:meta[property=\"og:novel:category\"]@content",
+    "lastChapter": "@css:meta[property=\"og:novel:latest_chapter_name\"]@content",
+    "name": "@css:meta[property=\"og:novel:book_name\"]@content",
+    "tocUrl": "@css:a.detail__chapters-catalog[href]@href",
+    "wordCount": "@css:.novelbook__honorinfo .rank:contains(字)@text"
+  },
+  "ruleToc": {
+    "chapterList": "@css:.y-list__item a[data-cid][href]",
+    "chapterName": "@css:h2@text",
+    "chapterUrl": "href"
+  },
+  "ruleContent": {
+    "content": "@css:main.content > p@textNodes",
+    "title": "@css:h1.title@text"
+  }
+}

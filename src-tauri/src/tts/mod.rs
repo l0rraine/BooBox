@@ -190,7 +190,7 @@ fn partial_bytes(root: &Path, spec: &ModelSpec) -> u64 {
 
 /// onnxruntime 动态库候选位置。Android 上是打包进 APK 的 `libonnxruntime.so`
 /// （系统链接器会从 native library 目录解析裸文件名）；桌面端按环境变量、
-/// 程序目录、本机 tts-lab 的 venv 依次尝试。
+/// 程序目录和系统运行库路径依次尝试。
 fn ort_candidates() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Ok(v) = std::env::var("ORT_DYLIB") {
@@ -208,10 +208,7 @@ fn ort_candidates() -> Vec<String> {
                 out.push(dir.join("onnxruntime.dll").to_string_lossy().to_string());
             }
         }
-        out.push(
-            r"D:\work\tts-test\.venv-dml\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"
-                .to_string(),
-        );
+        out.push("onnxruntime.dll".to_string());
     } else {
         out.push("libonnxruntime.so".to_string());
     }
@@ -235,40 +232,12 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-/// 诊断用：分段复现 ort 内部 load_dylib 的步骤，打印每一步耗时。
-/// 目的是定位到底是 dlopen、dlsym 还是 OrtGetApiBase 本身挂住。
-fn probe_dylib(path: &str) {
-    let t = std::time::Instant::now();
-    let exe = std::env::current_exe();
-    println!("[tts] probe current_exe {:?} -> {:?}", t.elapsed(), exe.as_ref().map(|p| p.display().to_string()));
-    let t = std::time::Instant::now();
-    match unsafe { libloading::Library::new(path) } {
-        Ok(lib) => {
-            println!("[tts] probe dlopen {path} {:?}", t.elapsed());
-            let t = std::time::Instant::now();
-            let sym = unsafe {
-                lib.get::<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase>(b"OrtGetApiBase")
-            };
-            match sym {
-                Ok(f) => {
-                    println!("[tts] probe dlsym 0x{:x} {:?}", *f as usize, t.elapsed());
-                    let t = std::time::Instant::now();
-                    let api = unsafe { f() };
-                    println!("[tts] probe OrtGetApiBase() {:?} null={}", t.elapsed(), api.is_null());
-                    if !api.is_null() {
-                        let ga = unsafe { ((*api).GetApi) as usize };
-                        let gv = unsafe { ((*api).GetVersionString) as usize };
-                        println!("[tts] probe base=0x{:x} GetApi=0x{:x} GetVersionString=0x{:x}", api as usize, ga, gv);
-                        let t = std::time::Instant::now();
-                        let p = unsafe { ((*api).GetApi)(ort::sys::ORT_API_VERSION) };
-                        println!("[tts] probe GetApi({}) {:?} null={}", ort::sys::ORT_API_VERSION, t.elapsed(), p.is_null());
-                    }
-                }
-                Err(e) => println!("[tts] probe dlsym err: {e}"),
-            }
-        }
-        Err(e) => println!("[tts] probe dlopen err: {e}"),
-    }
+
+#[test]
+#[ignore = "requires the deployment runtime selected by ORT_DYLIB"]
+fn deployment_runtime_loads() {
+    ensure_ort().unwrap();
+    let _ = ort::api();
 }
 
 /// 绕开 `ort::init_from` 自己注入 OrtApi。
@@ -289,7 +258,7 @@ fn inject_ort_api(cand: &str) -> Result<(), String> {
     let api_ptr = unsafe { ((*base).GetApi)(ort::sys::ORT_API_VERSION) };
     if api_ptr.is_null() {
         return Err(format!(
-            "该 libonnxruntime.so 不支持 API 版本 {}（版本过旧）",
+            "该 ONNX Runtime 不支持 API 版本 {}（版本过旧）",
             ort::sys::ORT_API_VERSION
         ));
     }
@@ -304,20 +273,9 @@ fn inject_ort_api(cand: &str) -> Result<(), String> {
 /// 尝试加载一个动态库；除了 Err 还会把内部 panic 转成错误文本，
 /// 否则 panic 会让命令永远不返回，前端一直停在“准备中”。
 fn try_init_ort(cand: &str) -> Result<(), String> {
-    probe_dylib(cand);
-    match inject_ort_api(cand) {
-        Ok(()) => return Ok(()),
-        Err(e) => println!("[tts] inject_ort_api 失败：{e}，回退 ort::init_from"),
-    }
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ort::init_from(cand)));
-    std::panic::set_hook(hook);
-    match r {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(p) => Err(format!("panic: {}", panic_text(p))),
-    }
+    // Only load once. Unloading a probe DLL can block Windows loader cleanup.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inject_ort_api(cand)))
+        .map_err(|p| format!("panic: {}", panic_text(p)))?
 }
 
 pub fn ensure_ort() -> Result<(), String> {
@@ -355,8 +313,8 @@ pub fn ensure_ort() -> Result<(), String> {
                 Err(_) => {
                     println!("[tts] ensure_ort: 超时 {}s", ORT_INIT_TIMEOUT_SECS);
                     Err(format!(
-                        "ONNX Runtime 初始化超过 {} 秒仍未返回：libonnxruntime.so 很可能与这台设备的 CPU 不兼容（ABI 不符），本地朗读无法使用",
-                        ORT_INIT_TIMEOUT_SECS
+                        "ONNX Runtime 初始化超过 {} 秒仍未返回：请检查运行库 {} 的版本和依赖",
+                        ORT_INIT_TIMEOUT_SECS, ort_candidates().join(" / ")
                     ))
                 }
             }

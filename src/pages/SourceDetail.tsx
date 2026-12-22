@@ -1,15 +1,18 @@
-import {deleteWord,keywordFor,lastTest,useTests,verifySource} from "@/store/sourceTests";
+import {selectWord,deleteWord,keywordFor,lastTest,useTests,verifySource} from "@/store/sourceTests";
 import {repairPrompt} from "@/lib/repairPrompt";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
-  AlertCircle,
+  ScrollText, Copy, Pencil, Plus, AlertCircle,
   ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
   Loader2,
+  Minus,
   Play,
+  RefreshCw,
+  Settings2,
   ShieldCheck,
   Trash2,
   XCircle,
@@ -19,7 +22,10 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { LoginDialog, isGuangyuSource } from "@/components/LoginDialog";
 import { Switch } from "@/components/ui/controls";
 import { Sheet, PromptSheet } from "@/components/ui/sheet";
+import { SourceStatusIcon } from "@/components/SourceStatus";
 import { api } from "@/lib/api";
+import { truncateTestWord, verifyButtonLabel, verifyResultLabel } from "@/lib/sourceTestLabels";
+import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
@@ -32,19 +38,69 @@ const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "off", label: "禁用" },
 ];
 
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return url;
+function testStageRows(stages: string[]) {
+  const rows: { key: string; label: string; pending: boolean }[] = [];
+  for (const stage of stages) {
+    if (/^\d+\/\d+\s+/.test(stage)) {
+      rows.push({ key: `stage-${rows.length}`, label: stage.replace(/^\d+\/\d+\s+/, ""), pending: true });
+    } else if (stage === "等待人机验证") {
+      rows.push({ key: `stage-${rows.length}`, label: "人机验证", pending: true });
+    }
   }
+  if (rows.length === 0) rows.push({ key: "stage-0", label: "开始校验", pending: true });
+  return rows.map((row, index) => ({ ...row, pending: index === rows.length - 1 }));
 }
+
+function runningTestLabel(stage: string) {
+  if (stage === "等待人机验证") return "正在验证…";
+  if (stage.includes("搜索")) return "正在搜索…";
+  if (stage.includes("详情")) return "正在获取详情…";
+  if (stage.includes("目录")) return "正在获取目录…";
+  if (stage.includes("正文")) return "正在获取正文…";
+  return "正在校验…";
+}
+
+function TestLogRow({
+  label, ok = false, pending = false, ms, message, details = [],
+}: {
+  label: string;
+  ok?: boolean;
+  pending?: boolean;
+  ms?: number | null;
+  message?: string;
+  details?: string[];
+}) {
+  return (
+    <div data-log-step={label} className="flex items-start gap-2.5">
+      {pending ? (
+        <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-[var(--ux-accent)]" />
+      ) : ok ? (
+        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-mint)]" />
+      ) : (
+        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-danger)]" />
+      )}
+      <div className="min-w-0 flex-1">
+        <p className="flex items-center gap-2 text-xs font-medium text-[var(--ux-ink)]">
+          {label}
+          {ms != null && <span className="text-[10px] font-normal tabular-nums text-[var(--ux-ink-3)]">{formatMs(ms)}</span>}
+        </p>
+        {message && <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{message}</p>}
+        {details.slice(0, 3).map((detail, index) => (
+          <p key={index} className="mt-0.5 [overflow-wrap:anywhere] text-[11px] text-[var(--ux-ink-3)]">{detail}</p>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+
 
 export function SourceDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
   const settings = useAppStore((s) => s.settings);
+  const persistSettings = useAppStore(s => s.persistSettings);
   const sources = useAppStore((s) => s.sources);
   const books = useAppStore((s) => s.books);
   const refreshSources = useAppStore((s) => s.refreshSources);
@@ -54,10 +110,14 @@ export function SourceDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [keyword, setKeyword] = useState(()=>keywordFor(id ?? ""));
+  const [managing,setManaging] = useState(false);
+  const [draft,setDraft] = useState<string|null>(null);
   const [choices,setChoices] = useState(false);
   const [expanded,setExpanded] = useState(false);
-  const {words,total,manual} = useTests();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const {words,total,manual,activeId,stages} = useTests();
   const [testing, setTesting] = useState(false);
+  const [timeoutBusy, setTimeoutBusy] = useState(false);
   const [testRes, setTestRes] = useState<SourceTestResult | null>(null);
   const [showRules, setShowRules] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -70,6 +130,8 @@ export function SourceDetailPage() {
   const [selectedBookIds, setSelectedBookIds] = useState<Set<string>>(new Set());
   const [targetSourceId, setTargetSourceId] = useState("");
   const [batchBusy, setBatchBusy] = useState(false);
+  const [batchMode, setBatchMode] = useState<"toc" | "source">("toc");
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
 
   const shelfBooks = useMemo(
     () => (source ? books.filter((b) => b.sourceId === source.id) : []),
@@ -96,11 +158,16 @@ export function SourceDetailPage() {
   }, [id]);
 
   useEffect(() => {
-    setExpanded(false); setKeyword(keywordFor(id ?? "")); setTestRes(null);
+    setChoices(false); setExpanded(false); setKeyword(keywordFor(id ?? "")); setTestRes(null);
     void load();
   }, [load,id]);
+  useEffect(()=>{ if (id && activeId===id) setExpanded(true); },[id,activeId]);
   const live = sources.find(s=>s.id===id);
-  useEffect(()=>{if(live && !testing && live.testOk!==null) {setSource(prev=>prev ? {...prev,testOk:live.testOk,testMsg:live.testMsg}:prev);setTestRes(lastTest(live));}},[live,testing]);
+  useEffect(() => {
+    if (!live || testing) return;
+    setSource(live);
+    setTestRes(lastTest(live));
+  }, [live, testing]);
 
   const toggleEnabled = async (enabled: boolean) => {
     if (!source) return;
@@ -116,6 +183,7 @@ export function SourceDetailPage() {
 
   const runTest = async () => {
     if (!source) return;
+    if (!keyword) { setManaging(false); setChoices(true); setDraft(""); return; }
     setExpanded(true); setChoices(false);
     setTesting(true);
     setTestRes(null);
@@ -124,17 +192,23 @@ export function SourceDetailPage() {
       setKeyword(word);
       const res = await verifySource(source.id,word);
       setTestRes(res);
-      if (res.ok) toast.success("书源搜索可用", res.summary);
-      else toast.error("书源搜索异常", res.summary);
-      await load();
-      await refreshSources();
+      if (res.ok) toast.success(verifyResultLabel(res.keyword, true), res.summary);
+      else toast.error(verifyResultLabel(res.keyword, false), res.summary);
+      void refreshSources().catch(e=>console.warn("刷新书源失败",e));
     } catch (e) {
       const summary = cleanError(e);
       setTestRes({ ok:false, keyword, summary, totalMs:0, steps:[], sampleCover:null, sampleAuthor:null, sampleIntro:null, chapterSample:null });
-      toast.error("检测失败", summary);
+      toast.error("校验失败", summary);
     } finally {
       setTesting(false);
     }
+  };
+
+  const chooseKeyword = (word: string) => {
+    if (!source) return;
+    selectWord(source.id, word);
+    setKeyword(word);
+    if (testRes?.keyword !== word) setTestRes(null);
   };
 
   const changeGuard = async (mode: GuardMode) => {
@@ -152,6 +226,21 @@ export function SourceDetailPage() {
     }
   };
 
+  const changeTimeout = async (ms: number | undefined) => {
+    if (!source || ms === undefined || timeoutBusy) return;
+    const systemTimeout = settings.timeoutMs ?? 30000;
+    setTimeoutBusy(true);
+    try {
+      const next = await api.setSourceTimeout(source.id, ms === systemTimeout ? null : ms);
+      setSource(next);
+      await refreshSources();
+    } catch (e) {
+      toast.error("超时设置保存失败", cleanError(e));
+    } finally {
+      setTimeoutBusy(false);
+    }
+  };
+
   const openBatch = () => {
     if (shelfBooks.length === 0) {
       toast.info("该书源下暂无书架书籍");
@@ -159,6 +248,8 @@ export function SourceDetailPage() {
     }
     setSelectedBookIds(new Set(shelfBooks.map((b) => b.id)));
     setTargetSourceId(otherSources[0]?.id ?? "");
+    setBatchMode("toc");
+    setBatchProgress(null);
     setBooksOpen(true);
   };
 
@@ -187,6 +278,38 @@ export function SourceDetailPage() {
       toast.error("批量换源失败", cleanError(e));
     } finally {
       setBatchBusy(false);
+    }
+  };
+
+  const runBatchRefresh = async () => {
+    if (!source || selectedBookIds.size === 0) return;
+    setBatchBusy(true);
+    setBatchProgress(null);
+    try {
+      const res = await api.refreshBooks([...selectedBookIds], true, (event) => {
+        if (event.phase === "start" || event.phase === "progress") {
+          setBatchProgress({ done: event.done, total: event.total });
+        }
+      });
+      await refreshBookshelf();
+      if (res.failed.length > 0) {
+        setSelectedBookIds(new Set(res.failed.map((item) => item.bookId)));
+        toast.error(
+          `有 ${res.failed.length} 本目录更新失败`,
+          res.failed.slice(0, 2).map((item) => `${item.name}：${item.error}`).join("；"),
+        );
+      } else {
+        toast.success(
+          `已更新 ${res.refreshed} 本书的目录`,
+          `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`,
+        );
+        setBooksOpen(false);
+      }
+    } catch (e) {
+      toast.error("批量更新目录失败", cleanError(e));
+    } finally {
+      setBatchBusy(false);
+      setBatchProgress(null);
     }
   };
 
@@ -245,10 +368,28 @@ export function SourceDetailPage() {
       ["搜索列表", rule.search?.list],
       ["书名规则", fmtField(rule.search?.name)],
       ["正文规则", fmtField(rule.content?.content)],
+      ["脚本处理", rule.scripts ? "QuickJS · " + Object.keys(rule.scripts.fields).length + " 个字段" : undefined],
+      ["正文获取", rule.frontGuard ? "专用适配" : rule.content?.render
+        ? '动态网页 · ' + (rule.content.render.waitFor || rule.content.content.expr) +
+          (rule.content.render.autoScroll ? ' · 自动滚动' : '') : "静态请求"],
       ["目录列表", rule.toc?.list],
       ["章节名规则", fmtField(rule.toc?.name)],
     ] as [string, string | undefined][]
   ).filter(([, v]) => Boolean(v)) as [string, string][];
+
+  const runningTest = testing || activeId === source.id;
+  const runningLabel = runningTestLabel(stages.at(-1) ?? "");
+  const shownResult = testRes ?? lastTest(source);
+  const settledOk = shownResult?.ok ?? source.testOk;
+  const settledWord = shownResult?.keyword || keyword;
+  const failureResult = !runningTest && shownResult && !shownResult.ok ? shownResult : null;
+  const systemTimeout = settings.timeoutMs ?? 30000;
+  const timeoutValue = source.rule.timeoutMs ?? systemTimeout;
+  const timeoutValues = [...new Set([...storageSteps.timeoutMs, systemTimeout, timeoutValue])].sort((a, b) => a - b);
+  const timeoutIndex = timeoutValues.indexOf(timeoutValue);
+  const previousTimeout = timeoutIndex > 0 ? timeoutValues[timeoutIndex - 1] : undefined;
+  const nextTimeout = timeoutIndex < timeoutValues.length - 1 ? timeoutValues[timeoutIndex + 1] : undefined;
+  const sameTimeoutAsSystem = timeoutValue === systemTimeout;
 
   return (
     <div className="page-enter mx-auto max-w-2xl">
@@ -265,134 +406,178 @@ export function SourceDetailPage() {
       <section className="paper-card p-5 md:p-6">
         <div className="space-y-3">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="w-full min-w-0 [overflow-wrap:anywhere] text-[19px] font-semibold tracking-tight text-[var(--ux-ink)]">{source.name}</h1>
-              <button className="text-xs text-[var(--ux-accent)]" onClick={() => setNewName(source.name)}>改名</button>
-              {source.testOk === true ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-mint)]">
-                  <CheckCircle2 className="h-3 w-3" />
-                  搜索可用
+            <div className="flex items-center gap-2">
+              <h1 title={source.name} className="min-w-0 truncate text-[19px] font-semibold tracking-tight text-[var(--ux-ink)]">{source.name}</h1>
+              <button aria-label="改名" title="改名" className="grid size-10 shrink-0 place-items-center text-[var(--ux-ink-2)]" onClick={() => setNewName(source.name)}><Pencil size={16}/></button>
+              {runningTest ? (
+                <span data-source-status="running" aria-live="polite" className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--ux-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-accent)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {runningLabel}
                 </span>
-              ) : source.testOk === false ? (
-                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-danger)]">
-                  <XCircle className="h-3 w-3" />
-                  搜索异常
+              ) : settledOk === true ? (
+                <span data-source-status="passed" title={settledWord ? `使用 ${settledWord} 校验通过` : undefined} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-mint-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-mint)]">
+                  <CheckCircle2 className="h-3 w-3" />
+                  {verifyResultLabel(settledWord, true)}
+                </span>
+              ) : settledOk === false ? (
+                <span data-source-status="failed" title={settledWord ? `使用 ${settledWord} 校验失败` : undefined} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-danger-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-danger)]">
+                  <SourceStatusIcon passed={false} className="h-3 w-3" />
+                  {verifyResultLabel(settledWord, false)}
                 </span>
               ) : (
-                <span className="shrink-0 rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-3)]">未检测</span>
+                <span data-source-status="untested" className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-warn-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-warn)]">
+                  <SourceStatusIcon passed={false} className="h-3 w-3" />
+                  未检测
+                </span>
               )}
             </div>
-            <p className="mt-1 truncate text-xs text-[var(--ux-ink-2)]">{hostOf(source.url)}</p>
-            <p className="mt-0.5 text-[11px] text-[var(--ux-ink-3)]">
-              导入于 {new Date(source.createdAt).toLocaleString()} · {rule.format || "未知"}
-              {source.testMsg ? ` · ${source.testMsg}` : ""}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <Switch checked={source.enabled} onCheckedChange={(v) => void toggleEnabled(v)} />
-            <span className="text-[11px] text-[var(--ux-ink-3)]">{source.enabled ? "已启用" : "已停用"}</span>
+            {failureResult && (
+              <button
+                type="button"
+                onClick={() => {
+                  void copyText(repairPrompt(source, failureResult))
+                    .then(() => toast.success("已复制完整修复提示词", "分享前请检查规则内是否还有隐私信息"))
+                    .catch((e) => toast.error("复制失败", cleanError(e)));
+                }}
+                className="mt-1.5 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--ux-accent-soft)] px-3 text-[11px] font-medium text-[var(--ux-accent)] transition-colors hover:bg-[var(--ux-accent)] hover:text-[var(--ux-on-accent)]"
+              >
+                <Copy className="h-3 w-3" />
+                复制修复提示词
+              </button>
+            )}
+            <div className="flex items-center gap-2 text-xs text-[var(--ux-ink-2)]">
+              <span className="truncate" title={source.url}>{source.url.replace(/^https?:\/\//i,"").replace(/\/$/,"")}</span>
+              <button aria-label="复制地址" title="复制地址" className="grid size-10 shrink-0 place-items-center text-[var(--ux-accent)]" onClick={()=>void copyText(source.url).then(()=>toast.success("已复制地址")).catch(()=>toast.error("复制失败"))}><Copy size={16}/></button>
+              <span className="ml-auto flex shrink-0 items-center gap-2">{source.enabled ? "已启用" : "已停用"}
+                <Switch checked={source.enabled} onCheckedChange={(v) => void toggleEnabled(v)} />
+              </span>
+            </div>
+            <p className="text-[11px] text-[var(--ux-ink-3)]">导入于 {new Date(source.createdAt).toLocaleString()}</p>
           </div>
         </div>
 
-        <div className="mt-5 flex gap-2">
-          <input
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            onFocus={()=>setChoices(true)} placeholder="输入检测用书名"
-            className="h-11 min-w-0 flex-1 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-          />
-          <button aria-label="选择检测用书名" aria-expanded={choices} onClick={()=>setChoices(v=>!v)} className="px-2">▾</button>
+        {rule.scripts && <div className="mt-4 flex items-center justify-between gap-4 rounded-xl bg-[var(--ux-surface-2)] px-4 py-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium">允许脚本补充请求</p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+              仅为信任的书源开启。允许脚本向本站发送匿名 HTTPS GET，每页最多两次。覆盖同一书源后仍有效。
+            </p>
+          </div>
+          <Switch checked={!!settings.scriptGetSources?.includes(source.id)} onCheckedChange={enabled => {
+            const ids = new Set(settings.scriptGetSources ?? []);
+            if (enabled) ids.add(source.id); else ids.delete(source.id);
+            void persistSettings({scriptGetSources: [...ids]}).catch(e => toast.error("设置保存失败",cleanError(e)));
+          }}/>
+        </div>}
+
+        <div className="@container mt-5 flex min-w-0 items-center gap-1.5 whitespace-nowrap @min-[400px]:gap-3">
           <button
             type="button"
             disabled={testing || !!total || manual}
             onClick={() => void runTest()}
-            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50"
+            aria-label={keyword ? `使用 ${keyword} 校验` : "选择书名并校验"}
+            title={keyword ? `使用 ${keyword} 校验` : undefined}
+            className="inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-2.5 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[300px]:px-3.5 @min-[340px]:text-sm"
           >
-            {testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            {testing ? "检测中…" : "检测书源"}
+            {testing || activeId===source.id ? (
+              <>
+                <Loader2 className="hidden size-3.5 shrink-0 animate-spin @min-[280px]:block" />
+                <span className="truncate">校验中…</span>
+              </>
+            ) : (
+              <>
+                <Play className="hidden size-3.5 shrink-0 @min-[280px]:block" />
+                <span className="truncate">{verifyButtonLabel(keyword)}</span>
+              </>
+            )}
+          </button>
+          <button type="button"
+            aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}
+            className="inline-flex h-11 shrink-0 items-center gap-0.5 rounded-full border border-[var(--ux-line)] px-2 text-xs font-medium text-[var(--ux-ink-2)] aria-expanded:bg-[var(--ux-accent-soft)] aria-expanded:text-[var(--ux-accent)] @min-[320px]:px-3">
+            <ScrollText className="hidden @min-[320px]:block" size={14}/>查看日志
+            <ChevronDown size={13} className={expanded?"rotate-180":""}/>
           </button>
         </div>
 
-        {choices && <div className="mt-2 max-h-44 overflow-y-auto rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm">
-          {words.map(w=><div key={w} className="flex items-center gap-2">
-            <button className="min-w-0 flex-1 truncate py-3 text-left" onClick={()=>{setKeyword(w);setChoices(false);}}>{w}</button>
-            <button aria-label={"删除"+w} className="p-2" onClick={()=>{deleteWord(w);if(keyword===w)setKeyword(keywordFor(source.id));}}>×</button>
-          </div>)}
-          {!words.length && <p className="py-3">输入书名并检测后会保存在这里</p>}
-        </div>}
-        {testRes && <button className="mt-3 w-full text-left text-xs" aria-expanded={expanded} onClick={()=>setExpanded(v=>!v)}>
-          {expanded?"收起":"展开"}检测过程 · {testRes.keyword} {expanded?"▴":"▾"}</button>}
-        {testRes && expanded && (
-          <div className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
+        <Sheet open={choices} title="检测书名" onClose={()=>setChoices(false)}>
+          <div className="flex items-center gap-3 text-sm">
+            <span className="mr-auto text-[var(--ux-ink-2)]">{managing?"点击书名即可删除":"历史书名 · "+words.length}</span>
+            <button className="h-11 px-2 text-[var(--ux-accent)]" onClick={()=>{setDraft(null);setManaging(!managing);}}>{managing?"完成":"管理"}</button>
+            <button aria-label="添加书名" className="grid size-11 place-items-center rounded-full bg-[var(--ux-surface-2)]" onClick={()=>{setManaging(false);setDraft("");}}><Plus size={19}/></button>
+          </div>
+          {draft!==null && <form className="mt-3 flex gap-2" onSubmit={e=>{
+            e.preventDefault();
+            const word=draft.trim();
+            if(word){chooseKeyword(word);setChoices(false);setDraft(null);}
+          }}>
+            <input autoFocus aria-label="书名" placeholder="输入书名" value={draft} onChange={e=>setDraft(e.target.value)} className="h-11 min-w-0 flex-1 rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm"/>
+            <button disabled={!draft.trim()} className="px-3 text-sm text-[var(--ux-accent)] disabled:opacity-40">添加</button>
+          </form>}
+          <div className="mt-3 max-h-[48dvh] overflow-y-auto pb-3">
+            {words.map(w=><button key={w} className="flex min-h-12 w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
+              if(managing){deleteWord(w);if(keyword===w){setKeyword(keywordFor(source.id));setTestRes(null);}return;}
+              chooseKeyword(w);setChoices(false);
+            }}>
+              <span className="break-all">{w}</span>
+              {managing?<Trash2 className="shrink-0 text-[var(--ux-danger)]" size={16}/>:w===keyword?<Check className="shrink-0 text-[var(--ux-accent)]" size={18}/>:null}
+            </button>)}
+            {!words.length && <p className="py-5 text-center text-sm text-[var(--ux-ink-2)]">点击 ＋ 添加书名</p>}
+          </div>
+        </Sheet>
+
+        {expanded && (
+          <div data-test-log className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
             <div className="flex items-center justify-between gap-2">
-              <p className={cn("text-sm font-semibold", testRes.ok ? "text-[var(--ux-mint)]" : "text-[var(--ux-danger)]")}>
-                {testRes.ok ? "搜索可用" : "搜索异常"}
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                aria-expanded={choices}
+                title={keyword ? `当前检测书名：${keyword}` : "选择检测书名"}
+                onClick={() => { setManaging(false); setDraft(null); setChoices(true); }}
+                className="flex min-w-0 items-center gap-1 py-0.5 text-xs font-medium text-[var(--ux-ink-2)]"
+              >
+                <span className="shrink-0">检测书名</span>
+                <span className="truncate text-[var(--ux-accent)] underline decoration-dotted underline-offset-4">
+                  {truncateTestWord(keyword) || "选择书名"}
+                </span>
+                <ChevronDown className="shrink-0" size={13} />
+              </button>
+              {!runningTest && testRes && (
+                <span className="text-[11px] tabular-nums text-[var(--ux-ink-3)]">总耗时 {formatMs(testRes.totalMs)}</span>
+              )}
+            </div>
+            {!runningTest && !testRes ? (
+              <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                尚未校验，点击「{verifyButtonLabel(keyword)}」开始。
               </p>
-              <span className="text-[11px] tabular-nums text-[var(--ux-ink-3)]">总耗时 {formatMs(testRes.totalMs)}</span>
-            </div>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">{testRes.summary}</p>
-            <div className="mt-3 space-y-2">
-              {testRes.steps.map((st) => (
-                <div key={st.key} className="flex items-start gap-2.5">
-                  {st.ok ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-mint)]" />
-                  ) : (
-                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ux-danger)]" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-2 text-xs font-medium text-[var(--ux-ink)]">
-                      {st.label}
-                      <span className="text-[10px] font-normal tabular-nums text-[var(--ux-ink-3)]">{formatMs(st.ms)}</span>
-                    </p>
-                    <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{st.message}</p>
-                    {st.details.slice(0, 3).map((d, i) => (
-                      <p key={i} className="mt-0.5 truncate text-[10px] text-[var(--ux-ink-3)]">{d}</p>
-                    ))}
-                  </div>
+            ) : (
+              <>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                  {runningTest ? "正在按顺序检查搜索、详情、目录和正文" : testRes?.summary}
+                </p>
+                <div className="mt-3 space-y-2">
+                  {runningTest
+                    ? testStageRows(stages).map((row) => (
+                        <TestLogRow key={row.key} label={row.label} pending={row.pending} />
+                      ))
+                    : testRes?.steps.map((step) => (
+                        <TestLogRow
+                          key={step.key}
+                          label={step.label}
+                          ok={step.ok}
+                          ms={step.ms}
+                          message={step.message}
+                          details={step.details}
+                        />
+                      ))}
                 </div>
-              ))}
-            </div>
-            <RepairHelp source={source} result={testRes}/>
+              </>
+            )}
           </div>
         )}
       </section>
 
-      {/* 网站人机验证 */}
-      <section className="paper-card mt-4 p-5 md:p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <p className="flex items-center gap-2 text-[15px] font-semibold text-[var(--ux-ink)]">
-              <ShieldCheck className="h-4 w-4 text-[var(--ux-accent)]" />
-              网站人机验证
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              遇到验证码或滑块时的处理方式 ·
-              {mode === "inherit" ? `跟随全局（${globalLabel}）` : GUARD_MODES.find((m) => m.value === mode)?.label}
-            </p>
-          </div>
-        </div>
-        <div className="mt-4 grid grid-cols-4 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
-          {GUARD_MODES.map((m) => {
-            const active = mode === m.value;
-            return (
-              <button
-                key={m.value}
-                type="button"
-                disabled={guardBusy}
-                onClick={() => void changeGuard(m.value)}
-                className={cn(
-                  "h-9 rounded-full text-xs font-medium transition-colors",
-                  active ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "text-[var(--ux-ink-2)]",
-                )}
-              >
-                {m.label}
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* 书籍与登录 */}
+      {/* 该书源下的书籍 */}
       <section className="paper-card mt-4 overflow-hidden">
         <button
           type="button"
@@ -402,63 +587,142 @@ export function SourceDetailPage() {
           <span className="min-w-0">
             <span className="block text-[14px] font-medium text-[var(--ux-ink)]">该书源下的书籍</span>
             <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-              当前共 {shelfBooks.length} 本 · 可批量更换书源
+              当前共 {shelfBooks.length} 本 · 可批量更新目录、更换书源
             </span>
           </span>
           <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">
-            {shelfBooks.length > 0 ? "批量换源 ›" : "0 本"}
+            {shelfBooks.length > 0 ? "批量管理 ›" : "0 本"}
           </span>
-        </button>
-        <SourceLoginNotice raw={source.raw} />
-        <button
-          type="button"
-          onClick={() => setLoginOpen(true)}
-          className="flex w-full items-center justify-between gap-3 border-t border-[var(--ux-line)] px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)] md:px-6"
-        >
-          <span className="min-w-0">
-            <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
-            <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-              已保存 {(source.rule.cookies ?? []).length} 条会话凭证
-            </span>
-          </span>
-          <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">管理 ›</span>
         </button>
       </section>
 
-      {/* 规则摘要 */}
+      {/* 高级设置 */}
       <section className="paper-card mt-4 overflow-hidden">
         <button
           type="button"
-          onClick={() => setShowRules((v) => !v)}
-          className="flex w-full items-center justify-between px-5 py-4 text-left md:px-6"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left md:px-6"
         >
-          <span>
-            <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">规则摘要</span>
-            <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-              导入自 {rule.format || "未知格式"}
-              {source.raw && typeof source.raw === "object" && "bookSourceName" in (source.raw as object) ? " · 保留原始 Legado 规则" : ""}
+          <span className="flex min-w-0 items-center gap-3">
+            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[12px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]">
+              <Settings2 size={17} />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">高级设置</span>
+              <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">超时 · 人机验证 · 登录 · 规则</span>
             </span>
           </span>
-          <ChevronDown className={cn("h-4 w-4 text-[var(--ux-ink-3)] transition-transform", showRules && "rotate-180")} />
+          <ChevronDown className={cn("h-4 w-4 shrink-0 text-[var(--ux-ink-3)] transition-transform", advancedOpen && "rotate-180")} />
         </button>
-        {showRules && (
-          <div className="border-t border-[var(--ux-line)] px-5 py-3 md:px-6">
-            {ruleRows.length === 0 ? (
-              <p className="py-2 text-xs text-[var(--ux-ink-3)]">没有可展示的规则字段</p>
-            ) : (
-              <dl className="space-y-2.5">
-                {ruleRows.map(([k, v]) => (
-                  <div key={k} className="grid grid-cols-[72px_1fr] gap-3 text-xs">
-                    <dt className="text-[var(--ux-ink-3)]">{k}</dt>
-                    <dd className="break-all font-mono text-[11px] leading-relaxed text-[var(--ux-ink)]">{v}</dd>
-                  </div>
-                ))}
-              </dl>
+        {advancedOpen && (
+          <div className="border-t border-[var(--ux-line)]">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--ux-line)] px-5 py-3 md:px-6">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium text-[var(--ux-ink)]">请求超时</p>
+                <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-2)]">
+                  {sameTimeoutAsSystem ? `系统 ${timeoutLabel(systemTimeout)}` : `本书源 · 系统 ${timeoutLabel(systemTimeout)}`}
+                </p>
+              </div>
+              <div role="group" aria-label="请求超时" className="flex shrink-0 items-center rounded-xl bg-[var(--ux-surface-2)]">
+                <button
+                  type="button"
+                  aria-label="减少请求超时"
+                  disabled={timeoutBusy || previousTimeout === undefined}
+                  onClick={() => void changeTimeout(previousTimeout)}
+                  className="grid size-10 shrink-0 place-items-center rounded-xl text-[var(--ux-accent)] active:bg-[var(--ux-accent-soft)] disabled:opacity-30"
+                >
+                  <Minus size={16} />
+                </button>
+                <output className={cn("min-w-20 whitespace-nowrap px-1 text-center text-sm font-medium tabular-nums", sameTimeoutAsSystem ? "text-[var(--ux-ink-2)]" : "text-[var(--ux-ink)]")}>
+                  {sameTimeoutAsSystem ? "与系统相同" : timeoutLabel(timeoutValue)}
+                </output>
+                <button
+                  type="button"
+                  aria-label="增加请求超时"
+                  disabled={timeoutBusy || nextTimeout === undefined}
+                  onClick={() => void changeTimeout(nextTimeout)}
+                  className="grid size-10 shrink-0 place-items-center rounded-xl text-[var(--ux-accent)] active:bg-[var(--ux-accent-soft)] disabled:opacity-30"
+                >
+                  <Plus size={16} />
+                </button>
+              </div>
+            </div>
+            <div className="px-5 py-4 md:px-6">
+              <p className="flex items-center gap-2 text-[14px] font-semibold text-[var(--ux-ink)]">
+                <ShieldCheck className="h-4 w-4 text-[var(--ux-accent)]" />
+                网站人机验证
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                遇到验证码或滑块时的处理方式 ·
+                {mode === "inherit" ? `跟随全局（${globalLabel}）` : GUARD_MODES.find((m) => m.value === mode)?.label}
+              </p>
+              <div className="mt-4 grid grid-cols-4 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
+                {GUARD_MODES.map((m) => {
+                  const active = mode === m.value;
+                  return (
+                    <button
+                      key={m.value}
+                      type="button"
+                      disabled={guardBusy}
+                      onClick={() => void changeGuard(m.value)}
+                      className={cn(
+                        "h-9 rounded-full text-xs font-medium transition-colors",
+                        active ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "text-[var(--ux-ink-2)]",
+                      )}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <SourceLoginNotice raw={source.raw} />
+            <button
+              type="button"
+              onClick={() => setLoginOpen(true)}
+              className="flex w-full items-center justify-between gap-3 border-t border-[var(--ux-line)] px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)] md:px-6"
+            >
+              <span className="min-w-0">
+                <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
+                <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
+                  已保存 {(source.rule.cookies ?? []).length} 条会话凭证
+                </span>
+              </span>
+              <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">管理 ›</span>
+            </button>
+            <button
+              type="button"
+              aria-expanded={showRules}
+              onClick={() => setShowRules((v) => !v)}
+              className="flex w-full items-center justify-between border-t border-[var(--ux-line)] px-5 py-4 text-left md:px-6"
+            >
+              <span className="min-w-0">
+                <span className="block text-[14px] font-medium text-[var(--ux-ink)]">规则摘要</span>
+                <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">搜索、目录、正文与脚本规则</span>
+              </span>
+              <ChevronDown className={cn("h-4 w-4 shrink-0 text-[var(--ux-ink-3)] transition-transform", showRules && "rotate-180")} />
+            </button>
+            {showRules && (
+              <div className="border-t border-[var(--ux-line)] px-5 py-3 md:px-6">
+                {ruleRows.length === 0 ? (
+                  <p className="py-2 text-xs text-[var(--ux-ink-3)]">没有可展示的规则字段</p>
+                ) : (
+                  <dl className="space-y-2.5">
+                    {ruleRows.map(([k, v]) => (
+                      <div key={k} className="grid grid-cols-[72px_1fr] gap-3 text-xs">
+                        <dt className="text-[var(--ux-ink-3)]">{k}</dt>
+                        <dd className="break-all font-mono text-[11px] leading-relaxed text-[var(--ux-ink)]">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+                <p className="mt-4 text-[11px] text-[var(--ux-ink-3)]">
+                  最近检测：{source.testMsg || "尚未检测"}
+                  {source.updatedAt > 0 ? ` · 更新于 ${formatRelativeTime(source.updatedAt)}` : ""}
+                </p>
+              </div>
             )}
-            <p className="mt-4 text-[11px] text-[var(--ux-ink-3)]">
-              最近检测：{source.testMsg || "尚未检测"}
-              {source.updatedAt > 0 ? ` · 更新于 ${formatRelativeTime(source.updatedAt)}` : ""}
-            </p>
           </div>
         )}
       </section>
@@ -499,12 +763,34 @@ export function SourceDetailPage() {
           if (!batchBusy) setBooksOpen(false);
         }}
         title={`管理「${source.name}」的书籍`}
-        description="选择书籍后更换归属书源，只改归属，不重新搜索、不刷新目录。"
+        description="选择书籍后可批量更新目录，或更换归属书源。"
       >
         {shelfBooks.length === 0 ? (
           <p className="py-6 text-center text-sm text-[var(--ux-ink-2)]">该书源下暂无书架书籍</p>
         ) : (
           <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
+              {([
+                ["toc", "更新目录"],
+                ["source", "更换书源"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  disabled={batchBusy}
+                  aria-pressed={batchMode === value}
+                  onClick={() => setBatchMode(value)}
+                  className={cn(
+                    "h-9 rounded-full text-xs font-medium transition-colors disabled:opacity-60",
+                    batchMode === value
+                      ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                      : "text-[var(--ux-ink-2)]",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <div className="flex items-center justify-between">
               <span className="text-xs text-[var(--ux-ink-2)]">已选 {selectedBookIds.size} / {shelfBooks.length} 本</span>
               <button
@@ -543,41 +829,64 @@ export function SourceDetailPage() {
                 );
               })}
             </div>
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">目标书源</p>
-              {otherSources.length === 0 ? (
-                <p className="text-xs text-[var(--ux-ink-3)]">暂无其他可选书源</p>
-              ) : (
-                <div className="flex max-h-[120px] flex-wrap gap-1.5 overflow-y-auto">
-                  {otherSources.map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      disabled={batchBusy}
-                      onClick={() => setTargetSourceId(s.id)}
-                      className={cn(
-                        "h-8 max-w-full truncate rounded-full border px-3 text-xs font-medium transition-colors",
-                        targetSourceId === s.id
-                          ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]"
-                          : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
-                      )}
-                    >
-                      {s.name}
-                      {!s.enabled ? " · 停用" : ""}
-                    </button>
-                  ))}
+            {batchMode === "toc" ? (
+              <>
+                <p className="rounded-[14px] bg-[var(--ux-surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                  拉取所选书籍的最新目录，保留阅读进度；仅当目录重排时才会清理对应正文缓存。
+                </p>
+                <button
+                  type="button"
+                  disabled={selectedBookIds.size === 0 || batchBusy}
+                  onClick={() => void runBatchRefresh()}
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+                >
+                  {batchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                  {batchBusy
+                    ? batchProgress
+                      ? `正在批量更新目录 ${batchProgress.done}/${batchProgress.total}`
+                      : "正在准备更新…"
+                    : `批量更新目录（${selectedBookIds.size} 本）`}
+                </button>
+              </>
+            ) : (
+              <>
+                <div>
+                  <p className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">目标书源</p>
+                  {otherSources.length === 0 ? (
+                    <p className="text-xs text-[var(--ux-ink-3)]">暂无其他可选书源</p>
+                  ) : (
+                    <div className="flex max-h-[120px] flex-wrap gap-1.5 overflow-y-auto">
+                      {otherSources.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          disabled={batchBusy}
+                          onClick={() => setTargetSourceId(s.id)}
+                          className={cn(
+                            "h-8 max-w-full truncate rounded-full border px-3 text-xs font-medium transition-colors",
+                            targetSourceId === s.id
+                              ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]"
+                              : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
+                          )}
+                        >
+                          {s.name}
+                          {!s.enabled ? " · 停用" : ""}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            <button
-              type="button"
-              disabled={selectedBookIds.size === 0 || !targetSourceId || batchBusy}
-              onClick={() => void runBatch()}
-              className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
-            >
-              {batchBusy && <Loader2 className="h-4 w-4 animate-spin" />}
-              确认更换（{selectedBookIds.size} 本）
-            </button>
+                <button
+                  type="button"
+                  disabled={selectedBookIds.size === 0 || !targetSourceId || batchBusy}
+                  onClick={() => void runBatch()}
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+                >
+                  {batchBusy && <Loader2 className="h-4 w-4 animate-spin" />}
+                  确认更换（{selectedBookIds.size} 本）
+                </button>
+              </>
+            )}
           </div>
         )}
       </Sheet>
@@ -608,18 +917,9 @@ function SourceLoginNotice({ raw }: { raw: unknown }) {
     if (Array.isArray(fields)) actions = fields.filter(f => f?.type === "button" && typeof f.name === "string").map(f => f.name);
   } catch { /* 部分书源使用非 JSON 的表单 */ }
   return <div className="border-t border-[var(--ux-line)] px-5 py-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
-    <strong>需要 Legado 脚本支持</strong>
-    <p>{[scriptedLogin && "登录", scriptedSearch && "搜索"].filter(Boolean).join("和")}依赖脚本，普通网页登录无法代替。脚本功能需在原阅读应用中使用。</p>
+    <strong>脚本兼容性</strong>
+    {scriptedSearch && <p>搜索脚本可计算同源地址。请校验书源，确认所需接口是否可用。</p>}
+    {scriptedLogin && <p>不执行书源登录脚本。普通网页登录可能无法替代脚本登录。</p>}
     {actions.length > 0 && <details><summary>查看脚本操作</summary><p className="mt-1 text-[var(--ux-ink-2)]">书源提供的操作：{actions.join("、")}</p></details>}
-  </div>;
-}
-
-function RepairHelp({source,result}:{source:SourceRecord;result:SourceTestResult}) {
-  const [preview,setPreview]=useState("");
-  return <div className="mt-4 text-xs">
-    <button className="rounded-xl bg-[var(--ux-accent)] px-3 py-2 text-[var(--ux-on-accent)]"
-      onClick={()=>{const text=repairPrompt(source,result);void copyText(text).then(()=>toast.success("已复制完整修复提示词","分享前请检查规则内是否还有隐私信息")).catch(()=>setPreview(text));}}>复制修复提示词</button>
-    <button className="ml-3 py-2" onClick={()=>setPreview(preview?"":repairPrompt(source,result))}>{preview?"收起":"预览"}</button>
-    {preview && <textarea readOnly aria-label="修复提示词" className="mt-2 h-48 w-full rounded-xl p-2" value={preview}/>}
   </div>;
 }

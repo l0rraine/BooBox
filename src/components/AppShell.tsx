@@ -1,3 +1,4 @@
+import { isAndroid } from "@/lib/android";
 import { searchScroll } from "@/store/search";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { NavLink, useLocation } from "react-router-dom";
@@ -35,14 +36,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const sources = useAppStore((s) => s.sources);
 
   useLayoutEffect(() => {
-    // 书源列表自行按行恢复，避免在子组件完成定位后又把它滚回顶部。
-    if (location.pathname === "/sources") return;
+    // 书架与书源列表自行恢复离开前的位置，避免在子组件完成定位后又把它滚回顶部。
+    if (location.pathname === "/" || location.pathname === "/sources") return;
     const restore = location.pathname === "/search" && !location.search;
     scrollRef.current?.scrollTo({ top: restore ? searchScroll.top : 0, behavior: "auto" });
   }, [location.pathname]);
 
   // 详情类页面在移动端隐藏底部胶囊导航，避免遮挡操作区
   const p = location.pathname;
+  // Android 系统返回会回退 WebView 历史。一级标签共用当前记录，子页面仍按正常栈返回。
+  const replaceTab = isAndroid() && navItems.some(item => item.to === p);
   const hideMobileNav =
     p.startsWith("/book/") ||
     p.startsWith("/preview") ||
@@ -103,6 +106,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <NavLink
                 key={item.to}
                 to={item.to}
+                replace={replaceTab}
                 className={cn(
                   "relative flex items-center gap-3 rounded-[14px] px-3.5 py-2.5 text-sm font-medium transition-colors duration-200",
                   active
@@ -176,6 +180,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <NavLink
                   key={item.to}
                   to={item.to}
+                  replace={replaceTab}
                   className={cn(
                     "relative flex h-[50px] flex-1 flex-col items-center justify-center gap-[2px] rounded-full text-[10.5px] leading-none transition-colors",
                     active ? "font-semibold text-[var(--ux-accent)]" : "font-medium text-[var(--ux-ink-3)]",

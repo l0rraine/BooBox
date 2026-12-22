@@ -40,8 +40,9 @@ import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
+import { prefetchForMode } from "@/lib/storageSteps";
 import { buildSpeakItems, createTtsPlayer, type TtsPlayerLike } from "@/lib/tts";
-import { createPowerMeter } from "@/lib/power";
+
 import {
   cssFamilyOf,
   customFontError,
@@ -166,13 +167,22 @@ function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
 let currentPlayer: TtsPlayerLike | null = null;
 let keepAliveUsers = 0;
 
-export function ReaderPage({visible, entry, metered, onPlayback}: {
+export function ReaderPage({visible, entry, onPlayback}: {
   entry: Location;
-  visible: boolean; metered: boolean; onPlayback: (active: boolean) => void;
+  visible: boolean;  onPlayback: (active: boolean) => void;
 }) {
   const [gridOpen, setGridOpen] = useState(false);
   const [grid, changeGrid] = useTapGrid();
   const { bookId } = useParams<{ bookId: string }>();
+  useEffect(() => {
+    const stop = () => { void api.stopPrefetch().catch(() => {}); };
+    const visibility = () => { if (document.hidden) stop(); };
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      stop();
+    };
+  }, [bookId]);
   const [searchParams] = useSearchParams();
   const chapterParam = searchParams.get("chapter");
   const openTocParam = searchParams.get("toc");
@@ -278,7 +288,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
   const warmChapterRef = useRef<number | null>(null);
   const warmNextChapterRef = useRef<(() => void) | null>(null);
   const hintedLoadRef = useRef(false);
-  const meterRef = useRef<ReturnType<typeof createPowerMeter> | null>(null);
+
 
   // ---------- 正文加载 ----------
   const persistProgress = useCallback(
@@ -375,9 +385,9 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
           .catch(() => {});
         // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
         const st = useAppStore.getState().settings;
-        const prefetchCount = st.prefetchChapters ?? 3;
+        const prefetchCount = prefetchForMode(st.engineMode, st.prefetchChapters);
         const wifiOk = !(st.prefetchWifiOnly ?? true) || isWifiConnection();
-        if (prefetchCount > 0 && wifiOk && target + 1 < list.length) {
+        if (!document.hidden && prefetchCount > 0 && wifiOk && target + 1 < list.length) {
           void api.prefetchChapters(bookId, target + 1, prefetchCount).then(next => {
             if (token !== requestTokenRef.current || next?.bookId !== bookId || next.idx !== target + 1) return;
             chapterWindow.current.set(next.idx, next);
@@ -1251,39 +1261,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
     return () => window.clearInterval(id);
   }, [ttsPhase, visible]);
 
-  // 耗电：阅读页在场就开窗采样，朗读窗口与纯阅读窗口分别累计到 settings
-  useEffect(() => {
-    if (!metered) return;
-    const s = useAppStore.getState().settings;
-    const meter = createPowerMeter({
-      initial: {
-        readMwh: s.readPowerMwh ?? 0,
-        readSecs: s.readPowerSecs ?? 0,
-        ttsMwh: s.ttsPowerMwh ?? 0,
-        ttsSecs: s.ttsPowerSecs ?? 0,
-      },
-      flush: (b) => {
-        void useAppStore.getState().persistSettings({
-          readPowerMwh: b.readMwh,
-          readPowerSecs: b.readSecs,
-          ttsPowerMwh: b.ttsMwh,
-          ttsPowerSecs: b.ttsSecs,
-          powerUpdatedAt: Date.now(),
-        }).catch(() => {});
-      },
-    });
-    meterRef.current = meter;
-    meter.start();
-    return () => {
-      meter.stop();
-      meterRef.current = null;
-    };
-  }, [metered]);
 
-  const meteringTts = ttsOn && ttsPhase !== "paused";
-  useEffect(() => {
-    meterRef.current?.setMode(meteringTts ? "tts" : "read");
-  }, [meteringTts, metered]);
 
   useEffect(() => {
     return () => {
@@ -1607,7 +1585,7 @@ export function ReaderPage({visible, entry, metered, onPlayback}: {
             <div style={{ visibility: waitingForPosition ? "hidden" : "visible" }}>
               <header className="mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
                 <h1 className="text-[1.55em] font-semibold leading-snug tracking-tight">
-                  {content.title || currentChapter?.title || `第 ${currentIdx + 1} 章`}
+                  {currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
                 <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.7em] text-[var(--rd-muted)]">
                   <span>

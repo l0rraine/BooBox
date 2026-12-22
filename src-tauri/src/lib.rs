@@ -1,4 +1,6 @@
 mod cache;
+mod chapters;
+mod preview;
 mod db;
 mod models;
 mod rules;
@@ -15,7 +17,7 @@ use rules::front_guard::GuardState;
 use rules::legado;
 use rules::scheduler::{self, HostScheduler, Priority};
 use rules::siteguard::{self, GuardKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -163,67 +165,58 @@ fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
     msg.to_string()
 }
 
-/// 早期转换器会把 Legado 的 JS 列表规则、`{{java.put(...)}}` 模板、`-` 倒序目录等原样保留，
-/// 启动时用最新的转换器自动修复这些书源，同时保留已采集的 Cookie、UA 与登录地址。
+/// Rebuild only imported Legado rules. Preserve runtime state and keep raw_json for the next upgrade.
+fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
+    if rec.report.engine == legado::CONVERTER_VERSION
+        || !rec.raw.get("bookSourceUrl").is_some_and(|v| v.is_string())
+        || !rec.raw.get("bookSourceName").is_some_and(|v| v.is_string()) {
+        return Ok(rec);
+    }
+    let (mut converted, report) = legado::convert_legado(&rec.raw)
+        .map_err(|e| format!("从已保存的 Legado 原规则转换失败，旧规则已保留：{e}"))?;
+    if converted.url.trim_end_matches('/') != rec.url.trim_end_matches('/') {
+        return Err("原规则与书源地址不一致，已保留现有规则".into());
+    }
+    let mut report = report;
+    report.source_name = rec.name.clone();
+    converted.id = rec.id.clone();
+    converted.name = rec.name.clone();
+    converted.url = rec.url.clone();
+    converted.enabled = rec.enabled;
+    let old = &rec.rule;
+    converted.guard_mode = old.guard_mode.clone();
+    converted.needs_guard = old.needs_guard;
+    if let Some(cfg) = &old.content.render {
+        if !legado::old_chapter_render(&rec.url, cfg) {
+            converted.content.render = Some(cfg.clone());
+        }
+    }
+    converted.header.extend(old.header.clone());
+    converted.timeout_ms = old.timeout_ms.or(converted.timeout_ms);
+    converted.max_retries = old.max_retries.or(converted.max_retries);
+    if !old.cookies.is_empty() { converted.cookies = old.cookies.clone(); }
+    if old.login_url.is_some() { converted.login_url = old.login_url.clone(); }
+    if serde_json::to_value(old).ok() != serde_json::to_value(&converted).ok() {
+        db.save_source(&converted, &report, &rec.raw)
+    } else {
+        db.update_source_rule_and_report(&rec.id, &converted, &report)?;
+        Ok(SourceRecord {rule: converted, report, ..rec})
+    }
+}
+
 fn repair_outdated_sources(db: &Db) {
     let Ok(list) = db.list_sources() else { return };
     for rec in list {
-        let r = &rec.rule;
-        let needs_repair = r.search.list.contains("<js>")
-            || r.search.list.contains('@')
-            || r
-                .search
-                .body
-                .as_deref()
-                .map(|b| b.contains("java."))
-                .unwrap_or(false)
-            || r.toc.list.contains("<js>")
-            || r.toc.list.contains('@')
-            || r.toc.list.starts_with('-');
-        if !needs_repair {
-            continue;
-        }
-        let raw = rec.raw.clone();
-        if raw.is_null() {
-            continue;
-        }
-        let Ok((mut converted, report)) = legado::convert_legado(&raw) else {
-            continue;
-        };
-        converted.id = rec.id.clone();
-        converted.name = rec.name.clone();
-        converted.url = rec.url.clone();
-        converted.enabled = r.enabled;
-        if r.timeout_ms.is_some() {
-            converted.timeout_ms = r.timeout_ms;
-        }
-        if r.max_retries.is_some() {
-            converted.max_retries = r.max_retries;
-        }
-        if !r.cookies.is_empty() {
-            converted.cookies = r.cookies.clone();
-        }
-        if r.login_url.is_some() {
-            converted.login_url = r.login_url.clone();
-        }
-        if let Some(ua) = r
-            .header
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-            .map(|(_, v)| v.clone())
+        if rec.report.engine == legado::CONVERTER_VERSION { continue; }
+        // Existing startup migrations remain selective. Manual and batch tests check all versions.
+        if legado::needs_selector_upgrade(&rec.raw)
+            || rec.rule.content.render.as_ref().is_some_and(|cfg|legado::old_chapter_render(&rec.url,cfg))
+            || rec.rule.search.list.contains('@') || rec.rule.toc.list.contains('@')
+            || rec.rule.toc.list.starts_with('-')
+            || (rec.report.engine == "boobox/v1" && rec.report.warnings.iter().any(|v| v.contains("JS") || v.contains("JavaScript")))
         {
-            if let Some(key) = converted
-                .header
-                .keys()
-                .find(|k| k.eq_ignore_ascii_case("user-agent"))
-                .cloned()
-            {
-                converted.header.insert(key, ua);
-            } else {
-                converted.header.insert("User-Agent".into(), ua);
-            }
+            let _ = current_source(db, rec);
         }
-        let _ = db.update_source_rule_and_report(&rec.id, &converted, &report);
     }
 }
 
@@ -368,7 +361,7 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
         book_info: Default::default(),
         toc: Default::default(),
         content: Default::default(),
-        front_guard: None,
+        scripts: None, front_guard: None,
         login_url: None,
         cookies: Vec::new(),
         needs_guard: false, guard_mode: None,
@@ -654,29 +647,30 @@ fn set_source_guard_mode(
         .ok_or_else(|| "读取书源失败".to_string())
 }
 
+#[tauri::command]
+fn set_source_timeout(
+    state: State<'_, AppState>,
+    id: String,
+    timeout_ms: Option<u64>,
+) -> Result<SourceRecord, String> {
+    let rec = state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let mut rule = rec.rule;
+    rule.timeout_ms = timeout_ms.map(|ms| ms.clamp(3000, 120000));
+    state.db.update_source_rule(&id, &rule)?;
+    state
+        .db
+        .get_source(&id)?
+        .ok_or_else(|| "读取书源失败".to_string())
+}
+
 /// 修改单本书的自定义分组（空字符串 = 未分组）
 #[tauri::command]
 fn set_book_group(state: State<'_, AppState>, book_id: String, group: String) -> Result<Book, String> {
     let g = group.trim().to_string();
     state.db.set_book_group(&book_id, &g)?;
-    state
-        .db
-        .get_book(&book_id)?
-        .ok_or_else(|| "书籍不存在".to_string())
-}
-
-/// 换源（缓存换源）：把书迁到目标书源的新地址并清空旧目录/进度，由前端随后调用 refresh_book 重新拉目录
-#[tauri::command]
-fn switch_book_source(
-    state: State<'_, AppState>,
-    book_id: String,
-    source_id: String,
-    book_url: String,
-) -> Result<Book, String> {
-    if state.db.get_source(&source_id)?.is_none() {
-        return Err("目标书源不存在".into());
-    }
-    state.db.switch_book_source(&book_id, &source_id, &book_url)?;
     state
         .db
         .get_book(&book_id)?
@@ -800,6 +794,10 @@ fn set_site_guard_rule(
 fn save_and_apply_settings(state: &AppState, s: AppSettings) -> Result<AppSettings, String> {
     let clean = sanitize_settings(s);
     state.db.save_settings(&clean)?;
+    if state.settings().engine_mode != clean.engine_mode || state.settings().prefetch_chapters != clean.prefetch_chapters {
+        state.cache.stop_prefetch();
+    }
+    state.scheduler.apply_settings(&clean);
     if let Ok(mut guard) = state.settings.lock() {
         *guard = clean.clone();
     }
@@ -813,60 +811,98 @@ async fn test_source(
     state: State<'_, AppState>,
     id: String,
     keyword: Option<String>,
+    progress: tauri::ipc::Channel<String>,
 ) -> Result<SourceTestResult, String> {
     let keyword = keyword
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| "灵植".to_string());
-    let mut record = state
-        .db
-        .get_source(&id)?
-        .ok_or_else(|| "书源不存在".to_string())?;
+    let saved = state.db.get_source(&id)?.ok_or("书源不存在")?;
+    let previous = saved.report.engine.clone();
+    let mut record = current_source(&state.db, saved)?;
+    if previous != record.report.engine {
+        let _ = progress.send("已从 Legado 原规则更新转换结果".to_owned());
+    }
     let settings = state.settings();
-    let mut result = {
-        let ctx = EngineContext {
-            client: &state.client,
-            guard: &state.guard,
-            settings: &settings,
-            scheduler: &state.scheduler,
-        };
-        engine::test_with_ui(&ctx, &record.rule, &keyword, !background.unwrap_or(false)).await
-    };
-    // 若试跑中遇到站点验证：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
-    let blocked = result
-        .steps
-        .iter()
-        .find_map(|s| if s.ok { None } else { siteguard::parse_site_error(&s.message) });
-    if let Some((_host, _url, _detail)) = blocked.filter(|_| !background.unwrap_or(false)) {
-        let mut verify_err: Option<String> = None;
-        let err_msg = result
-            .steps
-            .iter()
-            .find(|s| !s.ok && siteguard::parse_site_error(&s.message).is_some())
-            .map(|s| s.message.clone())
-            .unwrap_or_default();
-        match verify_for_error(&app, &state, &record, &err_msg).await {
-            Ok(updated) => {
-                record = updated;
+    let request_ms = record.rule.timeout_ms.unwrap_or(settings.timeout_ms).clamp(3000, 120000);
+    let limit = request_ms + record.rule.content.render.as_ref().map(|r|r.timeout_ms.clamp(1000,120000)).unwrap_or(0);
+    let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(false);
+    let started = tokio::time::Instant::now();
+    let task = engine::TEST_WAIT.scope(wait_tx, engine::TEST_PROGRESS.scope(progress.clone(), async {
+            let mut result = {
                 let ctx = EngineContext {
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
                     scheduler: &state.scheduler,
                 };
-                result = engine::run_source_test(&ctx, &record.rule, &keyword).await;
+                engine::test_with_ui(&ctx, &record.rule, &keyword, !background.unwrap_or(false)).await
+            };
+            // 若试跑中遇到站点验证：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
+            let blocked = result
+                .steps
+                .iter()
+                .find_map(|s| if s.ok { None } else { siteguard::parse_site_error(&s.message) });
+            if let Some((_host, _url, _detail)) = blocked.filter(|_| !background.unwrap_or(false)) {
+                let mut verify_err: Option<String> = None;
+                let err_msg = result
+                    .steps
+                    .iter()
+                    .find(|s| !s.ok && siteguard::parse_site_error(&s.message).is_some())
+                    .map(|s| s.message.clone())
+                    .unwrap_or_default();
+                let verification = {
+                    let _waiting = engine::VerificationWait::start();
+                    verify_for_error(&app, &state, &record, &err_msg).await
+                };
+                match verification {
+                    Ok(updated) => {
+                        record = updated;
+                        let ctx = EngineContext {
+                            client: &state.client,
+                            guard: &state.guard,
+                            settings: &settings,
+                            scheduler: &state.scheduler,
+                        };
+                        result = engine::run_source_test(&ctx, &record.rule, &keyword).await;
+                    }
+                    Err(e) => verify_err = Some(e),
+                }
+                for step in result.steps.iter_mut() {
+                    if !step.ok && siteguard::parse_site_error(&step.message).is_some() {
+                        step.message = humanize_site_error(&step.message, verify_err.as_deref());
+                    }
+                }
+                if !result.ok && verify_err.is_some() {
+                    result.summary = "试跑失败：站点要求人机验证且验证未通过".into();
+                }
             }
-            Err(e) => verify_err = Some(e),
-        }
-        for step in result.steps.iter_mut() {
-            if !step.ok && siteguard::parse_site_error(&step.message).is_some() {
-                step.message = humanize_site_error(&step.message, verify_err.as_deref());
+            result
+    }));
+    tokio::pin!(task);
+    // Charge only time spent in a verification window to the separate, bounded wait budget.
+    let mut remaining = std::time::Duration::from_millis(limit);
+    let mut verification = std::time::Duration::from_secs(180);
+    let mut waiting = false;
+    let mut result = loop {
+        let since = tokio::time::Instant::now();
+        let budget = if waiting { &mut verification } else { &mut remaining };
+        tokio::select! {
+            biased;
+            result = &mut task => break result,
+            Ok(()) = wait_rx.changed() => {
+                *budget = budget.saturating_sub(since.elapsed());
+                waiting = *wait_rx.borrow_and_update();
+                let _ = progress.send(if waiting { "等待人机验证" } else { "验证窗口已关闭，继续检测" }.to_owned());
             }
+            _ = tokio::time::sleep(*budget) => break SourceTestResult {
+                ok: false, keyword: keyword.clone(), total_ms: 0, steps: vec![],
+                summary: if waiting { "人机验证等待超时".into() } else { format!("校验超时（{} 秒）", limit as f64 / 1000.0) },
+                sample_cover: None, sample_author: None, sample_intro: None, chapter_sample: None,
+            },
         }
-        if !result.ok && verify_err.is_some() {
-            result.summary = "试跑失败：站点要求人机验证且验证未通过".into();
-        }
-    }
+    };
+    result.total_ms = started.elapsed().as_millis() as u64;
     let msg = result.summary.clone();
     let _ = state.db.update_source_test(&id, result.ok, &msg);
     Ok(result)
@@ -913,31 +949,37 @@ async fn search_books(
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let _ = progress.send((0, total));
     let mut futs = Vec::new();
-    for source in sources {
+    for (order,source) in sources.into_iter().enumerate() {
         let progress = &progress;
         let completed = &completed;
         let client = client.clone();
         let guard = guard.clone();
         let scheduler = scheduler.clone();
-        let settings = settings.clone();
-        let keyword = keyword.clone();
+        let settings = &settings;
+        let keyword = &keyword;
         futs.push(async move {
             let started = Instant::now();
             let ctx = EngineContext {
                 client: &client,
                 guard: &guard,
-                settings: &settings,
+                settings,
                 scheduler: &scheduler,
             };
-            let result = engine::search_with_ui(&ctx, &source.rule, &keyword, interactive).await;
+            let result = engine::search_with_ui(&ctx, &source.rule, keyword, interactive).await;
             let ms = started.elapsed().as_millis() as u64;
             let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let _ = progress.send((done, total));
-            (source, result, ms)
+            (order,(source, result, ms))
         });
     }
+    // Bound live response bodies even when hundreds of sources are selected.
+    use futures::StreamExt;
+    let mut finished: Vec<_> = futures::stream::iter(futs)
+        .buffer_unordered(settings.engine_mode.limits().0 * 2)
+        .collect().await;
+    finished.sort_unstable_by_key(|(order,_)|*order);
     let results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
-        futures::future::join_all(futs).await;
+        finished.into_iter().map(|(_,value)|value).collect();
 
     // 仅桌面端有独立认证窗口。移动端检索不允许导航主 WebView，
     // 单源交互只能使用独立浮层，避免销毁 React 页面及正在播放的音频。
@@ -1037,16 +1079,7 @@ fn get_book(state: State<'_, AppState>, id: String) -> Result<Book, String> {
         .ok_or_else(|| "书籍不存在".to_string())
 }
 
-#[tauri::command]
-async fn refresh_book(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    book_id: String,
-) -> Result<FetchTocResult, String> {
-    let book = state
-        .db
-        .get_book(&book_id)?
-        .ok_or_else(|| "书籍不存在".to_string())?;
+async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engine::BookInfoData,engine::TocData),String>{
     let mut source = state
         .db
         .get_source(&book.source_id)?
@@ -1067,7 +1100,7 @@ async fn refresh_book(
                 if !detail_retry {
                     if siteguard::parse_site_error(&e).is_some() {
                         detail_retry = true;
-                        match verify_for_error(&app, &state, &source, &e).await {
+                        match verify_for_error(app, state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -1091,10 +1124,9 @@ async fn refresh_book(
         last_chapter: if detail.last_chapter.trim().is_empty() { book.last_chapter.clone() } else { detail.last_chapter.clone() },
         toc_url: detail.toc_url.clone(),
     };
-    state.db.update_book_detail(&book_id, &detail_for_db)?;
     let toc_url = detail.toc_url.clone();
     let mut toc_retry = false;
-    let toc = loop {
+    let mut toc = loop {
         let ctx = EngineContext {
             client: &state.client,
             guard: &state.guard,
@@ -1107,7 +1139,7 @@ async fn refresh_book(
                 if !toc_retry {
                     if siteguard::parse_site_error(&e).is_some() {
                         toc_retry = true;
-                        match verify_for_error(&app, &state, &source, &e).await {
+                        match verify_for_error(app, state, &source, &e).await {
                             Ok(updated) => {
                                 source = updated;
                                 continue;
@@ -1120,6 +1152,25 @@ async fn refresh_book(
             }
         }
     };
+    for ch in &mut toc.chapters {
+        ch.title=chapters::title(&ch.title,&detail_for_db.name);
+    }
+    Ok((detail_for_db,toc))
+}
+
+#[tauri::command]
+async fn refresh_book(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<FetchTocResult, String> {
+    let book = state
+        .db
+        .get_book(&book_id)?
+        .ok_or_else(|| "书籍不存在".to_string())?;
+    let (detail,toc) = remote_catalog(&app,&state,&book).await?;
+    state.db.update_book_detail(&book_id, &detail)?;
+    let toc_url = detail.toc_url;
     if state.db.chapters_mapping_changed(&book_id, &toc.chapters)? {
         cache::invalidate_job(&state, &book_id, "目录已更新，缓存任务已取消");
     }
@@ -1171,7 +1222,7 @@ async fn get_chapter_content(
             return Ok(ChapterContent {
                 book_id,
                 idx,
-                title,
+                title: chapters::title(&title,&book.name),
                 content,
                 paragraphs,
                 cached: true,
@@ -1212,13 +1263,14 @@ async fn get_chapter_content(
             }
         }
     };
+    let title = chapters::title(&fetched.title, &book.name);
     state
         .db
-        .save_cached_content(&book_id, idx, &fetched.title, &fetched.content)?;
+        .save_cached_content(&book_id, idx, &title, &fetched.content)?;
     Ok(ChapterContent {
         book_id,
         idx,
-        title: fetched.title,
+        title,
         content: fetched.content,
         paragraphs: fetched.paragraphs,
         cached: false,
@@ -1373,22 +1425,32 @@ async fn refresh_single_book(
     Ok(true)
 }
 
-#[tauri::command]
-async fn refresh_shelf(
+static CATALOG_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn emit_catalog_refresh(
+    app: &AppHandle,
+    progress: Option<&tauri::ipc::Channel<ShelfRefreshEvent>>,
+    event: ShelfRefreshEvent,
+) {
+    let _ = app.emit("shelf-refresh", event.clone());
+    if let Some(progress) = progress {
+        let _ = progress.send(event);
+    }
+}
+
+async fn refresh_catalog(
     app: AppHandle,
-    state: State<'_, AppState>,
-    force: Option<bool>,
+    state: AppState,
+    books: Vec<Book>,
+    force: bool,
+    progress: Option<tauri::ipc::Channel<ShelfRefreshEvent>>,
 ) -> Result<ShelfRefreshResult, String> {
-    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = REFRESH.try_lock().map_err(|_| "书架正在刷新".to_string())?;
-    let state = state.inner().clone();
-    let force = force.unwrap_or(false);
-    let books = state.db.list_books()?;
     let total = books.len();
     let started = Instant::now();
     if total == 0 {
-        let _ = app.emit(
-            "shelf-refresh",
+        emit_catalog_refresh(
+            &app,
+            progress.as_ref(),
             ShelfRefreshEvent {
                 phase: "done".into(),
                 total: 0,
@@ -1424,8 +1486,9 @@ async fn refresh_shelf(
         groups.entry(host).or_default().push(b);
     }
 
-    let _ = app.emit(
-        "shelf-refresh",
+    emit_catalog_refresh(
+        &app,
+        progress.as_ref(),
         ShelfRefreshEvent {
             phase: "start".into(),
             total,
@@ -1507,8 +1570,9 @@ async fn refresh_shelf(
                 (Some(false), Some(e))
             }
         };
-        let _ = app.emit(
-            "shelf-refresh",
+        emit_catalog_refresh(
+            &app,
+            progress.as_ref(),
             ShelfRefreshEvent {
                 phase: "progress".into(),
                 total,
@@ -1528,8 +1592,9 @@ async fn refresh_shelf(
         let _ = h.await;
     }
     result.ms = started.elapsed().as_millis() as u64;
-    let _ = app.emit(
-        "shelf-refresh",
+    emit_catalog_refresh(
+        &app,
+        progress.as_ref(),
         ShelfRefreshEvent {
             phase: "done".into(),
             total,
@@ -1547,7 +1612,51 @@ async fn refresh_shelf(
     Ok(result)
 }
 
+#[tauri::command]
+async fn refresh_shelf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<ShelfRefreshResult, String> {
+    let _guard = CATALOG_REFRESH
+        .try_lock()
+        .map_err(|_| "目录正在刷新，请稍后再试".to_string())?;
+    let state = state.inner().clone();
+    let force = force.unwrap_or(false);
+    let books = state.db.list_books()?;
+    refresh_catalog(app, state, books, force, None).await
+}
+
+/// 只刷新指定书籍的目录，供书源详情页批量更新使用。
+#[tauri::command]
+async fn refresh_books(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_ids: Vec<String>,
+    force: Option<bool>,
+    progress: tauri::ipc::Channel<ShelfRefreshEvent>,
+) -> Result<ShelfRefreshResult, String> {
+    let _guard = CATALOG_REFRESH
+        .try_lock()
+        .map_err(|_| "目录正在刷新，请稍后再试".to_string())?;
+    let state = state.inner().clone();
+    let mut seen = HashSet::new();
+    let mut books = Vec::new();
+    for id in book_ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(book) = state.db.get_book(&id)? {
+            books.push(book);
+        }
+    }
+    refresh_catalog(app, state, books, force.unwrap_or(true), Some(progress)).await
+}
+
 /// 阅读时预取后 N 章（P1 低优先级，不阻塞当前章请求）。
+#[tauri::command]
+fn stop_prefetch(state: State<'_, AppState>) { state.cache.stop_prefetch(); }
+
 #[tauri::command]
 async fn prefetch_chapters(
     state: State<'_, AppState>,
@@ -1563,10 +1672,17 @@ async fn prefetch_chapters(
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     cache::spawn_prefetch(state.inner().clone(), book_id.clone(), from_idx, n, tx);
+    let book_name = state
+        .db
+        .get_book(&book_id)
+        .ok()
+        .flatten()
+        .map(|book| book.name)
+        .unwrap_or_default();
     Ok(rx.await.ok().map(|(title, content)| ChapterContent {
         book_id,
         idx: from_idx,
-        title,
+        title: chapters::title(&title, &book_name),
         paragraphs: content.lines().map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect(),
         content,
         cached: true,
@@ -1988,6 +2104,7 @@ fn write_temp_backup(state: &AppState) -> Result<std::path::PathBuf, String> {
 fn read_backup_into_app(state: &AppState, path: &std::path::Path) -> Result<AppSettings, String> {
     state.db.import_from(path)?;
     let next = state.db.get_settings();
+    state.scheduler.apply_settings(&next);
     if let Ok(mut g) = state.settings.lock() {
         *g = next.clone();
     }
@@ -2599,7 +2716,15 @@ async fn guard_fetch_result(
     state: State<'_, AppState>,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    if let Ok(mut r) = state.siteguard.fetch_result.lock() {
+    // Progress must never replace a completed response waiting for collection.
+    if let (Some(id), Some(waiting)) = (
+        payload.get("id").and_then(|v| v.as_u64()),
+        payload.get("verificationWait").and_then(|v| v.as_bool()),
+    ) {
+        if let Ok(mut status) = state.siteguard.verification_wait.lock() {
+            *status = Some((id, waiting));
+        }
+    } else if let Ok(mut r) = state.siteguard.fetch_result.lock() {
         *r = Some(payload);
     }
     Ok(())
@@ -2751,6 +2876,7 @@ pub fn run() {
                 .map_err(|e| format!("无法初始化 HTTP 客户端: {}", e))?;
             let guard = Arc::new(GuardState::new(jar));
             let scheduler = HostScheduler::new(Some(db.clone()));
+            scheduler.apply_settings(&settings);
             let _ = db.recover_cache_jobs();
             let site_guard = Arc::new(siteguard::GuardRuntime::new());
             siteguard::install_bridge(app.handle().clone(), site_guard.clone());
@@ -2763,6 +2889,7 @@ pub fn run() {
                 scheduler,
                 cache: CacheManager::new(),
             });
+            app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
             Ok(())
         })
@@ -2785,9 +2912,15 @@ pub fn run() {
             set_source_enabled,
             set_source_needs_guard,
             set_source_guard_mode,
+            set_source_timeout,
             set_book_group,
             batch_change_book_source,
-            switch_book_source,
+            preview::preview_source,
+            preview::preview_catalog,
+            preview::preview_local_catalog,
+            preview::preview_content,
+            preview::discard_preview,
+            preview::confirm_source,
             export_backup,
             inspect_backup,
             lookup_word,
@@ -2828,7 +2961,9 @@ pub fn run() {
             start_source_login,
             clear_source_cookies,
             refresh_shelf,
+            refresh_books,
             prefetch_chapters,
+            stop_prefetch,
             start_bulk_cache,
             pause_bulk_cache,
             resume_bulk_cache,
@@ -2885,6 +3020,55 @@ mod integration_tests {
     use super::*;
     use crate::rules::engine::{run_source_test, EngineContext};
     use crate::rules::legado::convert_legado;
+
+    #[test]
+    fn detection_refreshes_stale_render_without_losing_raw_or_repeating_work() {
+        let db=Db::open_memory().unwrap();
+        let raw=serde_json::json!({"bookSourceName":"测试","bookSourceUrl":"https://www.deqixss.com/",
+            "ruleContent":{"content":"@css:#chapter-content@textNodes","render":{"mode":"webview","waitFor":"#chapter-content","minTextLength":20,"stableMs":2500,"timeoutMs":45000,"autoScroll":false}}});
+        let (mut rule,mut report)=convert_legado(&raw).unwrap();
+        rule.content.render=Some(serde_json::from_value(raw["ruleContent"]["render"].clone()).unwrap());
+        report.engine="boobox/v1-js2".into();
+        let old=db.save_source(&rule,&report,&raw).unwrap();
+        let now=current_source(&db,old).unwrap();
+        let cfg=now.rule.content.render.as_ref().unwrap();
+        assert!(cfg.auto_scroll);
+        assert_eq!(cfg.page_info.as_deref(),Some("h1.pt10"));
+        assert_eq!(now.raw,raw);
+        assert_eq!(current_source(&db,now.clone()).unwrap().updated_at,now.updated_at);
+    }
+
+    #[test]
+    fn upgrade_legacy_xpath_once_and_preserve_user_state() {
+        let db = Db::open_memory().unwrap();
+        let raw = serde_json::json!({
+            "bookSourceName":"demo","bookSourceUrl":"https://example.org",
+            "searchUrl":"/search/{{key}}",
+            "ruleSearch":{"bookList":"//*[contains(@class, 'bookbox')]","name":"@XPath:.//a/text()","bookUrl":"@XPath:.//a/@href"}
+        });
+        let (mut rule,mut report) = convert_legado(&raw).unwrap();
+        report.engine="boobox/v1-js1".into();
+        rule.search.list=":not(*)".into();
+        rule.timeout_ms=Some(39000);
+        rule.header.insert("X-Custom".into(),"keep".into());
+        db.save_source(&rule,&report,&raw).unwrap();
+        db.set_source_enabled(&rule.id,false).unwrap();
+        db.rename_source(&rule.id,"kept").unwrap();
+        db.update_source_test(&rule.id,false,"old").unwrap();
+        repair_outdated_sources(&db);
+        let saved=db.get_source(&rule.id).unwrap().unwrap();
+        assert_eq!(saved.raw,raw);
+        assert_eq!(saved.name,"kept");
+        assert!(!saved.enabled);
+        assert_eq!(saved.rule.header["X-Custom"],"keep");
+        assert_eq!(saved.rule.timeout_ms,Some(39000));
+        assert_eq!(saved.test_ok,None);
+        assert_eq!(saved.report.engine,legado::CONVERTER_VERSION);
+        assert!(saved.rule.search.list.contains("bookbox"));
+        db.update_source_test(&rule.id,false,"new").unwrap();
+        repair_outdated_sources(&db);
+        assert_eq!(db.get_source(&rule.id).unwrap().unwrap().test_msg.as_deref(),Some("new"));
+    }
 
     /// 自有 boobox/v1 规则必须能被导入入口识别并原样反序列化
     #[test]

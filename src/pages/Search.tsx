@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { BookmarkPlus, BookmarkCheck, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
+import { BookmarkPlus, BookmarkCheck, BookOpen, ChevronRight, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
@@ -36,6 +36,21 @@ function saveHistory(list: string[]) {
   }
 }
 
+function HighlightMatch({ text, query }: { text: string; query: string }) {
+  const needle = query.trim();
+  const at = needle ? text.toLowerCase().indexOf(needle.toLowerCase()) : -1;
+  if (at < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, at)}
+      <mark className="bg-transparent font-semibold text-[var(--ux-accent)]">
+        {text.slice(at, at + needle.length)}
+      </mark>
+      {text.slice(at + needle.length)}
+    </>
+  );
+}
+
 export function SearchPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -46,6 +61,7 @@ export function SearchPage() {
   const persistSettings = useAppStore((s) => s.persistSettings);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
   const { keyword, lastQuery, loading, items, timings, completed, total, retrying, error } = useSearchSession();
   const forced = !!lastQuery;
   const pendingVerification = timings.filter(t => t.needsVerification);
@@ -53,6 +69,8 @@ export function SearchPage() {
   const [history, setHistory] = useState<string[]>(() => loadHistory());
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [historyManaging, setHistoryManaging] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
   const [addTarget, setAddTarget] = useState<SearchItem | null>(null);
   const [newGroup, setNewGroup] = useState("");
@@ -80,6 +98,7 @@ export function SearchPage() {
     const active = useSearchSession.getState();
     if (active.loading && active.lastQuery === q) return;
     pushHistory(q);
+    setInputFocused(false);
     inputRef.current?.blur();
     inputRef.current?.closest("main")?.scrollTo({ top: 0 });
     void searchAll(q, enabledSources.length);
@@ -102,13 +121,33 @@ export function SearchPage() {
 
   const matchedHistory = useMemo(() => {
     if (!q) return [];
-    return history.filter((h) => h.toLowerCase().includes(q) && h.toLowerCase() !== q).slice(0, 5);
+    return history.filter((h) => h.toLowerCase().includes(q)).slice(0, 6);
   }, [history, q]);
 
   const shelfMatches = useMemo(() => {
     if (!q) return [];
-    return books.filter((b) => b.name.toLowerCase().includes(q));
+    return books.filter((b) =>
+      b.name.toLowerCase().includes(q) || b.author.toLowerCase().includes(q)
+    );
   }, [books, q]);
+
+  const lookupOpen =
+    inputFocused &&
+    q.length > 0 &&
+    !forced &&
+    dismissedQuery !== keyword.trim() &&
+    (shelfMatches.length > 0 || matchedHistory.length > 0);
+
+  useEffect(() => {
+    if (!lookupOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!searchBoxRef.current?.contains(event.target as Node)) {
+        setInputFocused(false);
+      }
+    };
+    document.addEventListener("pointerdown", closeOutside, true);
+    return () => document.removeEventListener("pointerdown", closeOutside, true);
+  }, [lookupOpen]);
 
   const addToShelf = async (item: SearchItem, group: string) => {
     setAdding(`${item.sourceId}|${item.bookUrl}`);
@@ -145,9 +184,18 @@ export function SearchPage() {
     });
   };
 
+  const clearHistory = () => {
+    setHistory([]);
+    saveHistory([]);
+    setHistoryManaging(false);
+    setHistoryExpanded(false);
+    toast.info("搜索历史已清空");
+  };
+
   const createdGroups = settings.shelfGroups ?? [];
 
   const clearInput = () => {
+    setDismissedQuery(null);
     editSearch("");
     inputRef.current?.focus();
   };
@@ -162,37 +210,154 @@ export function SearchPage() {
         <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">先查书架，点放大镜检索已启用书源</p>
       </header>
       <div className="sticky top-0 z-20 -mx-4 mb-4 bg-[var(--ux-page)] px-4 pb-3 pt-1 sm:-mx-6 sm:px-6 md:static md:mx-0 md:mb-5 md:bg-transparent md:p-0">
-        <div className="flex h-12 items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-4 pr-1.5 transition-colors focus-within:border-[var(--ux-accent)]">
-          <input
-            ref={inputRef}
-            value={keyword}
-            onChange={(e) => editSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) forceSearch();
-            }}
-            placeholder="输入完整书名搜索书源…"
-            className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)]"
-          />
-          {keyword && (
+        <div
+          ref={searchBoxRef}
+          className="relative"
+          onBlur={(e) => {
+            const next = e.relatedTarget as Node | null;
+            if (next && !e.currentTarget.contains(next)) setInputFocused(false);
+          }}
+        >
+          <div className="flex h-12 items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-4 pr-1.5 transition-colors focus-within:border-[var(--ux-accent)]">
+            <input
+              ref={inputRef}
+              value={keyword}
+              autoComplete="off"
+              aria-expanded={lookupOpen}
+              aria-controls={lookupOpen ? "search-lookup" : undefined}
+              onFocus={() => {
+                setInputFocused(true);
+                setDismissedQuery(null);
+              }}
+              onChange={(e) => {
+                setDismissedQuery(null);
+                editSearch(e.target.value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && lookupOpen) {
+                  e.preventDefault();
+                  setDismissedQuery(keyword.trim());
+                  setInputFocused(false);
+                  e.currentTarget.blur();
+                  return;
+                }
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) forceSearch();
+              }}
+              placeholder="输入完整书名搜索书源…"
+              className="h-full min-w-0 flex-1 bg-transparent text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)]"
+            />
+            {keyword && (
+              <button
+                type="button"
+                aria-label="清空输入"
+                onClick={clearInput}
+                className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
             <button
               type="button"
-              aria-label="清空输入"
-              onClick={clearInput}
-              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+              aria-label="在已启用书源中强制搜索"
+              title="在已启用书源中强制搜索"
+              onClick={() => void forceSearch()}
+              disabled={loading || !keyword.trim()}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--ux-accent)] text-[var(--ux-on-accent)] transition-transform active:scale-95 disabled:opacity-40"
             >
-              <X className="h-4 w-4" />
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-[17px] w-[17px]" />}
             </button>
+          </div>
+
+          {lookupOpen && (
+            <div
+              id="search-lookup"
+              role="region"
+              aria-label="书架与搜索历史匹配"
+              className="absolute inset-x-0 top-[calc(100%+8px)] z-30 max-h-[min(60dvh,460px)] overflow-y-auto overscroll-contain rounded-[22px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-2 shadow-[var(--ux-shadow-float)]"
+            >
+              {shelfMatches.length > 0 && (
+                <section aria-label="书架匹配">
+                  <div className="flex items-center justify-between px-2 pb-1 pt-1">
+                    <p className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.08em] text-[var(--ux-ink-2)]">
+                      <BookOpen className="h-3.5 w-3.5 text-[var(--ux-accent)]" />
+                      书架
+                    </p>
+                    <span className="text-[10px] tabular-nums text-[var(--ux-ink-3)]">{shelfMatches.length} 本</span>
+                  </div>
+                  <div className="flex flex-col">
+                    {shelfMatches.slice(0, 6).map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={() => navigate(`/book/${b.id}`)}
+                        className="group flex w-full items-center gap-2.5 rounded-[14px] px-2 py-2 text-left transition-colors hover:bg-[var(--ux-surface-2)] focus-visible:bg-[var(--ux-surface-2)]"
+                      >
+                        <BookCover
+                          cover={b.cover}
+                          name={b.name}
+                          showTitleInFallback={false}
+                          className="cover-frame h-10 w-[30px] shrink-0"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13px] font-medium leading-snug text-[var(--ux-ink)]">
+                            <HighlightMatch text={b.name} query={keyword} />
+                          </span>
+                          <span className="mt-0.5 block truncate text-[11px] text-[var(--ux-ink-3)]">
+                            {[b.author || "未知作者", b.sourceName].filter(Boolean).join(" · ")}
+                          </span>
+                        </span>
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] text-[var(--ux-ink-3)] transition-colors group-hover:text-[var(--ux-accent)]">
+                          详情
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {matchedHistory.length > 0 && (
+                <section
+                  aria-label="搜索历史匹配"
+                  className={shelfMatches.length > 0 ? "mt-1 border-t border-[var(--ux-line)] pt-1" : ""}
+                >
+                  <div className="flex items-center justify-between px-2 pb-1 pt-1">
+                    <p className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.08em] text-[var(--ux-ink-2)]">
+                      <Clock className="h-3.5 w-3.5 text-[var(--ux-accent)]" />
+                      搜索历史
+                    </p>
+                    <button
+                      type="button"
+                      onClick={clearHistory}
+                      className="rounded-full px-2 py-1 text-[11px] font-medium text-[var(--ux-ink-2)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.08)] hover:text-[var(--ux-danger)]"
+                    >
+                      清除
+                    </button>
+                  </div>
+                  <div className="flex flex-col">
+                    {matchedHistory.map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        onClick={() => void forceSearch(h)}
+                        className="group flex w-full items-center gap-2.5 rounded-[14px] px-2 py-2 text-left transition-colors hover:bg-[var(--ux-surface-2)] focus-visible:bg-[var(--ux-surface-2)]"
+                      >
+                        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[var(--ux-surface-2)] text-[var(--ux-ink-3)] transition-colors group-hover:bg-[var(--ux-accent-soft)] group-hover:text-[var(--ux-accent)]">
+                          <Clock className="h-3.5 w-3.5" />
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--ux-ink)]">
+                          <HighlightMatch text={h} query={keyword} />
+                        </span>
+                        <span className="shrink-0 text-[11px] text-[var(--ux-ink-3)] transition-colors group-hover:text-[var(--ux-accent)]">
+                          搜索书源
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
           )}
-          <button
-            type="button"
-            aria-label="在已启用书源中强制搜索"
-            title="在已启用书源中强制搜索"
-            onClick={() => void forceSearch()}
-            disabled={loading || !keyword.trim()}
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[var(--ux-accent)] text-[var(--ux-on-accent)] transition-transform active:scale-95 disabled:opacity-40"
-          >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <SearchIcon className="h-[17px] w-[17px]" />}
-          </button>
         </div>
       </div>
 
@@ -221,13 +386,7 @@ export function SearchPage() {
                   {historyManaging && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setHistory([]);
-                        saveHistory([]);
-                        setHistoryManaging(false);
-                        setHistoryExpanded(false);
-                        toast.info("搜索历史已清空");
-                      }}
+                      onClick={clearHistory}
                       className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ux-danger)]"
                     >
                       <Trash2 className="h-3 w-3" />
@@ -297,7 +456,7 @@ export function SearchPage() {
       )}
 
       {/* 输入中：实时过滤书架 + 匹配历史 */}
-      {q && !forced && (
+      {q && !forced && !lookupOpen && (
         <div>
           {matchedHistory.length > 0 && (
             <div className="mb-5">
@@ -468,7 +627,11 @@ export function SearchPage() {
                             if (existing) setRemoveTarget(existing);
                             else { setAddTarget(it); setNewGroup(""); }
                           }}
-                          className="absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-accent)] transition-transform active:scale-95 disabled:opacity-50"
+                          className={`absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full border transition-transform active:scale-95 disabled:opacity-50 ${
+                            existing
+                              ? "border-[var(--ux-mint)] bg-[var(--ux-mint)] text-[var(--ux-surface)]"
+                              : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-accent)]"
+                          }`}
                         >
                           {adding === key ? <Loader2 size={18} className="animate-spin" /> :
                             existing ? <BookmarkCheck size={18} /> : <BookmarkPlus size={18} />}
