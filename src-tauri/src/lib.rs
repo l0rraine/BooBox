@@ -63,17 +63,11 @@ fn source_search_outcome(
     source: &SourceRecord,
     result: &Result<Vec<SearchItem>, String>,
     ms: u64,
-    keyword: &str,
     default_timeout_ms: u64,
 ) -> (SourceTiming, Vec<SearchItem>) {
     match result {
         Ok(found) => {
-            // 在统计和传回界面前统一过滤，单源重试及换源也使用相同规则。
-            let items: Vec<SearchItem> = found
-                .iter()
-                .filter(|item| item.name.trim() == keyword)
-                .cloned()
-                .collect();
+            let items = found.clone();
             let count = items.len();
             (
                 SourceTiming {
@@ -105,6 +99,59 @@ fn source_search_outcome(
                 },
                 Vec::new(),
             )
+        }
+    }
+}
+
+fn filter_exact_search_items(
+    result: Result<Vec<SearchItem>, String>,
+    keyword: &str,
+) -> Result<Vec<SearchItem>, String> {
+    result.map(|items| {
+        items
+            .into_iter()
+            .filter(|item| item.name.trim() == keyword)
+            .collect()
+    })
+}
+
+fn merge_unique_search_items(items: &mut Vec<SearchItem>, extra: Vec<SearchItem>) {
+    for item in extra {
+        if !items
+            .iter()
+            .any(|existing| existing.book_url.trim() == item.book_url.trim())
+        {
+            items.push(item);
+        }
+    }
+}
+
+/// 番茄网页与 App 可能用不同书名索引同一本书。保持原书源搜索的完整书名
+/// 过滤，再并入 App 搜索的条目（不按书名过滤），让两种名字都能搜到。
+async fn merge_fanqie_app_search(
+    fanqie: &fanqie_app::Manager,
+    source: &SourceRecord,
+    keyword: &str,
+    result: Result<Vec<SearchItem>, String>,
+) -> Result<Vec<SearchItem>, String> {
+    let extra = fanqie.search_items(source, keyword).await;
+    match (result, extra) {
+        (Ok(mut items), Ok(extra)) => {
+            merge_unique_search_items(&mut items, extra);
+            Ok(items)
+        }
+        (Ok(items), Err(error)) => {
+            eprintln!("番茄 App 搜索补充失败: {error}");
+            Ok(items)
+        }
+        (Err(error), Ok(extra)) if !extra.is_empty() => {
+            eprintln!("番茄原搜索失败，使用 App 搜索结果: {error}");
+            Ok(extra)
+        }
+        (Err(error), Ok(_)) => Err(error),
+        (Err(error), Err(app_error)) => {
+            eprintln!("番茄 App 搜索补充失败: {app_error}");
+            Err(error)
         }
     }
 }
@@ -1069,6 +1116,7 @@ async fn search_books(
     let client = state.client.clone();
     let guard = state.guard.clone();
     let scheduler = state.scheduler.clone();
+    let fanqie = state.fanqie_app.clone();
     let total = sources.len();
     let completed = std::sync::atomic::AtomicUsize::new(0);
     let stream_results = !interactive;
@@ -1086,6 +1134,7 @@ async fn search_books(
         let client = client.clone();
         let guard = guard.clone();
         let scheduler = scheduler.clone();
+        let fanqie = fanqie.clone();
         let settings = &settings;
         let keyword = &keyword;
         futs.push(async move {
@@ -1097,11 +1146,17 @@ async fn search_books(
                 scheduler: &scheduler,
             };
             let result = engine::search_with_ui(&ctx, &source.rule, keyword, interactive).await;
+            let result = filter_exact_search_items(result, keyword);
+            let result = if engine::default_login_url(&source.rule).is_some() {
+                merge_fanqie_app_search(&fanqie, &source, keyword, result).await
+            } else {
+                result
+            };
             let ms = started.elapsed().as_millis() as u64;
             let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let progress_event = if stream_results {
                 let (timing, items) =
-                    source_search_outcome(&source, &result, ms, keyword, default_timeout_ms);
+                    source_search_outcome(&source, &result, ms, default_timeout_ms);
                 SearchProgress {
                     done,
                     total,
@@ -1166,6 +1221,12 @@ async fn search_books(
                         scheduler: &state.scheduler,
                     };
                     let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
+                    let again = filter_exact_search_items(again, &keyword);
+                    let again = if engine::default_login_url(&updated.rule).is_some() {
+                        merge_fanqie_app_search(&fanqie, &updated, &keyword, again).await
+                    } else {
+                        again
+                    };
                     results[i].0 = updated;
                     results[i].1 = again;
                     results[i].2 = started.elapsed().as_millis() as u64;
@@ -1183,7 +1244,7 @@ async fn search_books(
     let mut timings = Vec::new();
     for (source, result, ms) in results {
         let (timing, mut source_items) =
-            source_search_outcome(&source, &result, ms, &keyword, settings.timeout_ms);
+            source_search_outcome(&source, &result, ms, settings.timeout_ms);
         timings.push(timing);
         items.append(&mut source_items);
     }
@@ -2730,6 +2791,43 @@ fn automatic_backup_is_due_at_most_once_per_day() {
     assert!(auto_backup_due(now - AUTO_BACKUP_INTERVAL_MS, now));
     // 时钟回拨时不重复触发。
     assert!(!auto_backup_due(now, now - 1));
+}
+
+#[test]
+fn fanqie_app_search_items_are_merged_without_exact_name_filter() {
+    let item = |id: &str, name: &str| SearchItem {
+        source_id: "s".into(),
+        source_name: "番茄小说".into(),
+        book_url: format!("https://fanqienovel.com/api/book/info?bookId={id}"),
+        name: name.into(),
+        author: String::new(),
+        cover: String::new(),
+        kind: String::new(),
+        word_count: String::new(),
+        last_chapter: String::new(),
+        intro: String::new(),
+    };
+    let exact = filter_exact_search_items(
+        Ok(vec![
+            item("1", "十日终焉"),
+            item("2", "十日终焉：虚妄者"),
+        ]),
+        "十日终焉",
+    )
+    .unwrap();
+    assert_eq!(exact.len(), 1);
+    let mut merged = exact;
+    merge_unique_search_items(
+        &mut merged,
+        vec![
+            item("1", "十日终焉"),
+            item("2", "十日终焉：虚妄者"),
+            item("3", "我是伪人惊悚世界唯一预言家"),
+        ],
+    );
+    assert_eq!(merged.len(), 3);
+    assert!(merged.iter().any(|entry| entry.name == "十日终焉：虚妄者"));
+    assert!(merged.iter().any(|entry| entry.name == "我是伪人惊悚世界唯一预言家"));
 }
 
 /// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件

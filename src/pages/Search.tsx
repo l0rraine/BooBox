@@ -375,7 +375,7 @@ export function SearchPage() {
               </div>
               <h3 className="mt-4 text-[15px] font-semibold text-[var(--ux-ink)]">想看点什么？</h3>
               <p className="mt-1.5 max-w-xs text-[13px] leading-relaxed text-[var(--ux-ink-2)]">
-                输入书名或作者可筛选书架。搜索书源时仅显示完整书名相同的结果。
+                输入书名或作者可筛选书架。搜索书源时优先显示完整同名结果；番茄书源还会同时检索网页版与 App 版，另一种书名也能找到。
               </p>
             </div>
           ) : (

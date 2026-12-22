@@ -15,6 +15,9 @@ use crate::upstream::{ClientError, UpstreamClient, UpstreamRequest};
 
 const CONTENT_FULL_URL: &str = "https://api5-normal-sinfonlinec.fqnovel.com/reading/reader/full/v/";
 const CHAPTER_BAG: &str = "iid={install_id}&device_id={device_id}&ac=wifi&channel=vivo_8662_64&aid=8662&app_name=novelread&version_code=74532&version_name=7.4.5.32&device_platform=android&os=android&ssmix=a&device_type=P30&device_brand=Huawei&language=zh&os_api=30&os_version=12&manifest_version_code=74532&resolution=1280*720&dpi=240&update_version_code=74532&host_abi=armeabi-v7a&cdid={cdid}&openudid={openudid}";
+const READING_SEARCH_URL: &str =
+    "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/search/tab/v?";
+const READING_SEARCH_BAG: &str = "&tab_name=store&pad_column_cover=0&is_first_enter_search=false&iid={install_id}&device_id={device_id}&ac=wifi&channel=xiaomi_1967_64&aid=1967&app_name=novelapp&version_code=65132&version_name=6.5.1.32&device_platform=android&os=android&ssmix=a&device_type=FRD-AL10&device_brand=honor&language=zh&os_api=28&os_version=9&manifest_version_code=65132&resolution=1080%2A1920&dpi=480&update_version_code=65132&pv_player=65132&gender=2&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0&host_abi=arm64-v8a&dragon_device_type=phone&rom_version=FRD-AL10%2B8.0.0.556%28C00%29&compliance_status=0";
 
 /// The small, JSON-shaped result of one App chapter request. `content_html`
 /// is the decrypted original; the caller is responsible for extracting plain
@@ -144,6 +147,70 @@ impl FanqieLite {
             need_pay,
             paid_flag,
         })
+    }
+
+    /// Search books through the Fanqie app endpoint. Websites and apps can
+    /// show different titles for the same book, so this complements the
+    /// book source's normal search instead of replacing it.
+    pub async fn search_books(&self, keyword: &str, offset: usize) -> Result<Vec<Value>, String> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Err("搜索关键词为空".into());
+        }
+        let encoded = url::form_urlencoded::byte_serialize(keyword.as_bytes()).collect::<String>();
+        let url = format!(
+            "{READING_SEARCH_URL}bookshelf_search_plan=4&offset={offset}&user_is_login=1&bookstore_tab=2&passback={offset}&query={encoded}&count=0&search_source=1&clicked_content=search_history&use_lynx=false&use_correct=true&tab_type=3{READING_SEARCH_BAG}"
+        );
+        let request = UpstreamRequest {
+            method: Some("GET".to_string()),
+            url,
+            body: None,
+            headers: vec![("User-Agent".to_string(), "com.dragon.read".to_string())],
+            chapter_envelope: false,
+        };
+        let (raw, _) = self
+            .upstream
+            .do_with_device_capped(&request, API_BODY_LIMIT_BYTES)
+            .await
+            .map_err(client_error_text)?;
+        let payload: Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("search response is not JSON: {e}"))?;
+        let code = payload.get("code").and_then(Value::as_i64).unwrap_or(0);
+        if code != 0 {
+            let message = payload
+                .get("message")
+                .or_else(|| payload.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("ERROR");
+            return Err(format!("search request rejected: code={code} message={message}"));
+        }
+        let tabs = payload
+            .get("search_tabs")
+            .or_else(|| payload.pointer("/data/search_tabs"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| "search response has no search_tabs".to_string())?;
+        let tab = tabs
+            .iter()
+            .find(|tab| tab.get("tab_type").and_then(|v| v.as_str()) == Some("3"))
+            .or_else(|| {
+                tabs.iter()
+                    .find(|tab| tab.get("tab_type").and_then(Value::as_i64) == Some(3))
+            })
+            .or_else(|| tabs.first())
+            .ok_or_else(|| "search response has no tabs".to_string())?;
+        let mut books = Vec::new();
+        for cell in tab.get("data").and_then(Value::as_array).into_iter().flatten() {
+            match cell.get("book_data") {
+                Some(Value::Array(items)) => books.extend(items.iter().cloned()),
+                Some(Value::Object(_)) => {
+                    if let Some(item) = cell.get("book_data") {
+                        books.push(item.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(books)
     }
 }
 
