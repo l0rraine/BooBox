@@ -978,7 +978,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
             </div>
             <div className="flex h-11 items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface-2)] pl-3.5 pr-1.5 focus-within:border-[var(--ux-accent)]">
               <input
-                autoFocus
                 aria-label="换源搜索书名"
                 value={sourceKeyword}
                 onChange={(e) => editSearch(e.target.value)}
