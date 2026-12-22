@@ -463,7 +463,7 @@ function TtsSection() {
     }
   };
 
-  const sampleText = "读 100 本书，行 1000 里路，从 A 到 Z，去遇见更大的世界……";
+  const sampleText = "读 100 本书，行 1000 里路……愿你带着 Dream，去遇见更大的世界。";
   const audit = async (voiceOverride?: string) => {
     stopAudition();
     setAuditioning(voiceOverride ?? settings.ttsVoice ?? "");
