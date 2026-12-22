@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api } from "@/lib/api";
 import { setBackgroundActivity, updateBackgroundActivity } from "@/lib/backgroundActivity";
-import type { SearchItem, SourceTiming } from "@/lib/types";
+import type { SearchItem, SearchProgress, SourceTiming } from "@/lib/types";
 import { saveSearchItems } from "@/lib/searchCache";
 import { cleanError } from "@/lib/utils";
 import { toast } from "@/store/toast";
@@ -70,13 +70,28 @@ export async function searchAll(keyword: string, total: number) {
   try {
     const result = await api.searchBooks(keyword, null, {
       requestId,
-      onProgress(completed, count) {
+      onProgress(progress: SearchProgress) {
         if (id !== generation || !useSearchSession.getState().loading) return;
-        useSearchSession.setState({ completed, total: count });
+        const { done, total: count } = progress;
+        useSearchSession.setState((state) => {
+          const completed = Math.max(state.completed, done);
+          const total = count || state.total;
+          const timing = progress.timing;
+          if (!timing) return { completed, total };
+          return {
+            completed,
+            total,
+            timings: [...state.timings.filter((item) => item.sourceId !== timing.sourceId), timing],
+            items: [
+              ...state.items.filter((item) => item.sourceId !== timing.sourceId),
+              ...progress.items,
+            ],
+          };
+        });
         updateBackgroundActivity(owner, {
           title: `搜索《${keyword}》`,
           detail: "正在搜索全部书源",
-          done: completed,
+          done,
           total: count,
         });
       },

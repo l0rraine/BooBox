@@ -217,6 +217,13 @@ export interface SearchResponse {
   timings: SourceTiming[];
 }
 
+export interface SearchProgress {
+  done: number;
+  total: number;
+  timing: SourceTiming | null;
+  items: SearchItem[];
+}
+
 export interface Book {
   id: string;
   sourceId: string;

@@ -53,6 +53,57 @@ async fn wait_for_search_cancel(request_id: u64) {
   }
 }
 
+/// 把单个书源的检索结果整理成前端逐源展示所需的 timing 和过滤后的条目。
+fn source_search_outcome(
+    source: &SourceRecord,
+    result: &Result<Vec<SearchItem>, String>,
+    ms: u64,
+    keyword: &str,
+    default_timeout_ms: u64,
+) -> (SourceTiming, Vec<SearchItem>) {
+    match result {
+        Ok(found) => {
+            // 在统计和传回界面前统一过滤，单源重试及换源也使用相同规则。
+            let items: Vec<SearchItem> = found
+                .iter()
+                .filter(|item| item.name.trim() == keyword)
+                .cloned()
+                .collect();
+            let count = items.len();
+            (
+                SourceTiming {
+                    source_id: source.id.clone(),
+                    source_name: source.name.clone(),
+                    ms,
+                    count,
+                    needs_verification: false,
+                    error: None,
+                },
+                items,
+            )
+        }
+        Err(e) => {
+            let mut msg = humanize_site_error(e, None);
+            let lower = msg.to_lowercase();
+            if lower.contains("请求超时") || lower.contains("timeout") || lower.contains("timed out") {
+                let limit = source.rule.timeout_ms.unwrap_or(default_timeout_ms);
+                msg = format!("{}（单次请求上限 {} ms，可在「设置 → 请求超时」调整）", msg, limit);
+            }
+            (
+                SourceTiming {
+                    source_id: source.id.clone(),
+                    source_name: source.name.clone(),
+                    ms,
+                    count: 0,
+                    needs_verification: siteguard::parse_site_error(e).is_some(),
+                    error: Some(msg),
+                },
+                Vec::new(),
+            )
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) db: Db,
@@ -971,7 +1022,7 @@ async fn search_books(
     source_id: Option<String>,
     interactive: Option<bool>,
     request_id: Option<u64>,
-    progress: tauri::ipc::Channel<(usize, usize)>,
+    progress: tauri::ipc::Channel<SearchProgress>,
 ) -> Result<SearchResponse, String> {
     let interactive = interactive.unwrap_or(false) && source_id.as_deref().is_some_and(|id| !id.is_empty());
     #[cfg(not(desktop))]
@@ -1003,7 +1054,14 @@ async fn search_books(
     let scheduler = state.scheduler.clone();
     let total = sources.len();
     let completed = std::sync::atomic::AtomicUsize::new(0);
-    let _ = progress.send((0, total));
+    let stream_results = !interactive;
+    let default_timeout_ms = settings.timeout_ms;
+    let _ = progress.send(SearchProgress {
+        done: 0,
+        total,
+        timing: None,
+        items: Vec::new(),
+    });
     let mut futs = Vec::new();
     for (order,source) in sources.into_iter().enumerate() {
         let progress = &progress;
@@ -1024,7 +1082,24 @@ async fn search_books(
             let result = engine::search_with_ui(&ctx, &source.rule, keyword, interactive).await;
             let ms = started.elapsed().as_millis() as u64;
             let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            let _ = progress.send((done, total));
+            let progress_event = if stream_results {
+                let (timing, items) =
+                    source_search_outcome(&source, &result, ms, keyword, default_timeout_ms);
+                SearchProgress {
+                    done,
+                    total,
+                    timing: Some(timing),
+                    items,
+                }
+            } else {
+                SearchProgress {
+                    done,
+                    total,
+                    timing: None,
+                    items: Vec::new(),
+                }
+            };
+            let _ = progress.send(progress_event);
             (order,(source, result, ms))
         });
     }
@@ -1090,38 +1165,10 @@ async fn search_books(
     let mut items = Vec::new();
     let mut timings = Vec::new();
     for (source, result, ms) in results {
-        match result {
-            Ok(mut found) => {
-                // 在统计和传回界面前统一过滤，单源重试及换源也使用相同规则。
-                found.retain(|item| item.name.trim() == keyword.as_str());
-                let count = found.len();
-                timings.push(SourceTiming {
-                    source_id: source.id.clone(),
-                    source_name: source.name.clone(),
-                    ms,
-                    count,
-                    needs_verification: false,
-                    error: None,
-                });
-                items.append(&mut found);
-            }
-            Err(e) => {
-                let mut msg = humanize_site_error(&e, None);
-                let lower = msg.to_lowercase();
-                if lower.contains("请求超时") || lower.contains("timeout") || lower.contains("timed out") {
-                    let limit = source.rule.timeout_ms.unwrap_or(settings.timeout_ms);
-                    msg = format!("{}（单次请求上限 {} ms，可在「设置 → 请求超时」调整）", msg, limit);
-                }
-                timings.push(SourceTiming {
-                    source_id: source.id.clone(),
-                    source_name: source.name.clone(),
-                    ms,
-                    count: 0,
-                    needs_verification: siteguard::parse_site_error(&e).is_some(),
-                    error: Some(msg),
-                });
-            }
-        }
+        let (timing, mut source_items) =
+            source_search_outcome(&source, &result, ms, &keyword, settings.timeout_ms);
+        timings.push(timing);
+        items.append(&mut source_items);
     }
     Ok(SearchResponse { items, timings })
 }

@@ -366,6 +366,19 @@ pub struct SearchResponse {
     pub timings: Vec<SourceTiming>,
 }
 
+/// 全量搜索进度：每返回一个书源就附带它的结果，前端可边收边显示。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchProgress {
+    pub done: usize,
+    pub total: usize,
+    /// 某个书源返回后提供它自己的 timing / items；仅汇报进度时为 None。
+    #[serde(default)]
+    pub timing: Option<SourceTiming>,
+    #[serde(default)]
+    pub items: Vec<SearchItem>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Book {

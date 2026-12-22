@@ -13,6 +13,7 @@ import type {
   ImportResult,
   SchedulerStatus,
   SearchResponse,
+  SearchProgress,
   ShelfRefreshEvent,
   ShelfRefreshResult,
   SourceRecord,
@@ -118,10 +119,10 @@ export const api = {
   searchBooks: (keyword: string, sourceId?: string | null, options: {
     interactive?: boolean;
     requestId?: number;
-    onProgress?: (completed: number, total: number) => void;
+    onProgress?: (progress: SearchProgress) => void;
   } = {}) => {
-    const progress = new Channel<[number, number]>();
-    progress.onmessage = ([done, total]) => options.onProgress?.(done, total);
+    const progress = new Channel<SearchProgress>();
+    progress.onmessage = (event) => options.onProgress?.(event);
     return call<SearchResponse>("search_books", {
       keyword, sourceId: sourceId || null, interactive: options.interactive ?? false,
       requestId: options.requestId ?? null, progress,

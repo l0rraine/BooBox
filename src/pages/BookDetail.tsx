@@ -287,8 +287,9 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     if (!book) return;
     const q = (raw ?? sourceKeyword).trim();
     if (!q) return;
-    if (searchingSources && searchedQuery === q) return;
     setSourceSearchMode(true);
+    // 同一个关键字可能上一次从搜索页发起、仍在进行中：直接进入实时结果视图，不重复发起。
+    if (searchingSources && searchedQuery === q) return;
     editSearch(q);
     void searchAll(q, sources.filter((s) => s.enabled).length);
   };
@@ -1009,9 +1010,9 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               </div>
             )}
             {sourceSearchError && <p role="alert" className="p-4 text-sm text-[var(--ux-danger)]">搜索失败，{sourceSearchError}</p>}
-            {!searchingSources && !sourceSearchError && searchedQuery && (
+            {!sourceSearchError && searchedQuery && (
               <>
-                {switchPendingVerification.length > 0 && (
+                {!searchingSources && switchPendingVerification.length > 0 && (
                   <details className="rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs">
                     <summary className="cursor-pointer py-1">有 {switchPendingVerification.length} 个书源需要验证</summary>
                     {switchPendingVerification.map((t) => (
@@ -1038,13 +1039,15 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                   </div>
                 )}
                 <p className="px-1 text-xs font-semibold text-[var(--ux-ink-2)]">
-                  已完成 {switchTimings.length}/{Math.max(switchTimings.length, otherSources.length)} 个其他书源 · {switchItems.length} 条结果
+                  {searchingSources ? "已返回" : "已完成"} {switchTimings.length}/{Math.max(switchTimings.length, otherSources.length)} 个其他书源 · {switchItems.length} 条结果
                 </p>
                 {switchItems.length === 0 ? (
-                  <div className="py-8 text-center">
-                    <p className="text-sm text-[var(--ux-ink)]">没有找到可换源的「{searchedQuery}」</p>
-                    <p className="mt-1.5 text-xs text-[var(--ux-ink-2)]">可尝试修改书名，或返回检查书源是否启用。</p>
-                  </div>
+                  !searchingSources && (
+                    <div className="py-8 text-center">
+                      <p className="text-sm text-[var(--ux-ink)]">没有找到可换源的「{searchedQuery}」</p>
+                      <p className="mt-1.5 text-xs text-[var(--ux-ink-2)]">可尝试修改书名，或返回检查书源是否启用。</p>
+                    </div>
+                  )
                 ) : (
                   <div className="flex flex-col gap-2">
                     {switchItems.map((it) => (

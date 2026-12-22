@@ -546,9 +546,9 @@ export function SearchPage() {
               {error === "已停止搜索" ? error : `搜索失败，${error}`}
             </p>
           )}
-          {!loading && !error && (
+          {!error && (
             <>
-              {pendingVerification.length > 0 && (
+              {!loading && pendingVerification.length > 0 && (
                 <details className="paper-card mb-3 px-3 py-2 text-xs">
                   <summary className="cursor-pointer py-1">有 {pendingVerification.length} 个书源需要验证</summary>
                   {pendingVerification.map(t => (
@@ -581,18 +581,22 @@ export function SearchPage() {
                 </div>
               )}
               <p className="mb-2.5 text-xs font-semibold text-[var(--ux-ink-2)]">
-                {items.length > 0
-                  ? `已完成 ${timings.length}/${total || timings.length} 个书源 · ${items.length} 条结果`
-                  : `已完成 ${timings.length}/${total || timings.length} 个书源 · 暂无结果`}
+                {loading
+                  ? `已返回 ${timings.length}/${total || "…"} 个书源 · ${items.length} 条结果`
+                  : items.length > 0
+                    ? `已完成 ${timings.length}/${total || timings.length} 个书源 · ${items.length} 条结果`
+                    : `已完成 ${timings.length}/${total || timings.length} 个书源 · 暂无结果`}
               </p>
 
               {items.length === 0 ? (
-                <div className="paper-card px-6 py-10 text-center">
-                  <p className="text-sm text-[var(--ux-ink)]">没有找到「{lastQuery}」</p>
-                  <p className="mt-1.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                    请核对完整书名和标点，或到「书源」页检查书源是否启用。
-                  </p>
-                </div>
+                !loading && (
+                  <div className="paper-card px-6 py-10 text-center">
+                    <p className="text-sm text-[var(--ux-ink)]">没有找到「{lastQuery}」</p>
+                    <p className="mt-1.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                      请核对完整书名和标点，或到「书源」页检查书源是否启用。
+                    </p>
+                  </div>
+                )
               ) : (
                 <div className="flex flex-col gap-2.5">
                   {items.map((it) => {
