@@ -29,7 +29,7 @@ import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
-import { cleanError, formatMs } from "@/lib/utils";
+import { cleanError } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { observeCacheJob } from "@/store/cacheTasks";
 import { toast } from "@/store/toast";
@@ -1588,23 +1588,6 @@ export function ReaderPage({visible, entry, onPlayback}: {
                 <h1 className="text-[1.55em] font-semibold leading-snug tracking-tight">
                   {currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
-                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.7em] text-[var(--rd-muted)]">
-                  <span>
-                    第 {currentIdx + 1} / {chapters.length} 章
-                  </span>
-                  <span>·</span>
-                  <span>{paragraphs.length} 段</span>
-                  <span>·</span>
-                  <span>
-                    {content.cached ? "本地缓存" : `首次解析 ${formatMs(content.ms)}`}
-                  </span>
-                  {content.cached && content.ms > 0 && (
-                    <>
-                      <span>·</span>
-                      <span>缓存耗时 {formatMs(content.ms)}</span>
-                    </>
-                  )}
-                </div>
               </header>
 
               <ChapterText paragraphs={paragraphs} articleRef={articleRef} />
