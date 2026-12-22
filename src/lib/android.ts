@@ -24,6 +24,10 @@ interface AndroidUi {
   /** 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏不中断 */
   setUpdateActive?: (active:boolean) => void;
   setTtsKeepAlive?: (active: boolean) => void;
+  /** 后台任务队列运行期间保持 WebView、CPU 和前台服务运行，锁屏不中断 */
+  setBackgroundTaskKeepAlive?: (active: boolean) => void;
+  /** 更新常驻通知中的后台任务标题、阶段和进度 */
+  updateBackgroundTaskStatus?: (title: string, detail: string, done: number, total: number) => void;
 }
 
 /** 根节点上记录状态栏留白的 CSS 变量 */
@@ -131,6 +135,33 @@ export function setTtsKeepAlive(active: boolean): void {
     b.setTtsKeepAlive(active);
   } catch {
     // 忽略桥调用异常
+  }
+}
+
+/** 后台任务队列开始/清空时通知原生，期间切后台或锁屏也保持 WebView 与 CPU 运行。 */
+export function setBackgroundTaskActive(active: boolean): void {
+  const b = bridge();
+  if (!b || typeof b.setBackgroundTaskKeepAlive !== "function") return;
+  try {
+    b.setBackgroundTaskKeepAlive(active);
+  } catch {
+    // 忽略桥调用异常，不影响任务本身
+  }
+}
+
+/** 更新原生常驻通知中的当前任务和进度。 */
+export function updateBackgroundTaskStatus(
+  title: string,
+  detail: string,
+  done: number,
+  total: number,
+): void {
+  const b = bridge();
+  if (!b || typeof b.updateBackgroundTaskStatus !== "function") return;
+  try {
+    b.updateBackgroundTaskStatus(title, detail, done, total);
+  } catch {
+    // 通知只是辅助信息
   }
 }
 

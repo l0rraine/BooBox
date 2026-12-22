@@ -396,7 +396,7 @@ async fn request_page(
     priority: Priority,
     interactive: bool,
 ) -> Result<FetchedPage, String> {
-    let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 120000);
+    let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 300000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
     let host = bucket_host(url);
@@ -462,17 +462,16 @@ async fn request_page(
                             timeout: e.is_timeout(),
                             latency_ms,
                         });
-                        // 响应头已到、body 还在传时撞上总超时，reqwest 会报
-                        // "error decoding response body"，这里统一按超时给出可操作的提示
-                        let timed_out = e.is_timeout()
-                            || e.to_string().contains("error decoding response body");
+                        // A body read can also be cut off by the peer before the
+                        // configured deadline. Do not label that as a timeout.
+                        let timed_out = e.is_timeout();
                         last_err = if timed_out {
                             format!(
                                 "读取响应超时（单次请求上限 {} ms，可在「设置 → 请求超时」调大）",
                                 timeout_ms
                             )
                         } else {
-                            format!("读取响应失败: {}", e)
+                            format!("读取响应失败或连接被中断: {}", e)
                         };
                         if attempt < retries {
                             tokio::time::sleep(Duration::from_millis(550 * (attempt as u64 + 1))).await;
@@ -1054,7 +1053,7 @@ pub async fn fetch_toc_with_priority(
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut pages = 0usize;
     let max_pages = 300usize;
-    let use_toc_api = source
+    let mut use_toc_api = source
         .front_guard
         .as_ref()
         .and_then(|cfg| cfg.toc_api_path.as_deref())
@@ -1075,15 +1074,32 @@ pub async fn fetch_toc_with_priority(
             break;
         }
         let page = if use_toc_api {
-            let (page, total, count) =
-                front_guard_toc_page(ctx, source, &current, priority, api_curr).await?;
-            api_curr += 1;
-            api_received += count;
-            api_last_count = count;
-            if total.is_some() {
-                api_total = total;
+            match front_guard_toc_page(ctx, source, &current, priority, api_curr).await {
+                Ok((page, total, count)) => {
+                    api_curr += 1;
+                    api_received += count;
+                    api_last_count = count;
+                    if total.is_some() {
+                        api_total = total;
+                    }
+                    page
+                }
+                Err(error) => {
+                    let Some(fallback) = toc_html_url_for_page(toc_url, api_curr) else {
+                        return Err(error);
+                    };
+                    // A protected API page can fail independently of the public
+                    // directory. Continue from that same page in its HTML form
+                    // instead of losing the chapters already collected.
+                    use_toc_api = false;
+                    current = fallback;
+                    visited.clear();
+                    if let Some(wait) = ctx.scheduler.cooldown_remaining(&current) {
+                        tokio::time::sleep(wait + Duration::from_millis(50)).await;
+                    }
+                    continue;
+                }
             }
-            page
         } else if let Some(options) = &source.toc.render {
             render_stage_page(
                 ctx,
@@ -1132,15 +1148,13 @@ pub async fn fetch_toc_with_priority(
         }
         current = next;
     }
-    if use_toc_api {
-        if let Some(expected) = api_total {
-            if chapters.len() < expected {
-                return Err(format!(
-                    "目录接口返回不完整：收到 {} 章，接口声明 {} 章",
-                    chapters.len(),
-                    expected
-                ));
-            }
+    if let Some(expected) = api_total {
+        if chapters.len() < expected {
+            return Err(format!(
+                "目录接口返回不完整：收到 {} 章，接口声明 {} 章",
+                chapters.len(),
+                expected
+            ));
         }
     }
     if chapters.is_empty() {
@@ -1157,6 +1171,28 @@ pub async fn fetch_toc_with_priority(
         pages,
         ms: started.elapsed().as_millis() as u64,
     })
+}
+
+fn toc_html_url_for_page(toc_url: &str, page: u32) -> Option<String> {
+    if page <= 1 {
+        return Some(toc_url.to_string());
+    }
+    let mut url = url::Url::parse(toc_url).ok()?;
+    let path = url.path();
+    let book_id = path
+        .strip_prefix("/book/indexList-")
+        .and_then(|rest| rest.split('.').next())
+        .or_else(|| {
+            path.strip_prefix("/book/indexList/")
+                .and_then(|rest| rest.split('/').next())
+        })?;
+    if book_id.is_empty() || !book_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    url.set_path(&format!("/book/indexList/{book_id}/{page}.html"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 fn html_fragment_to_paragraphs(value: &str) -> Vec<String> {
@@ -2169,5 +2205,29 @@ mod tests {
         );
         assert!(toc.chapters.len() > 1000);
         assert!(toc.pages <= 300);
+    }
+
+    #[test]
+    fn toc_html_fallback_urls_preserve_book_id() {
+        assert_eq!(
+            toc_html_url_for_page(
+                "https://book.washai.net/book/indexList-1262260513468564078.html",
+                1
+            )
+            .as_deref(),
+            Some("https://book.washai.net/book/indexList-1262260513468564078.html")
+        );
+        assert_eq!(
+            toc_html_url_for_page(
+                "https://book.washai.net/book/indexList-1262260513468564078.html?order=desc",
+                2
+            )
+            .as_deref(),
+            Some("https://book.washai.net/book/indexList/1262260513468564078/2.html")
+        );
+        assert_eq!(
+            toc_html_url_for_page("https://book.washai.net/book/1.html", 2),
+            None
+        );
     }
 }

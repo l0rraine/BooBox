@@ -123,7 +123,7 @@ async fn load_inner(
     }
     scraper::Selector::parse(&cfg.wait_for)
         .map_err(|_| "动态正文 waitFor 必须为有效 CSS 选择器")?;
-    cfg.timeout_ms = cfg.timeout_ms.clamp(1000, 120000);
+    cfg.timeout_ms = cfg.timeout_ms.clamp(1000, 300000);
     cfg.stable_ms = cfg.stable_ms.clamp(250, cfg.timeout_ms - 250);
     cfg.min_text_length = cfg.min_text_length.max(1);
     let script = format!(

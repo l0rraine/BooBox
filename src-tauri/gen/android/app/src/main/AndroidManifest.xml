@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <!-- Android 11+ 包可见性：不声明就绑不到系统里的文字转语音引擎 -->
     <queries>
@@ -31,6 +32,17 @@
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <service android:name=".UpdateService" android:foregroundServiceType="dataSync"
             android:stopWithTask="true" android:exported="false" />
+        <service
+            android:name=".BackgroundTaskService"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="true"
+            android:exported="false">
+            <!-- 书源校验/目录刷新没有固定结束时间，不是 dataSync 的定时同步，
+                 也不播放媒体；用 specialUse 避免 Android 15+ 对 dataSync 的 6 小时上限。 -->
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started source checks and catalog refresh that continue behind the lock screen" />
+        </service>
         <service
             android:name=".ReadingService"
             android:foregroundServiceType="mediaPlayback"

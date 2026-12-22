@@ -1,6 +1,6 @@
 // 单位与 AppSettings 一致。重试上限分别由请求引擎和离线队列决定。
 export const storageSteps = {
-  timeoutMs: [3, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120].map(s => s * 1000),
+  timeoutMs: [3, 5, 10, 15, 20, 25, 30, 45, 60, 90, 120, 180, 240, 300].map(s => s * 1000),
   maxRetries: [0, 1, 2, 3, 4],
   cacheRetries: [0, 1, 2, 3, 4, 5],
 };

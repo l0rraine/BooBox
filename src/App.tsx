@@ -1,7 +1,9 @@
 import { isAndroid, setBackAtRoot } from "@/lib/android";
+import { resetBackgroundActivity } from "@/lib/backgroundActivity";
 import { fallbackBackPath } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
 import { useReleaseCheck } from "@/components/AppUpdate";
+import { BackgroundTaskCenter } from "@/components/BackgroundTaskCenter";
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import {
   HashRouter, useLocation, matchPath,
@@ -151,6 +153,10 @@ function ReadingSessions() {
 
 export default function App() {
   useReleaseCheck();
+  useEffect(() => {
+    // 页面重新加载时清掉上一次 WebView 留下的保活登记（旧的任务已无法继续）。
+    resetBackgroundActivity();
+  }, []);
   useEffect(()=>{
     if (!isAndroid()) return;
     const onHidden=()=>{
@@ -192,6 +198,7 @@ export default function App() {
           </Route>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        <BackgroundTaskCenter />
       </HashRouter>
       <ToastViewport />
     </AppErrorBoundary>

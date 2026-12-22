@@ -107,6 +107,8 @@ export const api = {
     progress.onmessage = update;
     return call<SourceTestResult>("test_source", { id, background, keyword, progress });
   },
+  /** 手动停止正在进行的书源校验（包括排队任务开始时的那一项） */
+  cancelSourceTest: () => call<void>("cancel_source_test"),
   /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
   startSourceLogin: (sourceId: string, loginUrl?: string) =>
     call<SourceRecord>("start_source_login", { sourceId, loginUrl: loginUrl ?? null }),
@@ -115,14 +117,17 @@ export const api = {
     call<SourceRecord>("clear_source_cookies", { sourceId, kind: kind ?? null }),
   searchBooks: (keyword: string, sourceId?: string | null, options: {
     interactive?: boolean;
+    requestId?: number;
     onProgress?: (completed: number, total: number) => void;
   } = {}) => {
     const progress = new Channel<[number, number]>();
     progress.onmessage = ([done, total]) => options.onProgress?.(done, total);
     return call<SearchResponse>("search_books", {
-      keyword, sourceId: sourceId || null, interactive: options.interactive ?? false, progress,
+      keyword, sourceId: sourceId || null, interactive: options.interactive ?? false,
+      requestId: options.requestId ?? null, progress,
     });
   },
+  cancelSearchBooks: (requestId: number) => call<void>("cancel_search_books", { requestId }),
   addBook: (input: AddBookInput) => call<Book>("add_book", { input }),
   getBookshelf: () => call<Book[]>("get_bookshelf"),
   getBook: (id: string) => call<Book>("get_book", { id }),
@@ -148,13 +153,19 @@ export const api = {
     call<AppOverview>("clear_cache", { kind: kind ?? null }),
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
   /** 书架下拉刷新：按站点排队刷新全部书籍目录（10 分钟内同步过的默认跳过，force 强制） */
-  refreshShelf: (force = false) => call<ShelfRefreshResult>("refresh_shelf", { force }),
+  refreshShelf: (force = false, onProgress?: (event: ShelfRefreshEvent) => void) => {
+    const progress = new Channel<ShelfRefreshEvent>();
+    progress.onmessage = (event) => onProgress?.(event);
+    return call<ShelfRefreshResult>("refresh_shelf", { force, progress });
+  },
   /** 只刷新指定书籍的目录，可接收逐本进度事件 */
   refreshBooks: (bookIds: string[], force = true, onProgress?: (event: ShelfRefreshEvent) => void) => {
     const progress = new Channel<ShelfRefreshEvent>();
     progress.onmessage = (event) => onProgress?.(event);
     return call<ShelfRefreshResult>("refresh_books", { bookIds, force, progress });
   },
+  /** 手动停止正在进行的批量目录刷新 */
+  cancelCatalogRefresh: () => call<void>("cancel_catalog_refresh"),
   /** 阅读时自动预取后 N 章（P1 低优先级） */
   stopPrefetch: () => call<void>("stop_prefetch"),
   prefetchChapters: (bookId: string, fromIdx: number, count?: number | null) =>

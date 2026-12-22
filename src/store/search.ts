@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api } from "@/lib/api";
+import { setBackgroundActivity, updateBackgroundActivity } from "@/lib/backgroundActivity";
 import type { SearchItem, SourceTiming } from "@/lib/types";
 import { saveSearchItems } from "@/lib/searchCache";
 import { cleanError } from "@/lib/utils";
@@ -25,9 +26,24 @@ const empty: SearchSession = {
 export const useSearchSession = create<SearchSession>(() => empty);
 export const searchScroll = { top: 0 };
 let generation = 0;
+let requestSeq = 0;
+let activeRequest: number | null = null;
+
+function requestOwner(requestId: number): string {
+  return `search:${requestId}`;
+}
+
+function cancelActiveRequest(): void {
+  const requestId = activeRequest;
+  if (!requestId) return;
+  activeRequest = null;
+  setBackgroundActivity(requestOwner(requestId), false);
+  void api.cancelSearchBooks(requestId).catch(() => {});
+}
 
 export function editSearch(keyword: string) {
   ++generation;
+  cancelActiveRequest();
   searchScroll.top = 0;
   useSearchSession.setState({ ...empty, keyword });
 }
@@ -36,11 +52,33 @@ export async function searchAll(keyword: string, total: number) {
   const id = ++generation;
   searchScroll.top = 0;
   useSearchSession.setState({ ...empty, keyword, lastQuery: keyword, loading: true, total });
+  const previous = activeRequest;
+  const requestId = ++requestSeq;
+  const owner = requestOwner(requestId);
+  activeRequest = requestId;
+  if (previous) {
+    setBackgroundActivity(requestOwner(previous), false);
+    void api.cancelSearchBooks(previous).catch(() => {});
+  }
+  setBackgroundActivity(owner, true);
+  updateBackgroundActivity(owner, {
+    title: `搜索《${keyword}》`,
+    detail: "正在搜索全部书源",
+    done: 0,
+    total,
+  });
   try {
     const result = await api.searchBooks(keyword, null, {
+      requestId,
       onProgress(completed, count) {
         if (id !== generation || !useSearchSession.getState().loading) return;
         useSearchSession.setState({ completed, total: count });
+        updateBackgroundActivity(owner, {
+          title: `搜索《${keyword}》`,
+          detail: "正在搜索全部书源",
+          done: completed,
+          total: count,
+        });
       },
     });
     if (id !== generation) return;
@@ -50,6 +88,9 @@ export async function searchAll(keyword: string, total: number) {
   } catch (e) {
     if (id !== generation) return;
     useSearchSession.setState({ loading: false, error: cleanError(e) });
+  } finally {
+    setBackgroundActivity(owner, false);
+    if (activeRequest === requestId) activeRequest = null;
   }
 }
 
@@ -57,9 +98,20 @@ export async function retrySource(sourceId: string) {
   const { lastQuery, retrying, loading } = useSearchSession.getState();
   if (!lastQuery || retrying || loading) return;
   const id = generation;
+  const requestId = ++requestSeq;
+  const owner = requestOwner(requestId);
+  activeRequest = requestId;
+  setBackgroundActivity(owner, true);
+  const sourceName = useSearchSession.getState().timings.find((item) => item.sourceId === sourceId)?.sourceName;
+  updateBackgroundActivity(owner, {
+    title: `重试搜索：${sourceName ?? "书源"}`,
+    detail: `正在检索《${lastQuery}》`,
+    done: 0,
+    total: 1,
+  });
   useSearchSession.setState({ retrying: sourceId });
   try {
-    const result = await api.searchBooks(lastQuery, sourceId, { interactive: true });
+    const result = await api.searchBooks(lastQuery, sourceId, { interactive: true, requestId });
     if (generation !== id) return;
     const timing = result.timings.find(t => t.sourceId === sourceId);
     if (!timing) return;
@@ -76,6 +128,23 @@ export async function retrySource(sourceId: string) {
   } catch (e) {
     if (generation === id) toast.error("重试失败", cleanError(e));
   } finally {
+    setBackgroundActivity(owner, false);
+    if (activeRequest === requestId) activeRequest = null;
     if (generation === id) useSearchSession.setState({ retrying: null });
   }
+}
+
+/** 手动停止当前的全量搜索或单源重试（锁屏/离开页面时不会自动停止）。 */
+export function cancelSearch(): void {
+  ++generation;
+  const state = useSearchSession.getState();
+  const hadActive = state.loading || Boolean(state.retrying);
+  cancelActiveRequest();
+  if (!hadActive) return;
+  useSearchSession.setState({
+    loading: false,
+    retrying: null,
+    error: state.loading ? "已停止搜索" : state.error,
+  });
+  toast.info("已停止搜索");
 }

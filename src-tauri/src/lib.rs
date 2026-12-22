@@ -22,6 +22,37 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+static SOURCE_TEST_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CATALOG_REFRESH_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SEARCH_CANCEL_THROUGH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+async fn wait_for_cancel(flag: &'static std::sync::atomic::AtomicBool) {
+  while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+  }
+}
+
+#[tauri::command]
+fn cancel_source_test() {
+  SOURCE_TEST_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn cancel_catalog_refresh() {
+  CATALOG_REFRESH_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn cancel_search_books(request_id: u64) {
+  SEARCH_CANCEL_THROUGH.fetch_max(request_id, std::sync::atomic::Ordering::SeqCst);
+}
+
+async fn wait_for_search_cancel(request_id: u64) {
+  while SEARCH_CANCEL_THROUGH.load(std::sync::atomic::Ordering::SeqCst) < request_id {
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+  }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) db: Db,
@@ -251,7 +282,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["slide", "curl", "scroll", "none"].contains(&s.page_turn.as_str()) {
         s.page_turn = "slide".into();
     }
-    s.timeout_ms = s.timeout_ms.clamp(3000, 120000);
+    s.timeout_ms = s.timeout_ms.clamp(3000, 300000);
     s.max_retries = s.max_retries.min(4);
     s.cache_retries = s.cache_retries.map(|n| n.min(5));
     s.prefetch_chapters = s.prefetch_chapters.clamp(0, 10);
@@ -658,7 +689,7 @@ fn set_source_timeout(
         .get_source(&id)?
         .ok_or_else(|| "书源不存在".to_string())?;
     let mut rule = rec.rule;
-    rule.timeout_ms = timeout_ms.map(|ms| ms.clamp(3000, 120000));
+    rule.timeout_ms = timeout_ms.map(|ms| ms.clamp(3000, 300000));
     state.db.update_source_rule(&id, &rule)?;
     state
         .db
@@ -813,6 +844,7 @@ async fn test_source(
     keyword: Option<String>,
     progress: tauri::ipc::Channel<TestProgress>,
 ) -> Result<SourceTestResult, String> {
+    SOURCE_TEST_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     let keyword = keyword
         .map(|k| k.trim().to_string())
         .filter(|k| !k.is_empty())
@@ -824,10 +856,10 @@ async fn test_source(
         let _ = progress.send(TestProgress::Stage { stage: "已从 Legado 原规则更新转换结果".to_owned() });
     }
     let settings = state.settings();
-    let request_ms = record.rule.timeout_ms.unwrap_or(settings.timeout_ms).clamp(3000, 120000);
+    let request_ms = record.rule.timeout_ms.unwrap_or(settings.timeout_ms).clamp(3000, 300000);
     let render_budget = |render: Option<&models::RenderOptions>| {
         render
-            .map(|r| r.timeout_ms.clamp(1000, 120000))
+            .map(|r| r.timeout_ms.clamp(1000, 300000))
             .unwrap_or(0)
     };
     let limit = request_ms
@@ -893,6 +925,7 @@ async fn test_source(
     let mut remaining = std::time::Duration::from_millis(limit);
     let mut verification = std::time::Duration::from_secs(180);
     let mut waiting = false;
+    let mut stopped = false;
     let mut result = loop {
         let since = tokio::time::Instant::now();
         let budget = if waiting { &mut verification } else { &mut remaining };
@@ -906,6 +939,14 @@ async fn test_source(
                     stage: if waiting { "等待人机验证" } else { "验证窗口已关闭，继续检测" }.to_owned(),
                 });
             }
+            _ = wait_for_cancel(&SOURCE_TEST_CANCEL) => {
+                stopped = true;
+                break SourceTestResult {
+                    ok: false, keyword: keyword.clone(), total_ms: 0, steps: vec![],
+                    summary: "已停止校验".into(),
+                    sample_cover: None, sample_author: None, sample_intro: None, chapter_sample: None,
+                };
+            }
             _ = tokio::time::sleep(*budget) => break SourceTestResult {
                 ok: false, keyword: keyword.clone(), total_ms: 0, steps: vec![],
                 summary: if waiting { "人机验证等待超时".into() } else { format!("校验超时（{} 秒）", limit as f64 / 1000.0) },
@@ -913,6 +954,9 @@ async fn test_source(
             },
         }
     };
+    if stopped {
+        return Err("已停止校验".into());
+    }
     result.total_ms = started.elapsed().as_millis() as u64;
     let msg = result.summary.clone();
     let _ = state.db.update_source_test(&id, result.ok, &msg);
@@ -926,6 +970,7 @@ async fn search_books(
     keyword: String,
     source_id: Option<String>,
     interactive: Option<bool>,
+    request_id: Option<u64>,
     progress: tauri::ipc::Channel<(usize, usize)>,
 ) -> Result<SearchResponse, String> {
     let interactive = interactive.unwrap_or(false) && source_id.as_deref().is_some_and(|id| !id.is_empty());
@@ -985,9 +1030,18 @@ async fn search_books(
     }
     // Bound live response bodies even when hundreds of sources are selected.
     use futures::StreamExt;
-    let mut finished: Vec<_> = futures::stream::iter(futs)
-        .buffer_unordered(settings.engine_mode.limits().0 * 2)
-        .collect().await;
+    let request_id = request_id.unwrap_or(0);
+    let search_stream = futures::stream::iter(futs)
+        .buffer_unordered(settings.engine_mode.limits().0 * 2);
+    let mut finished: Vec<_> = if request_id > 0 {
+        tokio::select! {
+            biased;
+            _ = wait_for_search_cancel(request_id) => return Err("已停止搜索".into()),
+            finished = search_stream.collect() => finished,
+        }
+    } else {
+        search_stream.collect().await
+    };
     finished.sort_unstable_by_key(|(order,_)|*order);
     let results: Vec<(SourceRecord, Result<Vec<SearchItem>, String>, u64)> =
         finished.into_iter().map(|(_,value)|value).collect();
@@ -1458,6 +1512,7 @@ async fn refresh_catalog(
 ) -> Result<ShelfRefreshResult, String> {
     let total = books.len();
     let started = Instant::now();
+    CATALOG_REFRESH_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     if total == 0 {
         emit_catalog_refresh(
             &app,
@@ -1531,10 +1586,19 @@ async fn refresh_catalog(
         handles.push(tauri::async_runtime::spawn(async move {
             let mut cooldown_err: Option<String> = None;
             for book in group {
+                if CATALOG_REFRESH_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let outcome = if let Some(err) = &cooldown_err {
                     Err(err.clone())
                 } else {
-                    let r = refresh_single_book(&app2, &state2, &book, force).await;
+                    let r = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel(&CATALOG_REFRESH_CANCEL) => {
+                            break;
+                        }
+                        r = refresh_single_book(&app2, &state2, &book, force) => r,
+                    };
                     if let Err(e) = &r {
                         if e.contains("冷却中") {
                             cooldown_err = Some(e.clone());
@@ -1628,6 +1692,7 @@ async fn refresh_shelf(
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
+    progress: tauri::ipc::Channel<ShelfRefreshEvent>,
 ) -> Result<ShelfRefreshResult, String> {
     let _guard = CATALOG_REFRESH
         .try_lock()
@@ -1635,7 +1700,7 @@ async fn refresh_shelf(
     let state = state.inner().clone();
     let force = force.unwrap_or(false);
     let books = state.db.list_books()?;
-    refresh_catalog(app, state, books, force, None).await
+    refresh_catalog(app, state, books, force, Some(progress)).await
 }
 
 /// 只刷新指定书籍的目录，供书源详情页批量更新使用。
@@ -2948,7 +3013,9 @@ pub fn run() {
             remove_custom_detector,
             set_site_guard_rule,
             test_source,
+            cancel_source_test,
             search_books,
+            cancel_search_books,
             add_book,
             get_bookshelf,
             get_book,
@@ -2973,6 +3040,7 @@ pub fn run() {
             clear_source_cookies,
             refresh_shelf,
             refresh_books,
+            cancel_catalog_refresh,
             prefetch_chapters,
             stop_prefetch,
             start_bulk_cache,

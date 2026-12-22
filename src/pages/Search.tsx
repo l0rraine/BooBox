@@ -6,7 +6,7 @@ import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
-import { editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
+import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import type { Book, SearchItem } from "@/lib/types";
@@ -531,10 +531,21 @@ export function SearchPage() {
               <p role="status" className="text-[13px] font-medium text-[var(--ux-ink)]">
                 正在搜索书源 · 已完成 <span className="tabular-nums">{completed}/{total || "…"}</span>
               </p>
+              <button
+                type="button"
+                onClick={cancelSearch}
+                className="ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ux-danger)]"
+              >
+                停止
+              </button>
             </div>
           )}
 
-          {error && <p role="alert" className="paper-card break-words p-4 text-sm">搜索失败，{error}</p>}
+          {error && (
+            <p role="alert" className="paper-card break-words p-4 text-sm">
+              {error === "已停止搜索" ? error : `搜索失败，${error}`}
+            </p>
+          )}
           {!loading && !error && (
             <>
               {pendingVerification.length > 0 && (

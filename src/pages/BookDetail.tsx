@@ -31,6 +31,7 @@ import { api } from "@/lib/api";
 import { savedSearchItems } from "@/lib/searchCache";
 import { cleanError, cn, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { observeCacheJob } from "@/store/cacheTasks";
 import { editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { toast } from "@/store/toast";
 import type { Book, CacheJob, Chapter, SearchItem, SourcePreview } from "@/lib/types";
@@ -153,6 +154,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   useEffect(() => {
     let un: (() => void) | undefined;
     void listen<CacheJob>("cache-progress", (ev) => {
+      observeCacheJob(ev.payload);
       if (ev.payload.bookId === id) setJob(ev.payload);
     })
       .then((fn) => (un = fn))
@@ -225,6 +227,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     try {
       const j = await fn();
       setJob(j);
+      observeCacheJob(j);
       toast.success(okMsg);
       void refreshOverview();
     } catch (e) {

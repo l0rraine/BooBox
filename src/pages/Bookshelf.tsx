@@ -23,8 +23,9 @@ import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import { toast } from "@/store/toast";
-import type { Book } from "@/lib/types";
+import type { Book, ShelfRefreshResult } from "@/lib/types";
 
 const ALL = "全部";
 const UNGROUPED = "未分组";
@@ -38,6 +39,7 @@ function progressPct(b: Book): number {
 }
 
 const PULL_THRESHOLD = 56;
+const SHELF_REFRESH_KEY = "catalog:shelf-all";
 
 const useShelfRefresh = create<{ busy: boolean }>(() => ({ busy: false }));
 function beginRefresh() {
@@ -129,7 +131,10 @@ export function BookshelfPage() {
   const effectiveColumns = columns || autoColumns;
   const gridStyle = columns >= 2 && columns <= 8
     ? {gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`} : undefined;
-  const refreshing = useShelfRefresh(s => s.busy);
+  const localRefreshing = useShelfRefresh(s => s.busy);
+  const backgroundRefreshing = useBackgroundTasks((s) =>
+    s.tasks.some((task) => task.key === SHELF_REFRESH_KEY && isActiveBackgroundTask(task)));
+  const refreshing = localRefreshing || backgroundRefreshing;
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [actionBook, setActionBook] = useState<Book | null>(null);
@@ -210,29 +215,43 @@ export function BookshelfPage() {
         toast.info("书架是空的", "先添加几本书再刷新");
         return;
       }
-      if (!beginRefresh()) return;
-      toast.info("正在刷新书架", "同一站点的书籍会排队刷新");
-      try {
-        const res = await api.refreshShelf(force);
-        if (res.failed.length > 0) {
-          toast.error(
-            `有 ${res.failed.length} 本刷新失败`,
-            res.failed
-              .slice(0, 2)
-              .map((f) => `${f.name}：${f.error}`)
-              .join("；"),
-          );
-        } else if (res.refreshed === 0 && res.skipped > 0) {
-          toast.info("目录已是最新", `最近 10 分钟内已同步 ${res.skipped} 本，已跳过`);
-        } else {
-          toast.success(`已刷新 ${res.refreshed} 本`, `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`);
-        }
-        await refreshBookshelf();
-      } catch (e) {
-        toast.error("刷新书架失败", cleanError(e));
-      } finally {
-        useShelfRefresh.setState({ busy: false });
+      const handle = enqueueBackgroundTask<ShelfRefreshResult>({
+        kind: "catalog",
+        key: SHELF_REFRESH_KEY,
+        title: "刷新全部目录",
+        detail: "正在准备刷新书架目录",
+        total: books.length,
+        cancel: () => api.cancelCatalogRefresh(),
+        run: async (ctx) => {
+          toast.info("正在刷新书架", "同一站点的书籍会排队刷新");
+          const res = await api.refreshShelf(force, (event) => {
+            if (event.phase === "start" || event.phase === "progress") {
+              ctx.progress(event.done, event.total, event.bookName ? `正在刷新：${event.bookName}` : "正在刷新目录");
+            }
+          });
+          if (ctx.cancelled) return res;
+          if (res.failed.length > 0) {
+            toast.error(
+              `有 ${res.failed.length} 本刷新失败`,
+              res.failed
+                .slice(0, 2)
+                .map((f) => `${f.name}：${f.error}`)
+                .join("；"),
+            );
+          } else if (res.refreshed === 0 && res.skipped > 0) {
+            toast.info("目录已是最新", `最近 10 分钟内已同步 ${res.skipped} 本，已跳过`);
+          } else {
+            toast.success(`已刷新 ${res.refreshed} 本`, `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`);
+          }
+          await refreshBookshelf();
+          return res;
+        },
+      });
+      if (!handle) {
+        toast.info("全部目录正在刷新", "任务已在后台队列中");
+        return;
       }
+      await handle.done;
     },
     [books.length, refreshBookshelf],
   );

@@ -23,8 +23,11 @@ class MainActivity : TauriActivity() {
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
   private var ttsKeepAlive: Boolean = false
+  /** 后台任务队列运行期间：锁屏/切后台时仍保持 WebView、CPU 和前台服务运行。 */
+  private var backgroundTaskKeepAlive: Boolean = false
   private var downloadingUpdate = false
   private var ttsWakeLock: PowerManager.WakeLock? = null
+  private var backgroundTaskWakeLock: PowerManager.WakeLock? = null
   /** 当前是否已在书架首页：此时关闭回调，让系统直接处理返回手势。 */
   private var backAtRoot = false
 
@@ -119,8 +122,9 @@ class MainActivity : TauriActivity() {
   override fun onPause() {
     activityPaused = true
     if (ttsKeepAlive) acquireTtsWakeLock()
+    if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
     super.onPause()
-    if (ttsKeepAlive || downloadingUpdate) {
+    if (ttsKeepAlive || backgroundTaskKeepAlive || downloadingUpdate) {
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()
@@ -133,7 +137,8 @@ class MainActivity : TauriActivity() {
     super.onResume()
     activityPaused = false
     releaseTtsWakeLock()
-    if (ttsKeepAlive) {
+    releaseBackgroundTaskWakeLock()
+    if (ttsKeepAlive || backgroundTaskKeepAlive) {
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()
@@ -183,6 +188,57 @@ class MainActivity : TauriActivity() {
     } catch (_: Throwable) {
     }
     ttsWakeLock = null
+  }
+
+  /**
+   * 后台任务队列由前端统一管理。队列非空期间连续持有，不能在相邻任务之间释放：
+   * 应用进入后台后无法再次启动前台服务。
+   *
+   * 与朗读一样：任务没有固定结束时间，第一次挂前台服务时持有无超时唤醒锁，
+   * 由队列清空/App 退出时释放；不能用 dataSync 的 6 小时限额或 12 小时唤醒锁，
+   * 否则正常运行中的长队列会被系统提前停掉。
+   */
+  private fun setBackgroundTaskKeepAlive(active: Boolean) {
+    if (active && backgroundTaskKeepAlive == active) return
+    backgroundTaskKeepAlive = active
+    val intent = Intent(this, BackgroundTaskService::class.java)
+    try {
+      if (!active) stopService(intent)
+      else if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+      else startService(intent)
+    } catch (e: RuntimeException) {
+      Log.w("BooBox", "无法切换后台任务保活服务", e)
+    }
+    if (active) {
+      if (activityPaused) acquireBackgroundTaskWakeLock()
+      try {
+        mainWebView?.resumeTimers()
+        mainWebView?.onResume()
+      } catch (_: Throwable) {
+      }
+    } else {
+      releaseBackgroundTaskWakeLock()
+    }
+  }
+
+  private fun acquireBackgroundTaskWakeLock() {
+    try {
+      if (backgroundTaskWakeLock?.isHeld == true) return
+      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BooBox:background-task")
+      lock.setReferenceCounted(false)
+      lock.acquire()
+      backgroundTaskWakeLock = lock
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun releaseBackgroundTaskWakeLock() {
+    try {
+      if (backgroundTaskWakeLock?.isHeld == true) backgroundTaskWakeLock?.release()
+    } catch (_: Throwable) {
+    }
+    backgroundTaskWakeLock = null
   }
 
   /**
@@ -243,7 +299,7 @@ class MainActivity : TauriActivity() {
           else if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
           else startService(intent)
           downloadingUpdate = active
-          if (!active && activityPaused && !ttsKeepAlive) mainWebView?.onPause()
+          if (!active && activityPaused && !ttsKeepAlive && !backgroundTaskKeepAlive) mainWebView?.onPause()
         } catch (e: Exception) {
           Log.w("BooBoxUi", "Update service unavailable", e)
         }
@@ -283,6 +339,26 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setTtsKeepAlive(active: Boolean) {
       runOnUiThread { this@MainActivity.setTtsKeepAlive(active) }
+    }
+
+    /** 后台任务队列开始/清空时由前端通知，期间允许锁屏继续执行。 */
+    @JavascriptInterface
+    fun setBackgroundTaskKeepAlive(active: Boolean) {
+      runOnUiThread {
+        val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
+        if (origin.host != "tauri.localhost") return@runOnUiThread
+        this@MainActivity.setBackgroundTaskKeepAlive(active)
+      }
+    }
+
+    /** 更新常驻通知里的当前任务、进度和阶段。 */
+    @JavascriptInterface
+    fun updateBackgroundTaskStatus(title: String, detail: String, done: Int, total: Int) {
+      runOnUiThread {
+        val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
+        if (origin.host != "tauri.localhost") return@runOnUiThread
+        BackgroundTaskService.update(this@MainActivity, title, detail, done, total)
+      }
     }
 
     /** 由前端路由通知：书架首页由系统处理返回，其余页面由站内逐级返回。 */
@@ -362,6 +438,7 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     setTtsKeepAlive(false)
+    setBackgroundTaskKeepAlive(false)
     try {
       ttsBridge?.shutdown()
     } catch (_: Throwable) {

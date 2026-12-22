@@ -79,7 +79,7 @@ test("filter escaped, split and merged biqusa notices in the shared reading and 
 });
 
 test("cache controls respect individual limits and every step is reversible",()=>{
-  const bounds={timeoutMs:[3000,120000], maxRetries:[0,4], cacheRetries:[0,5]};
+  const bounds={timeoutMs:[3000,300000], maxRetries:[0,4], cacheRetries:[0,5]};
   for(const [key,steps] of Object.entries(storageSteps)) {
     assert.deepEqual([steps[0],steps.at(-1)],bounds[key]);
     for(const [i,current] of steps.entries()){
@@ -89,7 +89,7 @@ test("cache controls respect individual limits and every step is reversible",()=
   }
   assert.equal(adjacentStep(storageSteps.timeoutMs,40000,-1),30000);
   assert.equal(adjacentStep(storageSteps.timeoutMs,40000,1),45000);
-  assert.deepEqual(storageSteps.timeoutMs.filter(v=>v%60000===0).map(timeoutLabel),["1 分钟","2 分钟"]);
+  assert.deepEqual(storageSteps.timeoutMs.filter(v=>v%60000===0).map(timeoutLabel),["1 分钟","2 分钟","3 分钟","4 分钟","5 分钟"]);
 });
 
 test("automatic prefetch follows the mode while preserving the off switch",()=>{

@@ -1,4 +1,5 @@
-import {useTests,verifyAll} from "@/store/sourceTests";
+import {SOURCE_TEST_ALL_KEY,useTests,verifyAll} from "@/store/sourceTests";
+import { isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import {ConfirmDialog} from "@/components/ConfirmDialog";
 import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -89,6 +90,8 @@ export function SourcesPage() {
   const [pending,setPending] = useState<{body:string;message:string}|null>(null);
   const [status,setStatus] = useState(restore?.status ?? 0);
   const tests = useTests();
+  const sourceTestTask = useBackgroundTasks((s) =>
+    [...s.tasks].reverse().find((task) => task.key === SOURCE_TEST_ALL_KEY && isActiveBackgroundTask(task)));
   const [filter, setFilter] = useState(restore?.filter ?? "");
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -354,8 +357,12 @@ export function SourcesPage() {
                 {label} {count}
               </button>
             ))}
-            <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!tests.total || tests.manual || busy} onClick={()=>void verifyAll()}>
-              {tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
+            <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!sourceTestTask || tests.manual || busy} onClick={()=>void verifyAll()}>
+              {sourceTestTask
+                ? sourceTestTask.status === "queued"
+                  ? "检测任务已排队"
+                  : "检测中 "+tests.done+"/"+tests.total
+                : tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
           </div>
         </div>
       )}

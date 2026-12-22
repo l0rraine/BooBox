@@ -28,8 +28,9 @@ import { truncateTestWord, verifyResultLabel } from "@/lib/sourceTestLabels";
 import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import { toast } from "@/store/toast";
-import type { GuardMode, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
+import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
 const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "inherit", label: "跟随全局" },
@@ -37,6 +38,10 @@ const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "ask", label: "询问" },
   { value: "off", label: "禁用" },
 ];
+
+function batchCatalogKey(sourceId: string, bookIds: Iterable<string>): string {
+  return `catalog:books:${sourceId}:${[...bookIds].sort().join(",")}`;
+}
 
 type TestLogItem = {
   key: string;
@@ -149,9 +154,15 @@ export function SourceDetailPage() {
   const [booksOpen, setBooksOpen] = useState(false);
   const [selectedBookIds, setSelectedBookIds] = useState<Set<string>>(new Set());
   const [targetSourceId, setTargetSourceId] = useState("");
-  const [batchBusy, setBatchBusy] = useState(false);
+  const [sourceChangeBusy, setSourceChangeBusy] = useState(false);
   const [batchMode, setBatchMode] = useState<"toc" | "source">("toc");
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const batchTask = useBackgroundTasks((s) => {
+    const prefix = id ? `catalog:books:${id}:` : "";
+    return [...s.tasks].reverse().find((task) => task.kind === "catalog" && task.key.startsWith(prefix));
+  });
+  const batchBusy = sourceChangeBusy || isActiveBackgroundTask(batchTask);
+  const batchProgress = batchTask && batchTask.total > 0 ? { done: batchTask.done, total: batchTask.total } : null;
 
   const shelfBooks = useMemo(
     () => (source ? books.filter((b) => b.sourceId === source.id) : []),
@@ -269,7 +280,6 @@ export function SourceDetailPage() {
     setSelectedBookIds(new Set(shelfBooks.map((b) => b.id)));
     setTargetSourceId(otherSources[0]?.id ?? "");
     setBatchMode("toc");
-    setBatchProgress(null);
     setBooksOpen(true);
   };
 
@@ -286,7 +296,7 @@ export function SourceDetailPage() {
 
   const runBatch = async () => {
     if (!source || !targetSourceId || selectedBookIds.size === 0) return;
-    setBatchBusy(true);
+    setSourceChangeBusy(true);
     try {
       const n = await api.batchChangeBookSource([...selectedBookIds], targetSourceId);
       await refreshSources();
@@ -297,39 +307,56 @@ export function SourceDetailPage() {
     } catch (e) {
       toast.error("批量换源失败", cleanError(e));
     } finally {
-      setBatchBusy(false);
+      setSourceChangeBusy(false);
     }
   };
 
   const runBatchRefresh = async () => {
     if (!source || selectedBookIds.size === 0) return;
-    setBatchBusy(true);
-    setBatchProgress(null);
-    try {
-      const res = await api.refreshBooks([...selectedBookIds], true, (event) => {
-        if (event.phase === "start" || event.phase === "progress") {
-          setBatchProgress({ done: event.done, total: event.total });
+    const bookIds = [...selectedBookIds];
+    const handle = enqueueBackgroundTask<ShelfRefreshResult>({
+      kind: "catalog",
+      key: batchCatalogKey(source.id, bookIds),
+      title: `批量更新目录（${bookIds.length} 本）`,
+      detail: "正在准备更新所选书籍的目录",
+      total: bookIds.length,
+      cancel: () => api.cancelCatalogRefresh(),
+      run: async (ctx) => {
+        const res = await api.refreshBooks(bookIds, true, (event) => {
+          if (event.phase === "start" || event.phase === "progress") {
+            ctx.progress(
+              event.done,
+              event.total,
+              event.bookName ? `正在更新：${event.bookName}` : "正在更新目录",
+            );
+          }
+        });
+        if (ctx.cancelled) return res;
+        await refreshBookshelf();
+        if (res.failed.length > 0) {
+          toast.error(
+            `有 ${res.failed.length} 本目录更新失败`,
+            res.failed.slice(0, 2).map((item) => `${item.name}：${item.error}`).join("；"),
+          );
+        } else {
+          toast.success(
+            `已更新 ${res.refreshed} 本书的目录`,
+            `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`,
+          );
         }
-      });
-      await refreshBookshelf();
-      if (res.failed.length > 0) {
-        setSelectedBookIds(new Set(res.failed.map((item) => item.bookId)));
-        toast.error(
-          `有 ${res.failed.length} 本目录更新失败`,
-          res.failed.slice(0, 2).map((item) => `${item.name}：${item.error}`).join("；"),
-        );
-      } else {
-        toast.success(
-          `已更新 ${res.refreshed} 本书的目录`,
-          `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`,
-        );
-        setBooksOpen(false);
-      }
-    } catch (e) {
-      toast.error("批量更新目录失败", cleanError(e));
-    } finally {
-      setBatchBusy(false);
-      setBatchProgress(null);
+        return res;
+      },
+    });
+    if (!handle) {
+      toast.info("该批次已在后台队列中", "可关闭面板，目录仍会继续更新");
+      return;
+    }
+    const res = await handle.done;
+    if (!res) return;
+    if (res.failed.length > 0) {
+      setSelectedBookIds(new Set(res.failed.map((item) => item.bookId)));
+    } else {
+      setBooksOpen(false);
     }
   };
 
@@ -791,9 +818,7 @@ export function SourceDetailPage() {
       {/* 该书源下的书籍：批量换源 */}
       <Sheet
         open={booksOpen}
-        onClose={() => {
-          if (!batchBusy) setBooksOpen(false);
-        }}
+        onClose={() => setBooksOpen(false)}
         title={`管理「${source.name}」的书籍`}
         description="选择书籍后可批量更新目录，或更换归属书源。"
       >

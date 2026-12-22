@@ -3,6 +3,7 @@ import { api } from "@/lib/api";
 import type { SourceRecord, SourceTestResult, TestProgress, TestStep } from "@/lib/types";
 import { cleanError } from "@/lib/utils";
 import { DEFAULT_TEST_WORD, DEFAULT_TEST_WORDS } from "../lib/sourceTestLabels";
+import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "./backgroundTasks";
 import { toast } from "./toast";
 import { useAppStore } from "./app";
 
@@ -82,6 +83,9 @@ export function lastTest(source:SourceRecord) {
 export async function verifySource(id:string,keyword:string,background=false) {
   if (!background) {
     if (useTests.getState().total || useTests.getState().manual) throw new Error("已有检测进行中");
+    if (useBackgroundTasks.getState().tasks.some(
+      (task) => task.kind === "source-test" && isActiveBackgroundTask(task),
+    )) throw new Error("书源检测任务已在后台队列中");
     const words = Array.from(new Set([...useTests.getState().words,keyword]));
     save("test-words",words);
     save("manual-word:"+id,keyword);
@@ -90,8 +94,8 @@ export async function verifySource(id:string,keyword:string,background=false) {
   const {sources,settings} = useAppStore.getState();
   const rule = sources.find(s=>s.id===id)?.rule;
   const renderBudget = [rule?.search?.render, rule?.bookInfo?.render, rule?.toc?.render, rule?.content?.render]
-    .reduce((total, render) => total + (render ? Math.min(120000,Math.max(1000,render.timeoutMs ?? 20000)) : 0), 0);
-  const limit = Math.min(120000,Math.max(3000,rule?.timeoutMs ?? settings.timeoutMs ?? 30000)) + renderBudget;
+    .reduce((total, render) => total + (render ? Math.min(300000,Math.max(1000,render.timeoutMs ?? 20000)) : 0), 0);
+  const limit = Math.min(300000,Math.max(3000,rule?.timeoutMs ?? settings.timeoutMs ?? 30000)) + renderBudget;
   let timer: number | undefined;
   let running = true;
   try {
@@ -164,17 +168,47 @@ export async function verifySource(id:string,keyword:string,background=false) {
   }
 }
 
-export async function verifyAll() {
+export const SOURCE_TEST_ALL_KEY = "source-test:all";
+
+/**
+ * 批量校验进入全局后台队列。即使离开书源页、关闭页面或锁屏，也会继续。
+ * 只有用户手动停止或关闭 App 才会终止。
+ */
+export function verifyAll(): Promise<number | undefined> {
   const {sources} = useAppStore.getState();
-  if (!sources.length || useTests.getState().total || useTests.getState().manual) return;
-  useTests.setState({total:sources.length, done:0});
-  let ok = 0;
-  try {
-    for (const [index,source] of sources.entries()) {
-      useTests.setState({current:source.name,done:index});
-      try { if ((await verifySource(source.id,keywordFor(source.id),true)).ok) ok++; }
-      catch(e) {console.warn("书源校验失败",cleanError(e));}
-    }
-    toast.info("书源校验完成", "校验通过 "+ok+" 个，异常 "+(sources.length-ok)+" 个");
-  } finally { useTests.setState({done:0,total:0,current:""}); }
+  if (!sources.length || useTests.getState().total || useTests.getState().manual) return Promise.resolve(undefined);
+  const captured = [...sources];
+  const handle = enqueueBackgroundTask<number>({
+    kind: "source-test",
+    key: SOURCE_TEST_ALL_KEY,
+    title: "检测全部书源",
+    detail: `准备检测 ${captured.length} 个书源`,
+    total: captured.length,
+    cancel: () => api.cancelSourceTest(),
+    run: async (ctx) => {
+      useTests.setState({total:captured.length, done:0});
+      let ok = 0;
+      try {
+        for (const [index,source] of captured.entries()) {
+          if (ctx.cancelled) break;
+          useTests.setState({current:source.name,done:index});
+          ctx.progress(index, captured.length, `正在检测：${source.name}`);
+          try {
+            if ((await verifySource(source.id,keywordFor(source.id),true)).ok) ok++;
+          } catch(e) {
+            console.warn("书源校验失败",cleanError(e));
+            if (ctx.cancelled) break;
+          }
+          ctx.progress(index+1, captured.length, `已检测：${source.name}`);
+        }
+        if (!ctx.cancelled) {
+          toast.info("书源校验完成", "校验通过 "+ok+" 个，异常 "+(captured.length-ok)+" 个");
+        }
+        return ok;
+      } finally {
+        useTests.setState({done:0,total:0,current:""});
+      }
+    },
+  });
+  return handle ? handle.done : Promise.resolve(undefined);
 }

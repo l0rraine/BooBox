@@ -31,6 +31,7 @@ import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
 import { cleanError, formatMs } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { observeCacheJob } from "@/store/cacheTasks";
 import { toast } from "@/store/toast";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
@@ -1398,7 +1399,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
           onDownload={async () => {
             if (!bookId || currentIdx < 0) return;
             try {
-              await api.startBulkCache(bookId, currentIdx, null);
+              observeCacheJob(await api.startBulkCache(bookId, currentIdx, null));
               toast.success("已加入下载队列", "从当前章缓存到末章，可在书籍详情查看进度");
             } catch (e) {
               toast.error("下载失败", cleanError(e));
