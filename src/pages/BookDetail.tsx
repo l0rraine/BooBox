@@ -87,7 +87,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [refreshing, setRefreshing] = useState(false);
   const [cacheBusy, setCacheBusy] = useState(false);
   const [chapterLimit, setChapterLimit] = useState(4);
-  const [chapterReverse, setChapterReverse] = useState(false);
+  const [chapterReverse, setChapterReverse] = useState(true);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogStart, setCatalogStart] = useState<number | undefined>(undefined);
 
@@ -960,8 +960,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           sourceSearchMode && searchedQuery
             ? `在已启用书源中搜索《${searchedQuery}》`
             : cachedCandidates.length > 0
-              ? "上次搜索结果 · 点击预览目录和试读"
-              : "先查看目录和试读，确认后再换源"
+              ? "上次搜索结果 · 点击预览目录并阅读"
+              : "先查看目录并阅读，确认后再换源"
         }
       >
         {sourceSearchMode ? (
@@ -1109,7 +1109,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                   重新搜索
                 </button>
                 <p className="px-3 text-center text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-                  直接搜索全部已启用书源，可修改书名，结果先查看目录和试读再确认换源。
+                  直接搜索全部已启用书源，可修改书名，结果先查看目录并阅读，再确认换源。
                 </p>
               </>
             )}
@@ -1130,6 +1130,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         bookId={book.id}
         currentIdx={book.currentChapterIdx}
         startIdx={catalogStart}
+        defaultReverse
         closeLabel="返回书籍详情"
       />
 

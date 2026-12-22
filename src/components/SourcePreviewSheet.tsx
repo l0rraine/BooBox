@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeft, ArrowUpDown, BookOpen, Check, ChevronLeft, ChevronRight, Circle, CircleCheck, Crosshair, Loader2, Search, X } from "lucide-react";
+import { ArrowDownToLine, ArrowLeft, ArrowUpToLine, Check, ChevronLeft, ChevronRight, Circle, CircleCheck, Crosshair, Loader2, Search, X } from "lucide-react";
 import { motion } from "motion/react";
 import type { Book, SearchItem, SourcePreview } from "@/lib/types";
 import { api } from "@/lib/api";
@@ -33,7 +33,6 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
   const [issue,setIssue]=useState("");
   const [attempt,retry]=useState(0);
   const [query,setQuery]=useState("");
-  const [reverse,setReverse]=useState(false);
   const [index,setIndex]=useState(0);
   const [scroll,setScroll]=useState(0);
   const [saving,setSaving]=useState(false);
@@ -51,7 +50,6 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
     token.current=id;
     let live=true;
     setIssue("");
-    setReverse(false);
     api.previewSource(id,book.id,item.sourceId,item.bookUrl,bookmarks.map(b=>b.chapterIdx)).then(data=>{
       if(!live)return;
       // A position previously saved for this exact source is authoritative. A
@@ -90,9 +88,8 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
   },[trial,catalog,refresh]);
 
   const ordered=useMemo(()=>{
-    const base=(catalog?.titles??[]).map((_,i)=>i);
-    return reverse?base.reverse():base;
-  },[catalog,reverse]);
+    return (catalog?.titles??[]).map((_,i)=>i);
+  },[catalog]);
   const indices=useMemo(()=>{
     const term=query.trim().toLowerCase();
     return ordered.filter(i=>!term || catalog!.titles[i].toLowerCase().includes(term) || String(i+1)===term);
@@ -103,10 +100,15 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
     list.current.scrollTop=Math.max(0,pos*rowHeight-(list.current.clientHeight-rowHeight)/2);
     setScroll(list.current.scrollTop);
   }
+  function jumpToEdge(edge:"top"|"bottom"){
+    if(!list.current)return;
+    list.current.scrollTop=edge==="top"?0:list.current.scrollHeight-list.current.clientHeight;
+    setScroll(list.current.scrollTop);
+  }
   useLayoutEffect(()=>{
     if(!catalog||!list.current)return;
     if(query){list.current.scrollTop=0;setScroll(0);}else jump(index);
-  },[catalog,query,reverse]);
+  },[catalog,query]);
   const first=Math.max(0,Math.floor(scroll/rowHeight)-5);
   const busy=(label:string)=><div className="flex h-full items-center justify-center gap-2 text-sm opacity-70"><Loader2 className="size-4 animate-spin"/>{label}</div>;
   const errorBox=(text:string,cb:()=>void)=><div className="grid h-full place-content-center gap-3 px-6 text-center text-sm"><p className="break-words">{text}</p><button className={cn(active,pill)} onClick={cb}>重新加载</button></div>;
@@ -130,7 +132,6 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
       <header className="shrink-0 border-b border-[var(--ux-line)] px-5 pb-3 pt-4">
         <div className="flex items-center justify-between text-xs">
           <button className={cn(active,"flex min-h-8 items-center gap-1 font-semibold")} disabled={saving} onClick={back}><ArrowLeft className="size-4"/>{trial===null?backLabel:"返回目录"}</button>
-          <span className={cn("flex items-center gap-1",muted)}><BookOpen className="size-3.5"/>仅预览 · 不记进度</span>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
           <h2 className="truncate text-lg font-semibold">{trial!==null&&catalog?catalog.titles[trial]:catalog?.name||item.name}</h2>
@@ -140,18 +141,18 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
       </header>
       {!catalog?<div className="min-h-0 flex-1">{issue?errorBox(issue,()=>retry(x=>x+1)):busy("正在读取新源目录")}</div>:<>
         <div className={cn("min-h-0 flex-1 flex-col",trial===null?"flex":"hidden")}>
-          <div className="mx-4 mt-3 rounded-2xl bg-[var(--ux-accent-soft)] px-4 py-3 text-xs leading-5">
-            {book.currentChapterIdx>=0&&<div className="truncate">原进度 · {book.currentChapterTitle || "目录第 "+(book.currentChapterIdx+1)+" 条"}</div>}
-            <p className={cn(active,"font-medium")}>{fallback?"未找到可靠对应章，已定位到末章。可另选起读章。":catalog.previous===index?"已定位到这个书源上次读到的位置":catalog.aligned===index?"已按章名和相邻目录定位":"点击章名试读，勾选换源后的起读章"}</p>
-            {mismatch&&<p className="font-semibold">书名或作者与原书不同，请先核对。</p>}
-          </div>
+          {(fallback||mismatch)&&<div className="mx-4 mt-3 space-y-1 text-xs">
+            {fallback&&<p className={cn(active,"font-medium")}>未找到可靠对应章，已定位到末章。可另选起读章。</p>}
+            {mismatch&&<p className="font-semibold text-[var(--ux-danger)]">书名或作者与原书不同，请先核对。</p>}
+          </div>}
           <div className="mx-4 my-3 flex items-center gap-2">
             <label className="flex min-w-0 flex-1 items-center gap-2 rounded-full bg-[var(--ux-surface-2)] px-3 py-2">
               <Search className={cn("size-4 shrink-0",muted)}/>
               <input className="min-w-0 flex-1 bg-transparent text-sm outline-none" placeholder="找章节名或序号" value={query} onChange={e=>setQuery(e.target.value)}/>
               {query&&<button aria-label="清空搜索" onClick={()=>setQuery("")}><X className="size-4"/></button>}
             </label>
-            <button className={cn(active,pill)} aria-label={reverse?"切换为正序":"切换为倒序"} onClick={()=>setReverse(v=>!v)}><ArrowUpDown className="size-4"/>{reverse?"倒序":"正序"}</button>
+            <button type="button" className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--ux-surface-2)] text-[var(--ux-accent)]" aria-label="到顶" title="到顶" onClick={()=>jumpToEdge("top")}><ArrowUpToLine className="size-4"/></button>
+            <button type="button" className="grid size-8 shrink-0 place-items-center rounded-full bg-[var(--ux-surface-2)] text-[var(--ux-accent)]" aria-label="到底" title="到底" onClick={()=>jumpToEdge("bottom")}><ArrowDownToLine className="size-4"/></button>
             <button className={cn(active,pill)} onClick={()=>{if(query.trim()){const first=indices[0];if(first===undefined){toast.info("没有匹配的章节");return;}choose(first);}else choose(index);}}><Crosshair className="size-4"/>定位</button>
           </div>
           <div ref={list} className="scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-3" onScroll={e=>setScroll(e.currentTarget.scrollTop)}>
@@ -162,7 +163,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
                 </button>
                 <button onClick={()=>open(i)} className="flex h-full min-w-0 flex-1 items-center gap-2 pr-3 text-left">
                   <span className={cn("min-w-0 flex-1 truncate text-sm",index===i&&"font-semibold",index===i&&active)}>{catalog.titles[i]}</span>
-                  {failed.has(i)?<span className="text-xs text-[var(--ux-danger)]">试读失败</span>:i===catalog.previous?<span className={cn("text-[11px]",muted)}>上次</span>:i===catalog.aligned?<span className={cn("text-[11px]",active)}>对应章</span>:null}
+                  {failed.has(i)?<span className="text-xs text-[var(--ux-danger)]">阅读失败</span>:i===catalog.previous?<span className={cn("text-[11px]",muted)}>上次</span>:i===catalog.aligned?<span className={cn("text-[11px]",active)}>对应章</span>:null}
                   <ChevronRight className={cn("size-4 shrink-0",muted)}/>
                 </button>
               </div>)}
@@ -178,7 +179,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
         <footer className="shrink-0 border-t border-[var(--ux-line)] px-4 pb-[max(18px,env(safe-area-inset-bottom))] pt-3">
           {trial===null?<div className="flex items-center gap-3">
             <button className="min-w-0 flex-1 text-left" onClick={()=>open(index)}>
-              <span className={cn("block text-[11px]",failed.has(index)?"text-[var(--ux-danger)]":muted)}>{failed.has(index)?"试读失败，请重试或另选章节":"从这里继续 · 点击试读"}</span>
+              <span className={cn("block text-[11px]",failed.has(index)?"text-[var(--ux-danger)]":muted)}>{failed.has(index)?"阅读失败，请重试或另选章节":"从这里继续 · 点击阅读"}</span>
               <span className="mt-1 block truncate text-sm font-semibold">{catalog.titles[index]}</span>
             </button>
             <button className={primary} disabled={saving||failed.has(index)} onClick={()=>void confirm()}>{saving?<Loader2 className="size-4 animate-spin"/>:<Check className="size-4"/>}确认换源</button>
