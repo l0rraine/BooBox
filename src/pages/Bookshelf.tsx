@@ -209,6 +209,15 @@ export function BookshelfPage() {
     shelfMemory.restoreScroll = true;
   }, [group]);
 
+  const selectGroup = useCallback((next: string) => {
+    shelfMemory.group = next;
+    shelfMemory.scrollTop = 0;
+    shelfMemory.restoreScroll = false;
+    setGroup(next);
+    const main = shelfRef.current?.closest("main");
+    if (main) main.scrollTop = 0;
+  }, []);
+
   const openBookDetail = useCallback((book: Book) => {
     rememberShelfPosition();
     navigate(`/book/${book.id}`);
@@ -477,7 +486,7 @@ export function BookshelfPage() {
                 key={g}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setGroup(g)}
+                onClick={() => selectGroup(g)}
                 className={cn(
                   "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 text-[13px] transition-colors",
                   active
