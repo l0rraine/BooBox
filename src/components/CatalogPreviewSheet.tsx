@@ -180,7 +180,7 @@ export function CatalogPreviewSheet({
   if (!open) return null;
   return createPortal(<div className="fixed inset-0 z-[78] flex items-end justify-center bg-black/40 md:items-center" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
     <motion.section initial={{ opacity: 0, y: 26 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.18 }} role="dialog" aria-modal="true" aria-label="目录预览"
-      className="flex h-[90dvh] max-h-[850px] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-2xl md:rounded-[26px]">
+      className="flex h-[66.6667dvh] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-2xl md:rounded-[26px]">
       <header className="shrink-0 border-b border-[var(--ux-line)] px-5 pb-3 pt-4">
         <div className="flex items-center justify-between text-xs">
           <button className={cn(accent, "flex min-h-8 items-center gap-1 font-semibold")} onClick={() => trial === null ? onClose() : setTrial(null)}>
