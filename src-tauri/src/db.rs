@@ -192,7 +192,8 @@ impl Db {
                ON CONFLICT(id) DO UPDATE SET
                  name=excluded.name, url=excluded.url, enabled=excluded.enabled,
                  rule_json=excluded.rule_json, report_json=excluded.report_json,
-                 raw_json=excluded.raw_json, updated_at=excluded.updated_at, test_ok=NULL, test_msg=NULL"#,
+                 raw_json=excluded.raw_json, created_at=excluded.created_at,
+                 updated_at=excluded.updated_at, test_ok=NULL, test_msg=NULL"#,
             params![
                 source.id,
                 source.name,
@@ -1096,6 +1097,37 @@ mod tests {
         db.import_from(&path).unwrap();
         assert_eq!(db.get_settings().shelf_columns, 5);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reimport_source_refreshes_import_time() {
+        let db = Db::open_memory().unwrap();
+        let source = BookSource {
+            format: "boobox/v1".into(),
+            id: "src_reimport".into(),
+            name: "测试源".into(),
+            url: "https://example.com".into(),
+            enabled: true,
+            header: Default::default(),
+            timeout_ms: None,
+            max_retries: None,
+            search: Default::default(),
+            book_info: Default::default(),
+            toc: Default::default(),
+            content: Default::default(),
+            scripts: None, front_guard: None,
+            login_url: None,
+            cookies: Vec::new(),
+            needs_guard: false, guard_mode: None,
+        };
+        let report = ConversionReport::default();
+        let raw = serde_json::json!({ "bookSourceName": "测试源" });
+        let before = db.save_source(&source, &report, &raw).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let after = db.save_source(&source, &report, &raw).unwrap();
+        assert!(after.created_at > before.created_at);
+        assert!(after.updated_at > before.updated_at);
+        assert_eq!(after.created_at, after.updated_at);
     }
 
     #[test]
