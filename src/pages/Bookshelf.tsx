@@ -793,7 +793,7 @@ export function BookshelfPage() {
                     </span>
                   ) : null}
                 </div>
-                <p className="mt-2 line-clamp-2 min-h-[2.75em] text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
+                <p className="mt-2 line-clamp-2 min-h-[2.75em] text-[13px] font-medium leading-snug text-[var(--ux-ink-2)] transition-colors group-hover:text-[var(--ux-ink)]">
                   {b.name || "未命名"}
                 </p>
               </button>
