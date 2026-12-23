@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { SpellCheck } from "lucide-react";
-import { loadReadings, saveReadings, type ReadingRule } from "@/lib/pronunciation";
+import { loadReadings, resetReadings, saveReadings, type ReadingRule } from "@/lib/pronunciation";
+import { DEFAULT_READINGS } from "@/lib/defaultReadings";
 import { toast } from "@/store/toast";
 
 import { Sheet } from "./ui/sheet";
@@ -53,8 +54,13 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
       </button>}
       <Sheet open={open} title="多音字纠错" onClose={() => {show(false);onClose?.();}}>
         <p className="my-2 text-xs opacity-70">适用于所有朗读方式，保存后立即生效，当前句读音有变化时会重读。例：重庆 → 崇庆。</p>
+        <p className="mb-2 text-xs opacity-70">默认内置 {DEFAULT_READINGS.length} 条常用词组规则，可逐条修改、删除或恢复默认。本地 HOJO 另支持强制注音，如「今天」→「今<code>{"<zh_tian1>"}</code>」（声调 1–5，仅本地 HOJO 生效）；数字、小数、日期会自动按中文读法朗读。</p>
+        <div className="mb-2 flex items-center justify-between text-xs opacity-70">
+          <span>正则规则先于普通规则执行</span>
+          <button type="button" className="underline" onClick={() => { resetReadings(); setRules(loadReadings()); toast.success("已恢复默认配置"); }}>恢复默认</button>
+        </div>
         <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={regex} onChange={e=>setRegex(e.target.checked)}/>正则替换</label>
-        {regex && <p className="mb-2 text-xs">小数示例：<code>{String.raw`(\d+)\.(\d+)`}</code> → $1点$2</p>}
+        {regex && <p className="mb-2 text-xs">完整 JS 正则语法，固定 gu 标志：支持捕获组、前瞻/后顾断言、Unicode 属性，不支持 i/m/s 标志。示例：<code>{String.raw`(\d+)\.(\d+)`}</code> → $1点$2</p>}
       <div className="flex items-center gap-2">
         <input className={input} aria-label="原词" placeholder="原词" value={word} onChange={e => { setWord(e.target.value); setReplacement(""); }} />
         <span>→</span>
@@ -73,8 +79,9 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
         }))}
       </div>
       <input className="my-2 w-full rounded-xl border border-current/15 bg-transparent p-2" placeholder="搜索原词或同音字" value={query} onChange={e => search(e.target.value)}/>
+      {!query && rules.length > 150 && <p className="mb-2 text-xs opacity-60">当前显示前 150 条，输入关键词可检索全部 {rules.length} 条。</p>}
       <div className="max-h-[42dvh] overflow-y-auto text-sm">
-      {rules.filter(r => r.word.includes(query) || r.replacement.includes(query)).map(r => (
+      {rules.filter(r => r.word.includes(query) || r.replacement.includes(query)).slice(0, query ? 200 : 150).map(r => (
         <div key={r.word} className="mt-2 flex items-center gap-2 border-t border-current/10 pt-2">
           <button type="button" className="min-w-0 flex-1 break-all text-left" onClick={() => { setRegex(!!r.regex); setWord(r.word); setReplacement(r.replacement); }}>
             {r.regex && "正则 · "}{r.word} → {r.replacement}

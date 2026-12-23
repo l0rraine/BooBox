@@ -36,10 +36,10 @@ for (const provider of ["system","mimo","hojo40"]) {
     const player = createTtsPlayer({provider});
     player.start([{text:"重庆",para:0},{text:"重庆市",para:1}]);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken, ["重庆","重庆市"]);
-    saveReadings([{word:"重庆",replacement:"崇庆"}]);
+    assert.deepEqual(spoken, ["崇庆","崇庆市"]);
+    saveReadings([{word:"重庆",replacement:"仲庆"}]);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken.slice(2), ["崇庆","崇庆市"]);
+    assert.deepEqual(spoken.slice(2), ["仲庆","仲庆市"]);
     player.stop();
     saveReadings([]);
     await new Promise(setImmediate);

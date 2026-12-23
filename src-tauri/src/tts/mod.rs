@@ -15,6 +15,7 @@ pub mod mimo;
 pub mod npz;
 pub mod onnx_promote;
 pub mod sampler;
+pub mod text_normalize;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -724,7 +725,10 @@ pub async fn tts_synth(
         });
     }
 
-    // 本地档位
+    // 本地档位：HOJO 官方 infer.py 会先做 WeTextProcessing 中文 TN，模型训练时
+    // 见到的也是规范化后的读法。这里补齐 TN，同时原样保留 <zh_音节声调> 注音 token。
+    // 在线 MiMo 自带 TN，不走这条路径。
+    let text = text_normalize::normalize_zh(&text);
     let root = models_root(&app)?;
     let spec = MODELS
         .iter()
