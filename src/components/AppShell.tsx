@@ -29,17 +29,26 @@ const navItems = [
 
 const bookNest = new URL("../../src-tauri/icons/128x128.png", import.meta.url).href;
 
+// 设置主页进入子页再返回时保留原滚动位置；运行期记住即可，不跨会话保存。
+const settingsScroll = { top: 0 };
+
 export function AppShell({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const scrollRef = useRef<HTMLElement | null>(null);
+  const previousPath = useRef(location.pathname);
   const books = useAppStore((s) => s.books);
   const sources = useAppStore((s) => s.sources);
 
   useLayoutEffect(() => {
     // 书架与书源列表自行恢复离开前的位置，避免在子组件完成定位后又把它滚回顶部。
-    if (location.pathname === "/" || location.pathname === "/sources") return;
-    const restore = location.pathname === "/search" && !location.search;
-    scrollRef.current?.scrollTo({ top: restore ? searchScroll.top : 0, behavior: "auto" });
+    const p = location.pathname;
+    const previous = previousPath.current;
+    previousPath.current = p;
+    if (p === "/" || p === "/sources") return;
+    const restoreSearch = p === "/search" && !location.search;
+    const restoreSettings = p === "/settings" && previous.startsWith("/settings/");
+    const top = restoreSearch ? searchScroll.top : restoreSettings ? settingsScroll.top : 0;
+    scrollRef.current?.scrollTo({ top, behavior: "auto" });
   }, [location.pathname]);
 
   // 详情类页面在移动端隐藏底部胶囊导航，避免遮挡操作区
@@ -158,6 +167,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* ---------- 主内容区 ---------- */}
       <main ref={scrollRef} onScroll={e => {
         if (p === "/search") searchScroll.top = e.currentTarget.scrollTop;
+        if (p === "/settings") settingsScroll.top = e.currentTarget.scrollTop;
       }} className="scroll-area relative z-10 h-full md:pl-[236px]">
         <div
           className={cn(
