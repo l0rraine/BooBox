@@ -2586,32 +2586,42 @@ function ReaderSettingsSheet({
           </div>
         </section>
 
-        <div className="flex items-center gap-2 text-xs">
-          <span className="w-12 shrink-0 text-[var(--rd-muted)]">字体</span>
-          <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto overscroll-x-contain rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-1 [scrollbar-width:none]">
-            {fonts.map(({ value, label }) => (
-              <button
-                type="button"
-                key={value}
-                aria-pressed={settings.fontFamily === value}
-                onClick={() => onPatch({ fontFamily: value })}
-                style={{ fontFamily: cssFamilyOf(value, settings.customFonts) }}
-                className="h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-[13px] aria-pressed:bg-[var(--rd-bg)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm"
-              >
-                {label}
-              </button>
-            ))}
+        {/* 字体：字体 / 字号 / 字重 */}
+        <section>
+          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">字体与字号</p>
+          <div className="mb-3 flex items-center gap-2 text-xs">
+            <span className="w-12 shrink-0 text-[var(--rd-muted)]">字体</span>
+            <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto overscroll-x-contain rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-1 [scrollbar-width:none]">
+              {fonts.map(({ value, label }) => (
+                <button
+                  type="button"
+                  key={value}
+                  aria-pressed={settings.fontFamily === value}
+                  onClick={() => onPatch({ fontFamily: value })}
+                  style={{ fontFamily: cssFamilyOf(value, settings.customFonts) }}
+                  className="h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-[13px] aria-pressed:bg-[var(--rd-bg)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button type="button" aria-label="更多字体" onClick={() => setFontOpen(true)}
+              className="h-10 shrink-0 px-1 font-medium text-[var(--rd-accent)]">
+              更多
+            </button>
           </div>
-          <button type="button" aria-label="更多字体" onClick={() => setFontOpen(true)}
-            className="h-10 shrink-0 px-1 font-medium text-[var(--rd-accent)]">
-            更多
-          </button>
-        </div>
+          <div className="space-y-2">
+            {renderControl(readingControls[0])}
+            {renderWeightControl()}
+          </div>
+        </section>
 
-        <section className="space-y-2">
-          {renderControl(readingControls[0])}
-          {renderWeightControl()}
-          {readingControls.slice(1).map(renderControl)}
+        {/* 间距：行距 / 段间距 / 字间距 */}
+        <section>
+          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">行距与间距</p>
+          <div className="space-y-2">
+            {readingControls.slice(1).map(renderControl)}
+          </div>
         </section>
         <section className="space-y-2">
           <h3 className="pb-1 text-xs font-semibold text-[var(--rd-muted)]">页面边距（像素）</h3>
