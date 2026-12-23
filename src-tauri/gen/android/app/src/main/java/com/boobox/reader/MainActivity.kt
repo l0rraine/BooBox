@@ -267,12 +267,9 @@ class MainActivity : TauriActivity() {
         }
         runOnUiThread {
           try {
-            if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-              updateMessage("如需更新，请允许栖页安装应用，返回后再次点击安装")
-              startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                android.net.Uri.parse("package:$packageName")))
-              return@runOnUiThread
-            }
+            // 交给系统安装器处理未知来源权限：Android 17 QPR2 起会在安装流程中
+            // 内嵌「仅限这一次 / 始终允许 / 不允许」弹窗；旧版系统也会由安装器
+            // 引导授权。不要提前跳到设置页，否则会绕过系统弹窗。
             val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             startActivity(Intent(Intent.ACTION_VIEW)
               .setDataAndType(uri, "application/vnd.android.package-archive")
