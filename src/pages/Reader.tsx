@@ -74,7 +74,7 @@ const pageTurnOptions: {
   hint: string;
 }[] = [
   { value: "slide", label: "滑动", hint: "整页横向滑入，最顺滑" },
-  { value: "curl", label: "仿真", hint: "带轻微翻折与明暗变化" },
+  { value: "curl", label: "仿真", hint: "纸页沿书脊翻起，带受光与投影" },
   { value: "scroll", label: "滚动", hint: "纵向连续滚动，不分页" },
   { value: "none", label: "无动画", hint: "瞬间切换，最省电" },
 ];
@@ -900,13 +900,17 @@ export function ReaderPage({visible, entry, onPlayback}: {
     const layer = stripRef.current;
     const article = pagerRef.current;
     if (!layer || !article || !paged || !content || layoutPending || waitingForPosition) return;
-    const strip = new PageStrip(layer, article, stride * colsPerView, turnMode, pageIdxRef.current * stride);
+    const strip = new PageStrip(layer, article, stride * colsPerView, turnMode, pageIdxRef.current * stride, {
+      pageWidth: singleW,
+      gap: columnGap,
+      cols: spread ? 2 : 1,
+    });
     pageStrip.current = strip;
     return () => {
       strip.destroy();
       pageStrip.current = null;
     };
-  }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode]);
+  }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode, singleW, columnGap, spread]);
 
   useLayoutEffect(() => {
     pageStrip.current?.moveTo(pageIdx * stride);
@@ -2095,9 +2099,8 @@ function ReaderBottomBar({
         </button>
       </div>
 
-      {/* 目录 / 朗读 / 排版 */}
+      {/* 目录 / 朗读 / 排版 / 热区 */}
       <div className="grid grid-cols-4 gap-1.5">
-        <button type="button" className="flex flex-col items-center justify-center gap-1 py-2 text-[11px]" onClick={onGrid}><Grid3X3 size={19}/>热区</button>
         <button
           type="button"
           onClick={onOpenToc}
@@ -2135,6 +2138,7 @@ function ReaderBottomBar({
           <Type className="h-[19px] w-[19px]" />
           排版
         </button>
+        <button type="button" className="flex flex-col items-center justify-center gap-1 py-2 text-[11px]" onClick={onGrid}><Grid3X3 size={19}/>热区</button>
       </div>
     </div>
   );
@@ -2614,9 +2618,6 @@ function ReaderSettingsSheet({
                 </div>
               );
             })()}
-            <p className="mt-1.5 pl-14 text-[11px] leading-relaxed text-[var(--rd-muted)]">
-              逐级微调，常规到特粗共 5 档；字体缺少中间字重时也会平滑变化。
-            </p>
           </div>
 
           <div className="mb-4">
@@ -2673,9 +2674,6 @@ function ReaderSettingsSheet({
               />
             </span>
           </button>
-          <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            已启用中文避头尾与标点挤压（浏览器支持时生效），并保留两端对齐与孤行控制。
-          </p>
         </section>
 
         {/* TaleTin 第三批：双页、书边与纸张质感 */}
@@ -2796,9 +2794,6 @@ function ReaderSettingsSheet({
               );
             })}
           </div>
-          <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            滑动 / 仿真 / 无动画为分页模式，滚动为连续纵向阅读。点击屏幕正中切换工具栏，点击其余八格向后翻一页；左滑翻下一页，右滑翻上一页（滚动模式下为滚动一屏）；键盘 ← / → 同理。
-          </p>
         </section>
 
         {/* 版心宽度：只在各档位真能拉开差距的屏幕上显示（手机竖屏全部被裁到同一值，隐藏） */}

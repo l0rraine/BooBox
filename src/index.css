@@ -613,6 +613,107 @@ button {
   scrollbar-width: none;
 }
 
+/* ---------- 仿真翻页 ---------- */
+.page-curl-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+}
+
+.page-curl-shadow {
+  position: absolute;
+  inset: 0;
+  z-index: 28;
+  pointer-events: none;
+  opacity: 0;
+  will-change: opacity;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.12) 34%,
+    transparent 68%
+  );
+}
+
+.page-curl-leaf {
+  position: absolute;
+  top: 0;
+  transform-origin: left center;
+  transform-style: preserve-3d;
+  will-change: transform;
+}
+
+.page-curl-face {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: var(--rd-paper);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.page-curl-static {
+  right: auto;
+  bottom: auto;
+  transform: none;
+}
+
+.page-curl-content {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+}
+
+.page-curl-shade {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  will-change: opacity;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.26) 0%,
+    rgba(0, 0, 0, 0.08) 18%,
+    rgba(255, 255, 255, 0.12) 42%,
+    rgba(255, 255, 255, 0.02) 62%,
+    rgba(0, 0, 0, 0.12) 100%
+  );
+}
+
+.page-curl-back .page-curl-shade,
+.page-curl-static-left .page-curl-shade {
+  background: linear-gradient(
+    270deg,
+    rgba(0, 0, 0, 0.26) 0%,
+    rgba(0, 0, 0, 0.08) 18%,
+    rgba(255, 255, 255, 0.12) 42%,
+    rgba(255, 255, 255, 0.02) 62%,
+    rgba(0, 0, 0, 0.12) 100%
+  );
+}
+
+/* 静止半页上的投影：靠近书脊一侧最深 */
+.page-curl-static .page-curl-shade {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.14) 30%,
+    transparent 72%
+  );
+}
+
+.page-curl-static-left .page-curl-shade {
+  background: linear-gradient(
+    270deg,
+    rgba(0, 0, 0, 0.34) 0%,
+    rgba(0, 0, 0, 0.14) 30%,
+    transparent 72%
+  );
+}
+
 /* ---------- 动画 ---------- */
 .page-enter {
   animation: pageEnter 0.42s var(--ux-ease) both;
