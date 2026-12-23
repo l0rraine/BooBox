@@ -168,17 +168,6 @@ export function saveBuiltinReading(rule: ReadingRule) {
   writeState(storage, rules, disabled);
 }
 
-/** 删除一条系统内置规则（记入 disabled，可稍后在「系统内置」中恢复）。 */
-export function disableBuiltinReading(word: string) {
-  if (!defaultWords.has(word)) return;
-  const storage = globalThis.localStorage;
-  if (!storage) return;
-  const stored = readStored(storage);
-  const disabled = new Set(stored.disabled);
-  disabled.add(word);
-  writeState(storage, stored.rules.filter(r => r.word !== word), disabled);
-}
-
 /** 把一条内置规则恢复为出厂内容，同时重新启用它。 */
 export function restoreBuiltinReading(word: string) {
   if (!defaultWords.has(word)) return;
@@ -190,7 +179,7 @@ export function restoreBuiltinReading(word: string) {
   writeState(storage, stored.rules.filter(r => r.word !== word), disabled);
 }
 
-/** 只恢复系统内置规则：清掉内置覆盖和删除记录，用户自定义规则保留。 */
+/** 重置系统内置规则：清掉内置覆盖和停用记录，用户自定义规则保留。 */
 export function resetBuiltinReadings() {
   const storage = globalThis.localStorage;
   if (!storage) return;

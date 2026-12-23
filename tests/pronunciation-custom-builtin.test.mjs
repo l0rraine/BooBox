@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   correctReading,
-  disableBuiltinReading,
   hojoPinyinToken,
   isBuiltinReadingWord,
   loadBuiltinReadings,
@@ -56,7 +55,7 @@ test("legacy saved copies of defaults do not leak into the custom list", () => w
   assert.equal(correctReading("重庆", loadReadings()), "崇庆");
 }));
 
-test("built-ins can be edited, deleted, restored and reset without touching custom rules", () => withStorage(() => {
+test("built-ins can be edited and reset without touching custom rules", () => withStorage(() => {
   const custom = { word: "zzz", replacement: "yyy" };
   saveCustomReadings([custom]);
 
@@ -66,17 +65,6 @@ test("built-ins can be edited, deleted, restored and reset without touching cust
   assert.equal(chongqing.rule.replacement, "重复");
   assert.equal(correctReading("重庆", loadReadings()), "重复");
   assert.deepEqual(loadCustomReadings(), [custom]);
-
-  disableBuiltinReading("重庆");
-  chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
-  assert.equal(chongqing.state, "deleted");
-  assert.equal(correctReading("重庆", loadReadings()), "重庆");
-  assert.deepEqual(loadCustomReadings(), [custom]);
-
-  restoreBuiltinReading("重庆");
-  chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
-  assert.equal(chongqing.state, "default");
-  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
 
   saveBuiltinReading({ word: "重庆", replacement: "重复" });
   saveBuiltinReading({ word: "重要", replacement: "重药" });
@@ -88,6 +76,15 @@ test("built-ins can be edited, deleted, restored and reset without touching cust
 
   saveBuiltinReading({ word: "重庆", replacement: "崇庆" });
   assert.equal(loadBuiltinReadings().find(r => r.rule.word === "重庆").state, "default");
+}));
+
+test("legacy disabled built-ins can still be reset", () => withStorage(stored => {
+  stored.set("boobox:hojo40:pronunciation:off", JSON.stringify(["重庆"]));
+  assert.equal(loadBuiltinReadings().find(r => r.rule.word === "重庆").state, "deleted");
+  assert.equal(correctReading("重庆", loadReadings()), "重庆");
+  restoreBuiltinReading("重庆");
+  assert.equal(loadBuiltinReadings().find(r => r.rule.word === "重庆").state, "default");
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
 }));
 
 test("HOJO-only rules affect only the annotated model and fall back to built-ins elsewhere", () => withStorage(() => {

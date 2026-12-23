@@ -14,7 +14,6 @@ export function Sheet({
   children,
   footer,
   className,
-  fullscreen = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -23,29 +22,22 @@ export function Sheet({
   children: React.ReactNode;
   footer?: React.ReactNode;
   className?: string;
-  /** 全屏面板：不显示遮罩，不保留圆角与最大宽度。 */
-  fullscreen?: boolean;
 }) {
   return createPortal(
     <AnimatePresence>
       {open && (
         <motion.div
-          className={cn(
-            "fixed inset-0 z-[70] flex",
-            fullscreen ? "items-stretch justify-center" : "items-end justify-center md:items-center",
-          )}
+          className="fixed inset-0 z-[70] flex items-end justify-center md:items-center"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.18 }}
         >
-          {!fullscreen && (
-            <div
-              className="absolute inset-0 bg-[rgba(20,16,10,0.45)]"
-              onClick={onClose}
-              aria-hidden
-            />
-          )}
+          <div
+            className="absolute inset-0 bg-[rgba(20,16,10,0.45)]"
+            onClick={onClose}
+            aria-hidden
+          />
           <motion.div
             role="dialog"
             aria-modal="true"
@@ -54,32 +46,16 @@ export function Sheet({
             exit={{ y: 30, opacity: 0, scale: 0.98 }}
             transition={{ type: "spring", stiffness: 420, damping: 36 }}
             className={cn(
-              fullscreen
-                ? "relative z-10 flex h-[100dvh] min-h-0 min-w-0 w-full flex-col overflow-hidden bg-[var(--ux-surface)] text-[var(--ux-ink)]"
-                : "relative z-10 flex min-w-0 max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] md:max-w-[520px] md:rounded-[26px]",
+              "relative z-10 flex min-w-0 max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] md:max-w-[520px] md:rounded-[26px]",
               className,
             )}
           >
-            {!fullscreen && (
-              <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[var(--ux-line-2)] md:hidden" />
-            )}
+            <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[var(--ux-line-2)] md:hidden" />
             {(title || description) && (
-              <div
-                className={cn(
-                  "flex shrink-0 items-start gap-3 px-5 pb-2 md:px-6",
-                  fullscreen
-                    ? "pt-[max(12px,env(safe-area-inset-top))] md:pt-5"
-                    : "pt-3 md:pt-5",
-                )}
-              >
+              <div className="flex shrink-0 items-start gap-3 px-5 pb-2 pt-3 md:px-6 md:pt-5">
                 <div className="min-w-0 flex-1">
                   {title && (
-                    <h3
-                      className={cn(
-                        "font-semibold tracking-tight text-[var(--ux-ink)]",
-                        fullscreen ? "text-[20px]" : "text-[17px]",
-                      )}
-                    >
+                    <h3 className="text-[17px] font-semibold tracking-tight text-[var(--ux-ink)]">
                       {title}
                     </h3>
                   )}
