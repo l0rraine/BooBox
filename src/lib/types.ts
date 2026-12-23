@@ -377,7 +377,7 @@ export interface AppSettings {
   cacheRetries?: number | null;
   /** 0 关闭自动预取，正值按运行模式决定预取量 */
   prefetchChapters: number;
-  /** 正文字重 400 / 500 / 600 */
+  /** 正文字重 400–800，每 100 一档；渲染时用常规字形 + 递进描边实现均匀变化 */
   fontWeight: number;
   /** 字间距（em） */
   letterSpacing: number;

@@ -383,6 +383,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         s.font_family = "serif".into();
     }
     s.font_size = s.font_size.clamp(12.0, 34.0);
+    s.font_weight = ((s.font_weight.clamp(400, 800) + 50) / 100 * 100).clamp(400, 800);
     s.line_height = s.line_height.clamp(1.2, 3.0);
     s.page_width = s.page_width.clamp(520, 1400);
     s.paragraph_gap = s.paragraph_gap.clamp(0.2, 2.0);

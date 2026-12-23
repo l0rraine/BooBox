@@ -79,11 +79,26 @@ const pageTurnOptions: {
   { value: "none", label: "无动画", hint: "瞬间切换，最省电" },
 ];
 
-const fontWeightOptions: { value: number; label: string; sample: string }[] = [
-  { value: 400, label: "常规", sample: "Aa" },
-  { value: 500, label: "中等", sample: "Aa" },
-  { value: 600, label: "偏粗", sample: "Aa" },
-];
+// 字重逐级可调：不少中文字体只有常规/粗体两档，直接写 500/600 会落回 400 或跳到 700；
+// 这里统一用常规字形 + 极细描边模拟中间档位，保证每一档的视觉变化均匀且不改变排版尺寸。
+const FONT_WEIGHT_MIN = 400;
+const FONT_WEIGHT_MAX = 800;
+const FONT_WEIGHT_LEVELS = [
+  { value: 400, label: "常规" },
+  { value: 500, label: "中等" },
+  { value: 600, label: "半粗" },
+  { value: 700, label: "粗体" },
+  { value: 800, label: "特粗" },
+] as const;
+
+function normalizeFontWeight(value: number): number {
+  return Math.min(FONT_WEIGHT_MAX, Math.max(FONT_WEIGHT_MIN, Math.round(value / 100) * 100));
+}
+
+/** 每档增加 0.01em 描边，随字号缩放，不占额外排版宽度 */
+function fontWeightStroke(weight: number): string {
+  return `${((normalizeFontWeight(weight) - FONT_WEIGHT_MIN) / 100) * 0.01}em`;
+}
 
 const textAlignOptions: { value: AppSettings["textAlign"]; label: string; hint: string }[] = [
   { value: "justify", label: "两端对齐", hint: "左右边缘齐整，长段更接近纸书" },
@@ -708,7 +723,9 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const typographyStyle: React.CSSProperties = {
     fontFamily: fontFamilyCss ?? undefined,
     fontSize: `${settings.fontSize}px`,
-    fontWeight: settings.fontWeight,
+    // 固定基础字重，避免浏览器在 500/600 处跳档；粗细由描边平滑叠加。
+    fontWeight: FONT_WEIGHT_MIN,
+    WebkitTextStrokeWidth: fontWeightStroke(settings.fontWeight),
     lineHeight: settings.lineHeight,
     letterSpacing: `${settings.letterSpacing}em`,
     textAlign: settings.textAlign,
@@ -2572,32 +2589,34 @@ function ReaderSettingsSheet({
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">文字排版</p>
 
           <div className="mb-4">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] text-[var(--rd-muted)]">字重</span>
-              <span className="text-[11px] tabular-nums text-[var(--rd-muted)]">{settings.fontWeight}</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {fontWeightOptions.map((opt) => {
-                const active = settings.fontWeight === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => onPatch({ fontWeight: opt.value })}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border py-2 transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                    }`}
-                  >
-                    <span className="text-sm leading-none" style={{ fontWeight: opt.value }}>
-                      {opt.sample}
-                    </span>
-                    <span className="text-[11px] font-medium">{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {(() => {
+              const weight = normalizeFontWeight(settings.fontWeight);
+              const label = FONT_WEIGHT_LEVELS.find((l) => l.value === weight)?.label ?? "常规";
+              const stepButton = "grid h-9 w-11 shrink-0 place-items-center rounded-lg font-semibold active:bg-[var(--rd-bg)] disabled:opacity-30";
+              const preview = { fontWeight: FONT_WEIGHT_MIN, WebkitTextStrokeWidth: fontWeightStroke(weight) } as React.CSSProperties;
+              return (
+                <div className="flex items-center gap-2 text-[13px]">
+                  <span className="w-12 shrink-0 text-xs text-[var(--rd-muted)]">字重</span>
+                  <div className="flex min-w-0 flex-1 items-center rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-[3px]">
+                    <button type="button" className={stepButton} aria-label="减轻字重"
+                      disabled={weight <= FONT_WEIGHT_MIN} onClick={() => onPatch({ fontWeight: weight - 100 })}>
+                      <Minus className="h-4 w-4" />
+                    </button>
+                    <output aria-label="字重" className="flex min-w-0 flex-1 items-center justify-center gap-1.5 font-semibold">
+                      <span aria-hidden className="text-[15px] leading-none" style={preview}>Aa</span>
+                      <span>{label}</span>
+                    </output>
+                    <button type="button" className={stepButton} aria-label="加重字重"
+                      disabled={weight >= FONT_WEIGHT_MAX} onClick={() => onPatch({ fontWeight: weight + 100 })}>
+                      <Plus className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+            <p className="mt-1.5 pl-14 text-[11px] leading-relaxed text-[var(--rd-muted)]">
+              逐级微调，常规到特粗共 5 档；字体缺少中间字重时也会平滑变化。
+            </p>
           </div>
 
           <div className="mb-4">
