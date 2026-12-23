@@ -58,7 +58,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   loadSettings: async () => {
     try {
-      const settings = await api.getSettings();
+      const loaded = await api.getSettings();
+      // 默认朗读方式为系统 TTS：旧数据里留空的引擎统一回落到 system
+      const settings = loaded.ttsProvider ? loaded : { ...loaded, ttsProvider: "system" };
       applyTheme(settings.theme);
       set({ settings, settingsLoaded: true });
       // 只预热当前阅读字体，不阻塞书架，也不读取其他字体或章节。

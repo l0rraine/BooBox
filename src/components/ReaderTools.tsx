@@ -46,7 +46,13 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
   const s = useAppStore(x => x.settings);
   const [models, setModels] = useState<TtsModelInfo[]>([]);
   const [sys, setSys] = useState<SystemTtsInfo | null>(null);
-  const [provider, choose] = useState(s.ttsProvider || (systemTtsAvailable() ? "system" : "hojo40"));
+  const fallbackProvider = systemTtsAvailable() ? "system" : "hojo40";
+  const storedProvider = s.ttsProvider;
+  const storedUsable =
+    !!storedProvider &&
+    !(storedProvider === "system" && !systemTtsAvailable()) &&
+    !(storedProvider === "mimo" && !s.ttsMimoKey?.trim());
+  const [provider, choose] = useState(storedUsable ? storedProvider : fallbackProvider);
   const [picks, setPicks] = useState<Record<string,string>>(()=>({...s.ttsVoices,[provider]:s.ttsVoice || s.ttsVoices?.[provider] || ""}));
   const voice = picks[provider];
   const rail = useRef<HTMLDivElement>(null);
@@ -87,7 +93,15 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
     </div>}>
     <div className="space-y-5 pb-2 text-sm">
       <div role="group" aria-label="朗读方式" ref={rail} className="flex gap-1 overflow-x-auto overscroll-x-contain rounded-2xl bg-[rgb(var(--rd-ink-rgb)/0.06)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {engines.map(m=><button key={m.id} aria-pressed={provider===m.id} onClick={()=>choose(m.id)}
+        {engines.map(m=><button key={m.id} aria-pressed={provider===m.id}
+          onClick={()=>{
+            if (m.id === "mimo" && !s.ttsMimoKey?.trim()) {
+              close();
+              navigate("/settings/tts", { state: { openMimo: true } });
+              return;
+            }
+            choose(m.id);
+          }}
           className="min-h-10 shrink-0 grow whitespace-nowrap rounded-xl px-3 text-[13px] font-medium text-[var(--rd-muted)] aria-pressed:bg-[var(--rd-surface)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm">{m.label}</button>)}
       </div>
       <SpeechSpeed provider={provider} value={speed} onChange={adjust}/>

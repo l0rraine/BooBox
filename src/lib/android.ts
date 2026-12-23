@@ -28,6 +28,8 @@ interface AndroidUi {
   setBackgroundTaskKeepAlive?: (active: boolean) => void;
   /** 更新常驻通知中的后台任务标题、阶段和进度 */
   updateBackgroundTaskStatus?: (title: string, detail: string, done: number, total: number) => void;
+  /** 用系统浏览器打开外部链接（仅允许 http/https） */
+  openUrl?: (url: string) => void;
 }
 
 /** 根节点上记录状态栏留白的 CSS 变量 */
@@ -125,6 +127,19 @@ function isLightColor(color: string): boolean {
   const [r, g, b] = rgb;
   // ITU-R BT.601 亮度，够用且不需要 sRGB 线性化
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55;
+}
+
+/** 通过 Android 原生桥用系统浏览器打开链接；非 Android 或桥不可用时返回 false。 */
+export function openUrlOnAndroid(url: string): boolean {
+  const b = bridge();
+  if (!b || typeof b.openUrl !== "function") return false;
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    b.openUrl(url);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 朗读开始/停止时通知原生：期间切后台或熄屏也保持 WebView 与 CPU 运行。 */

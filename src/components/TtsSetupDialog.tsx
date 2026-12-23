@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { MimoKeyField } from "@/components/MimoTts";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import { TTS_PARAMS_DEFAULT, type TtsModelParams } from "@/lib/types";
@@ -133,9 +134,11 @@ export function TtsSetupDialog({
   /** Android 系统 TTS 状态（桌面端没有这条通道，始终为 null） */
   const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(null);
   const [sysLoading, setSysLoading] = useState(false);
-  const [provider, setProvider] = useState(settings.ttsProvider || "");
+  const [provider, setProvider] = useState(settings.ttsProvider || "system");
   const [voice, setVoice] = useState(settings.ttsVoice || "");
   const [apiKey, setApiKey] = useState(settings.ttsMimoKey || "");
+  /** 未配置 Key 时点击 MiMo：不选中，先进入 Key 配置视图 */
+  const [mimoSetup, setMimoSetup] = useState(false);
   const [busy, setBusy] = useState<string>("");
   const [progress, setProgress] = useState<{ model: string; percent: number; file: string } | null>(
     null,
@@ -190,8 +193,15 @@ export function TtsSetupDialog({
   }, [provider]);
 
   useEffect(() => {
-    if (open) void refresh();
-    else setEditing(null);
+    if (!open) {
+      setEditing(null);
+      setMimoSetup(false);
+      return;
+    }
+    setProvider(settings.ttsProvider || "system");
+    setApiKey(settings.ttsMimoKey || "");
+    setMimoSetup(false);
+    void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -286,6 +296,36 @@ export function TtsSetupDialog({
   };
 
   const resetParams = () => setDraft({ ...TTS_PARAMS_DEFAULT });
+
+  /** 点选模型卡片：MiMo 没有 Key 时不可选中，直接切到 Key 配置视图 */
+  const pickModel = (m: TtsModelInfo) => {
+    if (m.id === "mimo" && !apiKey.trim()) {
+      setDraftStyle(settings.ttsStyle ?? "");
+      setMimoSetup(true);
+      return;
+    }
+    setProvider(m.id);
+    setVoice(m.voices[0] ?? "");
+  };
+
+  const saveMimoSetup = async () => {
+    const key = apiKey.trim();
+    if (!key) return;
+    try {
+      await persistSettings({
+        ttsMimoKey: key,
+        ttsStyle: draftStyle.trim(),
+        ttsProvider: "mimo",
+        ttsVoice: settings.ttsVoices?.mimo || "mimo_default",
+      });
+      toast.success("MiMo 在线已启用", "已切换到 MiMo 在线朗读");
+      onOpenChange(false);
+      onReady?.();
+    } catch (e) {
+      toast.error("保存失败", e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const canStart =
     provider === "mimo"
       ? apiKey.trim().length > 0
@@ -411,32 +451,60 @@ export function TtsSetupDialog({
                 )}
               </div>
             )}
-            {!editing && loadingInfo && models.length === 0 && (
+            {!editing && mimoSetup && (
+              <div className="flex flex-col gap-3 pb-1">
+                <div>
+                  <p className="text-sm font-medium">配置 MiMo 在线</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                    填写 API Key 后即可使用 MiMo 在线朗读，Key 只保存在本机。
+                  </p>
+                </div>
+                <label className="block">
+                  <span className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">
+                    MiMo API Key
+                  </span>
+                  <MimoKeyField value={apiKey} onChange={setApiKey} />
+                </label>
+                <p className="text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                  还没有 Key？点输入框右侧的「?」查看获取步骤，底部可一键打开 MiMo 开放平台。
+                </p>
+                <label className="block text-xs font-medium text-[var(--ux-ink-2)]">
+                  朗读风格（可选）
+                  <textarea
+                    rows={2}
+                    value={draftStyle}
+                    onChange={(e) => setDraftStyle(e.target.value)}
+                    placeholder="例如，语气轻松，像在讲故事"
+                    className="mt-1.5 w-full resize-none rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-sm font-normal leading-relaxed outline-none focus:border-[var(--ux-accent)]"
+                  />
+                </label>
+              </div>
+            )}
+            {!editing && !mimoSetup && loadingInfo && models.length === 0 && (
               <div className="flex items-center gap-2 py-6 text-sm text-[var(--ux-ink-2)]">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 正在读取模型状态…
               </div>
             )}
             {!editing &&
+              !mimoSetup &&
               models.map((m) => {
               const active = provider === m.id;
               const downloading = progress?.model === m.id;
               const isMimo = m.id === "mimo";
               const isSystem = m.id === SYSTEM_TTS_ID;
               const sysDown = isSystem && Boolean(sysInfo?.error) && !sysInfo?.ready;
+              const locked = isMimo && !active && !apiKey.trim();
               return (
                 <div
                   key={m.id}
                   role="button"
                   tabIndex={0}
-                  onClick={() => {
-                    setProvider(m.id);
-                    setVoice(m.voices[0] ?? "");
-                  }}
+                  onClick={() => pickModel(m)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
-                      setProvider(m.id);
-                      setVoice(m.voices[0] ?? "");
+                      e.preventDefault();
+                      pickModel(m);
                     }
                   }}
                   className={`cursor-pointer rounded-2xl border px-4 py-3 transition-colors ${
@@ -458,7 +526,7 @@ export function TtsSetupDialog({
                     <div className="min-w-0 flex-1">
                       <p className="break-words text-sm font-medium leading-snug">{m.name}</p>
                       <p className="mt-0.5 break-words text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                        {m.hint}
+                        {locked ? "需要先填写 API Key，点击直接配置" : m.hint}
                       </p>
                       {!isMimo && !isSystem && (
                         <p className="mt-1 text-[11px] tabular-nums text-[var(--ux-ink-3)]">
@@ -606,15 +674,9 @@ export function TtsSetupDialog({
                           <p className="mb-1.5 text-[11px] font-medium text-[var(--ux-ink-2)]">
                             MiMo API Key
                           </p>
-                          <input
-                            type="password"
-                            value={apiKey}
-                            onChange={(e) => setApiKey(e.target.value)}
-                            placeholder="粘贴 API Key（只保存在本机）"
-                            className="h-9 w-full rounded-lg border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 text-sm outline-none focus:border-[var(--ux-accent)]"
-                          />
+                          <MimoKeyField value={apiKey} onChange={setApiKey} />
                           <p className="mt-1 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-                            在 mimo.mi.com 控制台创建，按字数计费；朗读时每段一次请求。
+                            点输入框右侧「?」查看获取步骤。Key 只保存在本机，按字数计费；朗读时每段一次请求。
                           </p>
                         </div>
                       )}
@@ -632,6 +694,15 @@ export function TtsSetupDialog({
                   返回
                 </Button>
                 <Button onClick={() => void saveParams()}>保存参数</Button>
+              </>
+            ) : mimoSetup ? (
+              <>
+                <Button variant="ghost" onClick={() => setMimoSetup(false)}>
+                  返回
+                </Button>
+                <Button disabled={!apiKey.trim()} onClick={() => void saveMimoSetup()}>
+                  保存并使用
+                </Button>
               </>
             ) : (
               <>

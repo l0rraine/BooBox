@@ -432,6 +432,10 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["auto", "ask", "off"].contains(&s.global_guard_mode.as_str()) {
         s.global_guard_mode = "auto".into();
     }
+    if !["system", "hojo40", "hojo80", "mimo"].contains(&s.tts_provider.as_str()) {
+        // 旧版本默认留空；默认朗读方式统一为系统 TTS。
+        s.tts_provider = "system".into();
+    }
     s.tts_pitch = s.tts_pitch.clamp(0.5, 2.0);
     s.tts_speed = s.tts_speed.clamp(0.5, 2.0);
     // 按引擎记住的音色：只保留非空键值
@@ -1515,6 +1519,56 @@ fn remove_book(state: State<'_, AppState>, book_id: String) -> Result<(), String
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state.settings()
+}
+
+/// 用系统默认浏览器打开外部链接（Android 由前端走 WebView 原生桥，不走这里）。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("只允许打开 http 或 https 链接".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let verb = to_wide("open");
+        let target = to_wide(&url);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err("无法打开系统浏览器".into());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = url;
+        Err("请使用系统浏览器打开链接".into())
+    }
 }
 
 #[tauri::command]
@@ -3375,6 +3429,7 @@ pub fn run() {
             remove_book,
             get_settings,
             save_settings,
+            open_external_url,
             get_overview,
             clear_cache,
             read_text_file,

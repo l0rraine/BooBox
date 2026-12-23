@@ -358,6 +358,23 @@ class MainActivity : TauriActivity() {
       }
     }
 
+    /** 用系统浏览器打开外部链接（只接受 http/https，且只允许主页面调用）。 */
+    @JavascriptInterface
+    fun openUrl(url: String) {
+      runOnUiThread {
+        try {
+          val uri = android.net.Uri.parse(url)
+          val scheme = uri.scheme?.lowercase()
+          if (scheme != "http" && scheme != "https") return@runOnUiThread
+          val origin = android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread)
+          if (origin.host != "tauri.localhost") return@runOnUiThread
+          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+          Log.w("BooBoxUi", "openUrl failed", e)
+        }
+      }
+    }
+
     /** 由前端路由通知：书架首页由系统处理返回，其余页面由站内逐级返回。 */
     @JavascriptInterface
     fun setBackAtRoot(atRoot: Boolean) {

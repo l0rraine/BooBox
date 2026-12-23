@@ -611,8 +611,8 @@ pub struct AppSettings {
     pub guard_site_rules: std::collections::BTreeMap<String, Vec<String>>,
 
     // ---- 朗读（TTS）----
-    /// 朗读引擎：空 = 还没选过 | hojo40 | hojo80 | mimo
-    #[serde(default)]
+    /// 朗读引擎：默认系统 TTS | hojo40 | hojo80 | mimo
+    #[serde(default = "default_tts_provider")]
     pub tts_provider: String,
     /// 音色：本地模型是模型自带音色 / 参考音频文件名，在线是预置音色名
     #[serde(default)]
@@ -690,6 +690,10 @@ fn default_guard_mode() -> String {
     "auto".to_string()
 }
 
+fn default_tts_provider() -> String {
+    "system".to_string()
+}
+
 fn default_tts_pitch() -> f64 {
     1.0
 }
@@ -762,7 +766,7 @@ impl Default for AppSettings {
             guard_detectors: crate::rules::verify::builtin_ids(),
             custom_detectors: Vec::new(),
             guard_site_rules: Default::default(),
-            tts_provider: String::new(),
+            tts_provider: default_tts_provider(),
             tts_voice: String::new(),
             tts_speed: 1.0,
             tts_mimo_key: String::new(),

@@ -2,9 +2,10 @@ import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { isAndroid } from "@/lib/android";
+import { MimoKeyField, MimoSetupSheet } from "@/components/MimoTts";
 import {
   Settings as SettingsIcon,
   ArrowLeft,
@@ -20,6 +21,7 @@ import {
   EyeOff,
   HardDriveDownload,
   Info,
+  KeyRound,
   Loader2,
   Minus,
   Monitor,
@@ -66,7 +68,7 @@ function providerLabel(id: string): string {
     case "system":
       return "系统 TTS";
     default:
-      return id || "未选择";
+      return id || "系统 TTS";
   }
 }
 
@@ -272,7 +274,7 @@ function SettingsHome() {
             </span>
           </span>
           <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">
-            {providerLabel(settings.ttsProvider)} ›
+            {providerLabel(settings.ttsProvider || "system")} ›
           </span>
         </button>
       </section>
@@ -355,16 +357,18 @@ function voiceTagOf(label: string, value: string): "女声" | "男声" | "旁白
 function TtsSection() {
   const settings = useAppStore((s) => s.settings);
   const persistSettings = useAppStore((s) => s.persistSettings);
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const [info, setInfo] = useState<TtsInfo | null>(null);
   const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(() => systemTtsInfo());
   const [downloading, setDownloading] = useState<string | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
+  const [mimoOpen, setMimoOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceQuery, setVoiceQuery] = useState("");
   const [voiceTag, setVoiceTag] = useState<"all" | "女声" | "男声" | "旁白">("all");
   const [auditioning, setAuditioning] = useState<string | null>(null);
-  const [showKey, setShowKey] = useState(false);
   const [mimoKey, setMimoKey] = useState(settings.ttsMimoKey ?? "");
   const [mimoStyle,setMimoStyle] = useState(settings.ttsStyle ?? "");
   useEffect(()=>setMimoStyle(settings.ttsStyle ?? ""),[settings.ttsStyle]);
@@ -396,7 +400,7 @@ function TtsSection() {
     };
   }, [refreshInfo, sysAvail]);
 
-  const provider = settings.ttsProvider || "";
+  const provider = settings.ttsProvider || "system";
   const models = info?.models ?? [];
   const currentModel = models.find((m) => m.id === provider);
 
@@ -442,6 +446,13 @@ function TtsSection() {
   });
 
   const pickProvider = async (id: string) => {
+    // MiMo 必须先有 Key：未配置时不允许选中，点击直接弹出配置面板
+    if (id === "mimo" && !settings.ttsMimoKey?.trim()) {
+      stopAudition();
+      setMimoOpen(true);
+      return;
+    }
+    if (provider === id) return;
     stopAudition();
     const remembered = settings.ttsVoices?.[id];
     const voice = id === SYSTEM_TTS_ID ? "" : remembered || defaultVoiceFor(id, models);
@@ -451,6 +462,16 @@ function TtsSection() {
       toast.error("保存失败", cleanError(e));
     }
   };
+
+  // 从阅读页「朗读设置」点了未配置的 MiMo 时，直接落到这里并弹出配置面板
+  useEffect(() => {
+    const st = location.state as { openMimo?: boolean } | null;
+    if (!st?.openMimo) return;
+    stopAudition();
+    setMimoOpen(true);
+    navigate(location.pathname, { replace: true, state: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.state]);
 
   const pickVoice = async (voice: string) => {
     try {
@@ -550,20 +571,32 @@ function TtsSection() {
       <section className="mb-6 flex flex-col gap-2.5">
         {providerCards.map((p) => {
           const unavailable = p.id === SYSTEM_TTS_ID && !sysAvail;
+          const locked = p.id === "mimo" && !settings.ttsMimoKey?.trim();
           const active = !unavailable && provider === p.id;
           return (
             <div key={p.id} className={cn("flex items-center rounded-[22px] border transition-colors",
               active ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]" : "border-[var(--ux-line)] bg-[var(--ux-surface)]")}>
               <button type="button" disabled={unavailable} aria-pressed={active}
-                onClick={()=>{if (settings.ttsProvider !== p.id) void pickProvider(p.id);}}
+                onClick={()=>void pickProvider(p.id)}
                 className="flex min-w-0 flex-1 items-center gap-3 rounded-[22px] p-4 text-left disabled:opacity-60">
                 <span className={cn("grid size-5 shrink-0 place-items-center rounded-full border",
-                  active ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "border-[var(--ux-line-2)]")}>
-                  {active && <Check size={13}/>}
+                  active ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                    : locked ? "border-dashed border-[var(--ux-line-2)] text-[var(--ux-ink-3)]"
+                      : "border-[var(--ux-line-2)]")}>
+                  {active ? <Check size={13}/> : locked ? <KeyRound size={11}/> : null}
                 </span>
                 <span className="min-w-0">
-                  <span className="block text-[15px] font-semibold">{p.name}</span>
-                  <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">{unavailable ? "仅 Android 设备可用" : p.desc}</span>
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[15px] font-semibold">{p.name}</span>
+                    {locked && (
+                      <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[10px] font-medium text-[var(--ux-ink-2)]">
+                        未配置 Key
+                      </span>
+                    )}
+                  </span>
+                  <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
+                    {unavailable ? "仅 Android 设备可用" : locked ? "点击填写 API Key 后即可启用" : p.desc}
+                  </span>
                 </span>
               </button>
               {active && <button type="button" aria-label={p.name+" 设置"} aria-haspopup="dialog"
@@ -603,7 +636,7 @@ function TtsSection() {
       </section>
 
       <Sheet open={configOpen} title={providerLabel(provider)+" 设置"}
-        onClose={()=>{stopAudition();setShowKey(false);setConfigOpen(false);}}>
+        onClose={()=>{stopAudition();setConfigOpen(false);}}>
         {isLocal && <section className="paper-card mb-4 flex items-center justify-between gap-2 p-4 text-sm">
           <span>{currentModel ? (currentModel.installed ? "已下载" : "离线模型")+" · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
           {currentModel?.installed ?
@@ -621,32 +654,20 @@ function TtsSection() {
             <section className="paper-card mb-4 p-5">
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">API Key</span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type={showKey ? "text" : "password"}
-                    value={mimoKey}
-                    onChange={(e) => setMimoKey(e.target.value)}
-                    onBlur={() => {
-                      const v = mimoKey.trim();
-                      if (v !== (settings.ttsMimoKey ?? "")) {
-                        void persistSettings({ ttsMimoKey: v }).catch((e) => toast.error("保存失败", cleanError(e)));
-                      }
-                    }}
-                    placeholder="粘贴 MiMo API Key"
-                    autoComplete="off"
-                    className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-                  />
-                  <button
-                    type="button"
-                    aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
-                    onClick={() => setShowKey((v) => !v)}
-                    className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
-                  >
-                    {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
+                <MimoKeyField
+                  value={mimoKey}
+                  onChange={setMimoKey}
+                  onBlur={() => {
+                    const v = mimoKey.trim();
+                    if (v !== (settings.ttsMimoKey ?? "")) {
+                      void persistSettings({ ttsMimoKey: v }).catch((e) => toast.error("保存失败", cleanError(e)));
+                    }
+                  }}
+                />
               </label>
-              <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">仅保存在本机设置里，用于在线合成语音。</p>
+              <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                仅保存在本机设置里，用于在线合成语音。不知道去哪获取？点输入框右侧的「?」查看步骤。
+              </p>
               <label className="mt-4 block text-xs text-[var(--ux-ink-2)]">朗读风格
                 <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
                   placeholder="例如，语气轻松，像在讲故事"
@@ -709,6 +730,8 @@ function TtsSection() {
         </section>
 
       </Sheet>
+
+      <MimoSetupSheet open={mimoOpen} onClose={() => setMimoOpen(false)} />
 
       {/* 音色选择底部弹层 */}
       <Sheet

@@ -87,7 +87,7 @@ export const defaultSettings: AppSettings = {
   guardDetectors: [],
   customDetectors: [],
   guardSiteRules: {},
-  ttsProvider: "",
+  ttsProvider: "system",
   ttsVoice: "",
   ttsSpeed: 1,
   ttsMimoKey: "",

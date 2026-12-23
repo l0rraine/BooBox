@@ -30,6 +30,7 @@ import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
+import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, loginRequiredMessage, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { observeCacheJob } from "@/store/cacheTasks";
@@ -1120,18 +1121,19 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const ensurePlayer = useCallback(() => {
     // 每次都从 store 取最新配置：刚在弹窗里选完模型时组件还没重渲染
     const s = useAppStore.getState().settings;
+    const provider = s.ttsProvider || "system";
     const cfg = {
-      provider: s.ttsProvider,
-      voice: s.ttsProvider === "system" ? "" : s.ttsVoice,
+      provider,
+      voice: provider === "system" ? "" : s.ttsVoice,
       speed: s.ttsSpeed ?? 1,
       pitch: s.ttsPitch ?? 1,
       apiKey: s.ttsMimoKey,
       style: s.ttsStyle,
-      params: s.ttsModelParams?.[s.ttsProvider],
+      params: s.ttsModelParams?.[provider],
     };
     let p = playerRef.current;
     // 已有播放器但朗读方式换了（比如本地 Hojo ↔ Android 系统 TTS）：接口不同，必须重建
-    if (p && (s.ttsProvider === "system") !== p.isSystem) {
+    if (p && (provider === "system") !== p.isSystem) {
       p.stop();
       playerRef.current = null;
       p = null;
@@ -1182,7 +1184,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
 
   const startSpeak = useCallback(
     () => {
-      if (!useAppStore.getState().settings.ttsProvider) {
+      const currentSettings = useAppStore.getState().settings;
+      const currentProvider = currentSettings.ttsProvider || "system";
+      // 没有可用引擎（桌面端默认的系统 TTS 不可用）时先弹出朗读设置
+      if (!currentProvider || (currentProvider === "system" && !systemTtsAvailable())) {
         setTtsSetupOpen(true);
         return;
       }
