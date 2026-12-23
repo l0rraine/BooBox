@@ -605,13 +605,13 @@ export function BookshelfPage() {
                   {hero.sourceName ? ` · ${hero.sourceName}` : ""}
                 </p>
               </div>
-              <h2 className="mt-1 truncate text-[17px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[22px]">
+              <h2 className="mt-1 line-clamp-2 text-[17px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[22px]">
                 {hero.name}
               </h2>
               <p className="mt-0.5 truncate text-[12px] text-[var(--ux-ink-2)]">
                 {hero.currentChapterIdx >= 0
                   ? hero.currentChapterTitle || hero.lastChapter || `第 ${hero.currentChapterIdx + 1} 章`
-                  : hero.author || "尚未开始"}
+                  : "尚未开始"}
               </p>
               <div className="mt-2.5 h-1 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
                 <div
@@ -793,11 +793,8 @@ export function BookshelfPage() {
                     </span>
                   ) : null}
                 </div>
-                <p className="mt-2 line-clamp-1 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
+                <p className="mt-2 line-clamp-2 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
                   {b.name || "未命名"}
-                </p>
-                <p className="mt-0.5 line-clamp-1 text-[11px] text-[var(--ux-ink-3)]">
-                  {b.author || b.sourceName || "未知作者"}
                 </p>
               </button>
             );
@@ -835,7 +832,7 @@ export function BookshelfPage() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="truncate text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
+                    <p className="line-clamp-2 min-w-0 text-[15px] font-semibold text-[var(--ux-ink)]">{b.name || "未命名"}</p>
                     {updating ? (
                       <span data-updating-badge className="shrink-0 rounded-full bg-[var(--ux-accent)] px-2 py-[2px] text-[11px] font-semibold text-[var(--ux-on-accent)]">
                         更新中
@@ -847,7 +844,7 @@ export function BookshelfPage() {
                     ) : null}
                   </div>
                   <p className="mb-2 mt-1 truncate text-[12px] text-[var(--ux-ink-2)]">
-                    {b.author || "未知作者"} · {b.lastChapter || b.sourceName || "未知书源"}
+                    {b.lastChapter || b.sourceName || "未知书源"}
                   </p>
                   <div className="h-1 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
                     <div
