@@ -2508,6 +2508,32 @@ function ReaderSettingsSheet({
     );
   }
 
+  function renderWeightControl() {
+    const weight = normalizeFontWeight(settings.fontWeight);
+    const label = FONT_WEIGHT_LEVELS.find((l) => l.value === weight)?.label ?? "常规";
+    const stepButton = "grid h-9 w-11 shrink-0 place-items-center rounded-lg font-semibold active:bg-[var(--rd-bg)] disabled:opacity-30";
+    const preview = { fontWeight: FONT_WEIGHT_MIN, WebkitTextStrokeWidth: fontWeightStroke(weight) } as React.CSSProperties;
+    return (
+      <div key="fontWeight" className="flex items-center gap-2 text-[13px]">
+        <span className="w-12 shrink-0 text-xs text-[var(--rd-muted)]">字重</span>
+        <div className="flex min-w-0 flex-1 items-center rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-[3px]">
+          <button type="button" className={stepButton} aria-label="减轻字重"
+            disabled={weight <= FONT_WEIGHT_MIN} onClick={() => onPatch({ fontWeight: weight - 100 })}>
+            <Minus className="h-4 w-4" />
+          </button>
+          <output aria-label="字重" className="flex min-w-0 flex-1 items-center justify-center gap-1.5 font-semibold">
+            <span aria-hidden className="text-[15px] leading-none" style={preview}>Aa</span>
+            <span>{label}</span>
+          </output>
+          <button type="button" className={stepButton} aria-label="加重字重"
+            disabled={weight >= FONT_WEIGHT_MAX} onClick={() => onPatch({ fontWeight: weight + 100 })}>
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <>
     <AnimatePresence>
@@ -2582,7 +2608,11 @@ function ReaderSettingsSheet({
           </button>
         </div>
 
-        <section className="space-y-2">{readingControls.map(renderControl)}</section>
+        <section className="space-y-2">
+          {renderControl(readingControls[0])}
+          {renderWeightControl()}
+          {readingControls.slice(1).map(renderControl)}
+        </section>
         <section className="space-y-2">
           <h3 className="pb-1 text-xs font-semibold text-[var(--rd-muted)]">页面边距（像素）</h3>
           {marginControls.map(renderControl)}
@@ -2591,34 +2621,6 @@ function ReaderSettingsSheet({
         {/* 文字细节 */}
         <section>
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">文字排版</p>
-
-          <div className="mb-4">
-            {(() => {
-              const weight = normalizeFontWeight(settings.fontWeight);
-              const label = FONT_WEIGHT_LEVELS.find((l) => l.value === weight)?.label ?? "常规";
-              const stepButton = "grid h-9 w-11 shrink-0 place-items-center rounded-lg font-semibold active:bg-[var(--rd-bg)] disabled:opacity-30";
-              const preview = { fontWeight: FONT_WEIGHT_MIN, WebkitTextStrokeWidth: fontWeightStroke(weight) } as React.CSSProperties;
-              return (
-                <div className="flex items-center gap-2 text-[13px]">
-                  <span className="w-12 shrink-0 text-xs text-[var(--rd-muted)]">字重</span>
-                  <div className="flex min-w-0 flex-1 items-center rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-[3px]">
-                    <button type="button" className={stepButton} aria-label="减轻字重"
-                      disabled={weight <= FONT_WEIGHT_MIN} onClick={() => onPatch({ fontWeight: weight - 100 })}>
-                      <Minus className="h-4 w-4" />
-                    </button>
-                    <output aria-label="字重" className="flex min-w-0 flex-1 items-center justify-center gap-1.5 font-semibold">
-                      <span aria-hidden className="text-[15px] leading-none" style={preview}>Aa</span>
-                      <span>{label}</span>
-                    </output>
-                    <button type="button" className={stepButton} aria-label="加重字重"
-                      disabled={weight >= FONT_WEIGHT_MAX} onClick={() => onPatch({ fontWeight: weight + 100 })}>
-                      <Plus className="h-4 w-4" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
 
           <div className="mb-4">
             <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">段落对齐</span>
