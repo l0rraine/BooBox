@@ -128,7 +128,7 @@ function Lookup({term, close}: Close & {term:string}) {
     void dictionary(term).then(text => setResult(text || fail)).catch(() => setResult(fail));
   },[term]);
   return <Sheet open title={term} description={/^[a-z]/i.test(term) ? "Free Dictionary API" : "萌典 · 教育部《重編國語辭典修訂本》"} onClose={close}>
-    <div className="select-text whitespace-pre-line break-words text-sm leading-7">{result}</div>
+    <div className="whitespace-pre-line break-words text-sm leading-7">{result}</div>
   </Sheet>;
 }
 

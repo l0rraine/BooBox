@@ -872,7 +872,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                     type="button"
                     onClick={() => { setCatalogStart(ch.idx); setCatalogOpen(true); }}
                     className={cn(
-                      "flex w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-[13.5px] last:border-0",
+                      "copyable flex w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-[13.5px] last:border-0",
                       active ? "font-semibold text-[var(--ux-accent)]" : "text-[var(--ux-ink)] hover:text-[var(--ux-accent)]",
                     )}
                   >

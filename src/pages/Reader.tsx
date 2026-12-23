@@ -1648,7 +1648,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
             )
           ) : (
             <div style={{ visibility: waitingForPosition ? "hidden" : "visible" }}>
-              <header className="mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
+              <header className="copyable mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
                 <h1 className="text-[1.55em] font-semibold leading-snug tracking-tight">
                   {currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
@@ -1845,7 +1845,7 @@ const ChapterText = memo(function ChapterText({ paragraphs, articleRef }: {
   paragraphs: string[];
   articleRef: React.RefObject<HTMLDivElement | null>;
 }) {
-  return <div ref={articleRef} className="reader-article" style={{userSelect:"text", WebkitUserSelect:"text"}}>
+  return <div ref={articleRef} className="reader-article copyable">
     {paragraphs.length ? paragraphs.map((p, i) => <p key={i} data-para={i}>{p}</p>)
       : <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>}
   </div>;
@@ -2333,7 +2333,7 @@ function TocDrawer({
                 ref={active ? activeRef : undefined}
                 type="button"
                 onClick={() => onSelect(ch.idx)}
-                className={`relative flex w-full items-center gap-3 border-b border-[var(--rd-line)] px-4 py-3 text-left transition-colors ${
+                className={`copyable relative flex w-full items-center gap-3 border-b border-[var(--rd-line)] px-4 py-3 text-left transition-colors ${
                   active
                     ? "bg-[rgb(var(--rd-accent-rgb)_/_0.14)]"
                     : "hover:bg-[rgb(var(--rd-ink-rgb)_/_0.05)]"

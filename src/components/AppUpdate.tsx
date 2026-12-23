@@ -101,7 +101,7 @@ export function AppUpdate({ version }: { version: string }) {
     </div>
     {release && <div className="space-y-2 border-t border-[var(--ux-line)] pt-3">
       <p className="font-medium">新版本 {release.tag} · {(release.size / 1048576).toFixed(1)} MB</p>
-      {path && <p className="select-text text-xs leading-relaxed text-[var(--ux-ink-2)]">
+      {path && <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
         SHA-256 校验通过。{android ? "请在系统安装界面确认更新。" : "退出栖页后，将便携包解压到应用目录。文件已保存到 " + path}
       </p>}
       {(!path || android) && <button className="w-full rounded-xl bg-[var(--ux-accent)] px-3 py-2.5 text-[var(--ux-on-accent)]"

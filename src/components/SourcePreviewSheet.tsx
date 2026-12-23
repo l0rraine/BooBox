@@ -134,7 +134,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
           <button className={cn(active,"flex min-h-8 items-center gap-1 font-semibold")} disabled={saving} onClick={back}><ArrowLeft className="size-4"/>{trial===null?backLabel:"返回目录"}</button>
         </div>
         <div className="mt-2 flex items-baseline justify-between gap-2">
-          <h2 className="truncate text-lg font-semibold">{trial!==null&&catalog?catalog.titles[trial]:catalog?.name||item.name}</h2>
+          <h2 className={cn("truncate text-lg font-semibold",trial!==null&&"copyable")}>{trial!==null&&catalog?catalog.titles[trial]:catalog?.name||item.name}</h2>
           {!!count&&<span className={cn("shrink-0 text-xs tabular-nums",muted)}>{trial!==null?(trial+1)+" / "+count:"共 "+count+" 条"}</span>}
         </div>
         <p className={cn("mt-1 truncate text-xs",muted)}>{item.sourceName} · {catalog?.author || item.author || "未知作者"}</p>
@@ -161,7 +161,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
                 <button onClick={()=>choose(i)} className={cn("grid size-11 shrink-0 place-items-center",index===i?active:muted)} aria-label={"选为起读章 "+catalog.titles[i]} aria-pressed={index===i}>
                   {index===i?<CircleCheck className="size-[19px]"/>:<Circle className="size-4 opacity-50"/>}
                 </button>
-                <button onClick={()=>open(i)} className="flex h-full min-w-0 flex-1 items-center gap-2 pr-3 text-left">
+                <button onClick={()=>open(i)} className="copyable flex h-full min-w-0 flex-1 items-center gap-2 pr-3 text-left">
                   <span className={cn("min-w-0 flex-1 truncate text-sm",index===i&&"font-semibold",index===i&&active)}>{catalog.titles[i]}</span>
                   {failed.has(i)?<span className="text-xs text-[var(--ux-danger)]">阅读失败</span>:i===catalog.previous?<span className={cn("text-[11px]",muted)}>上次</span>:i===catalog.aligned?<span className={cn("text-[11px]",active)}>对应章</span>:null}
                   <ChevronRight className={cn("size-4 shrink-0",muted)}/>
@@ -173,7 +173,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
         </div>
         {trial!==null&&<div key={trial} className="scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-5">
           {!current?busy("正在读取正文"):current.error?errorBox(current.error,()=>again(x=>x+1)):
-            <article className="break-words text-[17px] leading-[1.95]">{current.lines?.map((line,i)=><p className="mb-3 indent-[2em]" key={i}>{line}</p>)}
+            <article className="copyable break-words text-[17px] leading-[1.95]">{current.lines?.map((line,i)=><p className="mb-3 indent-[2em]" key={i}>{line}</p>)}
               <p className={cn("my-6 text-center text-xs",muted)}>本章结束 · 共 {current.lines?.length} 段</p></article>}
         </div>}
         <footer className="shrink-0 border-t border-[var(--ux-line)] px-4 pb-[max(18px,env(safe-area-inset-bottom))] pt-3">

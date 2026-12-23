@@ -132,6 +132,29 @@ body {
   background: rgb(var(--ux-accent-rgb) / 0.35);
 }
 
+/* 长按复制白名单：默认禁止选中界面文字，只有输入框、目录项与阅读正文
+   单独开启文本选择，避免菜单、弹层和说明文字长按后弹出复制菜单。 */
+html,
+body {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.copyable {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
 input,
 textarea,
 select {
