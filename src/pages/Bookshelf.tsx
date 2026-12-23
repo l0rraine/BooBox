@@ -774,7 +774,7 @@ export function BookshelfPage() {
                 onPointerUp={cancelPress}
                 onPointerLeave={cancelPress}
                 onPointerCancel={cancelPress}
-                className="group relative text-left transition-transform active:scale-[0.98]"
+                className="group relative flex w-full flex-col items-stretch self-start text-left transition-transform active:scale-[0.98]"
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
                   <BookCover
@@ -793,7 +793,7 @@ export function BookshelfPage() {
                     </span>
                   ) : null}
                 </div>
-                <p className="mt-2 line-clamp-2 text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
+                <p className="mt-2 line-clamp-2 min-h-[2.75em] text-[13px] font-semibold leading-snug text-[var(--ux-ink)]">
                   {b.name || "未命名"}
                 </p>
               </button>
