@@ -665,26 +665,67 @@ pub struct SynthOut {
 }
 
 /// 合成一段文字。本地档位第一次调用会加载模型（20 秒量级），前端应给等待提示。
-fn hojo_phrases(text: &str) -> Vec<(&str, bool)> {
-    static ELLIPSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r"(?:…+|[.。．]{3,}|⋯+)").unwrap());
-    let mut result = Vec::new();
-    let mut start = 0;
-    for m in ELLIPSIS.find_iter(text) {
-        result.push((text[start..m.start()].trim(), true));
-        start = m.end();
+fn has_speakable(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// 把原文整理成一段可直接送给 HOJO 的文本。
+/// 实测结论：切碎句子会让单字碎片失去上下文而乱编音；原始省略号 token 也会让模型串话。
+/// 因此整句一次合成，句中省略号→逗号、句尾省略号→句号，不做任何波形后处理。
+fn hojo_synth_text(raw: &str) -> String {
+    static ELLIPSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:[…⋯]+|(?:\.|．|。){3,})+").unwrap()
+    });
+    let cleaned = text_normalize::clean_symbols(raw);
+    let text = text_normalize::normalize_zh(&cleaned);
+    if !has_speakable(&text) {
+        return String::new();
     }
-    if start < text.len() {
-        result.push((text[start..].trim(), false));
+
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut last = 0usize;
+    for m in ELLIPSIS.find_iter(&text) {
+        out.push_str(&text[last..m.start()]);
+        let rest = text[m.end()..]
+            .trim_matches(|c: char| c.is_whitespace() || "”’」』）)】》〉\"'".contains(c));
+        if rest.is_empty() {
+            // 句尾省略号（含引号后收尾）→ 句号，触发模型正常的句尾收束
+            if !out.ends_with('。') {
+                while matches!(out.chars().next_back(), Some('，' | ',' | '、')) {
+                    out.pop();
+                }
+                out.push('。');
+            }
+        } else if !matches!(out.chars().next_back(), Some('，' | '。' | '！' | '？' | '；' | '、' | ',')) {
+            out.push('，');
+        }
+        last = m.end();
     }
-    result
+    out.push_str(&text[last..]);
+    let out = out.trim().to_string();
+    let mut out = out.trim_start_matches(|c: char| "，,、—－-".contains(c)).to_string();
+    if !has_speakable(&out) {
+        return String::new();
+    }
+    // 末尾引号前确保有句读收尾
+    let trimmed_end = out.trim_end_matches(|c: char| "”’」』）)】》〉\"'".contains(c)).to_string();
+    let closers = &out[trimmed_end.len()..];
+    if !matches!(trimmed_end.chars().next_back(), Some('。' | '！' | '？' | '!' | '?' | '；' | ';' | '，')) {
+        out = format!("{trimmed_end}。{closers}");
+    }
+    out
 }
 
 #[test]
-fn hojo_pause_boundaries() {
-    assert_eq!(hojo_phrases("等等……真的？"), vec![("等等",true), ("真的？",false)]);
-    assert_eq!(hojo_phrases("……"), vec![("",true)]);
-    assert_eq!(hojo_phrases("3.14..."), vec![("3.14",true)]);
+fn hojo_synth_text_cases() {
+    assert_eq!(hojo_synth_text("但…"), "但。");
+    assert_eq!(hojo_synth_text("……"), "");
+    assert_eq!(hojo_synth_text("【山泽血祀‧送殡纸仙】"), "山泽血祀、送殡纸仙。");
+    assert_eq!(hojo_synth_text("“明师、我师⋯铮⋯”"), "“明师、我师，铮。”");
+    assert_eq!(
+        hojo_synth_text("他愣住……我不知道该说什么。"),
+        "他愣住，我不知道该说什么。"
+    );
 }
 
 #[tauri::command]
@@ -708,10 +749,29 @@ pub async fn tts_synth(
         if key.is_empty() {
             return Err("还没有填写 MiMo API Key".into());
         }
+        // MiMo 同样清洗方头括号与特殊分隔符、把单位/数字规范化；省略号保留在完整上下文里交给模型处理。
+        static MIMO_ELLIPSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?:[…⋯]+|(?:\.|．|。){3,})+").unwrap()
+        });
+        let cleaned = text_normalize::clean_symbols(&text);
+        let cleaned = text_normalize::normalize_zh(&cleaned);
+        let cleaned = MIMO_ELLIPSIS.replace_all(&cleaned, "……").to_string();
+        if !has_speakable(&cleaned) {
+            let silence = vec![0.0f32; SAMPLE_RATE as usize / 2];
+            let data_url = wav_data_url(&silence, SAMPLE_RATE);
+            return Ok(SynthOut {
+                data_url,
+                provider: "mimo".into(),
+                chars,
+                synth_ms: 0,
+                audio_ms: 500,
+                first_ms: 0,
+            });
+        }
         let voice = args.voice.clone().unwrap_or_else(|| "mimo_default".into());
         let t0 = Instant::now();
         let (wav_bytes, first_ms) =
-            mimo::synthesize(&text, &voice, &key, args.speed, args.style.as_deref()).await?;
+            mimo::synthesize(&cleaned, &voice, &key, args.speed, args.style.as_deref()).await?;
         let audio_ms = wav_duration_ms(&wav_bytes);
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
@@ -725,10 +785,7 @@ pub async fn tts_synth(
         });
     }
 
-    // 本地档位：HOJO 官方 infer.py 会先做 WeTextProcessing 中文 TN，模型训练时
-    // 见到的也是规范化后的读法。这里补齐 TN，同时原样保留 <zh_音节声调> 注音 token。
-    // 在线 MiMo 自带 TN，不走这条路径。
-    let text = text_normalize::normalize_zh(&text);
+    // 本地档位：HOJO 走 hojo_synth_text（内部已做 clean_symbols 与 normalize_zh）。
     let root = models_root(&app)?;
     let spec = MODELS
         .iter()
@@ -783,41 +840,37 @@ pub async fn tts_synth(
         }
 
         let t0 = Instant::now();
-        let mut samples = Vec::new();
+        let hojo_text = hojo_synth_text(&text);
         let mut first_ms = 0;
-        for (phrase, pause) in hojo_phrases(&text) {
-            if phrase.chars().any(char::is_alphanumeric) {
-                let (part, elapsed) = match guard.as_mut().expect("just loaded") {
-                    Loaded::H40 { model, .. } => {
-                        let voice = if voice.is_empty() {
-                            model
-                                .voices()
-                                .first()
-                                .cloned()
-                                .ok_or_else(|| "模型里没有可用音色".to_string())?
-                        } else {
-                            voice.clone()
-                        };
-                        let (samples, stats) = model
-                            .synthesize(phrase, &voice, temperature, top_p, rep_penalty, max_new, seed)
-                            .map_err(|e| format!("合成失败: {e}"))?;
-                        let first = stats.prefill_ms as u64;
-                        (samples, first)
-                    }
-                    Loaded::H80 { model, .. } => {
-                        let (samples, first) = model
-                            .synthesize(phrase, &voice, temperature, top_p, rep_penalty, max_new, seed)
-                            .map_err(|e| format!("合成失败: {e}"))?;
-                        (samples, first)
-                    }
-                };
-                if first_ms == 0 { first_ms = elapsed; }
-                samples.extend(part);
-            }
-            if pause {
-                samples.resize(samples.len() + SAMPLE_RATE as usize / 2, 0.0);
-            }
-        }
+        let mut samples = if hojo_text.is_empty() {
+            Vec::new()
+        } else {
+            let (part, elapsed) = match guard.as_mut().expect("just loaded") {
+                Loaded::H40 { model, .. } => {
+                    let voice = if voice.is_empty() {
+                        model
+                            .voices()
+                            .first()
+                            .cloned()
+                            .ok_or_else(|| "模型里没有可用音色".to_string())?
+                    } else {
+                        voice.clone()
+                    };
+                    let (samples, stats) = model
+                        .synthesize(&hojo_text, &voice, temperature, top_p, rep_penalty, max_new, seed)
+                        .map_err(|e| format!("合成失败: {e}"))?;
+                    (samples, stats.prefill_ms as u64)
+                }
+                Loaded::H80 { model, .. } => {
+                    let (samples, first) = model
+                        .synthesize(&hojo_text, &voice, temperature, top_p, rep_penalty, max_new, seed)
+                        .map_err(|e| format!("合成失败: {e}"))?;
+                    (samples, first)
+                }
+            };
+            first_ms = elapsed;
+            part
+        };
         if samples.is_empty() { samples.resize(SAMPLE_RATE as usize / 5, 0.0); }
         let samples = apply_speed(samples, speed);
         let audio_ms = (samples.len() as u64) * 1000 / SAMPLE_RATE as u64;

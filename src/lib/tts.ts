@@ -128,9 +128,11 @@ export function buildSpeakItems(
   const max = Math.max(16, opts?.maxChars ?? 42);
   const out: SpeakItem[] = [];
   const start = Math.max(0, opts?.fromPara ?? 0);
-  const terminal = new Set(Array.from("。！？；!?;…"));
+  // 省略号不当句末硬切点：切碎了会把「他……说」变成孤立的「他」单字，诱发模型乱编音。
+  const terminal = new Set(Array.from("。！？；!?;"));
   const closers = new Set(Array.from("”’」』）)】》〉\"'"));
-  const softBreak = /[，,、：:—]/;
+  const softBreak = /[，,、：:—…]/;
+  const speakable = /[\p{Script=Han}A-Za-z0-9]/u;
 
   // 1) 一个段落按句末标点切成句子（连续标点与收尾引号跟在前句后面）
   const splitSentences = (raw: string): string[] => {
@@ -175,7 +177,7 @@ export function buildSpeakItems(
         }
       }
       // 短分句紧跟上文时尽量保留上下文，避免新一段从四五个字的短语起声。
-      if (cut > 0 && /^[^，,、：:—]{1,5}(?:[，,、：:—]|$)/.test(rest.slice(cut))) {
+      if (cut > 0 && /^[^，,、：:—…]{1,5}(?:[，,、：:—…]|$)/.test(rest.slice(cut))) {
         for (let i = cut - 2; i >= from; i--) {
           if (!softBreak.test(rest[i])) continue;
           if (cut - i - 1 <= max - 6) cut = i + 1;
@@ -202,9 +204,12 @@ export function buildSpeakItems(
     for (const sentence of splitSentences(raw.slice(cursor))) {
       for (const text of splitLong(sentence)) {
         const offset = raw.indexOf(text, cursor);
+        if (offset < 0) continue;
+        cursor = offset + text.length;
+        // 纯标点段落（如单独的「……」）不进 TTS，避免模型生成咕哝声。
+        if (!speakable.test(text)) continue;
         out.push({ text, para, offset });
         if (opts?.limit && out.length >= opts.limit) return out;
-        cursor = offset + text.length;
       }
     }
   }

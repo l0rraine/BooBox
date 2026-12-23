@@ -182,13 +182,87 @@ fn number_reading(raw: &str, mut tail: &str) -> (String, usize) {
     if t.starts_with("° C") || t.starts_with("° c") {
         return (format!("{body}摄氏度"), extra + "° C".len());
     }
-    if t.starts_with('㎡') {
-        return (format!("{body}平方米"), extra + '㎡'.len_utf8());
+    for &(prefix, word) in UNIT_WORDS {
+        if let Some(rest_after) = t.strip_prefix(prefix) {
+            // 后面紧跟英文字母说明是别的词（如 120kmh、5minx），不硬套单位。
+            if !rest_after.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                return (format!("{body}{word}"), extra + prefix.len());
+            }
+        }
     }
-    if t.starts_with("m²") {
-        return (format!("{body}平方米"), extra + "m²".len());
+    // 单独的角度符号（45° → 四十五度），须排在 °C 之后。
+    if t.starts_with('°') {
+        return (format!("{body}度"), extra + '°'.len_utf8());
     }
     (body, extra)
+}
+
+/// 数字后紧跟的单位读法。按前缀字节长度从长到短排列，避免 `km` 抢走 `km/h`。
+const UNIT_WORDS: &[(&str, &str)] = &[
+    ("km／h", "公里每小时"), ("km/h", "公里每小时"), ("m/s", "米每秒"), ("km²", "平方公里"),
+    ("cm²", "平方厘米"), ("mm²", "平方毫米"), ("m²", "平方米"), ("mAh", "毫安时"), ("mah", "毫安时"),
+    ("kWh", "千瓦时"), ("kwh", "千瓦时"), ("MHz", "兆赫兹"), ("GHz", "吉赫兹"), ("kHz", "千赫兹"),
+    ("㎡", "平方米"), ("Hz", "赫兹"), ("GB", "吉字节"), ("MB", "兆字节"), ("TB", "太字节"),
+    ("KB", "千字节"), ("min", "分钟"), ("kg", "公斤"), ("KG", "公斤"), ("mg", "毫克"), ("cm", "厘米"),
+    ("mm", "毫米"), ("km", "公里"), ("ml", "毫升"), ("mL", "毫升"), ("kW", "千瓦"), ("kw", "千瓦"),
+    ("MW", "兆瓦"), ("mV", "毫伏"), ("mA", "毫安"), ("ms", "毫秒"), ("g", "克"), ("m", "米"),
+    ("L", "升"), ("W", "瓦"), ("V", "伏特"),
+];
+
+/// 清洗会让模型误读或串话的符号：方头括号【】、连字符点 `‧`、波浪号与噪声符号。
+/// 供本地 HOJO 与在线 MiMo 共用。
+pub fn clean_symbols(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for i in 0..chars.len() {
+        let c = chars[i];
+        let prev_cjk = out.chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        let next_cjk = chars[i + 1..].iter().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_alphanumeric());
+        match c {
+            '【' => {
+                if prev_cjk {
+                    push_comma_once(&mut out);
+                }
+            }
+            '】' => {
+                if next_cjk {
+                    push_comma_once(&mut out);
+                }
+            }
+            '‧' | '・' => {
+                if !matches!(out.chars().next_back(), Some('、' | '，' | '。')) {
+                    out.push('、');
+                }
+            }
+            '~' | '～' => {
+                let prev_digit = chars[..i]
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
+                let next_digit = chars[i + 1..]
+                    .iter()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
+                if prev_digit && next_digit {
+                    out.push('到');
+                } else {
+                    push_comma_once(&mut out);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn push_comma_once(out: &mut String) {
+    while matches!(out.chars().next_back(), Some(' ' | '　')) {
+        out.pop();
+    }
+    if !matches!(out.chars().next_back(), Some('，' | '、' | '。' | '！' | '？' | '；' | '：')) {
+        out.push('，');
+    }
 }
 
 /// `12:30` → `十二点三十分`，`12:00` → `十二点整`。
@@ -300,7 +374,7 @@ fn int_to_zh(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_zh;
+    use super::{clean_symbols, normalize_zh};
 
     #[test]
     fn numbers_and_punctuation() {
@@ -371,5 +445,28 @@ mod tests {
         assert_eq!(normalize_zh("1,000,000,000元"), "十亿元");
         assert_eq!(normalize_zh("<zh_tian1>3.14"), "<zh_tian1>三点一四");
         assert_eq!(normalize_zh("12:30起床"), "十二点三十分起床");
+    }
+
+    #[test]
+    fn units_and_brackets() {
+        assert_eq!(normalize_zh("120km"), "一百二十公里");
+        assert_eq!(normalize_zh("120km/h"), "一百二十公里每小时");
+        assert_eq!(normalize_zh("9.8m/s"), "九点八米每秒");
+        assert_eq!(normalize_zh("体重65kg"), "体重六十五公斤");
+        assert_eq!(normalize_zh("500g糖"), "五百克糖");
+        assert_eq!(normalize_zh("250ml"), "二百五十毫升");
+        assert_eq!(normalize_zh("2L水"), "二升水");
+        assert_eq!(normalize_zh("256GB"), "二百五十六吉字节");
+        assert_eq!(normalize_zh("3.5GHz"), "三点五吉赫兹");
+        assert_eq!(normalize_zh("45°"), "四十五度");
+        assert_eq!(normalize_zh("36°C"), "三十六摄氏度");
+        assert_eq!(normalize_zh("12min"), "十二分钟");
+        assert_eq!(normalize_zh("120kmh"), "一百二十kmh");
+
+        assert_eq!(clean_symbols("【山泽血祀‧送殡纸仙】"), "山泽血祀、送殡纸仙");
+        assert_eq!(clean_symbols("【系统】叮"), "系统，叮");
+        assert_eq!(clean_symbols("他【插话】说"), "他，插话，说");
+        assert_eq!(normalize_zh(&clean_symbols("3~5km")), "三到五公里");
+        assert_eq!(normalize_zh(&clean_symbols("嗯～")), "嗯，");
     }
 }
