@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  correctReading,
+  disableBuiltinReading,
+  hojoPinyinToken,
+  isBuiltinReadingWord,
+  loadBuiltinReadings,
+  loadCustomReadings,
+  loadReadings,
+  resetBuiltinReadings,
+  restoreBuiltinReading,
+  saveBuiltinReading,
+  saveCustomReadings,
+} from "../src/lib/pronunciation.ts";
+import { DEFAULT_READINGS } from "../src/lib/defaultReadings.ts";
+
+function withStorage(fn) {
+  const previous = globalThis.localStorage;
+  const stored = new Map();
+  globalThis.localStorage = {
+    getItem: k => stored.get(k) ?? null,
+    setItem: (k, v) => stored.set(k, v),
+    removeItem: k => stored.delete(k),
+  };
+  try {
+    return fn(stored);
+  } finally {
+    if (previous === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previous;
+  }
+}
+
+test("custom rules are the default view and stay separate from built-ins", () => withStorage(() => {
+  assert.deepEqual(loadCustomReadings(), []);
+  assert.equal(loadBuiltinReadings().length, DEFAULT_READINGS.length);
+  assert.ok(loadBuiltinReadings().every(r => r.state === "default"));
+  assert.equal(loadReadings().length, DEFAULT_READINGS.length);
+
+  const custom = { word: "zzz", replacement: "yyy" };
+  saveCustomReadings([custom]);
+  assert.deepEqual(loadCustomReadings(), [custom]);
+  assert.equal(loadBuiltinReadings().length, DEFAULT_READINGS.length);
+  assert.equal(correctReading("zzz", loadReadings()), "yyy");
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+  assert.equal(isBuiltinReadingWord("重庆"), true);
+  assert.equal(isBuiltinReadingWord("zzz"), false);
+}));
+
+test("legacy saved copies of defaults do not leak into the custom list", () => withStorage(stored => {
+  const custom = { word: "zzz", replacement: "yyy" };
+  stored.set("boobox:hojo40:pronunciation", JSON.stringify([custom, ...DEFAULT_READINGS]));
+  assert.deepEqual(loadCustomReadings(), [custom]);
+  assert.ok(loadBuiltinReadings().every(r => r.state === "default"));
+  assert.equal(loadReadings().length, DEFAULT_READINGS.length + 1);
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+}));
+
+test("built-ins can be edited, deleted, restored and reset without touching custom rules", () => withStorage(() => {
+  const custom = { word: "zzz", replacement: "yyy" };
+  saveCustomReadings([custom]);
+
+  saveBuiltinReading({ word: "重庆", replacement: "重复" });
+  let chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
+  assert.equal(chongqing.state, "modified");
+  assert.equal(chongqing.rule.replacement, "重复");
+  assert.equal(correctReading("重庆", loadReadings()), "重复");
+  assert.deepEqual(loadCustomReadings(), [custom]);
+
+  disableBuiltinReading("重庆");
+  chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
+  assert.equal(chongqing.state, "deleted");
+  assert.equal(correctReading("重庆", loadReadings()), "重庆");
+  assert.deepEqual(loadCustomReadings(), [custom]);
+
+  restoreBuiltinReading("重庆");
+  chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
+  assert.equal(chongqing.state, "default");
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+
+  saveBuiltinReading({ word: "重庆", replacement: "重复" });
+  saveBuiltinReading({ word: "重要", replacement: "重药" });
+  resetBuiltinReadings();
+  assert.ok(loadBuiltinReadings().every(r => r.state === "default"));
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+  assert.deepEqual(loadCustomReadings(), [custom]);
+  assert.equal(correctReading("zzz", loadReadings()), "yyy");
+
+  saveBuiltinReading({ word: "重庆", replacement: "崇庆" });
+  assert.equal(loadBuiltinReadings().find(r => r.rule.word === "重庆").state, "default");
+}));
+
+test("HOJO-only rules affect only the annotated model and fall back to built-ins elsewhere", () => withStorage(() => {
+  saveCustomReadings([{ word: "zzz", replacement: "yyy", hojoOnly: true }]);
+  assert.equal(correctReading("zzz", loadReadings()), "zzz");
+  assert.equal(correctReading("zzz", loadReadings(true), true), "yyy");
+  assert.equal(correctReading("zzz", [{ word: "zzz", replacement: "yyy", hojoOnly: true }]), "zzz");
+  assert.equal(correctReading("zzz", [{ word: "zzz", replacement: "yyy", hojoOnly: true }], true), "yyy");
+
+  saveBuiltinReading({ word: "重庆", replacement: "<zh_chong2>庆", hojoOnly: true });
+  const chongqing = loadBuiltinReadings().find(r => r.rule.word === "重庆");
+  assert.equal(chongqing.state, "modified");
+  assert.equal(chongqing.rule.hojoOnly, true);
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+  assert.equal(correctReading("重庆", loadReadings(true), true), "<zh_chong2>庆");
+}));
+
+test("HOJO pinyin tokens use the model's syllable plus tone-number vocabulary", () => {
+  assert.equal(hojoPinyinToken("chóng"), "<zh_chong2>");
+  assert.equal(hojoPinyinToken("zhòng"), "<zh_zhong4>");
+  assert.equal(hojoPinyinToken("lǜ"), "<zh_lv4>");
+  assert.equal(hojoPinyinToken("lüè"), "<zh_lve4>");
+  assert.equal(hojoPinyinToken("nǚ"), "<zh_nv3>");
+  assert.equal(hojoPinyinToken("de"), "<zh_de5>");
+  assert.equal(hojoPinyinToken("chóng!"), null);
+});

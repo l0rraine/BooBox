@@ -1,7 +1,20 @@
-import { useState } from "react";
-import { SpellCheck } from "lucide-react";
-import { loadReadings, resetReadings, saveReadings, type ReadingRule } from "@/lib/pronunciation";
-import { DEFAULT_READINGS } from "@/lib/defaultReadings";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Plus, SpellCheck } from "lucide-react";
+import {
+  disableBuiltinReading,
+  hojoPinyinToken,
+  isBuiltinReadingWord,
+  loadBuiltinReadings,
+  loadCustomReadings,
+  resetBuiltinReadings,
+  restoreBuiltinReading,
+  saveBuiltinReading,
+  saveCustomReadings,
+  type BuiltinReading,
+  type BuiltinReadingState,
+  type ReadingRule,
+} from "@/lib/pronunciation";
+import { cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
 
 import { Sheet } from "./ui/sheet";
@@ -19,78 +32,575 @@ const readings: Record<string,string[]> = {
   折:["哲 zhé","舌 shé"], 系:["细 xì","记 jì"], 空:["控 kòng"], 差:["叉 chā","岔 chà","拆 chāi"],
 };
 
+type EditorSource = "add" | "custom" | "builtin";
+type EditorState = {
+  source: EditorSource;
+  originalWord?: string;
+  word: string;
+  replacement: string;
+  regex: boolean;
+  hojoOnly: boolean;
+  builtinState?: BuiltinReadingState;
+  fromSelection?: boolean;
+};
+
+function AutoTextarea({
+  value,
+  onChange,
+  label,
+  placeholder,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+  placeholder?: string;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fit = () => {
+      el.style.height = "auto";
+      const border = el.offsetHeight - el.clientHeight;
+      el.style.height = `${el.scrollHeight + border}px`;
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      aria-label={label}
+      spellCheck={false}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className="block min-h-11 w-full resize-none overflow-hidden rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 py-2.5 text-[15px] leading-relaxed text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+    />
+  );
+}
+
+function HojoBadge() {
+  return (
+    <span className="inline-flex items-center rounded-md bg-[var(--ux-accent)] px-1.5 py-0.5 text-[11px] font-bold tracking-wide text-[var(--ux-on-accent)]">
+      HOJO
+    </span>
+  );
+}
+
+function RuleEditor({
+  editor,
+  onClose,
+  onSave,
+  onDelete,
+  onRestore,
+}: {
+  editor: EditorState;
+  onClose: () => void;
+  onSave: (rule: ReadingRule, editor: EditorState) => void;
+  onDelete: (editor: EditorState) => void;
+  onRestore: (editor: EditorState) => void;
+}) {
+  const [word, setWord] = useState(editor.word);
+  const [replacement, setReplacement] = useState(editor.replacement);
+  const [regex, setRegex] = useState(editor.regex);
+  const [hojoOnly, setHojoOnly] = useState(editor.hojoOnly);
+
+  const isBuiltin = editor.source === "builtin";
+  const title = editor.source === "add" ? "添加纠错" : isBuiltin ? "编辑系统内置规则" : "编辑纠错";
+  const canSave = Boolean(word.trim() && replacement.trim());
+  const canDelete = editor.source === "custom" || (isBuiltin && editor.builtinState !== "deleted");
+  const canRestore = isBuiltin && editor.builtinState !== "default" && Boolean(editor.originalWord);
+
+  const wordChars = Array.from(word);
+  const suggestions = wordChars.slice(0, 40).flatMap((ch, i) =>
+    (readings[ch] ?? []).map(choice => ({ i, ch, choice })),
+  );
+  const collidesBuiltin = editor.source !== "builtin" && isBuiltinReadingWord(word.trim());
+
+  function pick(i: number, choice: string) {
+    const [homophone, pinyin] = choice.split(" ");
+    const annotated = /<zh_[^>]+>|[\s\S]/gu;
+    const existing = hojoOnly ? replacement.match(annotated) ?? [] : Array.from(replacement);
+    const units = replacement && existing.length === wordChars.length ? existing : wordChars.slice();
+    if (hojoOnly) {
+      const token = pinyin ? hojoPinyinToken(pinyin) : null;
+      if (!token) {
+        toast.error("这个读音暂不支持生成 HOJO 注音");
+        return;
+      }
+      units[i] = token;
+    } else {
+      units[i] = homophone;
+    }
+    setReplacement(units.join(""));
+  }
+
+  function submit() {
+    if (!canSave) return;
+    if (regex) {
+      try {
+        new RegExp(word, "gu");
+      } catch {
+        toast.error("请检查正则表达式");
+        return;
+      }
+    }
+    onSave({
+      word: word.trim(),
+      replacement: replacement.trim(),
+      ...(regex ? { regex: true } : {}),
+      ...(hojoOnly ? { hojoOnly: true } : {}),
+    }, editor);
+  }
+
+  return (
+    <Sheet
+      open
+      title={title}
+      onClose={onClose}
+      footer={
+        <>
+          <div className="mr-auto flex items-center gap-1">
+            {canDelete && (
+              <button
+                type="button"
+                className="h-10 rounded-full px-3 text-sm font-medium text-[var(--ux-danger)] hover:bg-[var(--ux-surface-2)]"
+                onClick={() => onDelete(editor)}
+              >
+                删除
+              </button>
+            )}
+            {canRestore && (
+              <button
+                type="button"
+                className="h-10 rounded-full px-3 text-sm font-medium text-[var(--ux-accent)] hover:bg-[var(--ux-surface-2)]"
+                onClick={() => onRestore(editor)}
+              >
+                恢复默认
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-10 rounded-full px-4 text-sm font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)]"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={!canSave}
+            onClick={submit}
+            className="h-10 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+          >
+            保存
+          </button>
+        </>
+      }
+    >
+      {editor.builtinState === "deleted" && (
+        <p className="mt-1 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          这条系统内置规则已被删除。保存可重新启用；点「恢复默认」可恢复出厂内容。
+        </p>
+      )}
+      {collidesBuiltin && (
+        <p className="mt-1 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          原词与系统内置规则同名，保存后会覆盖内置规则，可在「系统内置」中查看和恢复默认。
+        </p>
+      )}
+
+      <div className="mt-3">
+        <div className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">
+          原文{regex && "（正则表达式）"}
+        </div>
+        <AutoTextarea
+          label="原文"
+          value={word}
+          onChange={setWord}
+          placeholder="要纠正的词，或正则表达式"
+        />
+      </div>
+      <div className="mt-3">
+        <div className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">替换为</div>
+        <AutoTextarea
+          label="替换为"
+          value={replacement}
+          onChange={setReplacement}
+          placeholder={hojoOnly ? "同音字或 HOJO 注音，如 <zh_chong2>庆" : "同音字、文本或正则替换"}
+        />
+      </div>
+
+      <label className="mt-3 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-1 shrink-0"
+          checked={regex}
+          onChange={(e) => setRegex(e.target.checked)}
+        />
+        <span>
+          <span className="block font-medium">正则替换</span>
+          <span className="mt-0.5 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
+            完整 JS 正则，固定 gu 标志：支持捕获组、前瞻和后顾断言、Unicode 属性，不支持 i/m/s 标志。示例：
+            <code>{String.raw`(\d+)\.(\d+)`}</code> → <code>$1点$2</code>
+          </span>
+        </span>
+      </label>
+
+      <label
+        className={cn(
+          "mt-3 flex items-start gap-2 rounded-xl border p-3 text-sm transition-colors",
+          hojoOnly
+            ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]"
+            : "border-[var(--ux-line)] bg-[var(--ux-surface-2)]",
+        )}
+      >
+        <input
+          type="checkbox"
+          className="mt-1 shrink-0 accent-[var(--ux-accent)]"
+          checked={hojoOnly}
+          onChange={(e) => setHojoOnly(e.target.checked)}
+        />
+        <span className="min-w-0">
+          <span className="flex flex-wrap items-center gap-1.5 font-medium">
+            <span>只针对注音模型</span>
+            <HojoBadge />
+            <span className="text-xs font-normal text-[var(--ux-ink-2)]">= 注音模型</span>
+          </span>
+          <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
+            当前只有 HOJO 是注音模型，能识别 <code>&lt;zh_...&gt;</code> 强制注音。开启后其他朗读方式不会应用这条替换。
+            在线模型和系统 TTS 会读出尖括号，给它们用的规则不要勾选此项。
+          </span>
+        </span>
+      </label>
+
+      {suggestions.length > 0 && (
+        <div className="mt-3">
+          <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+            {hojoOnly
+              ? "已选注音模型：点击候选会直接写入 HOJO 注音，例如 <zh_chong2>。"
+              : "多音字候选（点击填入同音字）："}
+          </p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {suggestions.map(({ i, ch, choice }) => {
+              const pinyin = choice.split(" ")[1];
+              const token = pinyin ? hojoPinyinToken(pinyin) : null;
+              return (
+                <button
+                  key={`${i}:${choice}`}
+                  type="button"
+                  className="rounded-xl bg-[var(--ux-surface-2)] px-2 py-1.5 text-left text-sm hover:bg-[var(--ux-accent-soft)]"
+                  onClick={() => pick(i, choice)}
+                >
+                  {ch} → {hojoOnly && token ? <code>{token}</code> : choice}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
 export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClose?:()=>void} = {}) {
   const [open,show] = useState(!!initialWord);
+  const [tab,setTab] = useState<"custom"|"builtin">("custom");
+  const [custom,setCustom] = useState(loadCustomReadings);
+  const [builtins,setBuiltins] = useState(loadBuiltinReadings);
   const [query,search] = useState("");
-  const [rules, setRules] = useState(loadReadings);
-  const [word, setWord] = useState(initialWord);
-  const [replacement, setReplacement] = useState("");
-  const [regex, setRegex] = useState(false);
-  function commit(next: ReadingRule[]) {
+  const [editor,setEditor] = useState<EditorState | null>(() =>
+    initialWord
+      ? { source: "add", word: initialWord, replacement: "", regex: false, hojoOnly: false, fromSelection: true }
+      : null,
+  );
+
+  function refresh() {
+    setCustom(loadCustomReadings());
+    setBuiltins(loadBuiltinReadings());
+  }
+
+  function closePanel() {
+    setEditor(null);
+    show(false);
+    onClose?.();
+  }
+
+  function openAdd() {
+    setEditor({ source: "add", word: "", replacement: "", regex: false, hojoOnly: false });
+  }
+
+  function openCustom(rule: ReadingRule) {
+    setEditor({
+      source: "custom",
+      originalWord: rule.word,
+      word: rule.word,
+      replacement: rule.replacement,
+      regex: !!rule.regex,
+      hojoOnly: !!rule.hojoOnly,
+    });
+  }
+
+  function openBuiltin(item: BuiltinReading) {
+    setEditor({
+      source: "builtin",
+      originalWord: item.rule.word,
+      word: item.rule.word,
+      replacement: item.rule.replacement,
+      regex: !!item.rule.regex,
+      hojoOnly: !!item.rule.hojoOnly,
+      builtinState: item.state,
+    });
+  }
+
+  function saveDraft(rule: ReadingRule, from: EditorState) {
     try {
-      for (const r of next) if (r.regex) new RegExp(r.word, "gu");
-      saveReadings(next);
-      setRules(next);
+      const oldWord = from.originalWord;
+      const destBuiltin = isBuiltinReadingWord(rule.word);
+      if (from.source === "builtin" && oldWord) {
+        if (rule.word === oldWord) {
+          saveBuiltinReading(rule);
+        } else {
+          disableBuiltinReading(oldWord);
+          if (destBuiltin) saveBuiltinReading(rule);
+          else saveCustomReadings([...loadCustomReadings().filter(r => r.word !== rule.word), rule]);
+        }
+      } else {
+        if (from.source === "custom" && oldWord && oldWord !== rule.word) {
+          saveCustomReadings(loadCustomReadings().filter(r => r.word !== oldWord));
+        }
+        if (destBuiltin) saveBuiltinReading(rule);
+        else saveCustomReadings([...loadCustomReadings().filter(r => r.word !== rule.word), rule]);
+      }
+      refresh();
+      setEditor(null);
+      setTab(destBuiltin ? "builtin" : "custom");
+      search("");
       toast.success("已更新多音字");
-      onClose?.();
-      setWord("");
-      setReplacement("");
+      if (from.fromSelection) {
+        show(false);
+        onClose?.();
+      }
     } catch {
-      toast.error("请检查正则表达式或设备存储空间");
+      toast.error("保存失败，请检查正则表达式或设备存储空间");
     }
   }
-  const input = "w-0 flex-1 rounded-lg border border-current/20 bg-transparent px-2 py-2";
+
+  function deleteRule(from: EditorState) {
+    try {
+      if (from.source === "custom" && from.originalWord) {
+        saveCustomReadings(loadCustomReadings().filter(r => r.word !== from.originalWord));
+      } else if (from.source === "builtin" && from.originalWord) {
+        disableBuiltinReading(from.originalWord);
+      }
+      refresh();
+      setEditor(null);
+      toast.success("已删除纠错");
+    } catch {
+      toast.error("删除失败，请检查设备存储空间");
+    }
+  }
+
+  function restoreRule(from: EditorState) {
+    if (from.source !== "builtin" || !from.originalWord) return;
+    try {
+      restoreBuiltinReading(from.originalWord);
+      refresh();
+      setEditor(null);
+      toast.success("已恢复默认");
+    } catch {
+      toast.error("恢复默认失败，请检查设备存储空间");
+    }
+  }
+
+  function restoreAllBuiltins() {
+    try {
+      resetBuiltinReadings();
+      refresh();
+      toast.success("已恢复系统内置规则，自定义规则保持不变");
+    } catch {
+      toast.error("恢复默认失败，请检查设备存储空间");
+    }
+  }
+
+  const q = query.trim().toLowerCase();
+  const rowState = (rule: ReadingRule) =>
+    !q || rule.word.toLowerCase().includes(q) || rule.replacement.toLowerCase().includes(q);
+  const customRows = custom.filter(rowState);
+  const builtinRows = builtins.filter(b => rowState(b.rule));
+  const rowCount = tab === "custom" ? customRows.length : builtinRows.length;
+  const limit = query.trim() ? 200 : 150;
+  const shownRows: Array<ReadingRule | BuiltinReading> = tab === "custom"
+    ? customRows.slice(0, limit)
+    : builtinRows.slice(0, limit);
+  const builtinModified = builtins.filter(b => b.state === "modified").length;
+  const builtinDeleted = builtins.filter(b => b.state === "deleted").length;
+
   return (
     <>
-      {!onClose && <button type="button" className="paper-card flex w-full items-center gap-3 px-5 py-4 text-left" onClick={() => {setRules(loadReadings());show(true);}}>
-        <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
-          <SpellCheck className="h-4 w-4" />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">多音字纠错</span>
-          <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">适用于所有朗读方式，保存后立即生效</span>
-        </span>
-        <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{rules.length} 条 ›</span>
-      </button>}
-      <Sheet open={open} title="多音字纠错" onClose={() => {show(false);onClose?.();}}>
-        <p className="my-2 text-xs opacity-70">适用于所有朗读方式，保存后立即生效，当前句读音有变化时会重读。例：重庆 → 崇庆。</p>
-        <p className="mb-2 text-xs opacity-70">默认内置 {DEFAULT_READINGS.length} 条常用词组规则，可逐条修改、删除或恢复默认。本地 HOJO 另支持强制注音，如「今天」→「今<code>{"<zh_tian1>"}</code>」（声调 1–5，仅本地 HOJO 生效）；数字、小数、日期会自动按中文读法朗读。</p>
-        <div className="mb-2 flex items-center justify-between text-xs opacity-70">
-          <span>正则规则先于普通规则执行</span>
-          <button type="button" className="underline" onClick={() => { resetReadings(); setRules(loadReadings()); toast.success("已恢复默认配置"); }}>恢复默认</button>
-        </div>
-        <label className="flex items-center gap-2 py-2 text-sm"><input type="checkbox" checked={regex} onChange={e=>setRegex(e.target.checked)}/>正则替换</label>
-        {regex && <p className="mb-2 text-xs">完整 JS 正则语法，固定 gu 标志：支持捕获组、前瞻/后顾断言、Unicode 属性，不支持 i/m/s 标志。示例：<code>{String.raw`(\d+)\.(\d+)`}</code> → $1点$2</p>}
-      <div className="flex items-center gap-2">
-        <input className={input} aria-label="原词" placeholder="原词" value={word} onChange={e => { setWord(e.target.value); setReplacement(""); }} />
-        <span>→</span>
-        <input className={input} aria-label="同音字" placeholder="同音字" value={replacement} onChange={e => setReplacement(e.target.value)} />
-        <button type="button" className="p-2 disabled:opacity-40" disabled={!word.trim() || !replacement.trim()}
-          onClick={() => commit([{ regex, word: word.trim(), replacement: replacement.trim() }, ...rules.filter(r => r.word !== word.trim())])}>
-          保存
+      {!onClose && (
+        <button
+          type="button"
+          className="paper-card flex w-full items-center gap-3 px-5 py-4 text-left"
+          onClick={() => { refresh(); setTab("custom"); search(""); show(true); }}
+        >
+          <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
+            <SpellCheck className="h-4 w-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">多音字纠错</span>
+            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">支持按朗读模型单独生效，保存后立即生效</span>
+          </span>
+          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{custom.length} 条 ›</span>
         </button>
-      </div>
-      <div className="my-2 flex flex-wrap gap-2">
-        {Array.from(word.slice(0,80)).slice(0,40).flatMap((ch,i) => (readings[ch] ?? []).map(choice => {
-          const text = Array.from(replacement && replacement.length === word.length ? replacement : word);
-          text[i] = choice.split(" ")[0];
-          return <button key={i+choice} className="rounded-xl bg-[var(--ux-surface-2)] px-2 py-1.5 text-sm"
-            onClick={() => setReplacement(text.join(""))}>{ch} → {choice}</button>;
-        }))}
-      </div>
-      <input className="my-2 w-full rounded-xl border border-current/15 bg-transparent p-2" placeholder="搜索原词或同音字" value={query} onChange={e => search(e.target.value)}/>
-      {!query && rules.length > 150 && <p className="mb-2 text-xs opacity-60">当前显示前 150 条，输入关键词可检索全部 {rules.length} 条。</p>}
-      <div className="max-h-[42dvh] overflow-y-auto text-sm">
-      {rules.filter(r => r.word.includes(query) || r.replacement.includes(query)).slice(0, query ? 200 : 150).map(r => (
-        <div key={r.word} className="mt-2 flex items-center gap-2 border-t border-current/10 pt-2">
-          <button type="button" className="min-w-0 flex-1 break-all text-left" onClick={() => { setRegex(!!r.regex); setWord(r.word); setReplacement(r.replacement); }}>
-            {r.regex && "正则 · "}{r.word} → {r.replacement}
-          </button>
-          <button type="button" className="p-2 text-red-500" onClick={() => commit(rules.filter(item => item !== r))}>删除</button>
+      )}
+
+      <Sheet fullscreen open={open} title="多音字纠错" onClose={closePanel}>
+        <div className="mx-auto min-w-0 w-full max-w-3xl pb-2">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl bg-[var(--ux-accent-soft)] px-3.5 py-3 text-[13px]">
+            <HojoBadge />
+            <span className="font-semibold text-[var(--ux-ink)]">= 注音模型</span>
+            <span className="min-w-0 flex-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+              BooBox 目前支持的引擎里，只有 HOJO 能识别 <code>&lt;zh_tian1&gt;</code> 这样的强制注音；在线模型和系统 TTS 会读出尖括号。
+              这类规则请在编辑时勾选「只针对注音模型」。
+            </span>
+          </div>
+
+          <div className="mt-3 flex items-center gap-2">
+            <div role="tablist" aria-label="纠错规则分类" className="flex min-w-0 rounded-full bg-[var(--ux-surface-2)] p-1">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "custom"}
+                className={cn(
+                  "h-8 whitespace-nowrap rounded-full px-3 text-[13px] font-medium transition-colors",
+                  tab === "custom" ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm" : "text-[var(--ux-ink-2)]",
+                )}
+                onClick={() => { setTab("custom"); search(""); }}
+              >
+                自定义 {custom.length}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "builtin"}
+                className={cn(
+                  "h-8 whitespace-nowrap rounded-full px-3 text-[13px] font-medium transition-colors",
+                  tab === "builtin" ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm" : "text-[var(--ux-ink-2)]",
+                )}
+                onClick={() => { setTab("builtin"); search(""); }}
+              >
+                系统内置 {builtins.length}
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={openAdd}
+              className="ml-auto flex h-9 shrink-0 items-center gap-1 rounded-full bg-[var(--ux-accent)] px-4 text-sm font-medium text-[var(--ux-on-accent)] active:scale-95"
+            >
+              <Plus className="h-4 w-4" />添加
+            </button>
+          </div>
+
+          {tab === "custom" ? (
+            <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-3)]">
+              这里只显示你自己添加的纠错；系统内置规则在「系统内置」中查看和修改。
+            </p>
+          ) : (
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <p className="text-xs leading-relaxed text-[var(--ux-ink-3)]">
+                系统内置 {builtins.length} 条{builtinModified > 0 ? `，已修改 ${builtinModified} 条` : ""}
+                {builtinDeleted > 0 ? `，已删除 ${builtinDeleted} 条` : ""}。修改只保存在本机。
+              </p>
+              <button
+                type="button"
+                onClick={restoreAllBuiltins}
+                className="shrink-0 text-xs font-medium text-[var(--ux-accent)] underline underline-offset-2"
+              >
+                恢复默认
+              </button>
+            </div>
+          )}
+
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => search(e.target.value)}
+            aria-label="搜索纠错规则"
+            placeholder={tab === "custom" ? "搜索自定义规则" : "搜索系统内置规则"}
+            className="my-3 w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 py-2 text-sm text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+          />
+
+          {rowCount > limit && (
+            <p className="mb-2 text-xs text-[var(--ux-ink-3)]">
+              当前显示前 {limit} 条，输入关键词可检索全部 {rowCount} 条。
+            </p>
+          )}
+
+          {rowCount === 0 ? (
+            <p className="mt-8 text-center text-sm leading-relaxed text-[var(--ux-ink-3)]">
+              {query.trim()
+                ? "没有匹配的纠错规则。"
+                : tab === "custom"
+                  ? "还没有自定义纠错。点右上角「添加」新建一条，或到「系统内置」里改内置规则。"
+                  : "没有系统内置规则。"}
+            </p>
+          ) : (
+            <div className="pb-2">
+              {shownRows.map((row, index) => {
+                const isBuiltinRow = tab === "builtin";
+                const rule = isBuiltinRow ? (row as BuiltinReading).rule : (row as ReadingRule);
+                const state = isBuiltinRow ? (row as BuiltinReading).state : undefined;
+                const key = `${tab}:${rule.word}:${index}`;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => isBuiltinRow ? openBuiltin(row as BuiltinReading) : openCustom(rule)}
+                    className={cn(
+                      "mt-2 block w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--ux-accent)]",
+                      state === "deleted" && "opacity-55",
+                    )}
+                  >
+                    <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ux-ink-3)]">
+                      {rule.regex && (
+                        <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium">正则</span>
+                      )}
+                      {rule.hojoOnly && (
+                        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--ux-accent)] px-1.5 py-0.5 font-bold text-[var(--ux-on-accent)]">
+                          HOJO 注音
+                        </span>
+                      )}
+                      {state === "modified" && (
+                        <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium text-[var(--ux-warn)]">已修改</span>
+                      )}
+                      {state === "deleted" && (
+                        <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium">已删除</span>
+                      )}
+                    </span>
+                    <span className="mt-1 block whitespace-pre-wrap break-all text-left text-sm leading-relaxed text-[var(--ux-ink)]">
+                      {rule.word} <span className="text-[var(--ux-ink-3)]">→</span> {rule.replacement}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-      ))}
-      </div>
       </Sheet>
+
+      {editor && (
+        <RuleEditor
+          key={`${editor.source}:${editor.originalWord ?? ""}:${editor.word}`}
+          editor={editor}
+          onClose={() => setEditor(null)}
+          onSave={saveDraft}
+          onDelete={deleteRule}
+          onRestore={restoreRule}
+        />
+      )}
     </>
   );
 }

@@ -1,4 +1,4 @@
-import { correctReading, loadReadings } from "./pronunciation";
+import { correctReading, loadReadings, type ReadingRule } from "./pronunciation";
 import { invoke } from "@tauri-apps/api/core";
 import type { TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
@@ -51,6 +51,15 @@ export interface SynthOut {
   firstMs: number;
 }
 
+/**
+ * 该朗读引擎是不是能识别内联注音标记的「注音模型」。
+ * BooBox 当前只在本地 HOJO（40M / 80M）上支持 `<zh_音节声调>`；
+ * 别的模型即使也支持注音，标记语法通常也不同，不能直接复用。
+ */
+export function supportsPronunciationAnnotation(provider: string): boolean {
+  return provider === "hojo40" || provider === "hojo80";
+}
+
 export async function ttsInfo(): Promise<TtsInfo> {
   const raw = await invoke<{
     provider: string;
@@ -91,9 +100,10 @@ export async function ttsDelete(model: string): Promise<void> {
 }
 
 export async function ttsSynth(text: string, cfg: TtsConfig): Promise<SynthOut> {
+  const hojo = supportsPronunciationAnnotation(cfg.provider);
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
-      text: correctReading(text, loadReadings()),
+      text: correctReading(text, loadReadings(hojo), hojo),
       provider: cfg.provider,
       voice: cfg.voice || null,
       speed: cfg.speed,
@@ -261,7 +271,7 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private audio: HTMLAudioElement | null = null;
   private cache = new Map<string, Promise<SynthOut>>();
-  private readings = loadReadings();
+  private readings: ReadingRule[];
   private items: SpeakItem[] = [];
   private idx = 0;
   private token = 0;
@@ -271,10 +281,11 @@ export class TtsPlayer implements TtsPlayerLike {
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
+    this.readings = loadReadings(supportsPronunciationAnnotation(cfg.provider));
   }
 
   setConfig(cfg: TtsConfig) {
-    const readings = loadReadings();
+    const readings = loadReadings(supportsPronunciationAnnotation(cfg.provider));
     if (JSON.stringify([cfg, readings]) !== JSON.stringify([this.cfg, this.readings])) {
       this.cache.clear();
       this.readings = readings;
@@ -335,9 +346,10 @@ export class TtsPlayer implements TtsPlayerLike {
   }
   private refreshRules = () => {
     const text = this.items[this.idx]?.text;
-    const before = text && correctReading(text,this.readings);
+    const hojo = supportsPronunciationAnnotation(this.cfg.provider);
+    const before = text && correctReading(text,this.readings,hojo);
     this.setConfig(this.cfg);
-    if (text && before !== correctReading(text,this.readings)) {
+    if (text && before !== correctReading(text,this.readings,hojo)) {
       this.audioToken = -1;
       if (this.audio) {
         this.audio.onended = null;
