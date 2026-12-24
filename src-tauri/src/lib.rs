@@ -126,6 +126,30 @@ fn merge_unique_search_items(items: &mut Vec<SearchItem>, extra: Vec<SearchItem>
     }
 }
 
+/// 单个番茄书源的搜索结果上限：普通书源只保留同名结果，番茄的 App 搜索是
+/// 模糊结果，不限制会把页面刷成几十条无关书目。
+const FANQIE_SEARCH_LIMIT: usize = 10;
+
+fn limit_fanqie_search_items(items: Vec<SearchItem>, keyword: &str) -> Vec<SearchItem> {
+    if items.len() <= FANQIE_SEARCH_LIMIT {
+        return items;
+    }
+    let keyword = keyword.trim();
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
+    for item in items {
+        if item.name.trim() == keyword {
+            exact.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    // 同名结果优先保留，其余按原顺序补足
+    exact.extend(rest);
+    exact.truncate(FANQIE_SEARCH_LIMIT);
+    exact
+}
+
 /// 番茄网页与 App 可能用不同书名索引同一本书。保持原书源搜索的完整书名
 /// 过滤，再并入 App 搜索的条目（不按书名过滤），让两种名字都能搜到。
 async fn merge_fanqie_app_search(
@@ -138,15 +162,15 @@ async fn merge_fanqie_app_search(
     match (result, extra) {
         (Ok(mut items), Ok(extra)) => {
             merge_unique_search_items(&mut items, extra);
-            Ok(items)
+            Ok(limit_fanqie_search_items(items, keyword))
         }
         (Ok(items), Err(error)) => {
             eprintln!("番茄 App 搜索补充失败: {error}");
-            Ok(items)
+            Ok(limit_fanqie_search_items(items, keyword))
         }
         (Err(error), Ok(extra)) if !extra.is_empty() => {
             eprintln!("番茄原搜索失败，使用 App 搜索结果: {error}");
-            Ok(extra)
+            Ok(limit_fanqie_search_items(extra, keyword))
         }
         (Err(error), Ok(_)) => Err(error),
         (Err(error), Err(app_error)) => {
@@ -2899,6 +2923,30 @@ fn fanqie_app_search_items_are_merged_without_exact_name_filter() {
     assert_eq!(merged.len(), 3);
     assert!(merged.iter().any(|entry| entry.name == "十日终焉：虚妄者"));
     assert!(merged.iter().any(|entry| entry.name == "我是伪人惊悚世界唯一预言家"));
+}
+
+#[test]
+fn fanqie_search_results_are_capped_with_exact_names_kept_first() {
+    let item = |id: &str, name: &str| SearchItem {
+        source_id: "s".into(),
+        source_name: "番茄小说".into(),
+        book_url: format!("https://fanqienovel.com/api/book/info?bookId={id}"),
+        name: name.into(),
+        author: String::new(),
+        cover: String::new(),
+        kind: String::new(),
+        word_count: String::new(),
+        last_chapter: String::new(),
+        intro: String::new(),
+    };
+    let mut items: Vec<_> = (0..12)
+        .map(|i| item(&i.to_string(), &format!("模糊结果{i}")))
+        .collect();
+    items.push(item("99", "十日终焉"));
+    let capped = limit_fanqie_search_items(items, "十日终焉");
+    assert_eq!(capped.len(), FANQIE_SEARCH_LIMIT);
+    assert_eq!(capped[0].name, "十日终焉");
+    assert_eq!(capped[1].name, "模糊结果0");
 }
 
 /// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件
