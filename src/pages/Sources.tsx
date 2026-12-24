@@ -93,6 +93,8 @@ export function SourcesPage() {
   const sourceTestTask = useBackgroundTasks((s) =>
     [...s.tasks].reverse().find((task) => task.key === SOURCE_TEST_ALL_KEY && isActiveBackgroundTask(task)));
   const [filter, setFilter] = useState(restore?.filter ?? "");
+  // 最近一次导入的书源 id：导入后切到「校验未通过」并把它们排在该分类第一位。
+  const [recentImport, setRecentImport] = useState<string[]>([]);
   useLayoutEffect(() => {
     const list = listRef.current;
     const main = list?.closest("main");
@@ -122,15 +124,26 @@ export function SourcesPage() {
 
   const visible = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    const list = status ? sources.filter(x=>x.testOk === [null,true,false,null][status]) : sources;
-    if (!q) return list;
-    return list.filter(
+    // 两类：校验通过（testOk === true）与校验未通过（false 或尚未检测）。
+    const list = status === 1
+      ? sources.filter((x) => x.testOk === true)
+      : status === 2
+        ? sources.filter((x) => x.testOk !== true)
+        : sources;
+    const filtered = q ? list.filter(
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.url.toLowerCase().includes(q) ||
         (s.rule.format || "").toLowerCase().includes(q),
-    );
-  }, [sources, filter,status]);
+    ) : list;
+    // 导入后把新导入的书源排到「校验未通过」的第一位（按导入顺序）。
+    if (status === 2 && recentImport.length) {
+      const rank = new Map(recentImport.map((id, i) => [id, i] as const));
+      return [...filtered].sort((a, b) =>
+        (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+    }
+    return filtered;
+  }, [sources, filter, status, recentImport]);
 
   function openSource(index: number, row: HTMLElement) {
     const list = listRef.current;
@@ -203,6 +216,10 @@ export function SourcesPage() {
       setResult(res.imported.length ? null : res);
       await refreshSources();
       if (res.imported.length > 0) {
+        // 新导入的书源尚未校验：切到「校验未通过」并把它们排到该分类第一位。
+        setRecentImport(res.imported.map((item) => item.id));
+        setStatus(2);
+        setFilter("");
         const notices = [];
         if (res.errors.length) notices.push(`${res.errors.length} 项失败`);
         if (res.skipped.length) notices.push(`跳过 ${res.skipped.length} 项`);
@@ -339,8 +356,7 @@ export function SourcesPage() {
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
             {([
               { value: 1, label: "校验通过", count: sources.filter((s) => s.testOk === true).length },
-              { value: 2, label: "校验失败", count: sources.filter((s) => s.testOk === false).length },
-              { value: 3, label: "未检测", count: sources.filter((s) => s.testOk === null).length },
+              { value: 2, label: "校验未通过", count: sources.filter((s) => s.testOk !== true).length },
             ] as const).map(({ value, label, count }) => (
               <button
                 key={value}
