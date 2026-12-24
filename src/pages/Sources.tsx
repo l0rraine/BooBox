@@ -1,5 +1,5 @@
 import {SOURCE_TEST_ALL_KEY,useTests,verifyAll} from "@/store/sourceTests";
-import { isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { isActiveBackgroundTask, showBackgroundTaskPanel, useBackgroundTasks } from "@/store/backgroundTasks";
 import {ConfirmDialog} from "@/components/ConfirmDialog";
 import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -361,7 +361,19 @@ export function SourcesPage() {
                 </span>
               </button>
             ))}
-            <button className="ml-auto py-2 font-semibold text-[var(--ux-accent)]" disabled={!!sourceTestTask || tests.manual || busy} onClick={()=>void verifyAll()}>
+            <button
+              className="ml-auto py-2 font-semibold text-[var(--ux-accent)] disabled:opacity-50"
+              disabled={!sourceTestTask && (tests.manual || busy)}
+              title={sourceTestTask ? "点击查看后台检测进度" : undefined}
+              onClick={() => {
+                // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
+                if (sourceTestTask) {
+                  showBackgroundTaskPanel();
+                  return;
+                }
+                void verifyAll();
+              }}
+            >
               {sourceTestTask
                 ? sourceTestTask.status === "queued"
                   ? "检测任务已排队"

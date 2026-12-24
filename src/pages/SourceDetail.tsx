@@ -28,7 +28,7 @@ import { truncateTestWord, verifyResultLabel } from "@/lib/sourceTestLabels";
 import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { enqueueBackgroundTask, isActiveBackgroundTask, showBackgroundTaskPanel, useBackgroundTasks } from "@/store/backgroundTasks";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
@@ -162,6 +162,7 @@ export function SourceDetailPage() {
     return [...s.tasks].reverse().find((task) => task.kind === "catalog" && task.key.startsWith(prefix));
   });
   const batchBusy = sourceChangeBusy || isActiveBackgroundTask(batchTask);
+  const batchRunning = isActiveBackgroundTask(batchTask);
   const batchProgress = batchTask && batchTask.total > 0 ? { done: batchTask.done, total: batchTask.total } : null;
 
   const shelfBooks = useMemo(
@@ -910,8 +911,16 @@ export function SourceDetailPage() {
                 </p>
                 <button
                   type="button"
-                  disabled={selectedBookIds.size === 0 || batchBusy}
-                  onClick={() => void runBatchRefresh()}
+                  disabled={selectedBookIds.size === 0 || (batchBusy && !batchRunning)}
+                  title={batchRunning ? "点击查看后台更新进度" : undefined}
+                  onClick={() => {
+                    // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
+                    if (batchRunning) {
+                      showBackgroundTaskPanel();
+                      return;
+                    }
+                    void runBatchRefresh();
+                  }}
                   className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
                 >
                   {batchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}

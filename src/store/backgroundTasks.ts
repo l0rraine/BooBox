@@ -45,7 +45,20 @@ export interface BackgroundTaskHandle<T> {
   done: Promise<T | undefined>;
 }
 
-export const useBackgroundTasks = create<{ tasks: BackgroundTask[] }>(() => ({ tasks: [] }));
+export const useBackgroundTasks = create<{ tasks: BackgroundTask[]; panelVisible: boolean }>(() => ({
+  tasks: [],
+  // 动作条默认隐藏：任务在后台跑，用户不主动点开就不该被一条浮条挡住内容。
+  panelVisible: false,
+}));
+
+/** 再次点击发起队列任务的按钮时显示动作条。 */
+export function showBackgroundTaskPanel(): void {
+  useBackgroundTasks.setState({ panelVisible: true });
+}
+
+export function hideBackgroundTaskPanel(): void {
+  useBackgroundTasks.setState({ panelVisible: false });
+}
 
 const QUEUE_OWNER = "task-queue";
 let nextId = 0;
@@ -217,6 +230,8 @@ export function enqueueBackgroundTask<T>(spec: EnqueueBackgroundTask<T>): Backgr
   }));
   pending.push(runner);
   syncQueueActivity();
+  // 动作条默认隐藏，所以入队时必须告诉用户怎么把进度找回来。
+  toast.info("任务已在后台开始", "再点一次刚才的按钮即可查看进度");
   void pump();
   return { id, done };
 }

@@ -196,6 +196,33 @@ test("a duplicate key is rejected while active, but allowed after completion", a
   }));
 });
 
+test("动作条默认隐藏：入队不弹出，只提示再点一次按钮查看进度", async () => {
+  const t = load();
+  assert.equal(t.q.useBackgroundTasks.getState().panelVisible, false);
+
+  let release;
+  const handle = t.q.enqueueBackgroundTask({
+    kind: "catalog",
+    key: "panel",
+    title: "批量更新目录",
+    async run() { await new Promise((resolve) => { release = resolve; }); return 1; },
+  });
+  assert.ok(handle);
+  assert.equal(t.q.useBackgroundTasks.getState().panelVisible, false, "入队不应自动弹出动作条");
+  assert.equal(
+    t.toasts.some((toast) => toast.title === "任务已在后台开始" && toast.description.includes("再点一次")),
+    true,
+  );
+
+  t.q.showBackgroundTaskPanel();
+  assert.equal(t.q.useBackgroundTasks.getState().panelVisible, true);
+  t.q.hideBackgroundTaskPanel();
+  assert.equal(t.q.useBackgroundTasks.getState().panelVisible, false);
+
+  release();
+  assert.equal(await handle.done, 1);
+});
+
 test("a failed task reports an error and the queue continues", async () => {
   const t = load();
   let reject;

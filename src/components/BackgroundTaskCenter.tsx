@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, RefreshCw, Search, Square } from "lucide-react";
+import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, RefreshCw, Search, Square, X } from "lucide-react";
 import { cleanError, cn } from "@/lib/utils";
 import type { CacheJob } from "@/lib/types";
 import { useAppStore } from "@/store/app";
 import {
   cancelAllBackgroundTasks,
   cancelBackgroundTask,
+  hideBackgroundTaskPanel,
   isActiveBackgroundTask,
   useBackgroundTasks,
 } from "@/store/backgroundTasks";
@@ -32,6 +33,7 @@ interface ActiveEntry {
  */
 export function BackgroundTaskCenter() {
   const tasks = useBackgroundTasks((state) => state.tasks);
+  const panelVisible = useBackgroundTasks((state) => state.panelVisible);
   const cacheJobs = useCacheTasks((state) => state.jobs);
   const books = useAppStore((state) => state.books);
   const searchLoading = useSearchSession((state) => state.loading);
@@ -107,7 +109,15 @@ export function BackgroundTaskCenter() {
     : null;
 
   const active = [...queueEntries, ...(searchEntry ? [searchEntry] : []), ...cacheEntries];
-  if (active.length === 0) return null;
+  const hasActive = active.length > 0;
+  const hasQueue = queueEntries.length > 0;
+  // 队列任务一结束就收起动作条，保证下一次任务重新从隐藏开始。
+  useEffect(() => {
+    if (!hasQueue && panelVisible) hideBackgroundTaskPanel();
+  }, [hasQueue, panelVisible]);
+  // 队列任务在跑时默认隐藏，只有用户点了发起按钮才显示；
+  // 缓存与搜索没有发起按钮可点，保持一直可见。
+  if (!hasActive || (hasQueue && !panelVisible)) return null;
   const current = active.find((entry) => entry.status === "进行中" || entry.status === "缓存中")
     ?? active.find((entry) => entry.stopping) ?? active[0];
   const percent = current.total > 0 ? Math.max(0, Math.min(100, Math.round((current.done / current.total) * 100))) : 0;
@@ -148,6 +158,20 @@ export function BackgroundTaskCenter() {
           >
             <Square className="h-4 w-4 fill-current" />
           </button>
+          {hasQueue && (
+            <button
+              type="button"
+              aria-label="收起后台任务条"
+              title="收起（再点一次发起任务的按钮可重新打开）"
+              onClick={() => {
+                setExpanded(false);
+                hideBackgroundTaskPanel();
+              }}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
           <button
             type="button"
             aria-label="展开后台任务队列"

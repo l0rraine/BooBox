@@ -23,7 +23,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import { enqueueBackgroundTask } from "@/store/backgroundTasks";
+import { enqueueBackgroundTask, showBackgroundTaskPanel } from "@/store/backgroundTasks";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { Book, ShelfRefreshEvent, ShelfRefreshResult } from "@/lib/types";
 
@@ -500,13 +500,17 @@ export function BookshelfPage() {
             >
               <button
                 type="button"
-                aria-label={refreshLabel}
-                title={refreshLabel}
+                aria-label={refreshing ? "查看后台更新进度" : refreshLabel}
+                title={refreshing ? "点击查看后台更新进度" : refreshLabel}
                 onClick={() => {
                   setRefreshMenuOpen(false);
+                  // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
+                  if (refreshing) {
+                    showBackgroundTaskPanel();
+                    return;
+                  }
                   void doRefresh("category");
                 }}
-                disabled={refreshing}
                 className={cn(
                   "inline-flex h-10 items-center gap-1.5 pl-3 transition-colors",
                   refreshing ? "pr-3" : "pr-2.5",
