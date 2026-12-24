@@ -208,14 +208,17 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     if (!book) return;
     setCacheBusy(true);
     try {
-      const j = await api.startBulkCache(book.id, book.currentChapterIdx >= 0 ? book.currentChapterIdx + 1 : 0, null);
+      // 不传范围：后端只下载这本书还没缓存的章节，已下载的一章都不会重下。
+      const j = await api.startBulkCache(book.id, null, null);
       setJob(j);
       observeCacheJob(j);
       // 进度只在底部动作条里，按钮下方不再显示，所以必须告诉用户怎么找回来。
       notifyBackgroundTaskStarted("已加入后台缓存队列");
       void refreshOverview();
     } catch (e) {
-      toast.error("缓存操作失败", cleanError(e));
+      const message = cleanError(e);
+      if (message.includes("都已缓存")) toast.info("无需缓存", message);
+      else toast.error("缓存操作失败", message);
     } finally {
       setCacheBusy(false);
     }
@@ -695,7 +698,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           ) : (
             <HardDriveDownload className="h-[17px] w-[17px]" />
           )}
-          {cacheActive ? "缓存中" : hasStarted ? "缓存后续" : "缓存整本"}
+          {cacheActive ? "缓存中" : "补齐缓存"}
         </button>
         <button
           type="button"

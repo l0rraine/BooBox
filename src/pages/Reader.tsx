@@ -730,11 +730,14 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const downloadFollowing = async () => {
     if (!bookId || currentIdx < 0) return;
     try {
+      // 区间从当前章开始，但后端只会下载其中还没缓存的章节。
       observeCacheJob(await api.startBulkCache(bookId, currentIdx, null));
       // 进度只在底部动作条里，且默认隐藏，必须告诉用户怎么找回来。
       notifyBackgroundTaskStarted("已加入后台缓存队列");
     } catch (e) {
-      toast.error("下载失败", cleanError(e));
+      const message = cleanError(e);
+      if (message.includes("都已缓存")) toast.info("无需缓存", message);
+      else toast.error("下载失败", message);
     }
   };
 

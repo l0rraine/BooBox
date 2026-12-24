@@ -122,7 +122,11 @@ fn emit_progress_if_changed(
     Ok(())
 }
 
-/// 开始整本 / 区间批量缓存。from_idx/to_idx 为空时默认缓存“未读部分”（当前进度之后到最后一章）。
+/// 开始整本 / 区间批量缓存。
+///
+/// 只下载还没下载的章节：无论调用方给的是区间还是整本，任务范围都会收紧到该区间内
+/// 实际缺失的章节边界，区间内已缓存的章节由 `run_job_inner` 直接跳过（不发请求）。
+/// 没有缺失章节时直接返回错误，不空跑一遍。
 pub fn start_job(
     app: AppHandle,
     state: AppState,
@@ -130,25 +134,35 @@ pub fn start_job(
     from_idx: Option<i64>,
     to_idx: Option<i64>,
 ) -> Result<CacheJob, String> {
-    let book = state
-        .db
-        .get_book(&book_id)?
-        .ok_or_else(|| "书籍不存在".to_string())?;
+    if state.db.get_book(&book_id)?.is_none() {
+        return Err("书籍不存在".to_string());
+    }
     let chapters = state.db.get_chapters(&book_id)?;
     if chapters.is_empty() {
         return Err("目录为空，请先刷新目录".into());
     }
     let max_idx = chapters.len() as i64 - 1;
-    let default_from = if book.current_chapter_idx >= 0 {
-        (book.current_chapter_idx + 1).max(0)
-    } else {
-        0
-    };
-    let from = from_idx.unwrap_or(default_from).clamp(0, max_idx);
-    let to = to_idx.unwrap_or(max_idx).clamp(0, max_idx);
-    if from > to {
-        return Err("没有需要缓存的章节（未读部分为空）".into());
+    // 默认整本：再点一次缓存 = 把这本书还没下载的章节补齐，不再锚定阅读进度。
+    let requested_from = from_idx.unwrap_or(0).clamp(0, max_idx);
+    let requested_to = to_idx.unwrap_or(max_idx).clamp(0, max_idx);
+    if requested_from > requested_to {
+        return Err("没有需要缓存的章节".into());
     }
+    let cached: HashSet<i64> = state.db.list_cached_indices(&book_id)?.into_iter().collect();
+    let mut first_missing: Option<i64> = None;
+    let mut last_missing: Option<i64> = None;
+    for idx in requested_from..=requested_to {
+        if cached.contains(&idx) {
+            continue;
+        }
+        if first_missing.is_none() {
+            first_missing = Some(idx);
+        }
+        last_missing = Some(idx);
+    }
+    let (Some(from), Some(to)) = (first_missing, last_missing) else {
+        return Err("所有章节都已缓存，无需重复下载".into());
+    };
     // 用户此刻明确点击了开始缓存：不再因为刚翻过一章而等待 60 秒让路窗口
     state.cache.clear_reading();
 

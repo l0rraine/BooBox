@@ -1303,6 +1303,18 @@ impl Db {
         .map_err(|e| e.to_string())
     }
 
+    /// 这本书已经缓存了正文的章节序号。批量缓存据此只下载未下载的章节。
+    pub fn list_cached_indices(&self, book_id: &str) -> Result<Vec<i64>, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT idx FROM chapter_cache WHERE book_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![book_id], |row| row.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
     pub fn save_cached_content(&self, book_id: &str, idx: i64, title: &str, content: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute(
@@ -2763,6 +2775,37 @@ mod tests {
             "覆盖前的设置应另存一份: {prev}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cached_indices_only_list_this_books_downloaded_chapters() {
+        let db = Db::open_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sources (id,name,url,enabled,rule_json,report_json,raw_json,created_at,updated_at)
+                 VALUES ('s','测试源','https://example.com',1,'{}','{}','{}',1,1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at)
+                 VALUES ('b','s','https://example.com/b','测试书',1,1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at)
+                 VALUES ('b2','s','https://example.com/b2','另一本',1,1)",
+                [],
+            ).unwrap();
+        }
+        assert!(db.list_cached_indices("b").unwrap().is_empty());
+        db.save_cached_content("b", 0, "第1章", "正文0").unwrap();
+        db.save_cached_content("b", 3, "第4章", "正文3").unwrap();
+        db.save_cached_content("b2", 1, "第2章", "另一本的正文").unwrap();
+
+        let mut indices = db.list_cached_indices("b").unwrap();
+        indices.sort_unstable();
+        assert_eq!(indices, vec![0, 3], "只应返回这本书已缓存的章节");
     }
 
     #[test]
