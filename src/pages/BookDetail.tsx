@@ -14,8 +14,6 @@ import {
   Headphones,
   List,
   Loader2,
-  Pause,
-  Play,
   RefreshCw,
   Repeat2,
 } from "lucide-react";
@@ -29,6 +27,7 @@ import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { observeCacheJob } from "@/store/cacheTasks";
+import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
 import {
   readBookmarks,
   rememberSwitchCandidate,
@@ -205,14 +204,15 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     }
   };
 
-  const cacheAction = async (fn: () => Promise<CacheJob>, okMsg: string) => {
+  const startCache = async () => {
     if (!book) return;
     setCacheBusy(true);
     try {
-      const j = await fn();
+      const j = await api.startBulkCache(book.id, book.currentChapterIdx >= 0 ? book.currentChapterIdx + 1 : 0, null);
       setJob(j);
       observeCacheJob(j);
-      toast.success(okMsg);
+      // 进度只在底部动作条里，按钮下方不再显示，所以必须告诉用户怎么找回来。
+      notifyBackgroundTaskStarted("已加入后台缓存队列");
       void refreshOverview();
     } catch (e) {
       toast.error("缓存操作失败", cleanError(e));
@@ -564,10 +564,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   }
 
   const hasStarted = book.currentChapterIdx >= 0;
-  const cachedChapters = job ? job.done : 0;
-  const totalForCache = job?.total ?? chapters.length;
   const cacheActive = job && (job.status === "running" || job.status === "paused");
-  const cachePct = job && job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
   const orderedChapters = chapterReverse ? [...chapters].reverse() : chapters;
   const shownChapters = orderedChapters.slice(0, chapterLimit);
   const sourcePassed = sources.find((s) => s.id === book.sourceId)?.testOk === true;
@@ -681,17 +678,24 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </button>
         <button
           type="button"
-          disabled={cacheBusy || chapters.length === 0 || Boolean(cacheActive)}
-          onClick={() =>
-            void cacheAction(
-              () => api.startBulkCache(book.id, hasStarted ? book.currentChapterIdx + 1 : 0, null),
-              "已加入后台缓存队列",
-            )
-          }
+          disabled={cacheBusy || chapters.length === 0}
+          title={cacheActive ? "点击查看后台缓存进度" : undefined}
+          onClick={() => {
+            // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
+            if (cacheActive) {
+              showBackgroundTaskPanel();
+              return;
+            }
+            void startCache();
+          }}
           className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96] disabled:opacity-50"
         >
-          <HardDriveDownload className="h-[17px] w-[17px]" />
-          {cacheActive ? `缓存中 ${cachePct}%` : hasStarted ? "缓存后续" : "缓存整本"}
+          {cacheActive ? (
+            <Loader2 className={cn("h-[17px] w-[17px]", job?.status === "running" && "animate-spin")} />
+          ) : (
+            <HardDriveDownload className="h-[17px] w-[17px]" />
+          )}
+          {cacheActive ? "缓存中" : hasStarted ? "缓存后续" : "缓存整本"}
         </button>
         <button
           type="button"
@@ -771,85 +775,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               {introOpen ? "收起简介" : "展开简介"}
               <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", introOpen && "rotate-180")} />
             </button>
-          )}
-        </section>
-      )}
-
-      {/* 离线缓存状态（仅当有缓存任务或需要精细控制时展示） */}
-      {job && (
-        <section className="paper-card mt-3.5 rounded-[18px] p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="flex items-center gap-2 text-[14px] font-semibold text-[var(--ux-ink)]">
-                <HardDriveDownload className="h-4 w-4 text-[var(--ux-accent)]" />
-                离线缓存
-              </p>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                {job.status === "running"
-                  ? `正在缓存 ${job.done}/${job.total} 章${job.waitReason === "cooldown" ? " · 站点冷却中" : ""}`
-                  : job.status === "paused"
-                    ? `已暂停 · 完成 ${job.done}/${job.total} 章`
-                    : job.status === "done"
-                      ? `${job.failed ? "缓存结束，部分失败" : "全部缓存完成"} · ${job.done}/${job.total} 章`
-                      : job.status === "error"
-                        ? `缓存中断：${job.lastError || "未知错误"}`
-                        : `已缓存 ${job.done}/${job.total} 章`}
-              </p>
-            </div>
-            {(job.status === "running" || job.status === "paused") && (
-              <span className="shrink-0 text-sm font-semibold tabular-nums text-[var(--ux-accent)]">{cachePct}%</span>
-            )}
-          </div>
-          {totalForCache > 0 && (
-            <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
-              <div className="h-full rounded-full bg-[var(--ux-accent)] transition-[width]" style={{ width: `${cachePct}%` }} />
-            </div>
-          )}
-          <div className="mt-3 flex flex-wrap gap-2">
-            {job.status === "running" && (
-              <button
-                type="button"
-                disabled={cacheBusy}
-                onClick={() => void cacheAction(() => api.pauseBulkCache(book.id), "已暂停缓存")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-3.5 text-xs font-medium text-[var(--ux-ink)]"
-              >
-                <Pause className="h-3.5 w-3.5" />
-                暂停
-              </button>
-            )}
-            {job.status === "paused" && (
-              <button
-                type="button"
-                disabled={cacheBusy}
-                onClick={() => void cacheAction(() => api.resumeBulkCache(book.id), "继续缓存")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--ux-line-2)] px-3.5 text-xs font-medium text-[var(--ux-ink)]"
-              >
-                <Play className="h-3.5 w-3.5" />
-                继续
-              </button>
-            )}
-            {cacheActive && (
-              <button
-                type="button"
-                disabled={cacheBusy}
-                onClick={() => void cacheAction(() => api.cancelBulkCache(book.id), "已取消缓存任务")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--ux-danger)]"
-              >
-                取消任务
-              </button>
-            )}
-          </div>
-          {job.failed > 0 && (
-            <details className="mt-2 text-xs">
-              <summary className="cursor-pointer py-2">失败 {job.failed} 章 · 已缓存 {cachedChapters} 章</summary>
-              <div className="max-h-52 overflow-y-auto break-all">
-                {job.failures?.map(f => <div key={f.idx} className="py-1.5">
-                  {f.title}{f.attempts > 0 && ` · 已尝试 ${f.attempts} 次`}
-                  <p className="opacity-65">{f.error}</p>
-                </div>)}
-                {job.failed > (job.failures?.length ?? 0) && "旧任务没有记录章节明细，可重新缓存以补齐缺失章节。"}
-              </div>
-            </details>
           )}
         </section>
       )}

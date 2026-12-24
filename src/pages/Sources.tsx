@@ -374,6 +374,7 @@ export function SourcesPage() {
                 void verifyAll();
               }}
             >
+              {sourceTestTask && <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />}
               {sourceTestTask
                 ? sourceTestTask.status === "queued"
                   ? "检测任务已排队"

@@ -34,12 +34,13 @@ import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
-import { cleanError, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
+import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { copyText } from "@/lib/copyText";
 import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
 import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from "@/lib/sourceSwitch";
-import { observeCacheJob } from "@/store/cacheTasks";
+import { isActiveCacheJob, observeCacheJob, useCacheTasks } from "@/store/cacheTasks";
+import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
 import { toast } from "@/store/toast";
 import { registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
@@ -199,6 +200,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const [gridOpen, setGridOpen] = useState(false);
   const [grid, changeGrid] = useTapGrid();
   const { bookId } = useParams<{ bookId: string }>();
+  const cacheJob = useCacheTasks((state) => (bookId ? state.jobs[bookId] : undefined));
+  const cacheActive = isActiveCacheJob(cacheJob);
   useEffect(() => {
     const stop = () => { void api.stopPrefetch().catch(() => {}); };
     const visibility = () => { if (document.hidden) stop(); };
@@ -728,7 +731,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
     if (!bookId || currentIdx < 0) return;
     try {
       observeCacheJob(await api.startBulkCache(bookId, currentIdx, null));
-      toast.success("已加入下载队列", "从当前章缓存到末章，可在书籍详情查看进度");
+      // 进度只在底部动作条里，且默认隐藏，必须告诉用户怎么找回来。
+      notifyBackgroundTaskStarted("已加入后台缓存队列");
     } catch (e) {
       toast.error("下载失败", cleanError(e));
     }
@@ -1631,12 +1635,21 @@ export function ReaderPage({visible, entry, onPlayback}: {
                 disabled={contentLoading || currentIdx < 0}
                 onClick={() => {
                   setMoreOpen(false);
+                  // 动作条默认隐藏：任务在跑时再点一次菜单项就是把它叫出来。
+                  if (cacheActive) {
+                    showBackgroundTaskPanel();
+                    return;
+                  }
                   void downloadFollowing();
                 }}
                 className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
               >
-                <Download className="h-[17px] w-[17px] shrink-0" />
-                <span className="block text-[13px] font-medium">下载后续章节</span>
+                {cacheActive ? (
+                  <Loader2 className={cn("h-[17px] w-[17px] shrink-0", cacheJob?.status === "running" && "animate-spin")} />
+                ) : (
+                  <Download className="h-[17px] w-[17px] shrink-0" />
+                )}
+                <span className="block text-[13px] font-medium">{cacheActive ? "缓存进行中 · 点击查看进度" : "下载后续章节"}</span>
               </button>
               <button
                 type="button"

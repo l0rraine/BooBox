@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, RefreshCw, Search, Square, X } from "lucide-react";
+import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, Pause, Play, RefreshCw, Search, Square, X } from "lucide-react";
 import { cleanError, cn } from "@/lib/utils";
 import type { CacheJob } from "@/lib/types";
 import { useAppStore } from "@/store/app";
@@ -11,7 +11,15 @@ import {
   isActiveBackgroundTask,
   useBackgroundTasks,
 } from "@/store/backgroundTasks";
-import { cancelCacheJob, observeCacheJob, syncCacheJobs, useCacheTasks } from "@/store/cacheTasks";
+import {
+  cancelCacheJob,
+  isActiveCacheJob,
+  observeCacheJob,
+  pauseCacheJob,
+  resumeCacheJob,
+  syncCacheJobs,
+  useCacheTasks,
+} from "@/store/cacheTasks";
 import { cancelSearch, useSearchSession } from "@/store/search";
 import { toast } from "@/store/toast";
 
@@ -25,6 +33,9 @@ interface ActiveEntry {
   status: string;
   stopping: boolean;
   stop(): void;
+  /** 缓存任务可暂停/继续；其余类型没有这个动作。 */
+  toggle?(): void;
+  paused?: boolean;
 }
 
 /**
@@ -76,20 +87,26 @@ export function BackgroundTaskCenter() {
     }));
 
   const cacheEntries: ActiveEntry[] = Object.values(cacheJobs)
-    .filter((job) => job.status === "running")
+    .filter(isActiveCacheJob)
     .map((job) => {
       const name = books.find((book) => book.id === job.bookId)?.name || "书籍";
+      const paused = job.status === "paused";
       return {
         id: `cache:${job.bookId}`,
         kind: "cache",
-        title: `正在缓存《${name}》`,
+        title: paused ? `已暂停缓存《${name}》` : `正在缓存《${name}》`,
         detail: `已处理 ${job.done}/${job.total} 章${job.waitReason === "reading" ? " · 阅读中让路" : job.waitReason === "cooldown" ? " · 站点冷却中" : job.waitReason === "batch" ? " · 批次休息中" : ""}`,
         done: job.done,
         total: job.total,
-        status: "缓存中",
+        status: paused ? "已暂停" : "缓存中",
         stopping: false,
+        paused,
         stop: () => {
           void cancelCacheJob(job.bookId).catch((error) => toast.error("停止缓存失败", cleanError(error)));
+        },
+        toggle: () => {
+          const action = paused ? resumeCacheJob : pauseCacheJob;
+          void action(job.bookId).catch((error) => toast.error(paused ? "继续缓存失败" : "暂停缓存失败", cleanError(error)));
         },
       };
     });
@@ -108,16 +125,17 @@ export function BackgroundTaskCenter() {
       }
     : null;
 
-  const active = [...queueEntries, ...(searchEntry ? [searchEntry] : []), ...cacheEntries];
-  const hasActive = active.length > 0;
-  const hasQueue = queueEntries.length > 0;
-  // 队列任务一结束就收起动作条，保证下一次任务重新从隐藏开始。
+  const allEntries = [...queueEntries, ...(searchEntry ? [searchEntry] : []), ...cacheEntries];
+  // 队列与缓存都有发起按钮可以再点开，默认隐藏；搜索没有按钮，用户在等结果时照旧常显。
+  const hasButtonTask = queueEntries.length > 0 || cacheEntries.length > 0;
+  // 这两类任务一结束就收起动作条，保证下一次任务重新从隐藏开始。
   useEffect(() => {
-    if (!hasQueue && panelVisible) hideBackgroundTaskPanel();
-  }, [hasQueue, panelVisible]);
-  // 队列任务在跑时默认隐藏，只有用户点了发起按钮才显示；
-  // 缓存与搜索没有发起按钮可点，保持一直可见。
-  if (!hasActive || (hasQueue && !panelVisible)) return null;
+    if (!hasButtonTask && panelVisible) hideBackgroundTaskPanel();
+  }, [hasButtonTask, panelVisible]);
+  const active = hasButtonTask && !panelVisible
+    ? (searchEntry ? [searchEntry] : [])
+    : allEntries;
+  if (active.length === 0) return null;
   const current = active.find((entry) => entry.status === "进行中" || entry.status === "缓存中")
     ?? active.find((entry) => entry.stopping) ?? active[0];
   const percent = current.total > 0 ? Math.max(0, Math.min(100, Math.round((current.done / current.total) * 100))) : 0;
@@ -134,7 +152,9 @@ export function BackgroundTaskCenter() {
               ? <Loader2 className="h-4 w-4 animate-spin" />
               : current.kind === "search"
                 ? <Search className="h-4 w-4" />
-                : <HardDriveDownload className="h-4 w-4" />}
+                : current.paused
+                  ? <HardDriveDownload className="h-4 w-4" />
+                  : <Loader2 className="h-4 w-4 animate-spin" />}
           </span>
           <div className="min-w-0 flex-1">
             <p className="truncate text-[12.5px] font-semibold text-[var(--ux-ink)]">{current.title}</p>
@@ -148,6 +168,17 @@ export function BackgroundTaskCenter() {
               </div>
             )}
           </div>
+          {current.toggle && (
+            <button
+              type="button"
+              aria-label={current.paused ? "继续当前任务" : "暂停当前任务"}
+              title={current.paused ? "继续" : "暂停"}
+              onClick={current.toggle}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)]"
+            >
+              {current.paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+            </button>
+          )}
           <button
             type="button"
             aria-label="停止当前任务"
@@ -158,7 +189,7 @@ export function BackgroundTaskCenter() {
           >
             <Square className="h-4 w-4 fill-current" />
           </button>
-          {hasQueue && (
+          {hasButtonTask && panelVisible && (
             <button
               type="button"
               aria-label="收起后台任务条"
@@ -206,13 +237,25 @@ export function BackgroundTaskCenter() {
                     ? <RefreshCw className={cn("h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]", !entry.stopping && "animate-spin")} />
                     : entry.kind === "search"
                       ? <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
-                      : <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />}
+                      : entry.paused
+                        ? <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
+                        : <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--ux-accent)]" />}
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[11.5px] font-medium text-[var(--ux-ink)]">{entry.title}</p>
                     <p className="truncate text-[10.5px] text-[var(--ux-ink-3)]">
                       {entry.status}{entry.total > 0 ? ` · ${entry.done}/${entry.total}` : ""}
                     </p>
                   </div>
+                  {entry.toggle && (
+                    <button
+                      type="button"
+                      aria-label={(entry.paused ? "继续 " : "暂停 ") + entry.title}
+                      onClick={entry.toggle}
+                      className="shrink-0 rounded-full px-2 py-1 text-[10.5px] font-medium text-[var(--ux-ink-2)]"
+                    >
+                      {entry.paused ? "继续" : "暂停"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     aria-label={"停止 " + entry.title}

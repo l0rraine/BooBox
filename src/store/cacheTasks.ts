@@ -57,3 +57,18 @@ export async function cancelCacheJob(bookId: string): Promise<void> {
   const job = await api.cancelBulkCache(bookId);
   observeCacheJob(job);
 }
+
+export async function pauseCacheJob(bookId: string): Promise<void> {
+  const job = await api.pauseBulkCache(bookId);
+  observeCacheJob(job);
+}
+
+export async function resumeCacheJob(bookId: string): Promise<void> {
+  const job = await api.resumeBulkCache(bookId);
+  observeCacheJob(job);
+}
+
+/** 缓存任务还在队列里（进行中或已暂停），入口按钮据此改成「点开动作条」。 */
+export function isActiveCacheJob(job: CacheJob | null | undefined): boolean {
+  return !!job && (job.status === "running" || job.status === "paused");
+}
