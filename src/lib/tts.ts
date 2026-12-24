@@ -135,7 +135,9 @@ export function buildSpeakItems(
   paragraphs: string[],
   opts?: { maxChars?: number; limit?: number; fromPara?: number; offset?: number },
 ): SpeakItem[] {
-  const max = Math.max(16, opts?.maxChars ?? 42);
+  // 不再使用 42 字硬切：整句优先，超长才在标点处切；仅在没有标点的超长串上按 110 字兜底硬切。
+  const max = Math.max(16, opts?.maxChars ?? 110);
+  const hardMax = Math.max(max, 260);
   const out: SpeakItem[] = [];
   const start = Math.max(0, opts?.fromPara ?? 0);
   // 省略号不当句末硬切点：切碎了会把「他……说」变成孤立的「他」单字，诱发模型乱编音。
@@ -194,7 +196,18 @@ export function buildSpeakItems(
           break;
         }
       }
-      if (cut <= 0) cut = max;
+      if (cut <= 0) {
+        // 预算点前没有自然标点：向后找下一个标点再切（不超 hardMax）；
+        // 彻底没有标点的超长串才在 max 处硬切兜底。
+        const limit = Math.min(rest.length, hardMax);
+        for (let i = max; i < limit; i += 1) {
+          if (softBreak.test(rest[i]) || terminal.has(rest[i])) {
+            cut = i + 1;
+            break;
+          }
+        }
+        if (cut <= 0) cut = Math.min(max, rest.length);
+      }
       if ((/\d/.test(rest[cut-1]) && rest[cut] === ".") || rest[cut-1] === ".") {
         const numberStart = rest.slice(0,cut).search(/\d+\.?$/);
         if (numberStart > 0) cut = numberStart;
