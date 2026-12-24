@@ -2450,7 +2450,7 @@ fn clear_cache(
 // ---------- 备份 / 恢复（本地 + WebDAV） ----------
 
 fn backup_file_name() -> String {
-    format!("boobox-backup-{}.db", db::now_ms())
+    format!("boobox-backup-{}.db.gz", db::now_ms())
 }
 
 fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::PathBuf, String> {
@@ -2460,13 +2460,17 @@ fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::Pat
         .map_err(|e| e.to_string())?
         .join("boobox-backup");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
-    let name = format!("boobox-backup-{}.db", db::now_ms());
+    let name = backup_file_name();
     let path = dir.join(name);
     state.db.export_to(&path)?;
     Ok(path)
 }
 
 fn read_backup_into_app(state: &AppState, path: &std::path::Path) -> Result<AppSettings, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件：{e}"))?;
+    if backup_kind(&file)? == "zip" {
+        return Err("ZIP 请使用 Legado 合并导入".into());
+    }
     state.db.import_from(path)?;
     let next = sanitize_settings(state.db.get_settings());
     let _ = state.db.save_settings(&next);
@@ -2540,13 +2544,14 @@ fn temporary_document(app: &AppHandle, mut file: std::fs::File) -> Result<tempfi
     Ok(tmp)
 }
 
-fn backup_kind(mut file: &std::fs::File) -> Result<&'static str,String> {
+fn backup_kind(mut file: &std::fs::File) -> Result<&'static str, String> {
     use std::io::Read;
     let mut header = [0;16];
     file.read_exact(&mut header).map_err(|_| "无法读取备份文件头".to_string())?;
     if header.starts_with(b"PK\x03\x04") { return Ok("zip"); }
+    if header.starts_with(&[0x1f, 0x8b]) { return Ok("gzip"); }
     if &header == b"SQLite format 3\0" { return Ok("db"); }
-    Err("无法识别备份，请选择栖页数据库或 Legado ZIP".into())
+    Err("无法识别备份，请选择栖页备份或 Legado ZIP".into())
 }
 
 #[tauri::command]
@@ -2581,13 +2586,15 @@ async fn restore_backup(app: AppHandle, state: State<'_, AppState>, path: tauri_
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let tmp = temporary_document(&app, open_document(&app,path)?)?;
-        if backup_kind(tmp.as_file())? != "db" { return Err("ZIP 请使用 Legado 合并导入".into()); }
         read_backup_into_app(&state,tmp.path())
     }).await.map_err(|e|e.to_string())?
 }
 
 fn backup_stamp(name: &str) -> Option<u64> {
-    let stamp = name.strip_prefix("boobox-backup-")?.strip_suffix(".db")?;
+    let stem = name.strip_prefix("boobox-backup-")?;
+    let stamp = stem
+        .strip_suffix(".db.gz")
+        .or_else(|| stem.strip_suffix(".db"))?;
     if stamp.len() != 13 || !stamp.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -2867,43 +2874,62 @@ async fn webdav_files(
     Ok(dav_names(&xml))
 }
 
+const LATEST_BACKUP_NAME: &str = "boobox-backup-latest.db.gz";
+const LEGACY_LATEST_BACKUP_NAME: &str = "boobox-backup-latest.db";
+
 fn dav_names(xml: &str) -> Vec<String> {
     let href = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?href\b[^>]*>([^<]+)<").unwrap();
     let mut files = Vec::new();
-    let mut latest = false;
+    let mut latest: Option<&'static str> = None;
     for cap in href.captures_iter(xml) {
         let name = cap[1].trim().rsplit('/').next().unwrap_or("");
         if backup_stamp(name).is_some() {
             files.push(name.to_owned());
         }
-        latest |= name == "boobox-backup-latest.db";
+        if name == LATEST_BACKUP_NAME {
+            latest = Some(LATEST_BACKUP_NAME);
+        } else if name == LEGACY_LATEST_BACKUP_NAME && latest.is_none() {
+            latest = Some(LEGACY_LATEST_BACKUP_NAME);
+        }
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     files.dedup();
-    if files.is_empty() && latest {
-        files.push("boobox-backup-latest.db".into());
+    if files.is_empty() {
+        if let Some(name) = latest {
+            files.push(name.to_owned());
+        }
     }
     files
 }
 
 #[test]
 fn lists_dav_snapshots_once_newest_first() {
-    let xml = r#"<d:href>/dav/boobox-backup-1710000000000.db</d:href>
-      <D:href>https://example.org/path/boobox-backup-1790000000000.db</D:href>
-      <href>/boobox-backup-1710000000000.db</href><d:href>/boobox-backup-latest.db</d:href>
+    let xml = r#"<d:href>/dav/boobox-backup-1710000000000.db.gz</d:href>
+      <D:href>https://example.org/path/boobox-backup-1790000000000.db.gz</D:href>
+      <href>/boobox-backup-1710000000000.db</href>
+      <d:href>/boobox-backup-latest.db.gz</d:href>
       <d:href>/other.db</d:href><d:href>/boobox-backup-1710000000010.db/</d:href>"#;
     assert_eq!(
         dav_names(xml),
         vec![
-            "boobox-backup-1790000000000.db",
+            "boobox-backup-1790000000000.db.gz",
+            "boobox-backup-1710000000000.db.gz",
             "boobox-backup-1710000000000.db"
         ]
+    );
+    assert_eq!(
+        dav_names("<href>/boobox-backup-latest.db.gz</href>"),
+        vec!["boobox-backup-latest.db.gz"]
     );
     assert_eq!(
         dav_names("<href>/boobox-backup-latest.db</href>"),
         vec!["boobox-backup-latest.db"]
     );
     assert!(backup_stamp("../boobox-backup-1710000000000.db").is_none());
+    assert_eq!(
+        backup_stamp("boobox-backup-1710000000000.db.gz"),
+        Some(1_710_000_000_000)
+    );
 }
 
 #[test]
@@ -3043,7 +3069,7 @@ async fn put_webdav_backup(
     bytes: &[u8],
 ) -> Result<BackupInfo, String> {
     let base = dav_dir(state,url,user,pass,folder).await?;
-    let latest = format!("{}/boobox-backup-latest.db", base);
+    let latest = format!("{}/{}", base, LATEST_BACKUP_NAME);
     let remote = format!("{}/{}", base, name);
     for target in [&remote, &latest] {
         let resp = state
@@ -3112,7 +3138,12 @@ async fn webdav_restore(
     user: String,
     pass: String,
 ) -> Result<AppSettings, String> {
-    if backup_stamp(&name).is_none() && name != "boobox-backup-latest.db" { return Err("无效备份名".into()); }
+    if backup_stamp(&name).is_none()
+        && name != LATEST_BACKUP_NAME
+        && name != LEGACY_LATEST_BACKUP_NAME
+    {
+        return Err("无效备份名".into());
+    }
     let base = dav_dir(&state,&url,&user,&pass,&folder).await?;
     let target = format!("{base}/{name}");
     let resp = state

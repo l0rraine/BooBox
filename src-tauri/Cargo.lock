@@ -277,6 +277,7 @@ dependencies = [
  "ego-tree",
  "encoding_rs",
  "fanqie-lite",
+ "flate2",
  "futures",
  "hmac",
  "image",

@@ -1,8 +1,51 @@
 pub mod legado_backup;
 use crate::models::*;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzEncoder, ZlibEncoder};
+use flate2::Compression;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+fn encode_chapter_list(chapters: &[Chapter]) -> Result<Vec<u8>, String> {
+    let raw = serde_json::to_vec(chapters).map_err(|e| format!("序列化目录失败: {e}"))?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw)
+        .map_err(|e| format!("压缩目录失败: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("压缩目录失败: {e}"))
+}
+
+fn decode_chapter_list(bytes: &[u8]) -> Result<Vec<Chapter>, String> {
+    let mut decoder = ZlibDecoder::new(bytes);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("解压目录失败: {e}"))?;
+    let mut chapters: Vec<Chapter> =
+        serde_json::from_slice(&raw).map_err(|e| format!("读取目录失败: {e}"))?;
+    chapters.sort_by_key(|c| c.idx);
+    Ok(chapters)
+}
+
+fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, String> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT data FROM chapter_lists WHERE book_id = ?1",
+            params![book_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取目录失败: {e}"))?;
+    match blob {
+        Some(bytes) => decode_chapter_list(&bytes),
+        None => Ok(Vec::new()),
+    }
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -55,7 +98,7 @@ impl Db {
     }
 
     fn init(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -101,12 +144,10 @@ impl Db {
                 chapter_title TEXT NOT NULL, page INTEGER NOT NULL, scroll REAL NOT NULL,
                 PRIMARY KEY(book_id,source_id,book_url)
             );
-            CREATE TABLE IF NOT EXISTS chapters (
-                book_id TEXT NOT NULL,
-                idx INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                url TEXT NOT NULL,
-                PRIMARY KEY (book_id, idx)
+            CREATE TABLE IF NOT EXISTS chapter_lists (
+                book_id TEXT PRIMARY KEY,
+                chapter_count INTEGER NOT NULL DEFAULT 0,
+                data BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS chapter_cache (
                 book_id TEXT NOT NULL,
@@ -174,6 +215,55 @@ impl Db {
             if !existing_cols.iter().any(|c| c == col) {
                 conn.execute(&format!("ALTER TABLE books ADD COLUMN {} {}", col, ddl), [])
                     .map_err(|e| format!("升级数据库结构失败: {}", e))?;
+            }
+        }
+        // 旧库把 5 万多行章节平铺在 chapters 表里；迁移成每本书一个压缩 BLOB。
+        let has_legacy_chapters: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if has_legacy_chapters {
+            let groups: Vec<(String, Vec<Chapter>)> = {
+                let mut stmt = conn
+                    .prepare("SELECT book_id, idx, title, url FROM chapters ORDER BY book_id ASC, idx ASC")
+                    .map_err(|e| format!("读取旧目录失败: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            Chapter {
+                                idx: row.get(1)?,
+                                title: row.get(2)?,
+                                url: row.get(3)?,
+                            },
+                        ))
+                    })
+                    .map_err(|e| format!("读取旧目录失败: {e}"))?;
+                let mut grouped: HashMap<String, Vec<Chapter>> = HashMap::new();
+                for row in rows {
+                    let (book_id, chapter) = row.map_err(|e| format!("读取旧目录失败: {e}"))?;
+                    grouped.entry(book_id).or_default().push(chapter);
+                }
+                grouped.into_iter().collect()
+            };
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (book_id, chapters) in &groups {
+                let blob = encode_chapter_list(chapters)?;
+                tx.execute(
+                    "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(book_id) DO UPDATE SET chapter_count=excluded.chapter_count, data=excluded.data",
+                    params![book_id, chapters.len() as i64, blob],
+                )
+                .map_err(|e| format!("迁移目录失败: {e}"))?;
+            }
+            tx.execute_batch("DROP TABLE chapters")
+                .map_err(|e| format!("迁移目录失败: {e}"))?;
+            tx.commit().map_err(|e| e.to_string())?;
+            if let Err(e) = conn.execute_batch("VACUUM") {
+                eprintln!("迁移目录后压缩数据库失败: {e}");
             }
         }
         Ok(())
@@ -511,22 +601,13 @@ impl Db {
     /// 判断新目录是否会改变既有章节序号→URL 的映射（仅末尾追加视为不变）。
     pub fn chapters_mapping_changed(&self, book_id: &str, chapters: &[Chapter]) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT idx, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![book_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?;
-        let mut old_pairs = Vec::new();
-        for r in rows {
-            old_pairs.push(r.map_err(|e| e.to_string())?);
-        }
+        let old = load_chapter_list(&conn, book_id)?;
         let new_pairs: Vec<(i64, String)> = chapters.iter().map(|c| (c.idx, c.url.clone())).collect();
-        Ok(!(new_pairs.len() >= old_pairs.len()
-            && old_pairs
+        Ok(!(new_pairs.len() >= old.len()
+            && old
                 .iter()
                 .zip(new_pairs.iter())
-                .all(|(o, n)| o.0 == n.0 && o.1 == n.1)))
+                .all(|(o, n)| o.idx == n.0 && o.url == n.1)))
     }
 
     /// 保存目录。只有章节序号与 URL 的对应关系发生变化时才清空正文缓存，
@@ -547,13 +628,30 @@ impl Db {
     pub fn commit_catalog(&self,book_id:&str,toc_url:&str,chapters:&[Chapter],switch:Option<&Book>) -> Result<bool,String> {
         let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old_chapters = load_chapter_list(&tx, book_id)?;
         if let Some(b) = switch {
             if chapters.is_empty() || b.current_chapter_idx >= chapters.len() as i64 {return Err("换源目录或进度无效".into());}
-            tx.execute("INSERT OR REPLACE INTO source_positions
-                (book_id,source_id,book_url,chapter_url,chapter_title,page,scroll)
-                SELECT b.id,b.source_id,b.url,COALESCE(c.url,''),COALESCE(c.title,b.current_chapter_title),b.current_page_idx,b.current_scroll_pct
-                FROM books b LEFT JOIN chapters c ON c.book_id=b.id AND c.idx=b.current_chapter_idx
-                WHERE b.id=?1 AND b.current_chapter_idx>=0",params![book_id]).map_err(|e|e.to_string())?;
+            let live: Option<(String, String, i64, String, i64, f64)> = tx
+                .query_row(
+                    "SELECT source_id,url,current_chapter_idx,current_chapter_title,current_page_idx,current_scroll_pct FROM books WHERE id=?1",
+                    params![book_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((source_id, book_url, cur_idx, cur_title, page, scroll)) = live {
+                if cur_idx >= 0 {
+                    let old = old_chapters.iter().find(|c| c.idx == cur_idx);
+                    let chapter_url = old.map(|c| c.url.as_str()).unwrap_or("");
+                    let chapter_title = old.map(|c| c.title.as_str()).unwrap_or(cur_title.as_str());
+                    tx.execute(
+                        "INSERT OR REPLACE INTO source_positions
+                            (book_id,source_id,book_url,chapter_url,chapter_title,page,scroll)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![book_id, source_id, book_url, chapter_url, chapter_title, page, scroll],
+                    ).map_err(|e| e.to_string())?;
+                }
+            }
             let changed = tx.execute(
                 "UPDATE books SET source_id=?2,url=?3,current_chapter_idx=?4,current_chapter_title=?5,
                  cover=?6,intro=?7,kind=?8,word_count=?9,last_chapter=?10,author=?11,current_page_idx=?13,current_scroll_pct=?14
@@ -563,31 +661,16 @@ impl Db {
             ).map_err(|e|format!("保存换源失败：{e}"))?;
             if changed!=1 {return Err("书籍进度或目标书源已变化，请重新选择".into());}
         }
-        let old_pairs: Vec<(i64, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT idx, url FROM chapters WHERE book_id = ?1 ORDER BY idx ASC")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![book_id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-            out
-        };
         let new_pairs: Vec<(i64, String)> = chapters
             .iter()
             .map(|c| (c.idx, c.url.clone()))
             .collect();
         // 旧目录是新目录的前缀（例如只追加了新章节）则保留缓存；否则视为目录重排
-        let mapping_changed = switch.is_some() || !(new_pairs.len() >= old_pairs.len()
-            && old_pairs
+        let mapping_changed = switch.is_some() || !(new_pairs.len() >= old_chapters.len()
+            && old_chapters
                 .iter()
                 .zip(new_pairs.iter())
-                .all(|(o, n)| o.0 == n.0 && o.1 == n.1));
-        tx.execute("DELETE FROM chapters WHERE book_id = ?1", params![book_id])
-            .map_err(|e| e.to_string())?;
+                .all(|(o, n)| o.idx == n.0 && o.url == n.1));
         if mapping_changed {
             // 目录可能发生重排，清空该书正文缓存，避免章节序号与缓存错位
             tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
@@ -600,15 +683,13 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         }
-        {
-            let mut stmt = tx
-                .prepare("INSERT INTO chapters (book_id, idx, title, url) VALUES (?1, ?2, ?3, ?4)")
-                .map_err(|e| e.to_string())?;
-            for ch in chapters {
-                stmt.execute(params![book_id, ch.idx, ch.title, ch.url])
-                    .map_err(|e| format!("保存章节失败: {}", e))?;
-            }
-        }
+        let blob = encode_chapter_list(chapters)?;
+        tx.execute(
+            "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO UPDATE SET chapter_count=excluded.chapter_count, data=excluded.data",
+            params![book_id, chapters.len() as i64, blob],
+        )
+        .map_err(|e| format!("保存章节失败: {e}"))?;
         let now = now_ms();
         tx.execute(
             "UPDATE books SET toc_url = CASE WHEN ?2 <> '' THEN ?2 ELSE toc_url END, total_chapters = ?3, toc_synced_at = ?4, updated_at = ?4 WHERE id = ?1",
@@ -621,40 +702,34 @@ impl Db {
 
     pub fn get_chapters(&self, book_id: &str) -> Result<Vec<Chapter>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT c.idx,c.title,c.url,b.name FROM chapters c JOIN books b ON b.id=c.book_id WHERE c.book_id = ?1 ORDER BY idx ASC")
+        let name: Option<String> = conn
+            .query_row("SELECT name FROM books WHERE id = ?1", params![book_id], |row| row.get(0))
+            .optional()
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![book_id], |row| {
-                Ok(Chapter {
-                    idx: row.get(0)?,
-                    title: crate::chapters::title(&row.get::<_,String>(1)?,&crate::chapters::book_title(row.get_ref(3)?.as_str()?)),
-                    url: row.get(2)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+        let Some(name) = name else { return Ok(Vec::new()); };
+        let book_title = crate::chapters::book_title(&name);
+        let mut chapters = load_chapter_list(&conn, book_id)?;
+        for chapter in &mut chapters {
+            chapter.title = crate::chapters::title(&chapter.title, &book_title);
         }
-        Ok(out)
+        Ok(chapters)
     }
 
     pub fn get_chapter(&self, book_id: &str, idx: i64) -> Result<Option<Chapter>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        conn.query_row(
-            "SELECT c.idx,c.title,c.url,b.name FROM chapters c JOIN books b ON b.id=c.book_id WHERE c.book_id = ?1 AND idx = ?2",
-            params![book_id, idx],
-            |row| {
-                Ok(Chapter {
-                    idx: row.get(0)?,
-                    title: crate::chapters::title(&row.get::<_,String>(1)?,&crate::chapters::book_title(row.get_ref(3)?.as_str()?)),
-                    url: row.get(2)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let name: Option<String> = conn
+            .query_row("SELECT name FROM books WHERE id = ?1", params![book_id], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(name) = name else { return Ok(None); };
+        let book_title = crate::chapters::book_title(&name);
+        let chapter = load_chapter_list(&conn, book_id)?
+            .into_iter()
+            .find(|chapter| chapter.idx == idx);
+        Ok(chapter.map(|mut chapter| {
+            chapter.title = crate::chapters::title(&chapter.title, &book_title);
+            chapter
+        }))
     }
 
     pub fn get_cached_content(&self, book_id: &str, idx: i64) -> Result<Option<(String, String)>, String> {
@@ -724,7 +799,7 @@ impl Db {
 
     pub fn delete_book(&self, book_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        conn.execute("DELETE FROM chapters WHERE book_id = ?1", params![book_id])
+        conn.execute("DELETE FROM chapter_lists WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
@@ -795,20 +870,33 @@ impl Db {
             .map_err(|e| format!("读取缓存任务失败: {}", e))?;
         // 老版本只记录失败总数，按处理过的范围与当前缓存差集推断，明确标记。
         if let Some(j) = job.as_mut().filter(|j| j.failed > 0 && j.failures.is_empty()) {
-            let mut stmt = conn.prepare(
-                "SELECT c.idx,c.title FROM chapters c LEFT JOIN chapter_cache k
-                 ON k.book_id=c.book_id AND k.idx=c.idx
-                 WHERE c.book_id=?1 AND c.idx>=?2 AND c.idx<?3 AND k.idx IS NULL
-                 ORDER BY c.idx LIMIT ?4"
-            ).map_err(|e| e.to_string())?;
-            let missing = stmt.query_map(params![book_id, j.from_idx, j.cursor_idx, j.failed], |row| {
-                Ok(CacheFailure {
-                    idx: row.get(0)?, title: row.get(1)?, attempts: 0,
+            let from_idx = j.from_idx;
+            let cursor_idx = j.cursor_idx;
+            let limit = j.failed.max(0) as usize;
+            let chapters = load_chapter_list(&conn, book_id)?;
+            let cached: HashSet<i64> = {
+                let mut stmt = conn
+                    .prepare("SELECT idx FROM chapter_cache WHERE book_id=?1 AND idx>=?2 AND idx<?3")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![book_id, from_idx, cursor_idx], |row| row.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<HashSet<_>, _>>().map_err(|e| e.to_string())?
+            };
+            let failures: Vec<CacheFailure> = chapters
+                .into_iter()
+                .filter(|c| c.idx >= from_idx && c.idx < cursor_idx && !cached.contains(&c.idx))
+                .take(limit)
+                .map(|c| CacheFailure {
+                    idx: c.idx,
+                    title: c.title,
+                    attempts: 0,
                     error: "旧任务推断：此章未缓存，可重新下载".into(),
-                    next_cursor: j.cursor_idx, retry_at: 0,
+                    next_cursor: cursor_idx,
+                    retry_at: 0,
                 })
-            }).map_err(|e| e.to_string())?;
-            j.failures = missing.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+                .collect();
+            j.failures = failures;
         }
         Ok(job)
     }
@@ -976,7 +1064,7 @@ impl Db {
         Ok(AppOverview {
             books: count("SELECT COUNT(*) FROM books"),
             sources: count("SELECT COUNT(*) FROM sources"),
-            chapters: count("SELECT COUNT(*) FROM chapters"),
+            chapters: count("SELECT COALESCE(SUM(chapter_count), 0) FROM chapter_lists"),
             cached_chapters: count("SELECT COUNT(*) FROM chapter_cache"),
             cache_text_bytes: text_bytes,
             cover_bytes: 0,
@@ -999,21 +1087,76 @@ impl Db {
     }
 
     // ---------- 备份 / 恢复 ----------
-    /// 用 SQLite `VACUUM INTO` 导出整库快照（一致、独立文件）
+    /// 导出精简备份：用 `VACUUM INTO` 生成一致快照，剔除目录、正文缓存和缓存任务，
+    /// 再以 gzip 压缩写入 `path`。书源（含 raw_json）、书籍、进度与设置全部保留。
     pub fn export_to(&self, path: &Path) -> Result<(), String> {
         if path.exists() {
             std::fs::remove_file(path).map_err(|e| format!("覆盖旧备份失败: {}", e))?;
         }
-        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        let p = path.to_string_lossy().replace('\'', "''");
-        conn.execute_batch(&format!("VACUUM INTO '{}'", p))
-            .map_err(|e| format!("导出备份失败: {}", e))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix("boobox-export-")
+            .tempdir_in(parent)
+            .map_err(|e| format!("创建临时目录失败: {e}"))?;
+        let snapshot = tmp.path().join("snapshot.db");
+        {
+            let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+            let p = snapshot.to_string_lossy().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{}'", p))
+                .map_err(|e| format!("导出备份失败: {}", e))?;
+        }
+        {
+            let snap = Connection::open(&snapshot).map_err(|e| format!("整理备份失败: {e}"))?;
+            snap.execute_batch(
+                "DELETE FROM chapter_lists;
+                 DELETE FROM chapter_cache;
+                 DELETE FROM cache_jobs;
+                 VACUUM;",
+            )
+            .map_err(|e| format!("整理备份失败: {e}"))?;
+        }
+        let mut src = std::fs::File::open(&snapshot).map_err(|e| format!("读取备份失败: {e}"))?;
+        let target = std::fs::File::create(path).map_err(|e| format!("写入备份失败: {e}"))?;
+        let mut encoder = GzEncoder::new(target, Compression::default());
+        std::io::copy(&mut src, &mut encoder).map_err(|e| format!("压缩备份失败: {e}"))?;
+        encoder.finish().map_err(|e| format!("写入备份失败: {e}"))?;
         Ok(())
     }
 
-    /// 从备份文件恢复：逐表覆盖当前库（备份缺列时按默认值补齐）。
+    /// 从备份文件恢复（支持新版 gzip 与旧版裸 SQLite）：逐表覆盖当前库。
+    /// 备份不包含目录与正文缓存，恢复后两者为空，需要联网刷新目录。
     pub fn import_from(&self, path: &Path) -> Result<(), String> {
-        let p = path.to_string_lossy().to_string();
+        let gzip = {
+            let mut header = [0u8; 2];
+            let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件: {e}"))?;
+            file.read_exact(&mut header).is_ok() && header == [0x1f, 0x8b]
+        };
+        let mut decompressed: Option<tempfile::NamedTempFile> = None;
+        if gzip {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut tmp = tempfile::Builder::new()
+                .prefix("boobox-restore-")
+                .suffix(".db")
+                .tempfile_in(parent)
+                .map_err(|e| format!("创建临时文件失败: {e}"))?;
+            let file = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件: {e}"))?;
+            let mut decoder = GzDecoder::new(file);
+            std::io::copy(&mut decoder, tmp.as_file_mut()).map_err(|e| format!("解压备份失败: {e}"))?;
+            tmp.as_file_mut().flush().map_err(|e| format!("解压备份失败: {e}"))?;
+            decompressed = Some(tmp);
+        }
+        let p = decompressed
+            .as_ref()
+            .map(|t| t.path())
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
         let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         // 先校验备份是否包含核心表
         {
@@ -1058,9 +1201,6 @@ impl Db {
                 }
                 v
             };
-            let failures_expr = if conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs','bak') WHERE name='failures_json')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
-                "failures_json"
-            } else { "'[]'" };
             let read_expr = if backup_books_cols.iter().any(|c| c == "last_read_at") { "last_read_at" } else { "0" };
             let group_expr = if backup_books_cols.iter().any(|c| c == "group_name") {
                 "COALESCE(group_name, '')"
@@ -1070,9 +1210,10 @@ impl Db {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             let script = format!(
                 r#"
-                DELETE FROM chapters;
+                DELETE FROM chapter_lists;
                 DELETE FROM chapter_cache;
                 DELETE FROM cache_jobs;
+                DELETE FROM source_positions;
                 DELETE FROM books;
                 DELETE FROM sources;
                 INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)
@@ -1085,11 +1226,7 @@ impl Db {
                            COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
                            COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
                            created_at, updated_at, {group_expr}, {read_expr} FROM bak.books;
-                INSERT INTO chapters (book_id, idx, title, url) SELECT book_id, idx, title, url FROM bak.chapters;
-                INSERT INTO chapter_cache (book_id, idx, title, content, updated_at) SELECT book_id, idx, title, content, updated_at FROM bak.chapter_cache;
-                INSERT INTO cache_jobs (book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, failures_json)
-                    SELECT book_id, status, from_idx, to_idx, cursor_idx, total, done, failed, wait_reason, last_error, created_at, updated_at, {failures_expr} FROM bak.cache_jobs;
-            INSERT OR REPLACE INTO settings (key, value) SELECT key, value FROM bak.settings;
+                INSERT OR REPLACE INTO settings (key, value) SELECT key, value FROM bak.settings;
                 "#
             );
             tx.execute_batch(&script)
@@ -1123,6 +1260,118 @@ mod tests {
         db.import_from(&path).unwrap();
         assert_eq!(db.get_settings().shelf_columns, 5);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn backup_is_gzip_and_excludes_catalog_and_cache() {
+        let db = Db::open_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sources (id,name,url,enabled,rule_json,report_json,raw_json,created_at,updated_at)
+                 VALUES ('s','测试源','https://example.com',1,'{}','{}','{\"raw\":true}',1,1)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at)
+                 VALUES ('b','s','https://example.com/b','测试书',1,1)",
+                [],
+            ).unwrap();
+        }
+        let mut settings = db.get_settings();
+        settings.shelf_columns = 6;
+        db.save_settings(&settings).unwrap();
+        db.save_chapters(
+            "b",
+            "https://example.com/toc",
+            &[Chapter { idx: 0, title: "第1章".into(), url: "https://example.com/1".into() }],
+        ).unwrap();
+        db.save_cached_content("b", 0, "第1章", "正文内容").unwrap();
+
+        let path = std::env::temp_dir().join(format!("boobox-backup-slim-{}.db.gz", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        db.export_to(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "备份应为 gzip 压缩");
+
+        let mut decoded = Vec::new();
+        GzDecoder::new(&bytes[..]).read_to_end(&mut decoded).unwrap();
+        let sqlite_path = std::env::temp_dir().join(format!("boobox-backup-slim-{}.sqlite", std::process::id()));
+        std::fs::write(&sqlite_path, &decoded).unwrap();
+        {
+            let snap = Connection::open(&sqlite_path).unwrap();
+            let chapters: i64 = snap.query_row("SELECT COUNT(*) FROM chapter_lists", [], |r| r.get(0)).unwrap();
+            let cached: i64 = snap.query_row("SELECT COUNT(*) FROM chapter_cache", [], |r| r.get(0)).unwrap();
+            let raw: String = snap.query_row("SELECT raw_json FROM sources WHERE id='s'", [], |r| r.get(0)).unwrap();
+            assert_eq!(chapters, 0);
+            assert_eq!(cached, 0);
+            assert_eq!(raw, "{\"raw\":true}");
+        }
+        std::fs::remove_file(&sqlite_path).ok();
+
+        // 恢复后书源、书籍、设置还在，当前目录与正文缓存被清空
+        settings.shelf_columns = 2;
+        db.save_settings(&settings).unwrap();
+        db.import_from(&path).unwrap();
+        assert_eq!(db.get_settings().shelf_columns, 6);
+        assert!(db.get_book("b").unwrap().is_some());
+        assert!(db.get_source("s").unwrap().is_some());
+        assert!(db.get_chapters("b").unwrap().is_empty());
+        assert!(db.get_cached_content("b", 0).unwrap().is_none());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn legacy_chapter_rows_are_migrated_to_compressed_lists() {
+        let path = std::env::temp_dir().join(format!("boobox-legacy-chapters-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE chapters (
+                    book_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    PRIMARY KEY (book_id, idx)
+                );
+                INSERT INTO chapters (book_id, idx, title, url) VALUES
+                    ('b1', 0, '第1章 开始', 'https://example.com/book/1/0.html'),
+                    ('b1', 1, '第2章 继续', 'https://example.com/book/1/1.html'),
+                    ('b2', 0, '第一章', 'https://example.com/book/2/0.html');
+                "#,
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.overview().unwrap().chapters, 3);
+        let has_legacy = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!has_legacy);
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at) VALUES ('b1','s','u','书',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        let chapters = db.get_chapters("b1").unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].url, "https://example.com/book/1/0.html");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
     }
 
     #[test]

@@ -1560,7 +1560,7 @@ function BackupSection() {
     try {
       if (mobile) {
         setLocalBusy("export");
-        const path = await saveFile({ title: "保存栖页备份", defaultPath: `boobox-backup-${Date.now()}.db` });
+        const path = await saveFile({ title: "保存栖页备份", defaultPath: `boobox-backup-${Date.now()}.db.gz` });
         if (!path) return;
         const info = await api.exportDocument(path);
         await persistSettings({ lastBackupAt: info.createdAt });
@@ -1588,8 +1588,8 @@ function BackupSection() {
       const picked = await open({
         multiple: false,
         directory: false,
-        title: "选择栖页数据库或 Legado ZIP",
-        filters: [{ name: "阅读备份", extensions: ["db", "sqlite", "sqlite3", "zip"] }],
+        title: "选择栖页备份或 Legado ZIP",
+        filters: [{ name: "阅读备份", extensions: ["db", "gz", "sqlite", "sqlite3", "zip"] }],
       });
       if (!picked || Array.isArray(picked)) return;
       const kind = await api.inspectBackup(picked);
@@ -1610,7 +1610,7 @@ function BackupSection() {
     try {
       await api.restoreBackup(path);
       await refreshAll();
-      toast.success("已从本地备份恢复", "书源、书架与设置已还原");
+      toast.success("已从本地备份恢复", "书源、书架与设置已还原；目录与正文缓存需重新刷新");
       setConfirmRestore(null);
     } catch (e) {
       toast.error("恢复失败", cleanError(e));
@@ -1650,7 +1650,7 @@ function BackupSection() {
       if (confirmRestore?.kind !== "remote") return;
       await api.webdavRestore(url, user, pass, folder, confirmRestore.name);
       await refreshAll();
-      toast.success("已从云端备份恢复", "书源、书架与设置已还原");
+      toast.success("已从云端备份恢复", "书源、书架与设置已还原；目录与正文缓存需重新刷新");
       setConfirmRestore(null);
     } catch (e) {
       toast.error("云端恢复失败", cleanError(e));
@@ -1665,7 +1665,7 @@ function BackupSection() {
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader
         title="备份与恢复"
-        desc="自动备份每天最多一次：切到后台或退出时检查；同时开启时先保存本地，再上传 WebDAV。"
+        desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。自动备份每天最多一次：切到后台或退出时检查；同时开启时先保存本地，再上传 WebDAV。"
       />
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
@@ -1772,8 +1772,8 @@ function BackupSection() {
         title="确认从备份恢复？"
         description={
           confirmRestore?.kind === "remote"
-            ? `将从 WebDAV 拉取「${confirmRestore.name}」并覆盖当前的书源、书架、目录缓存与设置。`
-            : `将用备份「${confirmRestore?.name ?? ""}」覆盖当前的书源、书架、目录缓存与设置，此操作不可撤销。`
+            ? `将从 WebDAV 拉取「${confirmRestore.name}」并覆盖当前的书源、书架、阅读进度与设置；目录与正文缓存不会恢复，需联网刷新。`
+            : `将用备份「${confirmRestore?.name ?? ""}」覆盖当前的书源、书架、阅读进度与设置；目录与正文缓存不会恢复，需联网刷新。此操作不可撤销。`
         }
         confirmLabel="恢复备份"
         danger

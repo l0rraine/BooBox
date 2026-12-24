@@ -80,7 +80,7 @@ export const api = {
   discardPreview: (token:string) => call<void>("discard_preview",{token}),
   confirmSource: (token:string,idx:number) => call<void>("confirm_source",{token,idx}),
   /** 导出备份到目录 */
-  inspectBackup: (path: string) => call<"zip" | "db">("inspect_backup", { path }),
+  inspectBackup: (path: string) => call<"zip" | "db" | "gzip">("inspect_backup", { path }),
   exportDocument: (path: string) => call<import("./types").BackupInfo>("export_document", { path }),
   exportBackup: (dir: string) =>
     call<import("./types").BackupInfo>("export_backup", { dir }),
