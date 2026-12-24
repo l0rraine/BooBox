@@ -783,6 +783,59 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </button>
       </section>
 
+      {/* 目录状态放在刷新按钮下方，避免被简介和离线缓存卡片推远 */}
+      {(chapters.length > 0 || refreshNotice || book.tocSyncedAt > 0) && (
+        <section
+          className={cn(
+            "mt-3 flex items-center justify-between gap-3 rounded-[16px] border px-3.5 py-2.5 transition-colors",
+            refreshNotice
+              ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] shadow-[0_6px_20px_rgb(var(--ux-accent-rgb)/0.14)]"
+              : "border-[var(--ux-line)] bg-[var(--ux-surface)]",
+          )}
+        >
+          <div className="min-w-0">
+            <p className={cn("text-[12px] font-semibold leading-none", refreshNotice ? "text-[var(--ux-accent)]" : "text-[var(--ux-ink-2)]")}>
+              {refreshNotice ? "目录已更新" : "书籍目录"}
+            </p>
+            <p
+              className="mt-1.5 truncate text-[11px] leading-none text-[var(--ux-ink-3)]"
+              title={book.tocSyncedAt > 0 ? new Date(book.tocSyncedAt).toLocaleString() : undefined}
+            >
+              {book.tocSyncedAt > 0 ? `上次更新：${formatRelativeTime(book.tocSyncedAt)}` : "尚未同步目录"}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <span
+              key={`chapter-count-${refreshNotice?.id ?? 0}`}
+              aria-live="polite"
+              className={cn(
+                "inline-block text-[14px] font-semibold tabular-nums",
+                refreshNotice ? "chapter-count-pulse text-[var(--ux-accent)]" : "text-[var(--ux-ink)]",
+              )}
+            >
+              {chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}
+            </span>
+            {refreshNotice && (
+              <span
+                key={`chapter-delta-${refreshNotice.id}`}
+                className={cn(
+                  "chapter-delta-pop inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold leading-none",
+                  refreshNotice.delta > 0
+                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_4px_12px_rgb(var(--ux-accent-rgb)/0.35)]"
+                    : "bg-[var(--ux-surface)] text-[var(--ux-accent)]",
+                )}
+              >
+                {refreshNotice.delta > 0
+                  ? `+${refreshNotice.delta} 章`
+                  : refreshNotice.delta < 0
+                    ? `${refreshNotice.delta} 章`
+                    : "已是最新"}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* 简介 */}
       {book.intro && (
         <section className="paper-card mt-3.5 rounded-[18px] p-4">
@@ -909,44 +962,9 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
 
       {/* 目录预览 */}
       <section className="paper-card mt-3.5 overflow-hidden rounded-[18px]">
-        <div className="flex items-start justify-between gap-2 px-4 pb-2 pt-4 md:px-5">
-          <div className="min-w-0">
-            <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
-            <p
-              className="mt-0.5 text-[11px] leading-tight text-[var(--ux-ink-3)]"
-              title={book.tocSyncedAt > 0 ? new Date(book.tocSyncedAt).toLocaleString() : undefined}
-            >
-              {book.tocSyncedAt > 0 ? `上次更新：${formatRelativeTime(book.tocSyncedAt)}` : "尚未同步目录"}
-            </p>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            <span
-              key={`chapter-count-${refreshNotice?.id ?? 0}`}
-              aria-live="polite"
-              className={cn(
-                "inline-block text-xs tabular-nums text-[var(--ux-ink-3)]",
-                refreshNotice && "chapter-count-pulse",
-              )}
-            >
-              {chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}
-            </span>
-            {refreshNotice && (
-              <span
-                key={`chapter-delta-${refreshNotice.id}`}
-                className={cn(
-                  "chapter-delta-pop inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold leading-none",
-                  refreshNotice.delta > 0
-                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_4px_12px_rgb(var(--ux-accent-rgb)/0.35)]"
-                    : "bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]",
-                )}
-              >
-                {refreshNotice.delta > 0
-                  ? `+${refreshNotice.delta} 章`
-                  : refreshNotice.delta < 0
-                    ? `${refreshNotice.delta} 章`
-                    : "已是最新"}
-              </span>
-            )}
+        <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-4 md:px-5">
+          <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
+          <div className="flex shrink-0 items-center gap-2">
             {chapters.length > 1 && (
               <button
                 type="button"

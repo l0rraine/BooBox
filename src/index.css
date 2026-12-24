@@ -911,11 +911,11 @@ button {
   }
   30% {
     color: var(--ux-accent);
-    transform: scale(1.18);
+    transform: scale(1.22);
     text-shadow: 0 0 14px rgb(var(--ux-accent-rgb) / 0.45);
   }
   100% {
-    color: var(--ux-ink-3);
+    color: var(--ux-accent);
     transform: scale(1);
     text-shadow: 0 0 0 rgb(var(--ux-accent-rgb) / 0);
   }
