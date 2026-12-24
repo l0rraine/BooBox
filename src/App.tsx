@@ -155,6 +155,9 @@ function ReadingSessions() {
 
 export default function App() {
   useReleaseCheck();
+  // 数据结构闸门放行前不挂载业务界面：迁移期间数据库连接被整段占用，
+  // 任何同步命令撞上锁都会卡住主线程，窗口会假死、进度条也刷不出来。
+  const [schemaSettled, setSchemaSettled] = useState(false);
   useEffect(() => {
     // 页面重新加载时清掉上一次 WebView 留下的保活登记（旧的任务已无法继续）。
     resetBackgroundActivity();
@@ -181,33 +184,38 @@ export default function App() {
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   useEffect(() => {
+    if (!schemaSettled) return;
     void refreshAll();
     const cleanup = setupSystemThemeListener();
     return cleanup;
-  }, [refreshAll]);
+  }, [schemaSettled, refreshAll]);
 
   return (
     <AppErrorBoundary>
       <HashRouter>
-        <SchemaGate />
-        <AndroidBackBridge />
-        <ReadingSessions />
-        <Routes>
-          <Route path="/read/:bookId" element={<></>} />
-          <Route element={<ShellLayout />}>
-            <Route path="/" element={<BookshelfPage />} />
-            <Route path="/search" element={<SearchPage />} />
-            <Route path="/book/:id" element={<BookDetailPage />} />
-            <Route path="/preview" element={<BookDetailPage preview />} />
-            <Route path="/sources" element={<SourcesPage />} />
-            <Route path="/sources/:id" element={<SourceDetailPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="/settings/:section" element={<SettingsPage />} />
-            <Route path="*" element={<NotFound />} />
-          </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        <BackgroundTaskCenter />
+        <SchemaGate onSettled={() => setSchemaSettled(true)} />
+        {schemaSettled && (
+          <>
+            <AndroidBackBridge />
+            <ReadingSessions />
+            <Routes>
+              <Route path="/read/:bookId" element={<></>} />
+              <Route element={<ShellLayout />}>
+                <Route path="/" element={<BookshelfPage />} />
+                <Route path="/search" element={<SearchPage />} />
+                <Route path="/book/:id" element={<BookDetailPage />} />
+                <Route path="/preview" element={<BookDetailPage preview />} />
+                <Route path="/sources" element={<SourcesPage />} />
+                <Route path="/sources/:id" element={<SourceDetailPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/settings/:section" element={<SettingsPage />} />
+                <Route path="*" element={<NotFound />} />
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+            <BackgroundTaskCenter />
+          </>
+        )}
       </HashRouter>
       <ToastViewport />
     </AppErrorBoundary>

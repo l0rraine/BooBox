@@ -2,7 +2,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { AlertTriangle, CheckCircle2, Database, Loader2, RefreshCw } from "lucide-react";
-import { useAppStore } from "@/store/app";
 
 type SchemaStatus = {
   appVersion: number;
@@ -38,8 +37,12 @@ type Phase = "checking" | "migrating" | "done" | "failed" | "blocked" | "ready";
  * - 库比程序旧：全屏锁定，说明结构已更改，自动逐级迁移并显示进度，完成后提示用户。
  * - 库比程序新：不拦截启动，自动跳设置页提示更新；备份导入由后端拦截。
  * - 结构一致：什么都不做。
+ *
+ * `onSettled` 在闸门放行（结构一致 / 迁移完成 / 仅提示更新）时调用一次。
+ * 调用方必须等它放行后再挂载业务界面：迁移期间数据库连接被整段占用，
+ * 此时任何同步命令都会卡住主线程，窗口会直接假死。
  */
-export function SchemaGate() {
+export function SchemaGate({ onSettled }: { onSettled?: () => void }) {
   const navigate = useNavigate();
   const [phase, setPhase] = useState<Phase>("checking");
   const [status, setStatus] = useState<SchemaStatus | null>(null);
@@ -47,6 +50,13 @@ export function SchemaGate() {
   const [report, setReport] = useState<MigrationReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const startedRef = useRef(false);
+  const settledRef = useRef(false);
+
+  const settle = () => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onSettled?.();
+  };
 
   const check = async () => {
     try {
@@ -55,6 +65,7 @@ export function SchemaGate() {
       if (next.newerThanApp) {
         setPhase("blocked");
         navigate("/settings", { replace: true });
+        settle();
         return;
       }
       if (next.migrationPending) {
@@ -62,6 +73,7 @@ export function SchemaGate() {
         return;
       }
       setPhase("ready");
+      settle();
     } catch (e) {
       setError(String(e));
       setPhase("failed");
@@ -106,14 +118,11 @@ export function SchemaGate() {
     void check();
   };
 
-  const finish = async () => {
-    // 迁移前书架读到的可能是旧结构下的空目录，完成后必须整体重载。
-    try {
-      await useAppStore.getState().refreshAll();
-    } catch {
-      /* 重载失败不阻塞用户进入应用 */
-    }
+  const finish = () => {
+    // 迁移前界面是锁定的，业务界面尚未挂载，所以这里只需要放行；
+    // 书架与设置由 App 在放行后统一重载，不会读到迁移前的旧结构。
     setPhase("ready");
+    settle();
   };
 
   if (phase === "ready" || phase === "checking") return null;
@@ -206,7 +215,7 @@ export function SchemaGate() {
             </ul>
             <button
               type="button"
-              onClick={() => void finish()}
+              onClick={finish}
               className="mt-5 w-full rounded-xl bg-[var(--ux-accent)] px-4 py-2.5 text-sm font-medium text-white"
             >
               继续使用
