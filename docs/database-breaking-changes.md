@@ -67,6 +67,7 @@
 | 设置恢复改为合并 | **采纳** | 按顶层键合并：备份有的键以备份为准，备份没有的键保留当前值。覆盖前把当前设置存为 `app_settings_prev` |
 | 设置解析失败不写回默认值 | **采纳** | 原 `get_settings()` 反序列化失败时静默返回 `AppSettings::default()`，而启动时立刻 `save_settings` 写回——将来任何字段漏了 `#[serde(default)]` 就会一键清空设置。改用 `get_settings_checked()`，失败时只用于界面展示 |
 | 校验备份文件自身的 `user_version` | **采纳** | 高于本程序就拒绝并提示更新；低于本程序的旧备份**必须放行**。只看当前库版本拦不住「新备份导进旧程序」——`import_from` 用显式列名 INSERT，新列会被静默丢掉。云端拉取走同一套校验 |
+| 恢复旧备份时把备份里的目录/正文缓存一并灌回来 | **否决** | 2026-12-24 20:23 用户决定：「无所谓，用户可以自己换源，保证我们的 app 正确就行」。v0.1.7 及更早的备份是整库快照、含 `chapters` 与 `chapter_cache`，但 `import_from` 不读它们，**恢复后目录为空是既定行为**，不做兼容分支。详见 3.6 |
 | 拒绝空备份（books/sources 行数为 0 就报错） | **否决** | 用户原话：「不要拒绝空备份」 |
 
 ### 3.2 库比程序新（旧程序打开新库）
@@ -134,6 +135,58 @@
 | 删书源不替用户拦 | **采纳** | 云端删了就删，删完把失去书源的书名记进 `orphaned_books` 告知用户 |
 | 不替用户凭空补书源 | **采纳** | 云端备份里的书指向本地没有的书源时，跳过这本书并记进 `books_skipped` |
 
+### 3.6 首次安装 + 恢复旧备份（回归用户）
+
+回归用户（卸载重装、换设备、很久没开）的典型路径：**装最新版 → 全新库 → 从几个月前的旧备份恢复**。
+这条路径不走迁移链，但必须保证不出错。
+
+#### 全新库直接是最新结构
+
+`init()`（`db.rs:519`）建完全部表后，若 `had_tables == false` 就直接写
+`PRAGMA user_version = DB_SCHEMA_VERSION`，**整条迁移链一次都不跑**。
+全新库与升级库结构逐字节一致，由 `fresh_and_migrated_schemas_match` 守住。
+
+#### 三道守卫在这个场景下全部放行，且必须放行
+
+| 守卫 | 首次安装(v5) + 旧备份 | 结果 |
+|---|---|---|
+| 本地 `db_version > DB_SCHEMA_VERSION` | `5 > 5` = 否 | 放行 |
+| 本地 `db_version < DB_SCHEMA_VERSION` | `5 < 5` = 否 | 放行 |
+| 备份 `bak.user_version > DB_SCHEMA_VERSION` | v0.1.1–v0.1.8 **从不写 `user_version`**，恒为 0 | 放行 |
+
+#### 导入是纯数据投影，不动结构
+
+`import_from` 只做 `DELETE` + 按列名 `INSERT`：备份缺的列用 `COALESCE` 或常量补齐
+（`last_read_at` → `0`，`group_name` → `''`）。**全程不建表、不删表、不写 `user_version`**。
+所以旧备份永远不会把本地库拖回旧结构，也不会触发迁移。
+
+已用 v0.1.1 结构的备份实测恢复到 v5 全新库，全程无报错：
+
+| 断言 | 结果 |
+|---|---|
+| 备份 `user_version` = 0，本地仍为 5 | ✅ 未被覆盖 |
+| 备份 `books` 缺 `last_read_at` | ✅ 补 0 |
+| 阅读进度（章节序号 / 页 / 滚动 / 目录同步时间） | ✅ 原样保留 |
+| 本地 `backup_state` | ✅ 不被备份覆盖 |
+| 本地表集合 | ✅ 无 `chapters` 残留 |
+| 备份里的 `chapters` / `chapter_cache` | ⚠️ 不导入，见下 |
+
+#### 已知行为：旧备份里的目录和正文缓存不恢复
+
+- v0.1.7 及更早的 `export_to` 是纯 `VACUUM INTO` 整库快照，**备份里有 `chapters` 目录和 `chapter_cache` 正文缓存**；
+  当时的 `import_from` 也确实会 `INSERT INTO chapters ... FROM bak.chapters` 把它们恢复回来。
+- 当前 `import_from` 不读 `bak.chapters` / `bak.chapter_lists` / `bak.chapter_cache`，恢复后目录为空。
+- v0.1.8 起 `export_to` 主动 `DELETE FROM chapter_lists / chapter_cache / cache_jobs`，新备份本来就不含目录——
+  但**回归用户手里拿的恰恰是 v0.1.7 及更早的旧备份**。
+- 同理，v0.1.8 从旧库升级来的实例若残留 `chapters` 表，`VACUUM INTO` 会把它带进备份（`export_to` 只 `DELETE` 三张表、
+  没 `DROP chapters`），一样被忽略。
+
+**这是明确接受的行为，不做兼容分支。** 用户 2026-12-24 20:23 决定：「无所谓，用户可以自己换源，
+保证我们的 app 正确就行」。恢复后书架、书源、进度、设置全部回来，目录需联网刷新或换源重新获取。
+
+界面已如实告知，不静默：恢复成功 toast 写明「书源、书架与设置已还原；目录与正文缓存需重新刷新」，
+确认弹窗也写明「目录与正文缓存不会恢复，需联网刷新」。
+
 ---
 
 ## 四、当前实现地图
@@ -160,6 +213,9 @@
    未 checkpoint 的写入留在 `boobox.db-wal` 里，只拷主文件会丢这部分。
    正确做法：`sqlite3.connect('file:...?mode=ro', uri=True).backup(dst)`，或连 `-wal` / `-shm` 一起拷。
    程序自己的备份走 `VACUUM INTO`，不受影响。
+4. **从 v0.1.7 及更早的备份恢复后，目录和正文缓存是空的。** 那些备份里其实带着 `chapters` 与
+   `chapter_cache`，但 `import_from` 不读它们。这是明确接受的取舍（用户可自行换源），
+   **不要再提「把旧备份的目录灌回来」这个方案**，见 3.6。
 
 ---
 
