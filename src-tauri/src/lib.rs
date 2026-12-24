@@ -1748,6 +1748,18 @@ async fn refresh_catalog(
     force: bool,
     progress: Option<tauri::ipc::Channel<ShelfRefreshEvent>>,
 ) -> Result<ShelfRefreshResult, String> {
+    // 批量更新只处理已通过校验的书源；未检测或校验失败的书源保持原样。
+    let verified: HashSet<String> = state
+        .db
+        .list_sources()?
+        .into_iter()
+        .filter(|source| source.test_ok == Some(true))
+        .map(|source| source.id)
+        .collect();
+    let books: Vec<Book> = books
+        .into_iter()
+        .filter(|book| verified.contains(&book.source_id))
+        .collect();
     let total = books.len();
     let started = Instant::now();
     CATALOG_REFRESH_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);

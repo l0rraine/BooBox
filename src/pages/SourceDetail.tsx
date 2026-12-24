@@ -313,6 +313,11 @@ export function SourceDetailPage() {
 
   const runBatchRefresh = async () => {
     if (!source || selectedBookIds.size === 0) return;
+    const verified = (sources.find((s) => s.id === source.id)?.testOk ?? source.testOk) === true;
+    if (!verified) {
+      toast.info("书源尚未通过校验", "请先完成书源校验，再批量更新目录");
+      return;
+    }
     const bookIds = [...selectedBookIds];
     const handle = enqueueBackgroundTask<ShelfRefreshResult>({
       kind: "catalog",

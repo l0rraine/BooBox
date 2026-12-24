@@ -211,9 +211,19 @@ export function BookshelfPage() {
         return;
       }
       const scopeText = scope === "all" ? "全部" : `分类「${group}」`;
-      const targetBooks = scope === "all" ? books : visible;
-      if (targetBooks.length === 0) {
+      const candidates = scope === "all" ? books : visible;
+      if (candidates.length === 0) {
         toast.info(scope === "all" ? "书架是空的" : `${scopeText}里还没有书`, "先添加几本书再更新");
+        return;
+      }
+      // 未通过校验的书源不参与批量更新
+      const targetBooks = candidates.filter((book) => sourcePassedById.get(book.sourceId) === true);
+      const unverifiedCount = candidates.length - targetBooks.length;
+      if (targetBooks.length === 0) {
+        toast.info(
+          scope === "all" ? "没有可更新的书" : `${scopeText}没有可更新的书`,
+          "书源尚未通过校验，请先在书源页完成校验",
+        );
         return;
       }
       const targetIds = targetBooks.map((book) => book.id);
@@ -271,9 +281,7 @@ export function BookshelfPage() {
             scope === "all" ? "正在更新全部书籍" : `正在更新${scopeText}`,
             "同一站点的书籍会排队更新",
           );
-          const res = scope === "all"
-            ? await api.refreshShelf(true, onProgress)
-            : await api.refreshBooks(targetIds, true, onProgress);
+          const res = await api.refreshBooks(targetIds, true, onProgress);
           if (ctx.cancelled) return res;
           if (res.failed.length > 0) {
             toast.error(
@@ -293,7 +301,7 @@ export function BookshelfPage() {
           } else {
             toast.success(
               scope === "all" ? `已更新全部 ${res.refreshed} 本` : `已更新${scopeText} ${res.refreshed} 本`,
-              `共 ${res.total} 本 · ${(res.ms / 1000).toFixed(1)}s`,
+              `共 ${res.total} 本${unverifiedCount > 0 ? ` · 跳过 ${unverifiedCount} 本未通过校验书源` : ""} · ${(res.ms / 1000).toFixed(1)}s`,
             );
           }
           await refreshBookshelf();
@@ -308,7 +316,7 @@ export function BookshelfPage() {
       await handle.done;
       finishShelfUpdate();
     },
-    [books, visible, group, refreshBookshelf],
+    [books, visible, group, refreshBookshelf, sourcePassedById],
   );
 
   const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
