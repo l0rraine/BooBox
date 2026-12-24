@@ -1,7 +1,18 @@
 import { correctReading, loadReadings, type ReadingRule } from "./pronunciation";
 import { invoke } from "@tauri-apps/api/core";
-import type { TtsModelParams } from "./types";
+import type { AppSettings, TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
+
+/**
+ * 取某个朗读引擎自己的语速倍率（0.5–2.0，缺省 1）。
+ * 每个引擎的语速独立保存，切换引擎不会互相影响。
+ */
+export function ttsSpeedFor(settings: Pick<AppSettings, "ttsSpeeds">, provider: string): number {
+  const speed = settings.ttsSpeeds?.[provider];
+  return typeof speed === "number" && Number.isFinite(speed)
+    ? Math.min(2, Math.max(0.5, speed))
+    : 1;
+}
 
 /** 朗读引擎配置（来自 AppSettings） */
 export interface TtsConfig {

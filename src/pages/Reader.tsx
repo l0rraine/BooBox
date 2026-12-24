@@ -44,7 +44,7 @@ import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
-import { buildSpeakItems, createTtsPlayer, type TtsPlayerLike } from "@/lib/tts";
+import { buildSpeakItems, createTtsPlayer, ttsSpeedFor, type TtsPlayerLike } from "@/lib/tts";
 
 import {
   cssFamilyOf,
@@ -1146,7 +1146,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
     const cfg = {
       provider,
       voice: provider === "system" ? "" : s.ttsVoice,
-      speed: s.ttsSpeed ?? 1,
+      speed: ttsSpeedFor(s, provider),
       pitch: s.ttsPitch ?? 1,
       apiKey: s.ttsMimoKey,
       style: s.ttsStyle,
@@ -1756,7 +1756,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
                         ? "系统 TTS"
                         : "本地朗读"}
                 {" · "}
-                {speedLabel(settings.ttsProvider, settings.ttsSpeed ?? 1)}
+                {speedLabel(settings.ttsProvider, ttsSpeedFor(settings, settings.ttsProvider))}
               </p>
             </div>
             <button

@@ -406,8 +406,10 @@ export interface AppSettings {
   ttsProvider: string;
   /** 音色（本地模型自带音色 / 参考音频文件名 / 在线预置音色名） */
   ttsVoice: string;
-  /** 语速倍率 0.5–2.0 */
+  /** 语速倍率 0.5–2.0（旧版全局字段，仅兼容旧数据；新逻辑按引擎存 ttsSpeeds） */
   ttsSpeed: number;
+  /** 按引擎独立的语速倍率（provider → speed 0.5–2.0），缺省 1 */
+  ttsSpeeds?: Record<string, number>;
   /** 在线 MiMo 的 API Key */
   ttsMimoKey: string;
   /** 在线风格指令 */

@@ -438,7 +438,22 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         s.tts_provider = "system".into();
     }
     s.tts_pitch = s.tts_pitch.clamp(0.5, 2.0);
-    s.tts_speed = s.tts_speed.clamp(0.5, 2.0);
+    // 旧版只有一个全局语速 tts_speed：升级时迁移到当前引擎名下，之后各引擎独立调节。
+    if s.tts_speed.is_finite() {
+        let legacy = s.tts_speed.clamp(0.5, 2.0);
+        if (legacy - 1.0).abs() > 0.001 {
+            s.tts_speeds.entry(s.tts_provider.clone()).or_insert(legacy);
+        }
+    }
+    s.tts_speed = 1.0;
+    // 按引擎独立的语速：去掉空键、非有限值与越界值
+    s.tts_speeds.retain(|k, v| {
+        if k.trim().is_empty() || !v.is_finite() {
+            return false;
+        }
+        *v = v.clamp(0.5, 2.0);
+        true
+    });
     // 按引擎记住的音色：只保留非空键值
     s.tts_voices.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
     s.last_backup_at = s.last_backup_at.max(0);
@@ -2401,7 +2416,8 @@ fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::Pat
 
 fn read_backup_into_app(state: &AppState, path: &std::path::Path) -> Result<AppSettings, String> {
     state.db.import_from(path)?;
-    let next = state.db.get_settings();
+    let next = sanitize_settings(state.db.get_settings());
+    let _ = state.db.save_settings(&next);
     state.scheduler.apply_settings(&next);
     if let Ok(mut g) = state.settings.lock() {
         *g = next.clone();
@@ -3338,7 +3354,8 @@ pub fn run() {
             let db = Db::open(&data_dir.join("boobox.db"))
                 .map_err(|e| format!("无法初始化数据库: {}", e))?;
             repair_outdated_sources(&db);
-            let mut settings = db.get_settings();
+            let mut settings = sanitize_settings(db.get_settings());
+            let _ = db.save_settings(&settings);
             // 仅迁移旧版 Hojo 40M 的“生动”预设，避免覆盖其它参数组合。
             if let Some(p) = settings.tts_model_params.get_mut("hojo40") {
                 if (p.temperature - 0.93).abs() < 0.0001 && (p.top_p - 0.97).abs() < 0.0001 {

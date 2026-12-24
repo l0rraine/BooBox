@@ -90,6 +90,7 @@ export const defaultSettings: AppSettings = {
   ttsProvider: "system",
   ttsVoice: "",
   ttsSpeed: 1,
+  ttsSpeeds: {},
   ttsMimoKey: "",
   ttsStyle: "",
   ttsHighlight: true,

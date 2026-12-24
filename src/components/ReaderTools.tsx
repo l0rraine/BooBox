@@ -7,7 +7,7 @@ import { ReadingRules } from "./ReadingRules";
 import { copyText } from "@/lib/copyText";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import { ttsInfo, type TtsModelInfo } from "@/lib/tts";
+import { ttsInfo, ttsSpeedFor, type TtsModelInfo } from "@/lib/tts";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 
 const actions = ["下一页","上一页","菜单","上一章","下一章","目录","朗读","朗读设置","排版","无操作"];
@@ -64,7 +64,12 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
     if(delta<0 || delta+item.offsetWidth>list.clientWidth) list.scrollLeft+=delta-(list.clientWidth-item.offsetWidth)/2;
   },[provider,models]);
   const [pitch,setPitch] = useState(s.ttsPitch ?? 1);
-  const [speed, adjust] = useState(s.ttsSpeed ?? 1);
+  const [speeds, setSpeeds] = useState<Record<string, number>>(() => ({
+    ...(s.ttsSpeeds ?? {}),
+    [provider]: ttsSpeedFor(s, provider),
+  }));
+  const speed = speeds[provider] ?? 1;
+  const adjust = (value: number) => setSpeeds(old => ({ ...old, [provider]: value }));
   useEffect(() => {
     void ttsInfo().then(info => setModels(info.models)).catch(() => toast.error("无法读取朗读方式"));
     if (systemTtsAvailable()) void waitSystemTtsInfo(10000).then(setSys).catch(() => {});
@@ -80,7 +85,7 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
   async function apply() {
     try {
-      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeed:speed,ttsPitch:pitch,ttsVoices:{...picks,[provider]:selected}});
+      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeeds:{...speeds,[provider]:speed},ttsPitch:pitch,ttsVoices:{...picks,[provider]:selected}});
       close(); start();
     } catch { toast.error("保存朗读设置失败"); }
   }

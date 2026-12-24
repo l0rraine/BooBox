@@ -617,9 +617,12 @@ pub struct AppSettings {
     /// 音色：本地模型是模型自带音色 / 参考音频文件名，在线是预置音色名
     #[serde(default)]
     pub tts_voice: String,
-    /// 语速倍率（0.5–2.0）
+    /// 旧版全局语速倍率（0.5–2.0）：只用于迁移到按引擎独立的 tts_speeds，运行时不再读取
     #[serde(default = "default_tts_speed")]
     pub tts_speed: f64,
+    /// 按引擎独立的语速倍率（provider → speed 0.5–2.0），缺省 1
+    #[serde(default)]
+    pub tts_speeds: std::collections::BTreeMap<String, f64>,
     /// 在线 MiMo 的 API Key
     #[serde(default)]
     pub tts_mimo_key: String,
@@ -769,6 +772,7 @@ impl Default for AppSettings {
             tts_provider: default_tts_provider(),
             tts_voice: String::new(),
             tts_speed: 1.0,
+            tts_speeds: Default::default(),
             tts_mimo_key: String::new(),
             tts_style: String::new(),
             tts_highlight: true,

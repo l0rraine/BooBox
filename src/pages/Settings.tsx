@@ -42,8 +42,8 @@ import { Switch } from "@/components/ui/controls";
 import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
-import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
+import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
+import { TTS_PARAMS_DEFAULT, type AppSettings, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -401,6 +401,7 @@ function TtsSection() {
   }, [refreshInfo, sysAvail]);
 
   const provider = settings.ttsProvider || "system";
+  const currentSpeed = ttsSpeedFor(settings, provider);
   const models = info?.models ?? [];
   const currentModel = models.find((m) => m.id === provider);
 
@@ -438,7 +439,7 @@ function TtsSection() {
   const cfgOf = (voiceOverride?: string) => ({
     provider,
     voice: provider === SYSTEM_TTS_ID ? "" : voiceOverride ?? settings.ttsVoice ?? "",
-    speed: settings.ttsSpeed ?? 1,
+    speed: ttsSpeedFor(settings, provider),
     pitch: settings.ttsPitch ?? 1,
     apiKey: mimoKey.trim(),
     style: mimoStyle.trim(),
@@ -557,9 +558,14 @@ function TtsSection() {
     : provider === "mimo" && !mimoKey.trim() ? "请先填写 MiMo 密钥。"
     : provider === SYSTEM_TTS_ID && !sysInfo?.ready ? "正在等待系统语音服务就绪。"
     : "";
-  const savePlayback = (patch: {ttsSpeed?: number; ttsPitch?: number}) => {
+  const savePlayback = (patch: {speed?: number; ttsPitch?: number}) => {
     stopAudition();
-    void persistSettings(patch).catch(e => toast.error("保存失败", cleanError(e)));
+    const next: Partial<AppSettings> = {};
+    if (patch.speed !== undefined) {
+      next.ttsSpeeds = { ...(settings.ttsSpeeds ?? {}), [provider]: patch.speed };
+    }
+    if (patch.ttsPitch !== undefined) next.ttsPitch = patch.ttsPitch;
+    void persistSettings(next).catch(e => toast.error("保存失败", cleanError(e)));
   };
 
   return (
@@ -704,13 +710,13 @@ function TtsSection() {
           </button>}
 
           <div className="space-y-4 border-t border-[var(--ux-line)] p-4 sm:p-5">
-            <SpeechSpeed provider={provider} value={settings.ttsSpeed ?? 1} onChange={ttsSpeed => savePlayback({ttsSpeed})}/>
+            <SpeechSpeed provider={provider} value={currentSpeed} onChange={speed => savePlayback({speed})}/>
             {provider === SYSTEM_TTS_ID && (
               <SpeechPitch value={settings.ttsPitch ?? 1} onChange={ttsPitch => savePlayback({ttsPitch})}/>
             )}
-            {((settings.ttsSpeed ?? 1) !== 1 || (provider === SYSTEM_TTS_ID && (settings.ttsPitch ?? 1) !== 1)) &&
+            {(currentSpeed !== 1 || (provider === SYSTEM_TTS_ID && (settings.ttsPitch ?? 1) !== 1)) &&
               <button type="button" className="text-xs font-medium text-[var(--ux-accent)]"
-                onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {ttsSpeed:1, ttsPitch:1} : {ttsSpeed:1})}>
+                onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {speed:1, ttsPitch:1} : {speed:1})}>
                 {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
               </button>}
             {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
