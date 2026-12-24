@@ -1487,6 +1487,17 @@ impl Db {
                         return Err(format!("备份文件缺少数据表 {}，不是有效的 BooBox 备份", table));
                     }
                 }
+                // 备份自身的结构版本：高于本程序说明它由更新版本导出，硬导会静默丢掉新列、
+                // 甚至按新语义写坏数据。低于本程序是正常情况（旧备份），必须放行。
+                let backup_version: i64 = conn
+                    .query_row("PRAGMA bak.user_version", [], |r| r.get(0))
+                    .map_err(|e| format!("读取备份结构版本失败: {}", e))?;
+                if backup_version > DB_SCHEMA_VERSION {
+                    return Err(format!(
+                        "备份文件由更新版本的栖页导出（结构版本 {}，本程序支持 {}）。请先更新程序，再导入备份。",
+                        backup_version, DB_SCHEMA_VERSION
+                    ));
+                }
                 Ok(())
             })();
             if let Err(e) = check {
@@ -2073,4 +2084,189 @@ mod tests {
         assert!(db.get_cached_content(&book.id, 1).unwrap().is_none());
         assert_eq!(db.get_cache_job(&book.id).unwrap().unwrap().status, "cancelled");
     }
+
+    /// 读出库里的表与列（忽略 sqlite_ 内部表），用于对比两条建库路径的结构。
+    fn dump_schema(conn: &Connection) -> Vec<(String, Vec<String>)> {
+        let mut tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        tables.sort();
+        tables
+            .into_iter()
+            .map(|table| {
+                let mut cols: Vec<String> = {
+                    let mut stmt = conn.prepare(&format!("PRAGMA table_info('{table}')")).unwrap();
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+                    rows.map(|r| r.unwrap()).collect()
+                };
+                cols.sort();
+                (table, cols)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn migration_chain_covers_every_version_without_gaps() {
+        // 改了库结构却忘了写迁移，编译和现有测试都发现不了——只有用户真机跑迁移时才炸。
+        // 这个测试把「必须写进代码」变成 CI 可验证：缺一级就红。
+        for v in 0..DB_SCHEMA_VERSION {
+            assert!(
+                MIGRATIONS.iter().any(|m| m.from == v),
+                "迁移链缺少 v{v} → v{} 的步骤：改了库结构就必须补迁移",
+                v + 1
+            );
+        }
+        for step in MIGRATIONS {
+            assert!(
+                step.from < DB_SCHEMA_VERSION,
+                "步骤 v{} → v{} 超出了 DB_SCHEMA_VERSION={}：要么把版本号补上，要么删掉这个步骤",
+                step.from,
+                step.from + 1,
+                DB_SCHEMA_VERSION
+            );
+        }
+        let mut froms: Vec<i64> = MIGRATIONS.iter().map(|m| m.from).collect();
+        froms.sort();
+        froms.dedup();
+        assert_eq!(froms.len(), MIGRATIONS.len(), "迁移链里有重复的 from");
+    }
+
+    #[test]
+    fn fresh_and_migrated_schemas_match() {
+        // 全新库直接标记为最新版本、从不走迁移链；升级库靠迁移链补结构。
+        // 两条路径必须得到同一套表和列，否则新装用户和升级用户会看到不同的结构。
+        const LEGACY_TABLES: &[&str] = &["chapters"];
+
+        let path = std::env::temp_dir().join(format!("boobox-schema-match-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE books (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    author TEXT NOT NULL DEFAULT '',
+                    cover TEXT NOT NULL DEFAULT '',
+                    intro TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    word_count TEXT NOT NULL DEFAULT '',
+                    last_chapter TEXT NOT NULL DEFAULT '',
+                    toc_url TEXT NOT NULL DEFAULT '',
+                    total_chapters INTEGER NOT NULL DEFAULT 0,
+                    current_chapter_idx INTEGER NOT NULL DEFAULT -1,
+                    current_chapter_title TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(source_id, url)
+                );
+                CREATE TABLE chapters (
+                    book_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    PRIMARY KEY (book_id, idx)
+                );
+                INSERT INTO books (id, source_id, url, name, created_at, updated_at)
+                    VALUES ('b1', 's1', 'https://example.com/book/1', '书', 1, 1);
+                INSERT INTO chapters (book_id, idx, title, url) VALUES
+                    ('b1', 0, '第1章', 'https://example.com/book/1/0.html');
+                "#,
+            )
+            .unwrap();
+        }
+
+        let migrated = Db::open(&path).unwrap();
+        assert!(migrated.schema_status().unwrap().migration_pending, "手工构造的旧库应处于待迁移状态");
+        migrated.migrate_schema().unwrap();
+
+        let fresh = Db::open_memory().unwrap();
+        assert_eq!(fresh.db_version().unwrap(), DB_SCHEMA_VERSION);
+        assert_eq!(migrated.db_version().unwrap(), DB_SCHEMA_VERSION);
+
+        let migrated_schema = {
+            let conn = migrated.conn.lock().unwrap();
+            dump_schema(&conn)
+        };
+        let fresh_schema = {
+            let conn = fresh.conn.lock().unwrap();
+            dump_schema(&conn)
+        };
+
+        for (table, cols) in &fresh_schema {
+            let found = migrated_schema.iter().find(|(t, _)| t == table);
+            assert!(
+                found.is_some(),
+                "新装库有表 {table}，旧库升级后却没有：init() 建了表但迁移链没补，升级用户会缺这张表"
+            );
+            assert_eq!(&found.unwrap().1, cols, "表 {table} 的列在两条路径上不一致");
+        }
+        for (table, _) in &migrated_schema {
+            if fresh_schema.iter().any(|(t, _)| t == table) {
+                continue;
+            }
+            assert!(
+                LEGACY_TABLES.contains(&table.as_str()),
+                "升级库多出表 {table}，新装库却没有：迁移建了表但 init() 忘了建，新装用户会缺这张表"
+            );
+        }
+
+        // 迁移必须真的把目录搬过去。
+        assert_eq!(migrated.overview().unwrap().chapters, 1);
+        assert_eq!(migrated.get_chapters("b1").unwrap().len(), 1);
+
+        drop(migrated);
+        drop(fresh);
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
+    }
+
+    #[test]
+    fn backup_from_newer_version_is_refused() {
+        let db = Db::open_memory().unwrap();
+        let path = std::env::temp_dir().join(format!("boobox-newer-backup-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 CREATE TABLE sources (id TEXT PRIMARY KEY, name TEXT, url TEXT, enabled INTEGER,
+                                       rule_json TEXT, report_json TEXT, raw_json TEXT,
+                                       created_at INTEGER, updated_at INTEGER, test_ok INTEGER, test_msg TEXT);
+                 CREATE TABLE books (id TEXT PRIMARY KEY, source_id TEXT, url TEXT, name TEXT,
+                                     created_at INTEGER, updated_at INTEGER);
+                 INSERT INTO books (id, source_id, url, name, created_at, updated_at)
+                     VALUES ('b9', 's', 'u', '新版导出的书', 1, 1);",
+                DB_SCHEMA_VERSION + 1
+            ))
+            .unwrap();
+        }
+
+        // 当前库是最新版，拦不住；必须由备份自身的版本拦住。
+        assert_eq!(db.db_version().unwrap(), DB_SCHEMA_VERSION);
+        let err = db.import_from(&path).err().expect("高版本备份必须被拒绝");
+        assert!(err.contains("更新程序"), "应提示用户更新: {err}");
+
+        // 当前库一个字节都不能变。
+        {
+            let conn = db.conn.lock().unwrap();
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 0, "被拒绝的导入不得写入任何数据");
+        }
+        assert!(db.list_books().unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
+    }
+
 }
