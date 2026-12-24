@@ -15,6 +15,7 @@ import {
 } from "react-router-dom";
 import { AlertTriangle, RotateCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { SchemaGate } from "@/components/SchemaGate";
 import { ToastViewport } from "@/components/Toast";
 import { BookshelfPage } from "@/pages/Bookshelf";
 import { SearchPage } from "@/pages/Search";
@@ -188,6 +189,7 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <HashRouter>
+        <SchemaGate />
         <AndroidBackBridge />
         <ReadingSessions />
         <Routes>
