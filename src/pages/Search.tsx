@@ -65,7 +65,6 @@ export function SearchPage() {
   const { keyword, lastQuery, loading, items, timings, completed, total, retrying, error } = useSearchSession();
   const forced = !!lastQuery;
   const pendingVerification = timings.filter(t => t.needsVerification);
-  const [showHistory, setShowHistory] = useState(false);
   const [history, setHistory] = useState<string[]>(() => loadHistory());
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [historyManaging, setHistoryManaging] = useState(false);
@@ -411,12 +410,8 @@ export function SearchPage() {
         </div>
       </div>
 
-      {/* 输入为空：搜索历史 */}
-      {!q && history.length > 0 && !showHistory && (
-        <button type="button" className="inline-flex items-center gap-2 py-2 text-xs text-[var(--ux-ink-2)]"
-          onClick={() => setShowHistory(true)}><Clock size={14}/>查看搜索历史</button>
-      )}
-      {!q && showHistory && (
+      {/* 输入为空：搜索历史默认展开 */}
+      {!q && (
         <div>
           {history.length === 0 ? (
             <div className="paper-card flex flex-col items-center px-6 py-12 text-center">
