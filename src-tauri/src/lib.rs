@@ -115,62 +115,68 @@ fn filter_exact_search_items(
     })
 }
 
-fn merge_unique_search_items(items: &mut Vec<SearchItem>, extra: Vec<SearchItem>) {
-    for item in extra {
-        if !items
-            .iter()
-            .any(|existing| existing.book_url.trim() == item.book_url.trim())
-        {
-            items.push(item);
-        }
+/// 番茄同一个书名最多返回的条数。
+const FANQIE_SAME_NAME_LIMIT: usize = 3;
+
+/// 同一本书的判定键：优先用番茄 bookId，URL 里没有 ID 时退回完整链接。
+fn fanqie_search_item_key(item: &SearchItem) -> String {
+    match fanqie_app::book_id_from_url(&item.book_url) {
+        Some(book_id) => format!("book:{book_id}"),
+        None => format!("url:{}", item.book_url.trim()),
     }
 }
 
-/// 单个番茄书源的搜索结果上限：普通书源只保留同名结果，番茄的 App 搜索是
-/// 模糊结果，不限制会把页面刷成几十条无关书目。
-const FANQIE_SEARCH_LIMIT: usize = 10;
-
-fn limit_fanqie_search_items(items: Vec<SearchItem>, keyword: &str) -> Vec<SearchItem> {
-    if items.len() <= FANQIE_SEARCH_LIMIT {
-        return items;
-    }
-    let keyword = keyword.trim();
-    let mut exact = Vec::new();
-    let mut rest = Vec::new();
-    for item in items {
-        if item.name.trim() == keyword {
-            exact.push(item);
-        } else {
-            rest.push(item);
-        }
-    }
-    // 同名结果优先保留，其余按原顺序补足
-    exact.extend(rest);
-    exact.truncate(FANQIE_SEARCH_LIMIT);
-    exact
-}
-
-/// 番茄网页与 App 可能用不同书名索引同一本书。保持原书源搜索的完整书名
-/// 过滤，再并入 App 搜索的条目（不按书名过滤），让两种名字都能搜到。
-async fn merge_fanqie_app_search(
-    fanqie: &fanqie_app::Manager,
-    source: &SourceRecord,
+/// 番茄书源搜索统一收口（网页结果在前、App 结果在后）：
+/// - 只保留书名与关键词完全相同的条目；
+/// - 同一本书（bookId 相同）只返回一条，网页端结果优先；
+/// - 同一个书名最多返回 `FANQIE_SAME_NAME_LIMIT` 条。
+fn finalize_fanqie_search_items(
+    web: Vec<SearchItem>,
+    app: Vec<SearchItem>,
     keyword: &str,
-    result: Result<Vec<SearchItem>, String>,
+) -> Vec<SearchItem> {
+    let keyword = keyword.trim();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut per_name: HashMap<String, usize> = HashMap::new();
+    for item in web.into_iter().chain(app) {
+        let name = item.name.trim();
+        if name != keyword {
+            continue;
+        }
+        let key = fanqie_search_item_key(&item);
+        if !seen.insert(key) {
+            continue;
+        }
+        let count = per_name.entry(name.to_string()).or_insert(0);
+        if *count >= FANQIE_SAME_NAME_LIMIT {
+            continue;
+        }
+        *count += 1;
+        out.push(item);
+    }
+    out
+}
+
+/// 番茄有网页与 App 两个客户端，同一 bookId 的书在两端可能显示不同书名。
+/// 搜索时两个地方都查，但两边都只认与关键词同名的条目：只要有一端匹配上，
+/// 这本书就返回一条（同一 bookId 去重，网页端优先）；两端都匹配不上就是没有。
+fn merge_fanqie_search_results(
+    web: Result<Vec<SearchItem>, String>,
+    app: Result<Vec<SearchItem>, String>,
+    keyword: &str,
 ) -> Result<Vec<SearchItem>, String> {
-    let extra = fanqie.search_items(source, keyword).await;
-    match (result, extra) {
-        (Ok(mut items), Ok(extra)) => {
-            merge_unique_search_items(&mut items, extra);
-            Ok(limit_fanqie_search_items(items, keyword))
-        }
-        (Ok(items), Err(error)) => {
+    let web = filter_exact_search_items(web, keyword);
+    let app = app.and_then(|items| filter_exact_search_items(Ok(items), keyword));
+    match (web, app) {
+        (Ok(web), Ok(app)) => Ok(finalize_fanqie_search_items(web, app, keyword)),
+        (Ok(web), Err(error)) => {
             eprintln!("番茄 App 搜索补充失败: {error}");
-            Ok(limit_fanqie_search_items(items, keyword))
+            Ok(finalize_fanqie_search_items(web, Vec::new(), keyword))
         }
-        (Err(error), Ok(extra)) if !extra.is_empty() => {
+        (Err(error), Ok(app)) if !app.is_empty() => {
             eprintln!("番茄原搜索失败，使用 App 搜索结果: {error}");
-            Ok(limit_fanqie_search_items(extra, keyword))
+            Ok(finalize_fanqie_search_items(Vec::new(), app, keyword))
         }
         (Err(error), Ok(_)) => Err(error),
         (Err(error), Err(app_error)) => {
@@ -178,6 +184,16 @@ async fn merge_fanqie_app_search(
             Err(error)
         }
     }
+}
+
+async fn merge_fanqie_app_search(
+    fanqie: &fanqie_app::Manager,
+    source: &SourceRecord,
+    keyword: &str,
+    result: Result<Vec<SearchItem>, String>,
+) -> Result<Vec<SearchItem>, String> {
+    let app = fanqie.search_items(source, keyword).await;
+    merge_fanqie_search_results(result, app, keyword)
 }
 
 #[derive(Clone)]
@@ -2901,11 +2917,11 @@ fn automatic_backup_is_due_at_most_once_per_day() {
 }
 
 #[test]
-fn fanqie_app_search_items_are_merged_without_exact_name_filter() {
+fn fanqie_search_merges_both_clients_by_book_id_with_exact_titles_only() {
     let item = |id: &str, name: &str| SearchItem {
         source_id: "s".into(),
         source_name: "番茄小说".into(),
-        book_url: format!("https://fanqienovel.com/api/book/info?bookId={id}"),
+        book_url: format!("https://fanqienovel.com/page/{id}"),
         name: name.into(),
         author: String::new(),
         cover: String::new(),
@@ -2914,31 +2930,33 @@ fn fanqie_app_search_items_are_merged_without_exact_name_filter() {
         last_chapter: String::new(),
         intro: String::new(),
     };
-    let exact = filter_exact_search_items(
+    // 网页端：1、3 同名；2 是另一个书名（不匹配）。
+    // App 端：1 是同一本书的重复项；2 在 App 端书名与关键词相同（保留）；
+    // 4 是模糊结果（丢弃）。
+    let merged = merge_fanqie_search_results(
         Ok(vec![
             item("1", "十日终焉"),
             item("2", "十日终焉：虚妄者"),
+            item("3", "十日终焉"),
+        ]),
+        Ok(vec![
+            item("1", "十日终焉"),
+            item("2", "十日终焉"),
+            item("4", "我是伪人惊悚世界唯一预言家"),
         ]),
         "十日终焉",
     )
     .unwrap();
-    assert_eq!(exact.len(), 1);
-    let mut merged = exact;
-    merge_unique_search_items(
-        &mut merged,
-        vec![
-            item("1", "十日终焉"),
-            item("2", "十日终焉：虚妄者"),
-            item("3", "我是伪人惊悚世界唯一预言家"),
-        ],
-    );
-    assert_eq!(merged.len(), 3);
-    assert!(merged.iter().any(|entry| entry.name == "十日终焉：虚妄者"));
-    assert!(merged.iter().any(|entry| entry.name == "我是伪人惊悚世界唯一预言家"));
+    let ids: Vec<_> = merged
+        .iter()
+        .map(|entry| entry.book_url.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["1", "3", "2"]);
+    assert!(merged.iter().all(|entry| entry.name == "十日终焉"));
 }
 
 #[test]
-fn fanqie_search_results_are_capped_with_exact_names_kept_first() {
+fn fanqie_search_caps_same_title_at_three() {
     let item = |id: &str, name: &str| SearchItem {
         source_id: "s".into(),
         source_name: "番茄小说".into(),
@@ -2951,14 +2969,67 @@ fn fanqie_search_results_are_capped_with_exact_names_kept_first() {
         last_chapter: String::new(),
         intro: String::new(),
     };
-    let mut items: Vec<_> = (0..12)
-        .map(|i| item(&i.to_string(), &format!("模糊结果{i}")))
+    let capped = merge_fanqie_search_results(
+        Ok(vec![
+            item("1", "十日终焉"),
+            item("2", "十日终焉"),
+            item("3", "十日终焉"),
+        ]),
+        Ok(vec![
+            item("1", "十日终焉"),
+            item("4", "十日终焉"),
+            item("5", "十日终焉"),
+        ]),
+        "十日终焉",
+    )
+    .unwrap();
+    assert_eq!(capped.len(), FANQIE_SAME_NAME_LIMIT);
+    let ids: Vec<_> = capped
+        .iter()
+        .map(|entry| entry.book_url.rsplit('=').next().unwrap())
         .collect();
-    items.push(item("99", "十日终焉"));
-    let capped = limit_fanqie_search_items(items, "十日终焉");
-    assert_eq!(capped.len(), FANQIE_SEARCH_LIMIT);
-    assert_eq!(capped[0].name, "十日终焉");
-    assert_eq!(capped[1].name, "模糊结果0");
+    assert_eq!(ids, vec!["1", "2", "3"]);
+}
+
+#[test]
+fn fanqie_search_app_fallback_drops_fuzzy_titles() {
+    let item = |id: &str, name: &str| SearchItem {
+        source_id: "s".into(),
+        source_name: "番茄小说".into(),
+        book_url: format!("https://fanqienovel.com/page/{id}"),
+        name: name.into(),
+        author: String::new(),
+        cover: String::new(),
+        kind: String::new(),
+        word_count: String::new(),
+        last_chapter: String::new(),
+        intro: String::new(),
+    };
+    // 网页端失败时，App 端只有模糊结果：保留原错误，不能把模糊结果当命中。
+    let err = merge_fanqie_search_results(
+        Err("网页失败".into()),
+        Ok(vec![item("1", "十日终焉：虚妄者")]),
+        "十日终焉",
+    )
+    .unwrap_err();
+    assert_eq!(err, "网页失败");
+    // App 端有同名结果时才作为兜底返回。
+    let fallback = merge_fanqie_search_results(
+        Err("网页失败".into()),
+        Ok(vec![item("1", "十日终焉：虚妄者"), item("2", "十日终焉")]),
+        "十日终焉",
+    )
+    .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].name, "十日终焉");
+    // 网页端成功、App 端失败时只保留网页端同名结果。
+    let web_only = merge_fanqie_search_results(
+        Ok(vec![item("1", "十日终焉"), item("2", "十日终焉：虚妄者")]),
+        Err("App 失败".into()),
+        "十日终焉",
+    )
+    .unwrap();
+    assert_eq!(web_only.len(), 1);
 }
 
 /// 上传备份到 WebDAV：同时写入带时间戳的文件与 latest 文件

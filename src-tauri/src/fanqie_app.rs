@@ -75,9 +75,9 @@ impl Manager {
         chapter_from_app(raw, &chapter.title)
     }
 
-    /// Search other titles for the same book through the Fanqie app index.
-    /// The website-facing catalog and the app can use different titles; the
-    /// caller merges these rows with the normal source search.
+    /// Search through the Fanqie app index. The app can show a different
+    /// title for the same book id than the website; the caller keeps only
+    /// exact-title rows from both clients and merges them by book id.
     pub async fn search_items(
         &self,
         source: &SourceRecord,
@@ -306,6 +306,13 @@ fn numeric_after(url: &url::Url, allowed_first: &[&str]) -> Option<String> {
                 && value.bytes().all(|b| b.is_ascii_digit())
         })
         .map(|(_, value)| value.into_owned())
+}
+
+/// Book id of a Fanqie book URL (`/page/{book_id}` or any URL carrying a
+/// `bookId` / `book_id` query parameter).
+pub(crate) fn book_id_from_url(book_url: &str) -> Option<String> {
+    let url = url::Url::parse(book_url).ok()?;
+    numeric_after(&url, &["page", "book"])
 }
 
 /// Parse the official Fanqie URLs kept by the existing book source:

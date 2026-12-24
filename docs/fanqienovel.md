@@ -48,7 +48,7 @@
 具体规则转换和脚本限制见 [source-rules.md](source-rules.md)。番茄相关的现有能力：
 
 - 搜索模板支持 `{{(page-1)*10}}` 这类只含 `page`、整数和 `+ - *` 的运算，以及 `chapterListWithVolume[*][*]` 这类嵌套 JSON 数组展开。
-- 番茄书源的搜索除书源自己的搜索地址外，还会用匿名设备签名调用 App 搜索 `/reading/bookapi/search/tab/v`（`tab_type=3`）。原搜索结果仍只保留完整同名条目，App 结果按 `bookId` 去重后并入、不按书名过滤，因此网页版和 App 版书名不同的同一本书都能搜到；App 搜索失败只记日志，不影响原书源的搜索结果。普通书源只有同名结果，番茄 App 搜索是模糊结果，因此单个番茄书源最终输出限制为 10 条（同名条目优先保留，其余按原顺序补足）。
+- 番茄书源的搜索除书源自己的搜索地址外，还会用匿名设备签名调用 App 搜索 `/reading/bookapi/search/tab/v`（`tab_type=3`）。番茄网页与 App 对同一 bookId 可能显示不同书名，因此两边都会检索、但两边都只认与关键词完全同名的条目：同一本书只要有一端同名就保留一条（按 bookId 去重，网页端结果优先），两端都不同名就不算命中；同一个书名最多返回 3 条。App 搜索失败只记日志，不影响原书源的搜索结果。
 - 能从 Legado 的 JS `loginUrl` 中静态提取 `java.startBrowserAwait("https://…")` 的字面量登录地址；不执行任意登录脚本。
 - 番茄网页正文由源脚本从 `window.__INITIAL_STATE__` 的 `reader.chapterData` 提取。站点有字体映射，解码后如果仍出现私用区字符（PUA）或映射失效，应视为解析异常，不能当正常正文展示或缓存。
 - 如果书源没有提供可提取的 `loginUrl`，番茄书源仍内置默认网页登录地址 `https://fanqienovel.com/main/writer/login`。
