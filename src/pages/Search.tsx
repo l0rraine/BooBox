@@ -149,8 +149,14 @@ export function SearchPage() {
     return () => document.removeEventListener("pointerdown", closeOutside, true);
   }, [lookupOpen]);
 
-  const addToShelf = async (item: SearchItem, group: string) => {
-    setAdding(`${item.sourceId}|${item.bookUrl}`);
+  const keyOf = (item: SearchItem) => `${item.sourceId}|${item.bookUrl}`;
+  const createdGroups = settings.shelfGroups ?? [];
+
+  // 加入书架立即生效，默认进入「未分组」；分组选择弹层只是可选项
+  const addToShelf = async (item: SearchItem) => {
+    const key = keyOf(item);
+    if (adding) return;
+    setAdding(key);
     try {
       const book = await api.addBook({
         sourceId: item.sourceId,
@@ -163,14 +169,60 @@ export function SearchPage() {
         wordCount: item.wordCount,
         lastChapter: item.lastChapter,
       });
-      if (group) await api.setBookGroup(book.id, group === UNGROUPED ? "" : group);
       await refreshBookshelf();
       void useAppStore.getState().refreshSources();
-      toast.success("已加入书架", group && group !== UNGROUPED ? `已放入「${group}」` : item.name);
+      toast.success("已加入书架", book.name || item.name);
+      setNewGroup("");
+      setAddTarget(item);
+    } catch (e) {
+      toast.error("加入书架失败", cleanError(e));
+    } finally {
+      setAdding(null);
+    }
+  };
+
+  const assignGroup = async (item: SearchItem, group: string) => {
+    if (group === UNGROUPED) {
+      setAddTarget(null);
+      setNewGroup("");
+      return;
+    }
+    const key = keyOf(item);
+    const book = shelfByUrl.get(key);
+    if (!book || adding) return;
+    setAdding(key);
+    try {
+      await api.setBookGroup(book.id, group);
+      await refreshBookshelf();
+      toast.success(`已放入「${group}」`, item.name);
       setAddTarget(null);
       setNewGroup("");
     } catch (e) {
-      toast.error("加入书架失败", cleanError(e));
+      toast.error("修改分组失败", cleanError(e));
+    } finally {
+      setAdding(null);
+    }
+  };
+
+  const assignNewGroup = async (item: SearchItem) => {
+    const name = newGroup.trim();
+    const key = keyOf(item);
+    const book = shelfByUrl.get(key);
+    if (!name || !book || adding) return;
+    if (name === "全部" || name === UNGROUPED || createdGroups.includes(name)) {
+      toast.error("分组名不可用", name === "全部" || name === UNGROUPED ? "保留名称" : "分组已存在");
+      return;
+    }
+    setAdding(key);
+    try {
+      await persistSettings({ shelfGroups: [...createdGroups, name] });
+      await api.setBookGroup(book.id, name);
+      await refreshBookshelf();
+      toast.success(`已放入「${name}」`, item.name);
+      setAddTarget(null);
+      setNewGroup("");
+    } catch (e) {
+      toast.error("新建分组失败", cleanError(e));
     } finally {
       setAdding(null);
     }
@@ -191,8 +243,6 @@ export function SearchPage() {
     setHistoryExpanded(false);
     toast.info("搜索历史已清空");
   };
-
-  const createdGroups = settings.shelfGroups ?? [];
 
   const clearInput = () => {
     setDismissedQuery(null);
@@ -641,7 +691,7 @@ export function SearchPage() {
                           onClick={(e) => {
                             e.stopPropagation();
                             if (existing) setRemoveTarget(existing);
-                            else { setAddTarget(it); setNewGroup(""); }
+                            else void addToShelf(it);
                           }}
                           className={`absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full border transition-transform active:scale-95 disabled:opacity-50 ${
                             existing
@@ -685,32 +735,35 @@ export function SearchPage() {
         }}
       />
 
-      {/* 加入书架：选择分组 */}
+      {/* 加入书架后的可选分组（直接关闭则留在未分组） */}
       <Sheet
         open={addTarget !== null}
         onClose={() => {
-          if (adding === null) setAddTarget(null);
+          if (adding === null) {
+            setAddTarget(null);
+            setNewGroup("");
+          }
         }}
-        title={addTarget ? `将《${addTarget.name}》加入分组` : "加入书架"}
-        description={addTarget ? addTarget.sourceName : undefined}
+        title="已加入书架"
+        description={addTarget ? `《${addTarget.name}》已放入「${UNGROUPED}」；分组可选，直接关闭即可` : undefined}
       >
         {addTarget && (
           <div className="flex flex-col gap-2">
             <button
               type="button"
               disabled={adding !== null}
-              onClick={() => void addToShelf(addTarget, UNGROUPED)}
+              onClick={() => void assignGroup(addTarget, UNGROUPED)}
               className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
             >
               {UNGROUPED}
-              <Plus className="h-4 w-4 text-[var(--ux-ink-3)]" />
+              <span className="text-xs text-[var(--ux-ink-3)]">默认</span>
             </button>
-            {createdGroups.map((gr) => (
+            {createdGroups.filter((gr) => gr !== "全部" && gr !== UNGROUPED).map((gr) => (
               <button
                 key={gr}
                 type="button"
                 disabled={adding !== null}
-                onClick={() => void addToShelf(addTarget, gr)}
+                onClick={() => void assignGroup(addTarget, gr)}
                 className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
               >
                 {gr}
@@ -721,6 +774,9 @@ export function SearchPage() {
               <input
                 value={newGroup}
                 onChange={(e) => setNewGroup(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void assignNewGroup(addTarget);
+                }}
                 maxLength={20}
                 placeholder="新建分组并加入"
                 className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
@@ -728,16 +784,7 @@ export function SearchPage() {
               <button
                 type="button"
                 disabled={!newGroup.trim() || adding !== null}
-                onClick={async () => {
-                  const name = newGroup.trim();
-                  if (!name) return;
-                  if (name === "全部" || name === "未分组" || createdGroups.includes(name)) {
-                    toast.error("分组名不可用", name === "全部" || name === "未分组" ? "保留名称" : "分组已存在");
-                    return;
-                  }
-                  await persistSettings({ shelfGroups: [...createdGroups, name] });
-                  await addToShelf(addTarget, name);
-                }}
+                onClick={() => void assignNewGroup(addTarget)}
                 className="h-11 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
               >
                 新建并加入

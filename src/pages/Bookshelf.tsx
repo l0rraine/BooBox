@@ -139,7 +139,11 @@ export function BookshelfPage() {
     };
   }, [refreshMenuOpen]);
 
-  const customGroups = settings.shelfGroups ?? [];
+  // 「全部」「未分组」是系统内置项，不进入自定义分组列表，也不能删除
+  const customGroups = useMemo(
+    () => (settings.shelfGroups ?? []).filter((g) => g !== ALL && g !== UNGROUPED),
+    [settings.shelfGroups],
+  );
   const sourcePassedById = useMemo(
     () => new Map(sources.map((s) => [s.id, s.testOk === true])),
     [sources],
@@ -382,6 +386,7 @@ export function BookshelfPage() {
   };
 
   const deleteGroup = async (name: string) => {
+    if (name === ALL || name === UNGROUPED) return;
     try {
       await persistSettings({ shelfGroups: customGroups.filter((x) => x !== name) });
       for (const b of books.filter((x) => x.group === name)) {

@@ -106,6 +106,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [removing, setRemoving] = useState(false);
 
   const [addOpen, setAddOpen] = useState(false);
+  const [addedId, setAddedId] = useState<string | null>(null);
   const [newGroup, setNewGroup] = useState("");
   const [adding, setAdding] = useState(false);
 
@@ -324,32 +325,84 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     }
   };
 
-  const addExisting = async (group: string) => {
-    if (!previewItem) return;
+  // 加入书架立即生效，默认进入「未分组」；分组选择弹层只是可选项
+  const addToShelf = async () => {
+    if (!previewItem || adding) return;
+    if (existing) {
+      navigate(`/book/${existing.id}`);
+      return;
+    }
     setAdding(true);
     try {
-      const created = existing
-        ? existing
-        : await api.addBook({
-            sourceId: previewItem.sourceId,
-            bookUrl: previewItem.bookUrl,
-            name: previewItem.name,
-            author: previewItem.author,
-            cover: previewItem.cover,
-            intro: previewItem.intro,
-            kind: previewItem.kind,
-            wordCount: previewItem.wordCount,
-            lastChapter: previewItem.lastChapter,
-          });
-      if (group) await api.setBookGroup(created.id, group === UNGROUPED ? "" : group);
+      const created = await api.addBook({
+        sourceId: previewItem.sourceId,
+        bookUrl: previewItem.bookUrl,
+        name: previewItem.name,
+        author: previewItem.author,
+        cover: previewItem.cover,
+        intro: previewItem.intro,
+        kind: previewItem.kind,
+        wordCount: previewItem.wordCount,
+        lastChapter: previewItem.lastChapter,
+      });
+      setAddedId(created.id);
       await refreshBookshelf();
       void useAppStore.getState().refreshSources();
-      toast.success("已加入书架", group && group !== UNGROUPED ? `已放入「${group}」` : created.name);
-      setAddOpen(false);
+      toast.success("已加入书架", created.name);
       setNewGroup("");
-      navigate(`/book/${created.id}`, { replace: true });
+      setAddOpen(true);
     } catch (e) {
       toast.error("加入书架失败", cleanError(e));
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const closeAddSheet = () => {
+    if (adding) return;
+    setAddOpen(false);
+    setNewGroup("");
+  };
+
+  const assignAddedGroup = async (group: string) => {
+    const bookId = addedId ?? existing?.id;
+    if (!bookId) return;
+    if (group === UNGROUPED) {
+      closeAddSheet();
+      return;
+    }
+    setAdding(true);
+    try {
+      await api.setBookGroup(bookId, group);
+      await refreshBookshelf();
+      setAddOpen(false);
+      setNewGroup("");
+      toast.success(`已加入「${group}」`, previewItem?.name);
+    } catch (e) {
+      toast.error("修改分组失败", cleanError(e));
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const assignNewGroup = async () => {
+    const name = newGroup.trim();
+    const bookId = addedId ?? existing?.id;
+    if (!name || !bookId || adding) return;
+    if (name === "全部" || name === UNGROUPED || (settings.shelfGroups ?? []).includes(name)) {
+      toast.error("分组名不可用", name === "全部" || name === UNGROUPED ? "保留名称" : "分组已存在");
+      return;
+    }
+    setAdding(true);
+    try {
+      await persistSettings({ shelfGroups: [...(settings.shelfGroups ?? []), name] });
+      await api.setBookGroup(bookId, name);
+      await refreshBookshelf();
+      setAddOpen(false);
+      setNewGroup("");
+      toast.success(`已加入「${name}」`, previewItem?.name);
+    } catch (e) {
+      toast.error("新建分组失败", cleanError(e));
     } finally {
       setAdding(false);
     }
@@ -378,20 +431,23 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           <BackBar onBack={() => navigate(-1)} label="返回搜索" bare />
           <button
             type="button"
-            aria-label={existing ? "移出书架" : "加入书架"}
-            title={existing ? "已在书架 · 点击查看或移出" : "未在书架 · 点击加入书架"}
+            disabled={adding}
+            aria-label={existing ? "已在书架" : "加入书架"}
+            title={existing ? "已在书架 · 点击查看详情" : "点击立即加入书架"}
             onClick={() => {
               if (existing) navigate(`/book/${existing.id}`);
-              else setAddOpen(true);
+              else void addToShelf();
             }}
             className={cn(
-              "grid h-9 w-9 place-items-center rounded-full border transition-all active:scale-95",
+              "grid h-9 w-9 place-items-center rounded-full border transition-all active:scale-95 disabled:opacity-60",
               existing
                 ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
                 : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]",
             )}
           >
-            {existing ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
+            {adding
+              ? <Loader2 className="h-4 w-4 animate-spin" />
+              : existing ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
           </button>
         </div>
         <div className="paper-card overflow-hidden p-5 md:p-7">
@@ -455,10 +511,11 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
             ) : (
               <button
                 type="button"
-                onClick={() => setAddOpen(true)}
-                className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)]"
+                disabled={adding}
+                onClick={() => void addToShelf()}
+                className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-60"
               >
-                加入书架
+                {adding ? "正在加入…" : "加入书架"}
               </button>
             )}
             <button
@@ -472,32 +529,42 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           </div>
         </div>
 
-        <Sheet open={addOpen} onClose={() => setAddOpen(false)} title="加入书架" description={`《${it.name}》`}>
+        <Sheet
+          open={addOpen}
+          onClose={closeAddSheet}
+          title="已加入书架"
+          description={`《${it.name}》已放入「${UNGROUPED}」；分组可选，直接关闭即可`}
+        >
           <div className="flex flex-col gap-2">
             <button
               type="button"
               disabled={adding}
-              onClick={() => void addExisting(UNGROUPED)}
-              className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)]"
+              onClick={() => void assignAddedGroup(UNGROUPED)}
+              className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
             >
               {UNGROUPED}
               <span className="text-xs text-[var(--ux-ink-3)]">默认</span>
             </button>
-            {(settings.shelfGroups ?? []).map((g) => (
-              <button
-                key={g}
-                type="button"
-                disabled={adding}
-                onClick={() => void addExisting(g)}
-                className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)]"
-              >
-                {g}
-              </button>
-            ))}
+            {(settings.shelfGroups ?? [])
+              .filter((g) => g !== "全部" && g !== UNGROUPED)
+              .map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  disabled={adding}
+                  onClick={() => void assignAddedGroup(g)}
+                  className="flex items-center justify-between rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
+                >
+                  {g}
+                </button>
+              ))}
             <div className="mt-1 flex gap-2">
               <input
                 value={newGroup}
                 onChange={(e) => setNewGroup(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void assignNewGroup();
+                }}
                 maxLength={20}
                 placeholder="新建分组并加入"
                 className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
@@ -505,16 +572,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               <button
                 type="button"
                 disabled={!newGroup.trim() || adding}
-                onClick={async () => {
-                  const name = newGroup.trim();
-                  if (!name) return;
-                  if (name === "全部" || name === "未分组" || (settings.shelfGroups ?? []).includes(name)) {
-                    toast.error("分组名不可用", name === "全部" || name === "未分组" ? "保留名称" : "分组已存在");
-                    return;
-                  }
-                  await persistSettings({ shelfGroups: [...(settings.shelfGroups ?? []), name] });
-                  await addExisting(name);
-                }}
+                onClick={() => void assignNewGroup()}
                 className="h-11 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
               >
                 新建并加入
@@ -593,7 +651,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const cachedCandidates = [...bySource.values()].filter(
     (it) => it.sourceId !== book.sourceId && otherSources.some((s) => s.id === it.sourceId),
   );
-  const groups = settings.shelfGroups ?? [];
+  const groups = (settings.shelfGroups ?? []).filter((g) => g !== "全部" && g !== UNGROUPED);
 
   return (
     <div className="mx-auto max-w-3xl pb-24">
