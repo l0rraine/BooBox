@@ -20,6 +20,24 @@ fn encode_chapter_list(chapters: &[Chapter]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("压缩目录失败: {e}"))
 }
 
+/// 合并两份设置 JSON：备份里出现的键以备份为准，备份里没有的键保留当前值。
+/// 只做顶层合并——嵌套对象（如 ttsModelParams）整体取备份的值。
+fn merge_settings_json(current: Option<&str>, incoming: &str) -> String {
+    let Ok(incoming_obj) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(incoming)
+    else {
+        // 备份里的设置不是 JSON 对象，原样写回，不做猜测。
+        return incoming.to_string();
+    };
+    let mut merged = current
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
+        .unwrap_or_default();
+    for (key, value) in incoming_obj {
+        merged.insert(key, value);
+    }
+    serde_json::to_string(&merged).unwrap_or_else(|_| incoming.to_string())
+}
+
 fn decode_chapter_list(bytes: &[u8]) -> Result<Vec<Chapter>, String> {
     let mut decoder = ZlibDecoder::new(bytes);
     let mut raw = Vec::new();
@@ -46,6 +64,10 @@ fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, S
         None => Ok(Vec::new()),
     }
 }
+
+/// 库结构版本。1 = 目录平铺在 `chapters` 表；2 = 目录压缩存放在 `chapter_lists`。
+/// 每次打开都会校验：库版本高于本程序时直接拒绝启动，避免旧代码把新结构写坏。
+pub const DB_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone)]
 pub struct Db {
@@ -99,6 +121,17 @@ impl Db {
 
     fn init(&self) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        // 版本守卫：库比本程序新时拒绝启动，绝不让旧代码继续读写新结构。
+        let db_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if db_version > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "数据库结构版本 {} 高于本程序支持的 {}。请升级到最新版栖页后再打开，已拒绝启动以免破坏数据。",
+                db_version, DB_SCHEMA_VERSION
+            ));
+        }
+        let needs_migration = db_version < DB_SCHEMA_VERSION;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -218,13 +251,16 @@ impl Db {
             }
         }
         // 旧库把 5 万多行章节平铺在 chapters 表里；迁移成每本书一个压缩 BLOB。
-        let has_legacy_chapters: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        // 只在库版本落后时执行，且**保留 chapters 表不删**：旧版程序仍靠它读目录，
+        // 删掉会让回退到旧版的用户看到所有书变成 0 章。空间收益留给用户主动清理。
+        let has_legacy_chapters: bool = needs_migration
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
         if has_legacy_chapters {
             let groups: Vec<(String, Vec<Chapter>)> = {
                 let mut stmt = conn
@@ -259,12 +295,11 @@ impl Db {
                 )
                 .map_err(|e| format!("迁移目录失败: {e}"))?;
             }
-            tx.execute_batch("DROP TABLE chapters")
-                .map_err(|e| format!("迁移目录失败: {e}"))?;
             tx.commit().map_err(|e| e.to_string())?;
-            if let Err(e) = conn.execute_batch("VACUUM") {
-                eprintln!("迁移目录后压缩数据库失败: {e}");
-            }
+        }
+        if needs_migration {
+            conn.execute_batch(&format!("PRAGMA user_version = {}", DB_SCHEMA_VERSION))
+                .map_err(|e| format!("写入数据库版本失败: {e}"))?;
         }
         Ok(())
     }
@@ -1014,6 +1049,21 @@ impl Db {
     }
 
     // ---------- 设置 ----------
+    /// 读取设置。库里没有设置行时返回默认值；**有行但解析失败时报错**，
+    /// 避免调用方把默认值写回数据库，静默覆盖用户配置。
+    pub fn get_settings_checked(&self) -> Result<AppSettings, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM settings WHERE key = 'app_settings'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("读取设置失败: {e}"))?;
+        match raw {
+            None => Ok(AppSettings::default()),
+            Some(s) => serde_json::from_str::<AppSettings>(&s)
+                .map_err(|e| format!("设置数据无法解析（可能由更新版本写入）: {e}")),
+        }
+    }
+
     pub fn get_settings(&self) -> AppSettings {
         let Ok(conn) = self.conn.lock() else {
             return AppSettings::default();
@@ -1022,8 +1072,18 @@ impl Db {
             .query_row("SELECT value FROM settings WHERE key = 'app_settings'", [], |r| r.get(0))
             .optional()
             .unwrap_or(None);
-        raw.and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-            .unwrap_or_default()
+        match raw {
+            None => AppSettings::default(),
+            Some(s) => match serde_json::from_str::<AppSettings>(&s) {
+                Ok(v) => v,
+                Err(e) => {
+                    // 静默回退默认值是「设置全丢」的根源：调用方若再 save_settings 就会覆盖用户配置。
+                    // 需要写回的场景请改用 get_settings_checked。
+                    eprintln!("设置解析失败，已回退默认值（不要把该值写回数据库）: {e}");
+                    AppSettings::default()
+                }
+            },
+        }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -1117,6 +1177,35 @@ impl Db {
                  VACUUM;",
             )
             .map_err(|e| format!("整理备份失败: {e}"))?;
+        }
+        let mut src = std::fs::File::open(&snapshot).map_err(|e| format!("读取备份失败: {e}"))?;
+        let target = std::fs::File::create(path).map_err(|e| format!("写入备份失败: {e}"))?;
+        let mut encoder = GzEncoder::new(target, Compression::default());
+        std::io::copy(&mut src, &mut encoder).map_err(|e| format!("压缩备份失败: {e}"))?;
+        encoder.finish().map_err(|e| format!("写入备份失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 导出**完整**快照（含目录、正文缓存与缓存任务），只用于恢复前的安全兜底，
+    /// 保证任何时候都能原样退回恢复前的状态。
+    pub fn export_full_to(&self, path: &Path) -> Result<(), String> {
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("覆盖旧备份失败: {}", e))?;
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix("boobox-full-")
+            .tempdir_in(parent)
+            .map_err(|e| format!("创建临时目录失败: {e}"))?;
+        let snapshot = tmp.path().join("snapshot.db");
+        {
+            let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+            let p = snapshot.to_string_lossy().replace('\'', "''");
+            conn.execute_batch(&format!("VACUUM INTO '{}'", p))
+                .map_err(|e| format!("导出完整备份失败: {}", e))?;
         }
         let mut src = std::fs::File::open(&snapshot).map_err(|e| format!("读取备份失败: {e}"))?;
         let target = std::fs::File::create(path).map_err(|e| format!("写入备份失败: {e}"))?;
@@ -1226,11 +1315,46 @@ impl Db {
                            COALESCE(total_chapters,0), COALESCE(current_chapter_idx,-1), COALESCE(current_chapter_title,''),
                            COALESCE(current_page_idx,0), COALESCE(current_scroll_pct,0), COALESCE(toc_synced_at,0),
                            created_at, updated_at, {group_expr}, {read_expr} FROM bak.books;
-                INSERT OR REPLACE INTO settings (key, value) SELECT key, value FROM bak.settings;
                 "#
             );
             tx.execute_batch(&script)
                 .map_err(|e| format!("恢复备份失败: {}", e))?;
+            // 设置：合并而不是整份覆盖。备份里有的键以备份为准，备份里没有的键保留当前值；
+            // 覆盖前把当前设置另存为 app_settings_prev，随时能找回。
+            let has_settings = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='settings')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if has_settings {
+                let current: Option<String> = tx
+                    .query_row("SELECT value FROM settings WHERE key='app_settings'", [], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| format!("读取当前设置失败: {e}"))?;
+                let incoming: Option<String> = tx
+                    .query_row("SELECT value FROM bak.settings WHERE key='app_settings'", [], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| format!("读取备份设置失败: {e}"))?;
+                if let Some(incoming) = incoming {
+                    if let Some(current) = current.as_deref() {
+                        tx.execute(
+                            "INSERT INTO settings (key, value) VALUES ('app_settings_prev', ?1)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            params![current],
+                        )
+                        .map_err(|e| format!("备份当前设置失败: {e}"))?;
+                    }
+                    let merged = merge_settings_json(current.as_deref(), &incoming);
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![merged],
+                    )
+                    .map_err(|e| format!("写入设置失败: {e}"))?;
+                }
+            }
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='source_positions')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
                 tx.execute("INSERT INTO source_positions SELECT book_id,source_id,book_url,chapter_url,chapter_title,page,scroll FROM bak.source_positions",[]).map_err(|e|e.to_string())?;
             }
@@ -1260,6 +1384,48 @@ mod tests {
         db.import_from(&path).unwrap();
         assert_eq!(db.get_settings().shelf_columns, 5);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn restore_merges_settings_and_keeps_previous_copy() {
+        let db = Db::open_memory().unwrap();
+        let path = std::env::temp_dir().join(format!("boobox-merge-{}.db.gz", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut settings = db.get_settings();
+        settings.shelf_columns = 5;
+        settings.webdav_url = "https://dav.example.com/".into();
+        db.save_settings(&settings).unwrap();
+        db.export_to(&path).unwrap();
+
+        // 让备份里的设置缺少 webdavUrl，验证「备份没有的键保留当前值」。
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE settings SET value = json_remove(value, '$.webdavUrl') WHERE key='app_settings'",
+                [],
+            )
+            .unwrap();
+        }
+        settings.shelf_columns = 2;
+        db.save_settings(&settings).unwrap();
+        db.import_from(&path).unwrap();
+
+        let merged = db.get_settings();
+        assert_eq!(merged.shelf_columns, 5, "备份里有的键应以备份为准");
+        assert_eq!(
+            merged.webdav_url, "https://dav.example.com/",
+            "备份里没有的键应保留当前值"
+        );
+        let prev: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT value FROM settings WHERE key='app_settings_prev'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(
+            prev.contains("\"shelfColumns\":2"),
+            "覆盖前的设置应另存一份: {prev}"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -1346,6 +1512,7 @@ mod tests {
         }
         let db = Db::open(&path).unwrap();
         assert_eq!(db.overview().unwrap().chapters, 3);
+        // 旧表必须保留：回退到旧版程序时它还要靠 chapters 读目录。
         let has_legacy = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
@@ -1355,7 +1522,12 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(!has_legacy);
+        assert!(has_legacy, "迁移后不应删除 chapters 表");
+        let version: i64 = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version, DB_SCHEMA_VERSION);
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
@@ -1368,6 +1540,23 @@ mod tests {
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[0].url, "https://example.com/book/1/0.html");
         drop(db);
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
+    }
+
+    #[test]
+    fn newer_database_is_refused_instead_of_silently_rewritten() {
+        let path = std::env::temp_dir().join(format!("boobox-newer-db-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {}", DB_SCHEMA_VERSION + 1))
+                .unwrap();
+        }
+        let err = Db::open(&path).err().expect("高版本库必须拒绝打开");
+        assert!(err.contains("高于本程序"), "错误信息应说明版本过高: {err}");
         let _ = std::fs::remove_file(&path);
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));

@@ -402,6 +402,30 @@ fn repair_outdated_sources(db: &Db) {
     }
 }
 
+/// 启动失败时必须让用户看见原因。桌面端弹原生消息框（不依赖事件循环，可阻塞到用户确认），
+/// 其它平台至少落到 stderr。
+fn fatal_startup_message(title: &str, message: &str) {
+    eprintln!("{title}: {message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK,
+        };
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let title_w = wide(title);
+        let message_w = wide(message);
+        // SAFETY: 两个缓冲区都以 NUL 结尾，窗口句柄为空表示无属主窗口。
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["dark", "light", "system"].contains(&s.theme.as_str()) {
         s.theme = "dark".into();
@@ -2466,14 +2490,56 @@ fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::Pat
     Ok(path)
 }
 
-fn read_backup_into_app(state: &AppState, path: &std::path::Path) -> Result<AppSettings, String> {
+/// 恢复前自动留一份**完整**快照（含目录与正文缓存），失败就取消恢复。
+/// 只保留最新几份，避免备份目录无限膨胀。
+const BEFORE_RESTORE_KEEP: usize = 5;
+
+fn write_before_restore_snapshot(app: &AppHandle, st: &AppState) -> Result<std::path::PathBuf, String> {
+    let dir = auto_dir(app, &st.settings())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
+    let target = dir.join(format!("before-restore-{}.db.gz", db::now_ms()));
+    st.db
+        .export_full_to(&target)
+        .map_err(|e| format!("恢复前备份失败，已取消恢复以免丢失数据：{e}"))?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut snaps: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("before-restore-") && n.ends_with(".db.gz"))
+            })
+            .collect();
+        snaps.sort();
+        let excess = snaps.len().saturating_sub(BEFORE_RESTORE_KEEP);
+        for path in snaps.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(target)
+}
+
+fn read_backup_into_app(
+    app: &AppHandle,
+    state: &AppState,
+    path: &std::path::Path,
+) -> Result<AppSettings, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件：{e}"))?;
     if backup_kind(&file)? == "zip" {
         return Err("ZIP 请使用 Legado 合并导入".into());
     }
+    let snapshot = write_before_restore_snapshot(app, state)?;
+    eprintln!("恢复前已备份当前数据到 {}", snapshot.display());
     state.db.import_from(path)?;
-    let next = sanitize_settings(state.db.get_settings());
-    let _ = state.db.save_settings(&next);
+    // 设置已由 import_from 合并写入；解析失败时只用于界面展示，绝不再写回数据库。
+    let next = match state.db.get_settings_checked() {
+        Ok(s) => sanitize_settings(s),
+        Err(e) => {
+            eprintln!("恢复后设置无法解析，跳过写回：{e}");
+            sanitize_settings(AppSettings::default())
+        }
+    };
     state.scheduler.apply_settings(&next);
     if let Ok(mut g) = state.settings.lock() {
         *g = next.clone();
@@ -2586,7 +2652,7 @@ async fn restore_backup(app: AppHandle, state: State<'_, AppState>, path: tauri_
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let tmp = temporary_document(&app, open_document(&app,path)?)?;
-        read_backup_into_app(&state,tmp.path())
+        read_backup_into_app(&app,&state,tmp.path())
     }).await.map_err(|e|e.to_string())?
 }
 
@@ -3173,7 +3239,7 @@ async fn webdav_restore(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("restore-{}.db", db::now_ms()));
     std::fs::write(&path, &bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
-    let result = read_backup_into_app(&state, &path);
+    let result = read_backup_into_app(&app, &state, &path);
     let _ = std::fs::remove_file(&path);
     result
 }
@@ -3513,11 +3579,28 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             std::fs::create_dir_all(&data_dir).ok();
-            let db = Db::open(&data_dir.join("boobox.db"))
-                .map_err(|e| format!("无法初始化数据库: {}", e))?;
+            let db = match Db::open(&data_dir.join("boobox.db")) {
+                Ok(db) => db,
+                Err(e) => {
+                    // 库结构比本程序新等情况：必须让用户看见原因，绝不静默失败或继续读写。
+                    let message = format!("无法初始化数据库：{e}");
+                    fatal_startup_message("栖页无法启动", &message);
+                    return Err(message.into());
+                }
+            };
             repair_outdated_sources(&db);
-            let mut settings = sanitize_settings(db.get_settings());
-            let _ = db.save_settings(&settings);
+            // 设置解析失败时绝不能把默认值写回数据库——那会静默清空用户配置。
+            let mut settings = match db.get_settings_checked() {
+                Ok(s) => {
+                    let clean = sanitize_settings(s);
+                    let _ = db.save_settings(&clean);
+                    clean
+                }
+                Err(e) => {
+                    eprintln!("读取设置失败，已跳过写回以免覆盖用户配置：{e}");
+                    sanitize_settings(AppSettings::default())
+                }
+            };
             // 仅迁移旧版 Hojo 40M 的“生动”预设，避免覆盖其它参数组合。
             if let Some(p) = settings.tts_model_params.get_mut("hojo40") {
                 if (p.temperature - 0.93).abs() < 0.0001 && (p.top_p - 0.97).abs() < 0.0001 {
