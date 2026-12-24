@@ -215,3 +215,17 @@ export function setUpdateActive(active:boolean) {
 export function setBackAtRoot(atRoot: boolean) {
   try { bridge()?.setBackAtRoot?.(atRoot); } catch { /* 旧版本桥没有该能力时忽略。 */ }
 }
+
+/**
+ * 订阅「连上 WiFi」。原生 MainActivity 注册了 NetworkCallback，WiFi 可用时回调这里。
+ * 返回取消订阅函数；非 Android 平台返回空操作。
+ */
+export function onWifiConnected(handler: () => void): () => void {
+  const w = window as unknown as { __BBAndroidWifi?: () => void };
+  w.__BBAndroidWifi = () => {
+    try { handler(); } catch { /* 回调里的异常不该影响原生 */ }
+  };
+  return () => {
+    if (w.__BBAndroidWifi) delete w.__BBAndroidWifi;
+  };
+}

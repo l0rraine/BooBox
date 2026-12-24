@@ -206,6 +206,10 @@ pub struct AppState {
     pub(crate) scheduler: HostScheduler,
     pub(crate) cache: CacheManager,
     pub(crate) fanqie_app: fanqie_app::Manager,
+    /// 启动期迁移的结果。成功时前端完全无感；失败时用于非阻塞提示与日志展示。
+    pub(crate) startup_migration: Arc<Mutex<Option<MigrationOutcome>>>,
+    /// 前端上报的 `Date#getTimezoneOffset()`，用来把「每天一个备份文件」切在本地零点。
+    pub(crate) tz_offset_minutes: Arc<Mutex<i32>>,
 }
 
 impl AppState {
@@ -214,6 +218,16 @@ impl AppState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn tz_offset_minutes(&self) -> i32 {
+        self.tz_offset_minutes.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    pub(crate) fn set_tz_offset_minutes(&self, offset: i32) {
+        if let Ok(mut g) = self.tz_offset_minutes.lock() {
+            *g = offset;
+        }
     }
 }
 
@@ -2525,18 +2539,270 @@ fn schema_status(state: State<'_, AppState>) -> Result<db::SchemaStatus, String>
     state.db.schema_status()
 }
 
-#[tauri::command]
-fn migration_progress(state: State<'_, AppState>) -> db::MigrationProgress {
-    state.db.migration_progress()
+// ---------- 启动期静默迁移 ----------
+//
+// 迁移只要一秒不到，所以**不打断用户**：启动时（窗口还没显示）在 setup 里同步做完，
+// 顺序固定为「先写一份完整快照 → 再迁移」。成功时前端一个字都不提示。
+//
+// 失败时不做整库还原：每步迁移是独立事务，失败的那一步已经回滚，库停在最后一个成功版本，
+// 而迁移链只做加法（AGENT.md 1.3），所以旧结构仍然可读、程序照常启动。
+// 我们只把错误写进日志，让用户在设置 → 备份与恢复里自己看、自己决定要不要上报。
+
+/// 迁移前快照保留份数。
+const MIGRATION_SNAPSHOT_KEEP: usize = 5;
+/// 迁移错误日志保留份数。
+const MIGRATION_LOG_KEEP: usize = 20;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationOutcome {
+    /// 本次启动是否真的需要迁移。结构一致时为 false，前端什么都不用做。
+    attempted: bool,
+    ok: bool,
+    from_version: i64,
+    to_version: i64,
+    steps: Vec<String>,
+    /// 迁移前自动写的完整快照（含目录与正文缓存）
+    backup_path: Option<String>,
+    /// 失败时的错误日志路径
+    log_path: Option<String>,
+    error: Option<String>,
+    at: i64,
 }
 
-/// 执行数据结构迁移。前台执行，界面在迁移期间锁定并轮询 `migration_progress`。
-#[tauri::command]
-async fn start_schema_migration(state: State<'_, AppState>) -> Result<db::MigrationReport, String> {
-    let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || db.migrate_schema())
-        .await
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationLogEntry {
+    name: String,
+    path: String,
+    at: i64,
+}
+
+fn migration_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
         .map_err(|e| e.to_string())?
+        .join("migration");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建迁移目录失败: {e}"))?;
+    Ok(dir)
+}
+
+/// 只保留最新 `keep` 份同前缀文件。目录里只有我们自己的文件，删多了也不会碰到用户数据。
+fn prune_prefixed(dir: &std::path::Path, prefix: &str, suffix: &str, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
+        })
+        .collect();
+    files.sort();
+    let excess = files.len().saturating_sub(keep);
+    for path in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn write_migration_log(app: &AppHandle, body: &str) -> Option<String> {
+    let dir = migration_dir(app).ok()?;
+    let path = dir.join(format!("migration-{}.log", db::now_ms()));
+    std::fs::write(&path, body).ok()?;
+    prune_prefixed(&dir, "migration-", ".log", MIGRATION_LOG_KEEP);
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// 错误日志内容。写成人能直接贴进 GitHub issue 的样子：环境、版本、失败步骤、原始错误。
+fn migration_log_body(outcome: &MigrationOutcome, status: &db::SchemaStatus) -> String {
+    format!(
+        "栖页 数据结构迁移错误日志\n\
+         ============================\n\
+         时间: {at}\n\
+         程序版本: {ver}\n\
+         系统: {os} / {arch}\n\
+         SQLite: {sqlite}\n\
+         \n\
+         库结构版本: {from} → 目标 {to}\n\
+         迁移后库版本: {after}\n\
+         待执行步骤: {pending}\n\
+         已完成步骤: {done}\n\
+         \n\
+         错误:\n{error}\n\
+         \n\
+         迁移前完整快照: {backup}\n\
+         \n\
+         说明: 每步迁移是独立事务，失败的那一步已回滚，数据库停在最后一个成功的结构版本，\n\
+         旧数据未被删除或覆盖。请把本文件内容贴到 https://github.com/l0rraine/BooBox/issues 。\n",
+        at = outcome.at,
+        ver = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        sqlite = rusqlite::version(),
+        from = outcome.from_version,
+        to = outcome.to_version,
+        after = status.db_version,
+        pending = if status.pending_steps.is_empty() {
+            "无".to_string()
+        } else {
+            status.pending_steps.join("；")
+        },
+        done = if outcome.steps.is_empty() {
+            "无".to_string()
+        } else {
+            outcome.steps.join("；")
+        },
+        error = outcome.error.clone().unwrap_or_else(|| "未知错误".into()),
+        backup = outcome.backup_path.clone().unwrap_or_else(|| "未生成".into()),
+    )
+}
+
+/// 先备份、再迁移。**不抛错**：所有失败都变成 `MigrationOutcome`，让程序照常启动。
+fn run_migration_with_backup(app: &AppHandle, db: &Db) -> MigrationOutcome {
+    let now = db::now_ms();
+    let status = match db.schema_status() {
+        Ok(s) => s,
+        Err(e) => {
+            return MigrationOutcome {
+                attempted: false,
+                ok: false,
+                error: Some(format!("读取数据库结构失败：{e}")),
+                at: now,
+                ..Default::default()
+            };
+        }
+    };
+    if status.newer_than_app || !status.migration_pending {
+        return MigrationOutcome {
+            attempted: false,
+            ok: true,
+            from_version: status.db_version,
+            to_version: status.db_version,
+            at: now,
+            ..Default::default()
+        };
+    }
+
+    // 1. 迁移前完整快照。备份失败就**不迁移**——没有兜底就动结构等于裸奔。
+    let backup = migration_dir(app).and_then(|dir| {
+        let target = dir.join(format!("before-migration-{}.db.gz", now));
+        db.export_full_to(&target)?;
+        prune_prefixed(&dir, "before-migration-", ".db.gz", MIGRATION_SNAPSHOT_KEEP);
+        Ok(target)
+    });
+    let backup_path = match backup {
+        Ok(p) => Some(p.to_string_lossy().into_owned()),
+        Err(e) => {
+            let mut outcome = MigrationOutcome {
+                attempted: true,
+                ok: false,
+                from_version: status.db_version,
+                to_version: status.app_version,
+                error: Some(format!("迁移前备份失败，已中止迁移：{e}")),
+                at: now,
+                ..Default::default()
+            };
+            outcome.log_path = write_migration_log(app, &migration_log_body(&outcome, &status));
+            return outcome;
+        }
+    };
+
+    // 2. 直接迁移。
+    match db.migrate_schema() {
+        Ok(report) => MigrationOutcome {
+            attempted: true,
+            ok: true,
+            from_version: report.from_version,
+            to_version: report.to_version,
+            steps: report.steps,
+            backup_path,
+            at: now,
+            ..Default::default()
+        },
+        Err(e) => {
+            let after = db.schema_status().unwrap_or(status.clone());
+            let mut outcome = MigrationOutcome {
+                attempted: true,
+                ok: false,
+                from_version: status.db_version,
+                to_version: status.app_version,
+                backup_path,
+                error: Some(e),
+                at: now,
+                ..Default::default()
+            };
+            outcome.log_path = write_migration_log(app, &migration_log_body(&outcome, &after));
+            outcome
+        }
+    }
+}
+
+/// 启动期迁移结果。成功时前端不提示，失败时用于非阻塞提示。
+#[tauri::command]
+fn migration_outcome(state: State<'_, AppState>) -> Option<MigrationOutcome> {
+    state.startup_migration.lock().ok().and_then(|g| g.clone())
+}
+
+/// 迁移错误日志清单（新的在前）。
+#[tauri::command]
+fn migration_logs(app: AppHandle) -> Result<Vec<MigrationLogEntry>, String> {
+    let dir = migration_dir(&app)?;
+    let mut logs: Vec<MigrationLogEntry> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            if !name.starts_with("migration-") || !name.ends_with(".log") {
+                return None;
+            }
+            let at = name
+                .trim_start_matches("migration-")
+                .trim_end_matches(".log")
+                .parse::<i64>()
+                .unwrap_or(0);
+            Some(MigrationLogEntry {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                at,
+            })
+        })
+        .collect();
+    logs.sort_by(|a, b| b.at.cmp(&a.at));
+    Ok(logs)
+}
+
+/// 读取一份迁移错误日志。只允许读迁移目录里的文件，避免变成任意文件读取。
+#[tauri::command]
+fn read_migration_log(app: AppHandle, path: String) -> Result<String, String> {
+    let dir = migration_dir(&app)?;
+    let target = std::fs::canonicalize(&path).map_err(|e| format!("无法打开日志：{e}"))?;
+    let root = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) {
+        return Err("只能读取迁移目录里的日志".into());
+    }
+    std::fs::read_to_string(&target).map_err(|e| format!("读取日志失败：{e}"))
+}
+
+/// 手动重试迁移（设置页的「重试迁移」）。同样先备份再迁移。
+#[tauri::command]
+async fn retry_schema_migration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<MigrationOutcome, String> {
+    let st = state.inner().clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let outcome = run_migration_with_backup(&app, &st.db);
+        if let Ok(mut g) = st.startup_migration.lock() {
+            *g = Some(outcome.clone());
+        }
+        outcome
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(outcome)
 }
 
 fn read_backup_into_app(
@@ -2581,11 +2847,17 @@ fn export_backup(app: AppHandle, state: State<'_, AppState>, dir: String) -> Res
     state.db.export_to(&path)?;
     let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
     let created_at = db::now_ms();
-    // 记住目录与上次备份时间，供下次直接沿用与界面展示
+    // 记住目录供下次直接沿用。备份时间写进 backup_state 而不是 settings：
+    // settings 挂着变更触发器，写它会把 rev 顶上去，下一轮自动备份又判定「有变更」。
     let mut s = state.settings();
     s.backup_dir = dir_path.to_string_lossy().to_string();
-    s.last_backup_at = created_at;
     let _ = save_and_apply_settings(&state, s);
+    if let Ok(stamp) = state.db.change_stamp() {
+        let _ = state.db.update_backup_state(|b| {
+            b.last_backup_at = created_at;
+            b.last_backup_rev = stamp.rev;
+        });
+    }
     Ok(BackupInfo {
         name,
         path: path.to_string_lossy().to_string(),
@@ -2686,6 +2958,73 @@ fn backup_stamp(name: &str) -> Option<u64> {
     stamp.parse().ok()
 }
 
+/// 本地自动备份按天命名（`boobox-backup-2026-12-24.db.gz`），当天重复备份覆盖同一个文件，
+/// 天然满足「每天只有一个文件」。返回该文件名对应的天数序号，用于清理超期文件。
+fn dated_backup_day(name: &str) -> Option<i64> {
+    let stem = name.strip_prefix("boobox-backup-")?.strip_suffix(".db.gz")?;
+    let (y, rest) = stem.split_once('-')?;
+    let (m, d) = rest.split_once('-')?;
+    if y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    let (y, m, d) = (y.parse::<i64>().ok()?, m.parse::<i64>().ok()?, d.parse::<i64>().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_ymd(y, m, d))
+}
+
+/// 公历日期 → 距 1970-01-01 的天数（Howard Hinnant 的 civil_from_days 逆运算）。
+fn days_from_ymd(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 天数序号 → 公历日期。
+fn ymd_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 本地日期。`tz_offset_minutes` 取自前端 `Date#getTimezoneOffset()`：
+/// 后端没有跨平台可靠的本地时区 API，让前端报一次最省事，也避免用 UTC 把「一天」切在早上八点。
+fn local_day(ms: i64, tz_offset_minutes: i32) -> i64 {
+    (ms - (tz_offset_minutes as i64) * 60_000).div_euclid(86_400_000)
+}
+
+fn local_date_string(ms: i64, tz_offset_minutes: i32) -> String {
+    let (y, m, d) = ymd_from_days(local_day(ms, tz_offset_minutes));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 按保留天数清理超期的每日备份。`keep_days <= 0` 表示永久保留，一个文件都不删。
+fn prune_dated_backups(dir: &std::path::Path, keep_days: i64, today: i64) {
+    if keep_days <= 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(day) = dated_backup_day(&name) else { continue };
+        if today - day >= keep_days {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn auto_dir(app: &AppHandle, settings: &AppSettings) -> Result<std::path::PathBuf, String> {
     if !cfg!(target_os = "android") && !settings.backup_dir.trim().is_empty() {
         return Ok(settings.backup_dir.clone().into());
@@ -2697,25 +3036,24 @@ fn auto_dir(app: &AppHandle, settings: &AppSettings) -> Result<std::path::PathBu
         .join("backups"))
 }
 
-const AUTO_BACKUP_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// 自动备份每天最多一次。时钟回拨时不重复触发。
-fn auto_backup_due(last: i64, now: i64) -> bool {
-    last <= 0 || now.saturating_sub(last) >= AUTO_BACKUP_INTERVAL_MS
-}
-
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AutoBackupResult {
     last_backup_at: i64,
     last_auto_backup_at: i64,
+    /// 本次是否真的写了备份
+    backed_up: bool,
+    /// 当前库变更戳
+    rev: i64,
 }
 
-fn auto_backup_result(st: &AppState) -> AutoBackupResult {
-    let s = st.settings();
+fn auto_backup_result(st: &AppState, backed_up: bool, rev: i64) -> AutoBackupResult {
+    let state = st.db.backup_state().unwrap_or_default();
     AutoBackupResult {
-        last_backup_at: s.last_backup_at,
-        last_auto_backup_at: s.last_auto_backup_at,
+        last_backup_at: state.last_backup_at,
+        last_auto_backup_at: state.last_auto_backup_at,
+        backed_up,
+        rev,
     }
 }
 
@@ -2734,45 +3072,58 @@ fn write_local_snapshot(
     Ok(target)
 }
 
-/// 自动备份每天最多执行一次：本地优先，完成后再用同一份快照上传 WebDAV。
-async fn run_auto_backup(app: &AppHandle, st: &AppState) -> Result<AutoBackupResult, String> {
+/// 自动备份：**只看数据有没有变**，不看时间。
+///
+/// 前端每 5 分钟调一次、切后台时也调一次；`change_log.rev` 没变就直接返回，
+/// 一次多余的写盘和上传都不会发生。`with_cloud` 由调用方决定：
+/// 连上 WiFi、退出程序时才顺带上传，平时只管本地。
+async fn run_auto_backup(
+    app: &AppHandle,
+    st: &AppState,
+    with_cloud: bool,
+) -> Result<AutoBackupResult, String> {
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = RUNNING.lock().await;
     let s = st.settings();
-    let now = db::now_ms();
-    if !auto_backup_due(s.last_auto_backup_at, now) {
-        return Ok(auto_backup_result(st));
-    }
-    let local_due = s.local_auto_backup;
-    let remote_due = s.webdav_auto_backup && !s.webdav_url.trim().is_empty();
+    let stamp = st.db.change_stamp()?;
+    let state = st.db.backup_state()?;
+    let changed = state.last_backup_rev != stamp.rev;
+
+    let local_due = changed && s.local_auto_backup;
+    let remote_due =
+        changed && with_cloud && s.webdav_auto_backup && !s.webdav_url.trim().is_empty();
     if !local_due && !remote_due {
-        return Ok(auto_backup_result(st));
+        return Ok(auto_backup_result(st, false, stamp.rev));
     }
 
-    let name = backup_file_name();
+    let now = db::now_ms();
+    let offset = st.tz_offset_minutes();
+    let day = local_day(now, offset);
+    let name = format!("boobox-backup-{}.db.gz", local_date_string(now, offset));
     let mut snapshot: Option<std::path::PathBuf> = None;
+    let mut local_ok = false;
+
     if local_due {
         let handle = app.clone();
         let state = st.clone();
         let file_name = name.clone();
         match tauri::async_runtime::spawn_blocking(move || {
-            write_local_snapshot(&handle, &state, &file_name)
+            let path = write_local_snapshot(&handle, &state, &file_name)?;
+            prune_dated_backups(&auto_dir(&handle, &state.settings())?, s.local_backup_keep_days, day);
+            Ok::<std::path::PathBuf, String>(path)
         })
         .await
         {
             Ok(Ok(path)) => {
                 snapshot = Some(path);
-                let mut next = st.settings();
-                next.last_backup_at = db::now_ms();
-                if let Err(e) = save_and_apply_settings(st, next) {
-                    eprintln!("记录本地备份时间失败: {e}");
-                }
+                local_ok = true;
             }
             Ok(Err(e)) => eprintln!("自动本地备份失败: {e}"),
             Err(e) => eprintln!("自动本地备份失败: {e}"),
         }
     }
 
+    let mut cloud_ok = false;
     if remote_due {
         let bytes = match &snapshot {
             Some(path) => std::fs::read(path).map_err(|e| format!("读取本地备份失败: {e}"))?,
@@ -2783,33 +3134,74 @@ async fn run_auto_backup(app: &AppHandle, st: &AppState) -> Result<AutoBackupRes
                 result?
             }
         };
+        // 云端文件名继续用时间戳：云端要能并存多份，latest 指向最近一次。
         match put_webdav_backup(
             st,
             &s.webdav_url,
             &s.webdav_user,
             &s.webdav_pass,
             &s.webdav_folder,
-            &name,
+            &backup_file_name(),
             &bytes,
         )
         .await
         {
-            Ok(_) => {}
+            Ok(_) => cloud_ok = true,
             Err(e) => eprintln!("自动 WebDAV 备份失败: {e}"),
         }
     }
 
-    // 无论某个目标是否成功，本次每日尝试都已结束，避免同一轮内反复重试。
-    let mut attempted = st.settings();
-    attempted.last_auto_backup_at = db::now_ms();
-    save_and_apply_settings(st, attempted)?;
-    Ok(auto_backup_result(st))
+    // 只有真的写成功才推进 rev，否则下次轮询会重试。
+    // 记账只写 backup_state（没有触发器），不会反过来把 rev 顶上去造成死循环。
+    if local_ok || cloud_ok {
+        st.db.update_backup_state(|b| {
+            b.last_auto_backup_at = now;
+            if local_ok {
+                b.last_backup_at = now;
+            }
+            if cloud_ok {
+                b.last_cloud_backup_at = now;
+                b.last_cloud_rev = stamp.rev;
+            }
+            b.last_backup_rev = stamp.rev;
+        })?;
+    }
+    Ok(auto_backup_result(st, local_ok || cloud_ok, stamp.rev))
 }
 
+/// 前端每 5 分钟、以及切后台时调用。`tz_offset_minutes` 是 `Date#getTimezoneOffset()`，
+/// 用来把「每天一个文件」切在本地零点而不是 UTC 零点。
 #[tauri::command]
-async fn backup_on_hide(app: AppHandle, state: State<'_, AppState>) -> Result<AutoBackupResult, String> {
+async fn backup_tick(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tz_offset_minutes: Option<i32>,
+) -> Result<AutoBackupResult, String> {
     let st = state.inner().clone();
-    run_auto_backup(&app, &st).await
+    if let Some(offset) = tz_offset_minutes {
+        st.set_tz_offset_minutes(offset);
+    }
+    run_auto_backup(&app, &st, false).await
+}
+
+/// 连上 WiFi 时调用：有变更就顺手传云端（本地那份由 5 分钟轮询负责）。
+#[tauri::command]
+async fn backup_on_wifi(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    tz_offset_minutes: Option<i32>,
+) -> Result<AutoBackupResult, String> {
+    let st = state.inner().clone();
+    if let Some(offset) = tz_offset_minutes {
+        st.set_tz_offset_minutes(offset);
+    }
+    run_auto_backup(&app, &st, true).await
+}
+
+/// 本机备份状态 + 当前变更戳，供设置页展示。
+#[tauri::command]
+fn backup_state(state: State<'_, AppState>) -> Result<db::BackupState, String> {
+    state.db.backup_state()
 }
 
 #[tauri::command]
@@ -2822,8 +3214,9 @@ fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>,
         .map_err(|e| e.to_string())?
         .flatten()
         .filter(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
             f.file_type().is_ok_and(|t| t.is_file())
-                && backup_stamp(&f.file_name().to_string_lossy()).is_some()
+                && (backup_stamp(&name).is_some() || dated_backup_day(&name).is_some())
         })
         .map(|f| f.path().to_string_lossy().into_owned())
         .collect();
@@ -3018,13 +3411,40 @@ fn lists_dav_snapshots_once_newest_first() {
 }
 
 #[test]
-fn automatic_backup_is_due_at_most_once_per_day() {
-    let now = 1_800_000_000_000;
-    assert!(auto_backup_due(0, now));
-    assert!(!auto_backup_due(now - AUTO_BACKUP_INTERVAL_MS + 1, now));
-    assert!(auto_backup_due(now - AUTO_BACKUP_INTERVAL_MS, now));
-    // 时钟回拨时不重复触发。
-    assert!(!auto_backup_due(now, now - 1));
+fn daily_backup_names_follow_local_date_and_prune_by_age() {
+    // 2026-12-24T00:00Z 在东八区已是当天 08:00；换日发生在 UTC 16:00，而不是 UTC 零点。
+    let ms = 1_798_070_400_000; // 2026-12-24T00:00:00Z
+    assert_eq!(local_date_string(ms, -480), "2026-12-24");
+    assert_eq!(local_date_string(ms + 16 * 3_600_000 - 1, -480), "2026-12-24");
+    assert_eq!(local_date_string(ms + 16 * 3_600_000, -480), "2026-12-25");
+
+    assert_eq!(dated_backup_day("boobox-backup-2026-12-24.db.gz"), Some(local_day(ms, -480)));
+    assert_eq!(dated_backup_day("boobox-backup-1710000000000.db.gz"), None);
+    assert_eq!(dated_backup_day("boobox-backup-2026-13-01.db.gz"), None);
+
+    // 日期与天数互逆
+    let day = days_from_ymd(2026, 12, 24);
+    assert_eq!(ymd_from_days(day), (2026, 12, 24));
+    assert_eq!(days_from_ymd(1970, 1, 1), 0);
+
+    let dir = std::env::temp_dir().join(format!("boobox-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["boobox-backup-2026-12-10.db.gz", "boobox-backup-2026-12-23.db.gz", "boobox-backup-2026-12-24.db.gz"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let today = days_from_ymd(2026, 12, 24);
+    prune_dated_backups(&dir, 0, today);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "保留天数 0 = 永久保留");
+    prune_dated_backups(&dir, 2, today);
+    let mut left: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, vec!["boobox-backup-2026-12-23.db.gz", "boobox-backup-2026-12-24.db.gz"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3261,6 +3681,194 @@ async fn webdav_restore(
     let result = read_backup_into_app(&app, &state, &path);
     let _ = std::fs::remove_file(&path);
     result
+}
+
+// ---------- 云端同步 ----------
+//
+// 同步就是同步：云端增就增、删就删、进度变了就覆盖，不问用户「要不要拉取」。
+// 仍然不是整库覆盖——只动书籍、书源、阅读位置，设置、目录、正文缓存一律不碰。
+//
+// 「云端是不是比本地新」不能用 `rev` 比：rev 是每台设备自己的计数器，两台设备各写各的，
+// 跨设备比大小毫无意义。用 `change_log.updated_at`（最后变更时间）比：
+// 云端备份的 updated_at 比上次已处理过的云端版本新，才值得再同步一次。
+
+/// 回前台后至少隔这么久才再同步一次。启动时总会同步一次。
+const CLOUD_SYNC_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudSyncResult {
+    /// 本次是否真的去云端了（没到间隔、没配 WebDAV 时为 false）
+    checked: bool,
+    /// 本次是否真的改了本地库
+    changed: bool,
+    /// 云端备份文件名；没查到时为空
+    name: String,
+    /// 云端快照的变更时间
+    cloud_updated_at: i64,
+    /// 同步结果；没同步时为 None
+    report: Option<db::MergeReport>,
+}
+
+/// 下载云端某个备份到缓存目录，返回本地路径。
+async fn download_cloud_backup(
+    app: &AppHandle,
+    state: &AppState,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let s = state.settings();
+    if s.webdav_url.trim().is_empty() {
+        return Err("还没有配置 WebDAV，无法检查云端进度".into());
+    }
+    let base = dav_dir(state, &s.webdav_url, &s.webdav_user, &s.webdav_pass, &s.webdav_folder)
+        .await?;
+    let target = format!("{base}/{name}");
+    let resp = state
+        .client
+        .get(&target)
+        .basic_auth(
+            s.webdav_user.trim(),
+            if s.webdav_pass.is_empty() {
+                None
+            } else {
+                Some(s.webdav_pass.as_str())
+            },
+        )
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(|e| format!("连接失败: {}", e))?;
+    let code = resp.status().as_u16();
+    if code == 404 {
+        return Err("云端还没有备份".into());
+    }
+    if code == 401 || code == 403 {
+        return Err("认证失败：请检查用户名与密码".into());
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!("下载失败：HTTP {}", code));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {}", e))?;
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("boobox-cloud");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("cloud-{}.db.gz", db::now_ms()));
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    Ok(path)
+}
+
+/// 云端最新一份备份的文件名。优先 `latest`（每次上传都会覆盖成最新的），
+/// 没有就取时间戳最大的那份。
+async fn newest_cloud_backup(state: &AppState) -> Result<Option<String>, String> {
+    let s = state.settings();
+    let xml = dav_find(
+        state,
+        &s.webdav_url,
+        &s.webdav_user,
+        &s.webdav_pass,
+        &s.webdav_folder,
+        "1",
+    )
+    .await?;
+    let names = dav_names(&xml);
+    if names.iter().any(|n| n == LATEST_BACKUP_NAME) {
+        return Ok(Some(LATEST_BACKUP_NAME.to_string()));
+    }
+    Ok(names.into_iter().next())
+}
+
+/// 与云端同步一次：云端增就增、删就删、进度变了就覆盖。**不询问用户**。
+///
+/// 合并前先写一份完整快照兜底。仍然不是整库覆盖：设置、目录、正文缓存一律不碰。
+/// `force` 为真时忽略 6 小时间隔（设置页的「立即同步」用）。
+#[tauri::command]
+async fn cloud_sync(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<CloudSyncResult, String> {
+    static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let st = state.inner().clone();
+    let s = st.settings();
+    let empty = CloudSyncResult {
+        checked: false,
+        changed: false,
+        name: String::new(),
+        cloud_updated_at: 0,
+        report: None,
+    };
+    if s.webdav_url.trim().is_empty() {
+        return Ok(empty);
+    }
+    let now = db::now_ms();
+    let state_now = st.db.backup_state()?;
+    if !force.unwrap_or(false)
+        && state_now.last_cloud_check_at > 0
+        && now.saturating_sub(state_now.last_cloud_check_at) < CLOUD_SYNC_INTERVAL_MS
+    {
+        return Ok(empty);
+    }
+
+    // 同一时刻只允许一个同步在跑：启动和回前台可能撞在一起。
+    let _guard = RUNNING.lock().await;
+
+    let Some(name) = newest_cloud_backup(&st).await? else {
+        st.db.update_backup_state(|b| b.last_cloud_check_at = now)?;
+        return Ok(empty);
+    };
+    let path = download_cloud_backup(&app, &st, &name).await?;
+
+    let db = st.db.clone();
+    let handle = app.clone();
+    let path_for_task = path.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<CloudSyncResult, String> {
+        let seen = db::read_backup_stamp(&path_for_task)?
+            .map(|c| c.updated_at)
+            .unwrap_or(0);
+        // 这个云端版本上次已经同步过，什么都不用做。
+        if seen > 0 && seen <= db.backup_state()?.last_cloud_seen_at {
+            db.update_backup_state(|b| b.last_cloud_check_at = db::now_ms())?;
+            return Ok(CloudSyncResult {
+                checked: true,
+                changed: false,
+                name: String::new(),
+                cloud_updated_at: seen,
+                report: None,
+            });
+        }
+        let snapshot = write_before_restore_snapshot(&handle, &st)?;
+        eprintln!("同步云端前已备份当前数据到 {}", snapshot.display());
+        let report = db.merge_backup(&path_for_task)?;
+        db.update_backup_state(|b| {
+            b.last_cloud_check_at = db::now_ms();
+            if seen > 0 {
+                b.last_cloud_seen_at = seen;
+            }
+        })?;
+        let changed = report.books_added
+            + report.books_updated
+            + report.books_deleted
+            + report.sources_added
+            + report.sources_updated
+            + report.sources_deleted
+            > 0;
+        Ok(CloudSyncResult {
+            checked: true,
+            changed,
+            name: String::new(),
+            cloud_updated_at: seen,
+            report: Some(report),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    let mut result = result??;
+    result.name = name;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3607,6 +4215,12 @@ pub fn run() {
                     return Err(message.into());
                 }
             };
+            // 结构迁移在窗口显示前同步做完：先备份、再迁移，成功完全无感。
+            // 失败也不阻止启动——失败的那一步已回滚，库停在最后一个成功版本，仍可读可写。
+            let startup_migration = Arc::new(Mutex::new(Some(run_migration_with_backup(
+                app.handle(),
+                &db,
+            ))));
             repair_outdated_sources(&db);
             // 设置解析失败时绝不能把默认值写回数据库——那会静默清空用户配置。
             let mut settings = match db.get_settings_checked() {
@@ -3645,6 +4259,8 @@ pub fn run() {
                 scheduler,
                 cache: CacheManager::new(),
                 fanqie_app: fanqie_app::Manager::new(data_dir.join("fanqie_app")),
+                startup_migration,
+                tz_offset_minutes: Arc::new(Mutex::new(0)),
             });
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
@@ -3688,14 +4304,19 @@ pub fn run() {
             export_document,
             restore_backup,
             schema_status,
-            migration_progress,
-            start_schema_migration,
+            migration_outcome,
+            migration_logs,
+            read_migration_log,
+            retry_schema_migration,
             webdav_test,
             webdav_files,
             auto_files,
-            backup_on_hide,
+            backup_tick,
+            backup_on_wifi,
+            backup_state,
             webdav_backup,
             webdav_restore,
+            cloud_sync,
             list_guard_detectors,
             add_custom_detector,
             remove_custom_detector,
@@ -3748,7 +4369,7 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building BooBox")
         .run(|app, event| {
-            // 退出时检查每日自动备份：先本地后 WebDAV，完成（或失败）后再退出
+            // 退出时兜底：有变更就先备份（含云端），做完再退。没变更就直接走，不拖慢退出。
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 if code.is_some() {
                     return;
@@ -3757,7 +4378,13 @@ pub fn run() {
                 let s = state.settings();
                 let auto_enabled =
                     s.local_auto_backup || (s.webdav_auto_backup && !s.webdav_url.trim().is_empty());
-                if !auto_enabled || !auto_backup_due(s.last_auto_backup_at, db::now_ms()) {
+                let unchanged = state
+                    .db
+                    .backup_state()
+                    .ok()
+                    .zip(state.db.change_stamp().ok())
+                    .is_some_and(|(b, c)| b.last_backup_rev == c.rev);
+                if !auto_enabled || unchanged {
                     return;
                 }
                 api.prevent_exit();
@@ -3766,7 +4393,7 @@ pub fn run() {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = handle.state::<AppState>();
-                    if let Err(e) = run_auto_backup(&handle, &st).await {
+                    if let Err(e) = run_auto_backup(&handle, &st, true).await {
                         eprintln!("退出自动备份失败: {e}");
                     }
                     handle.exit(0);

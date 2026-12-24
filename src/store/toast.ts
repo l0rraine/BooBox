@@ -85,8 +85,8 @@ export const toast = {
     useToastStore.getState().push("success", title, description),
   error: (title: string, description?: string, options?: ToastOptions) =>
     useToastStore.getState().push("error", title, description, options),
-  info: (title: string, description?: string) =>
-    useToastStore.getState().push("info", title, description),
+  info: (title: string, description?: string, options?: ToastOptions) =>
+    useToastStore.getState().push("info", title, description, options),
 };
 
 export const defaultSettings: AppSettings = {
@@ -135,6 +135,7 @@ export const defaultSettings: AppSettings = {
   lastAutoBackupAt: 0,
   backupDir: "",
   webdavAutoBackup: false,
+  localBackupKeepDays: 0,
   webdavUrl: "",
   webdavUser: "",
   webdavPass: "",

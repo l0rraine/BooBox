@@ -5,6 +5,8 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 连上 WiFi 时检查一次有没有待同步的改动 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 朗读时熄屏/后台保持 CPU 运行，当前段播完才能继续合成下一段 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />

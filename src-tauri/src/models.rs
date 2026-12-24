@@ -680,6 +680,9 @@ pub struct AppSettings {
     /// 退出时自动上传备份到 WebDAV
     #[serde(default)]
     pub webdav_auto_backup: bool,
+    /// 本地每日备份保留天数。0 = 永久保留（默认，用户明确要求）。
+    #[serde(default)]
+    pub local_backup_keep_days: i64,
     /// WebDAV 备份配置
     #[serde(default)]
     pub webdav_url: String,
@@ -794,6 +797,7 @@ impl Default for AppSettings {
             last_auto_backup_at: 0,
             backup_dir: String::new(),
             webdav_auto_backup: false,
+            local_backup_keep_days: 0,
             webdav_url: String::new(),
             webdav_user: String::new(),
             webdav_pass: String::new(),

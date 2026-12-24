@@ -1,4 +1,4 @@
-import { isAndroid, setBackAtRoot } from "@/lib/android";
+import { isAndroid, onWifiConnected, setBackAtRoot } from "@/lib/android";
 import { resetBackgroundActivity } from "@/lib/backgroundActivity";
 import { fallbackBackPath, runBackInterceptors } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
@@ -15,6 +15,7 @@ import {
 } from "react-router-dom";
 import { AlertTriangle, RotateCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { syncWithCloud } from "@/lib/cloudSync";
 import { SchemaGate } from "@/components/SchemaGate";
 import { ToastViewport } from "@/components/Toast";
 import { BookshelfPage } from "@/pages/Bookshelf";
@@ -155,33 +156,67 @@ function ReadingSessions() {
 
 export default function App() {
   useReleaseCheck();
-  // 数据结构闸门放行前不挂载业务界面：迁移期间数据库连接被整段占用，
-  // 任何同步命令撞上锁都会卡住主线程，窗口会假死、进度条也刷不出来。
+  // 结构迁移已在启动时（窗口显示前）由后端同步做完，成功无提示；
+  // 闸门只负责「库比程序新」的提示条和迁移失败的 toast，不阻塞业务界面。
   const [schemaSettled, setSchemaSettled] = useState(false);
   useEffect(() => {
     // 页面重新加载时清掉上一次 WebView 留下的保活登记（旧的任务已无法继续）。
     resetBackgroundActivity();
   }, []);
   useEffect(() => {
-    const onHidden = () => {
-      if (!document.hidden) return;
+    // 本地备份每 5 分钟查一次：后端只看「数据有没有变」，没变就什么都不做。
+    // 切到后台时也查一次，尽量把最后一次改动落盘。Android 上从最近任务划掉卡片
+    // 系统直接 SIGKILL，没有时机可挂，最坏丢 5 分钟。
+    const tick = () => {
       const settings = useAppStore.getState().settings;
-      const remote = Boolean(settings.webdavAutoBackup && settings.webdavUrl.trim());
-      if (!settings.localAutoBackup && !remote) return;
-      void invoke<{ lastBackupAt: number; lastAutoBackupAt: number }>("backup_on_hide")
-        .then((result) => {
-          const store = useAppStore.getState();
-          store.updateSettingsLocal({
-            lastBackupAt: Math.max(store.settings.lastBackupAt ?? 0, result.lastBackupAt ?? 0),
-            lastAutoBackupAt: Math.max(store.settings.lastAutoBackupAt ?? 0, result.lastAutoBackupAt ?? 0),
-          });
-        })
-        .catch((e) => console.warn("自动备份失败", e));
+      if (!settings.localAutoBackup) return;
+      void invoke<{ backedUp: boolean; lastBackupAt: number }>("backup_tick", {
+        tzOffsetMinutes: new Date().getTimezoneOffset(),
+      }).catch((e) => console.warn("自动备份失败", e));
     };
+    const onHidden = () => {
+      if (document.hidden) tick();
+    };
+    const timer = window.setInterval(tick, 5 * 60 * 1000);
     document.addEventListener("visibilitychange", onHidden);
-    return () => document.removeEventListener("visibilitychange", onHidden);
+    // 连上 WiFi：本地那份照常兜底，有变更就顺手传云端。
+    const offWifi = onWifiConnected(() => {
+      const settings = useAppStore.getState().settings;
+      if (!settings.webdavAutoBackup || !settings.webdavUrl?.trim()) return;
+      void invoke("backup_on_wifi", { tzOffsetMinutes: new Date().getTimezoneOffset() })
+        .catch((e) => console.warn("WiFi 云端备份失败", e));
+    });
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onHidden);
+      offWifi();
+    };
   }, []);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  // 云端同步：启动同步一次，之后从后台回前台时再同步（后端判 6 小时间隔）。
+  // 不询问用户——云端增就增、删就删、进度变了就覆盖。
+  useEffect(() => {
+    if (!schemaSettled) return;
+    let cancelled = false;
+    const sync = () => {
+      const settings = useAppStore.getState().settings;
+      if (!settings.webdavUrl?.trim()) return;
+      void syncWithCloud(false)
+        .then((changed) => {
+          if (!cancelled && changed) void refreshAll();
+        })
+        .catch((e) => console.warn("云端同步失败", e));
+    };
+    sync();
+    const onVisible = () => {
+      if (!document.hidden) sync();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [schemaSettled, refreshAll]);
 
   useEffect(() => {
     if (!schemaSettled) return;

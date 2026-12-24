@@ -66,9 +66,10 @@ fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, S
 }
 
 /// 库结构版本。0 = 未标记的历史库（章节目录平铺在 `chapters`）；
-/// 1 = 补齐 `books` 历史缺失列；2 = 章节目录压缩存放在 `chapter_lists`。
+/// 1 = 补齐 `books` 历史缺失列；2 = 章节目录压缩存放在 `chapter_lists`；
+/// 3 = 新增变更追踪（`change_log` + 触发器）与本机备份状态（`backup_state`）。
 /// 库版本高于本程序时**不拒绝启动**：只打开不改动，禁用备份导入，界面提示用户更新。
-pub const DB_SCHEMA_VERSION: i64 = 2;
+pub const DB_SCHEMA_VERSION: i64 = 4;
 
 /// 迁移进度，供前端轮询。
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -126,7 +127,92 @@ const MIGRATIONS: &[MigrationStep] = &[
         name: "章节目录改为压缩存储",
         run: migrate_v1_to_v2,
     },
+    MigrationStep {
+        from: 2,
+        name: "新增变更追踪与本机备份状态",
+        run: migrate_v2_to_v3,
+    },
+    MigrationStep {
+        from: 3,
+        name: "记录已处理过的云端版本",
+        run: migrate_v3_to_v4,
+    },
 ];
+
+/// 触发器只挂**备份真正包含**的四张表。
+/// `chapter_lists` / `chapter_cache` / `cache_jobs` 不进备份（`export_to` 会把它们从快照里删掉），
+/// 挂上去会把「缓存下载」误判成「数据有变更」，结果每 5 分钟都白备份一次。
+const CHANGE_TRACKED_TABLES: &[&str] = &["sources", "books", "source_positions", "settings"];
+
+/// SQL 里取当前毫秒时间戳。`julianday('now')` 在所有 SQLite 版本上都可用，
+/// 不用 `unixepoch('subsec')`（需要 3.38+）。
+const NOW_MS_SQL: &str = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/// 变更追踪与本机备份状态的建表 / 触发器 SQL。
+/// `init()`（全新库）与 `migrate_v2_to_v3`（升级库）共用同一份，两条建库路径结构必须一致。
+fn change_tracking_sql() -> String {
+    let mut sql = String::from(
+        r#"
+        CREATE TABLE IF NOT EXISTS change_log (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            rev INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO change_log (id, rev, updated_at) VALUES (1, 0, 0);
+        CREATE TABLE IF NOT EXISTS backup_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_backup_at INTEGER NOT NULL DEFAULT 0,
+            last_auto_backup_at INTEGER NOT NULL DEFAULT 0,
+            last_backup_rev INTEGER NOT NULL DEFAULT -1,
+            last_cloud_check_at INTEGER NOT NULL DEFAULT 0,
+            last_cloud_backup_at INTEGER NOT NULL DEFAULT 0,
+            last_cloud_rev INTEGER NOT NULL DEFAULT -1,
+            last_cloud_seen_at INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO backup_state (id) VALUES (1);
+        "#,
+    );
+    for table in CHANGE_TRACKED_TABLES {
+        for (event, suffix) in [
+            ("INSERT", "insert"),
+            ("UPDATE", "update"),
+            ("DELETE", "delete"),
+        ] {
+            sql.push_str(&format!(
+                "CREATE TRIGGER IF NOT EXISTS change_log_{table}_{suffix} AFTER {event} ON {table}
+                 BEGIN
+                     UPDATE change_log SET rev = rev + 1, updated_at = {NOW_MS_SQL} WHERE id = 1;
+                 END;
+                "
+            ));
+        }
+    }
+    sql
+}
+
+/// 幂等建立变更追踪。用触发器而不是在每个写方法里手动计数：
+/// 后者漏掉任何一条写路径（包括以后新增的）都会让「有变更」判断失真。
+fn ensure_change_tracking(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(&change_tracking_sql())
+        .map_err(|e| format!("初始化变更追踪失败: {e}"))?;
+    // `CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列。v3 库就是这种情况，
+    // 这里补上，保证 `init()` 之后任何时刻 `backup_state` 都读得动。
+    let has_seen_at: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('backup_state') WHERE name='last_cloud_seen_at')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查备份状态结构失败: {e}"))?;
+    if !has_seen_at {
+        conn.execute(
+            "ALTER TABLE backup_state ADD COLUMN last_cloud_seen_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("补齐备份状态列失败: {e}"))?;
+    }
+    Ok(())
+}
 
 fn read_user_version(conn: &Connection) -> i64 {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -232,6 +318,78 @@ fn migrate_v1_to_v2(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), 
         report(i as i64 + 1, total);
     }
     Ok(())
+}
+
+/// v2 → v3：新增变更追踪（`change_log` + 触发器）与本机备份状态（`backup_state`）。
+/// 纯加法，不动任何既有表。备份时间从 `app_settings` 里迁到 `backup_state`——
+/// 它是每台设备自己的记账，不该跟着备份跑到别的设备上。
+fn migrate_v2_to_v3(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    ensure_change_tracking(conn)?;
+    // 只补还没写过的值：重复执行不会把已有的备份记录改回去（幂等）。
+    for (column, json_key) in [
+        ("last_backup_at", "lastBackupAt"),
+        ("last_auto_backup_at", "lastAutoBackupAt"),
+    ] {
+        conn.execute(
+            &format!(
+                "UPDATE backup_state SET {column} = COALESCE(
+                     (SELECT CAST(json_extract(value, '$.{json_key}') AS INTEGER)
+                        FROM settings WHERE key = 'app_settings'), 0)
+                 WHERE id = 1 AND {column} = 0"
+            ),
+            [],
+        )
+        .map_err(|e| format!("迁移备份状态失败: {e}"))?;
+    }
+    report(1, 1);
+    Ok(())
+}
+
+/// v3 → v4：给 `backup_state` 补 `last_cloud_seen_at`。
+///
+/// 幂等：`change_tracking_sql()` 里已经带上了这一列，v2 → v3 走完的库直接就有，
+/// 只有真正的 v3 库（列是后来加的）需要 `ALTER TABLE`。所以先查列在不在。
+fn migrate_v3_to_v4(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('backup_state') WHERE name='last_cloud_seen_at')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查备份状态结构失败: {e}"))?;
+    if !exists {
+        conn.execute(
+            "ALTER TABLE backup_state ADD COLUMN last_cloud_seen_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("迁移备份状态失败: {e}"))?;
+    }
+    report(1, 1);
+    Ok(())
+}
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeStamp {
+    pub rev: i64,
+    pub updated_at: i64,
+}
+
+/// 本机备份状态。**故意不进备份**（`export_to` 会把它从快照里删掉）：
+/// 跟着备份跑到别的设备上只会把对方的进度判断搞乱。
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupState {
+    pub last_backup_at: i64,
+    pub last_auto_backup_at: i64,
+    /// 上次备份时库的 rev；-1 = 从未备份（任何 rev 都算有变更）
+    pub last_backup_rev: i64,
+    pub last_cloud_check_at: i64,
+    pub last_cloud_backup_at: i64,
+    /// 上次看到云端备份的 rev；-1 = 还没查过
+    pub last_cloud_rev: i64,
+    /// 上次已经**处理过**（提示过或拉取过）的云端备份 `change_log.updated_at`。
+    /// 用来避免同一个云端版本反复提示。0 = 还没处理过任何云端版本。
+    pub last_cloud_seen_at: i64,
 }
 
 #[derive(Clone)]
@@ -394,6 +552,7 @@ impl Db {
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
         ensure_columns(&conn)?;
+        ensure_change_tracking(&conn)?;
         if !had_tables {
             // 全新库直接就是最新结构，不需要走迁移链。
             conn.execute_batch(&format!("PRAGMA user_version = {}", DB_SCHEMA_VERSION))
@@ -430,6 +589,83 @@ impl Db {
             .lock()
             .map(|p| p.clone())
             .unwrap_or_default()
+    }
+
+    // ---------- 变更追踪与本机备份状态 ----------
+
+    /// 当前变更戳。`rev` 与 `last_backup_rev` 比较即可知道「自上次备份以来有没有变过」。
+    pub fn change_stamp(&self) -> Result<ChangeStamp, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.query_row(
+            "SELECT rev, updated_at FROM change_log WHERE id = 1",
+            [],
+            |r| {
+                Ok(ChangeStamp {
+                    rev: r.get(0)?,
+                    updated_at: r.get(1)?,
+                })
+            },
+        )
+        .map_err(|e| format!("读取变更记录失败: {e}"))
+    }
+
+    pub fn backup_state(&self) -> Result<BackupState, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        Self::read_backup_state(&conn)
+    }
+
+    fn read_backup_state(conn: &Connection) -> Result<BackupState, String> {
+        conn.query_row(
+            "SELECT last_backup_at, last_auto_backup_at, last_backup_rev,
+                    last_cloud_check_at, last_cloud_backup_at, last_cloud_rev, last_cloud_seen_at
+             FROM backup_state WHERE id = 1",
+            [],
+            |r| {
+                Ok(BackupState {
+                    last_backup_at: r.get(0)?,
+                    last_auto_backup_at: r.get(1)?,
+                    last_backup_rev: r.get(2)?,
+                    last_cloud_check_at: r.get(3)?,
+                    last_cloud_backup_at: r.get(4)?,
+                    last_cloud_rev: r.get(5)?,
+                    last_cloud_seen_at: r.get(6)?,
+                })
+            },
+        )
+        .map_err(|e| format!("读取备份状态失败: {e}"))
+    }
+
+    /// 读改写本机备份状态。
+    ///
+    /// `backup_state` 表**没有触发器**，写它不算「数据有变更」。这一点是必须的：
+    /// 备份时间如果还写在 `settings` 里，就会变成
+    /// 「备份 → 记备份时间 → rev 变化 → 又判定有变更 → 再备份」的死循环。
+    pub fn update_backup_state(
+        &self,
+        f: impl FnOnce(&mut BackupState),
+    ) -> Result<BackupState, String> {
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut state = Self::read_backup_state(&tx)?;
+        f(&mut state);
+        tx.execute(
+            "UPDATE backup_state SET last_backup_at = ?1, last_auto_backup_at = ?2,
+                    last_backup_rev = ?3, last_cloud_check_at = ?4,
+                    last_cloud_backup_at = ?5, last_cloud_rev = ?6, last_cloud_seen_at = ?7
+             WHERE id = 1",
+            params![
+                state.last_backup_at,
+                state.last_auto_backup_at,
+                state.last_backup_rev,
+                state.last_cloud_check_at,
+                state.last_cloud_backup_at,
+                state.last_cloud_rev,
+                state.last_cloud_seen_at,
+            ],
+        )
+        .map_err(|e| format!("写入备份状态失败: {e}"))?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(state)
     }
 
     /// 逐级执行迁移链。每步一个独立事务，失败时停在当前版本，下次启动可以接着升，
@@ -1385,6 +1621,7 @@ impl Db {
                 "DELETE FROM chapter_lists;
                  DELETE FROM chapter_cache;
                  DELETE FROM cache_jobs;
+                 DELETE FROM backup_state;
                  VACUUM;",
             )
             .map_err(|e| format!("整理备份失败: {e}"))?;
@@ -1596,6 +1833,796 @@ impl Db {
         let _ = conn.execute_batch("DETACH DATABASE bak");
         result
     }
+
+    // ---------- 云端差异与合并（不整库覆盖） ----------
+
+    /// 云端备份与本地库的差异。**只读**：不写任何数据，供界面展示与用户勾选。
+    ///
+    /// 分四组：
+    /// - `added`：云端有、本地没有
+    /// - `updated`：两边都有、内容不同、且云端更新
+    /// - `deleted`：本地有、云端没有，且本地记录**不新于**云端快照 → 云端删除候选
+    /// - `kept`：本地记录比云端快照新（本地新增/本地更新）→ 一律不动，绝不进删除清单
+    ///
+    /// 「本地新增」和「云端删除」在整库快照里长得一模一样（都是云端没这条），
+    /// 只能靠时间戳区分：本地 `updated_at` 晚于云端快照的 `change_log.updated_at`
+    /// 或晚于本机上次上传时间，就判定为本地自己产生的，保留。
+    pub fn diff_backup(&self, path: &Path) -> Result<BackupDiff, String> {
+        self.ensure_merge_allowed()?;
+        // 先读本机上传时间：它要锁连接，必须在下面持有锁之前拿。
+        let uploaded_at = self
+            .backup_state()
+            .map(|s| s.last_cloud_backup_at)
+            .unwrap_or(0);
+        let (tmp, file) = materialize_backup(path)?;
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute("ATTACH DATABASE ?1 AS bak", params![file])
+            .map_err(|e| format!("无法打开备份文件: {e}"))?;
+        let result = (|| -> Result<BackupDiff, String> {
+            validate_attached_backup(&conn)?;
+            let cloud_stamp = read_attached_stamp(&conn)?;
+            let threshold = keep_threshold(cloud_stamp.as_ref(), uploaded_at);
+            build_diff(&conn, cloud_stamp, threshold)
+        })();
+        let _ = conn.execute_batch("DETACH DATABASE bak");
+        drop(conn);
+        drop(tmp);
+        result
+    }
+
+    /// 把云端备份同步进本地库。**全自动**：云端增就增、删就删、进度变了就覆盖。
+    ///
+    /// 仍然不是整库覆盖：只动书籍、书源、阅读位置三类数据；
+    /// 设置、章节目录、正文缓存一个字节都不碰。
+    pub fn merge_backup(&self, path: &Path) -> Result<MergeReport, String> {
+        self.ensure_merge_allowed()?;
+        let uploaded_at = self
+            .backup_state()
+            .map(|s| s.last_cloud_backup_at)
+            .unwrap_or(0);
+        let (tmp, file) = materialize_backup(path)?;
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute("ATTACH DATABASE ?1 AS bak", params![file])
+            .map_err(|e| format!("无法打开备份文件: {e}"))?;
+        let result = (|| -> Result<MergeReport, String> {
+            validate_attached_backup(&conn)?;
+            let cloud_stamp = read_attached_stamp(&conn)?;
+            let threshold = keep_threshold(cloud_stamp.as_ref(), uploaded_at);
+            let diff = build_diff(&conn, cloud_stamp, threshold)?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let report = apply_merge(&tx, &diff)?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(report)
+        })();
+        let _ = conn.execute_batch("DETACH DATABASE bak");
+        drop(conn);
+        drop(tmp);
+        result
+    }
+
+    /// 合并/差异的前置检查：库版本不对时一个字节都不许动。
+    fn ensure_merge_allowed(&self) -> Result<(), String> {
+        let db_version = self.db_version()?;
+        if db_version > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "数据库由更新版本的栖页写入（结构版本 {db_version}，本程序支持 {DB_SCHEMA_VERSION}）。请先更新程序，再拉取云端进度。"
+            ));
+        }
+        if db_version < DB_SCHEMA_VERSION {
+            return Err("数据结构尚未升级，请先完成迁移再拉取云端进度。".into());
+        }
+        Ok(())
+    }
+}
+
+/// 本地记录晚于这个时间点就算「本地自己产生的」，不进云端删除清单。
+///
+/// 取两个时间点的较大者：
+/// - 云端快照自己的 `change_log.updated_at`（云端最后一次变更）
+/// - 本机上次成功上传的时间（上传之后本地又改的，云端不可能已经删了它）
+fn keep_threshold(cloud: Option<&ChangeStamp>, uploaded_at: i64) -> i64 {
+    cloud.map(|s| s.updated_at).unwrap_or(0).max(uploaded_at)
+}
+
+/// 同步就是同步：云端增就增、删就删、进度变了就覆盖，没有「要不要应用」这一步。
+fn apply_merge(tx: &Connection, diff: &BackupDiff) -> Result<MergeReport, String> {
+    let mut report = MergeReport::default();
+    let bak_sources = table_columns(tx, "bak", "sources")?;
+    let bak_books = table_columns(tx, "bak", "books")?;
+    let has_positions = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='source_positions')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+
+    // 书源先落地：书籍依赖书源。
+    for item in &diff.sources_added {
+        if let Some(row) = load_source_row(tx, "bak", &bak_sources, &item.id)? {
+            upsert_source(tx, &row)?;
+            report.sources_added += 1;
+        }
+    }
+    for item in &diff.sources_updated {
+        if let Some(row) = load_source_row(tx, "bak", &bak_sources, &item.id)? {
+            upsert_source(tx, &row)?;
+            report.sources_updated += 1;
+        }
+    }
+
+    let mut touched_books: Vec<String> = Vec::new();
+    let mut apply_book = |id: &str, report: &mut MergeReport| -> Result<bool, String> {
+        let Some(row) = load_book_row(tx, "bak", &bak_books, id)? else {
+            return Ok(false);
+        };
+        // 书源不在本地就跳过这本书。**不替用户补书源**——云端没有的东西本地也不该凭空多出来。
+        let has_source: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE id = ?1)",
+                params![row.source_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_source {
+            report
+                .books_skipped
+                .push(format!("{}（本地没有对应书源）", row.name));
+            return Ok(false);
+        }
+        upsert_book(tx, &row)?;
+        touched_books.push(row.id.clone());
+        Ok(true)
+    };
+
+    for item in &diff.books_added {
+        if apply_book(&item.id, &mut report)? {
+            report.books_added += 1;
+        }
+    }
+    for item in &diff.books_updated {
+        if apply_book(&item.id, &mut report)? {
+            report.books_updated += 1;
+        }
+    }
+
+    // 阅读位置跟着书走：只同步本次真正动过的书，本地独有的位置一个都不删。
+    if has_positions {
+        for id in &touched_books {
+            tx.execute(
+                "INSERT INTO source_positions (book_id,source_id,book_url,chapter_url,chapter_title,page,scroll)
+                 SELECT book_id,source_id,book_url,chapter_url,chapter_title,page,scroll
+                   FROM bak.source_positions WHERE book_id = ?1
+                 ON CONFLICT(book_id,source_id,book_url) DO UPDATE SET
+                   chapter_url = excluded.chapter_url,
+                   chapter_title = excluded.chapter_title,
+                   page = excluded.page,
+                   scroll = excluded.scroll",
+                params![id],
+            )
+            .map_err(|e| format!("同步阅读位置失败: {e}"))?;
+        }
+    }
+
+    // 先删书、再删书源：书先没了，书源才可能真正空出来。
+    for item in &diff.books_deleted {
+        // 只清被删掉的那几本书的目录与缓存，其他书一个字节都不动。
+        for table in ["chapter_lists", "chapter_cache", "cache_jobs"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE book_id = ?1"),
+                params![item.id],
+            )
+            .map_err(|e| format!("清理书籍缓存失败: {e}"))?;
+        }
+        tx.execute("DELETE FROM source_positions WHERE book_id = ?1", params![item.id])
+            .map_err(|e| format!("清理阅读位置失败: {e}"))?;
+        tx.execute("DELETE FROM books WHERE id = ?1", params![item.id])
+            .map_err(|e| format!("删除书籍失败: {e}"))?;
+        report.books_deleted += 1;
+        report.books_deleted_names.push(item.name.clone());
+    }
+
+    // 云端删了书源就跟着删。**不因为本地还有书在用就跳过高抬贵手**——
+    // 用户在另一台设备上删书源就是他想删，替他拦下来等于让他永远删不掉。
+    // 删完把因此失去书源的书名记进报告，界面提示用户自己处理。
+    for item in &diff.sources_deleted {
+        tx.execute("DELETE FROM sources WHERE id = ?1", params![item.id])
+            .map_err(|e| format!("删除书源失败: {e}"))?;
+        report.sources_deleted += 1;
+        report.sources_deleted_names.push(item.name.clone());
+
+        let mut stmt = tx
+            .prepare("SELECT name FROM books WHERE source_id = ?1 ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let orphans: Vec<String> = stmt
+            .query_map(params![item.id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        if !orphans.is_empty() {
+            report
+                .orphaned_books
+                .push(format!("{}：{}", item.name, orphans.join("、")));
+        }
+    }
+
+    Ok(report)
+}
+
+/// 差异里的单条记录。`local` / `remote` 是给人看的摘要（进度或地址）。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffItem {
+    pub id: String,
+    pub name: String,
+    pub local: String,
+    pub remote: String,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDiff {
+    /// 云端备份自己的变更戳；旧备份没有 `change_log` 表时为 None。
+    pub cloud_stamp: Option<ChangeStamp>,
+    pub books_added: Vec<DiffItem>,
+    pub books_updated: Vec<DiffItem>,
+    pub books_deleted: Vec<DiffItem>,
+    /// 本地较新的记录（本地新增或本地更新），一律保留。
+    pub books_kept: Vec<DiffItem>,
+    pub sources_added: Vec<DiffItem>,
+    pub sources_updated: Vec<DiffItem>,
+    pub sources_deleted: Vec<DiffItem>,
+    pub sources_kept: Vec<DiffItem>,
+}
+
+impl BackupDiff {
+    /// 有没有值得打扰用户的变化。只有「保留」组有内容时不算。
+    pub fn has_changes(&self) -> bool {
+        !self.books_added.is_empty()
+            || !self.books_updated.is_empty()
+            || !self.books_deleted.is_empty()
+            || !self.sources_added.is_empty()
+            || !self.sources_updated.is_empty()
+            || !self.sources_deleted.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeReport {
+    pub books_added: usize,
+    pub books_updated: usize,
+    pub books_deleted: usize,
+    pub sources_added: usize,
+    pub sources_updated: usize,
+    pub sources_deleted: usize,
+    /// 被同步删除的书名，界面据此提示用户
+    pub books_deleted_names: Vec<String>,
+    /// 被同步删除的书源名
+    pub sources_deleted_names: Vec<String>,
+    /// 因书源被删而失去书源的书：`书源名：书名、书名`
+    pub orphaned_books: Vec<String>,
+    /// 因本地没有对应书源而跳过的书
+    pub books_skipped: Vec<String>,
+}
+
+/// 只读云端备份里的变更戳。备份没有 `change_log`（v3 之前导出）时返回 None。
+pub fn read_backup_stamp(path: &Path) -> Result<Option<ChangeStamp>, String> {
+    let (tmp, file) = materialize_backup(path)?;
+    let conn = Connection::open(&file).map_err(|e| format!("无法打开备份文件: {e}"))?;
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='change_log')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let result = if exists {
+        conn.query_row("SELECT rev, updated_at FROM change_log WHERE id = 1", [], |r| {
+            Ok(ChangeStamp {
+                rev: r.get(0)?,
+                updated_at: r.get(1)?,
+            })
+        })
+        .optional()
+        .map_err(|e| format!("读取备份变更戳失败: {e}"))
+    } else {
+        Ok(None)
+    };
+    drop(conn);
+    drop(tmp);
+    result
+}
+
+/// 把备份文件（gzip 或裸 SQLite）解成临时 SQLite 文件。
+/// **永远复制一份**，绝不直接在用户给的路径上读写。
+fn materialize_backup(path: &Path) -> Result<(tempfile::NamedTempFile, String), String> {
+    let mut header = [0u8; 2];
+    let mut probe = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件: {e}"))?;
+    let gzip = probe.read_exact(&mut header).is_ok() && header == [0x1f, 0x8b];
+    drop(probe);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix("boobox-merge-")
+        .suffix(".db")
+        .tempfile_in(parent)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+    let mut src = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件: {e}"))?;
+    if gzip {
+        let mut decoder = GzDecoder::new(src);
+        std::io::copy(&mut decoder, tmp.as_file_mut())
+            .map_err(|e| format!("解压备份失败: {e}"))?;
+    } else {
+        std::io::copy(&mut src, tmp.as_file_mut())
+            .map_err(|e| format!("读取备份失败: {e}"))?;
+    }
+    tmp.as_file_mut()
+        .flush()
+        .map_err(|e| format!("写入临时备份失败: {e}"))?;
+    let file = tmp.path().to_string_lossy().to_string();
+    Ok((tmp, file))
+}
+
+fn validate_attached_backup(conn: &Connection) -> Result<(), String> {
+    for table in ["sources", "books"] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bak.sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("校验备份失败: {e}"))?;
+        if exists == 0 {
+            return Err(format!(
+                "备份文件缺少数据表 {table}，不是有效的 BooBox 备份"
+            ));
+        }
+    }
+    let backup_version: i64 = conn
+        .query_row("PRAGMA bak.user_version", [], |r| r.get(0))
+        .map_err(|e| format!("读取备份结构版本失败: {e}"))?;
+    if backup_version > DB_SCHEMA_VERSION {
+        return Err(format!(
+            "备份文件由更新版本的栖页导出（结构版本 {backup_version}，本程序支持 {DB_SCHEMA_VERSION}）。请先更新程序，再拉取云端进度。"
+        ));
+    }
+    Ok(())
+}
+
+fn read_attached_stamp(conn: &Connection) -> Result<Option<ChangeStamp>, String> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='change_log')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Ok(None);
+    }
+    conn.query_row("SELECT rev, updated_at FROM bak.change_log WHERE id = 1", [], |r| {
+        Ok(ChangeStamp {
+            rev: r.get(0)?,
+            updated_at: r.get(1)?,
+        })
+    })
+    .optional()
+    .map_err(|e| format!("读取备份变更戳失败: {e}"))
+}
+
+fn table_columns(conn: &Connection, schema: &str, table: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA {schema}.table_info('{table}')"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    let mut cols = Vec::new();
+    for row in rows {
+        cols.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(cols)
+}
+
+/// 备份可能来自旧版本、缺列。列不存在时用 fallback 顶替。
+fn col_expr(cols: &[String], name: &str, fallback: &str) -> String {
+    if cols.iter().any(|c| c == name) {
+        format!("COALESCE({name}, {fallback})")
+    } else {
+        fallback.to_string()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct BookRow {
+    id: String,
+    source_id: String,
+    url: String,
+    name: String,
+    author: String,
+    cover: String,
+    intro: String,
+    kind: String,
+    word_count: String,
+    last_chapter: String,
+    toc_url: String,
+    total_chapters: i64,
+    current_chapter_idx: i64,
+    current_chapter_title: String,
+    current_page_idx: i64,
+    current_scroll_pct: f64,
+    toc_synced_at: i64,
+    created_at: i64,
+    updated_at: i64,
+    group_name: String,
+    last_read_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SourceRow {
+    id: String,
+    name: String,
+    url: String,
+    enabled: i64,
+    rule_json: String,
+    report_json: String,
+    raw_json: String,
+    created_at: i64,
+    updated_at: i64,
+    test_ok: Option<i64>,
+    test_msg: Option<String>,
+}
+
+fn book_select(schema: &str, cols: &[String]) -> String {
+    format!(
+        "SELECT id, {source_id}, {url}, {name}, {author}, {cover}, {intro}, {kind}, {word_count},
+                {last_chapter}, {toc_url}, {total_chapters}, {current_chapter_idx}, {current_chapter_title},
+                {current_page_idx}, {current_scroll_pct}, {toc_synced_at}, {created_at}, {updated_at},
+                {group_name}, {last_read_at}
+           FROM {schema}.books",
+        source_id = col_expr(cols, "source_id", "''"),
+        url = col_expr(cols, "url", "''"),
+        name = col_expr(cols, "name", "''"),
+        author = col_expr(cols, "author", "''"),
+        cover = col_expr(cols, "cover", "''"),
+        intro = col_expr(cols, "intro", "''"),
+        kind = col_expr(cols, "kind", "''"),
+        word_count = col_expr(cols, "word_count", "''"),
+        last_chapter = col_expr(cols, "last_chapter", "''"),
+        toc_url = col_expr(cols, "toc_url", "''"),
+        total_chapters = col_expr(cols, "total_chapters", "0"),
+        current_chapter_idx = col_expr(cols, "current_chapter_idx", "-1"),
+        current_chapter_title = col_expr(cols, "current_chapter_title", "''"),
+        current_page_idx = col_expr(cols, "current_page_idx", "0"),
+        current_scroll_pct = col_expr(cols, "current_scroll_pct", "0"),
+        toc_synced_at = col_expr(cols, "toc_synced_at", "0"),
+        created_at = col_expr(cols, "created_at", "0"),
+        updated_at = col_expr(cols, "updated_at", "0"),
+        group_name = col_expr(cols, "group_name", "''"),
+        last_read_at = col_expr(cols, "last_read_at", "0"),
+    )
+}
+
+fn source_select(schema: &str, cols: &[String]) -> String {
+    format!(
+        "SELECT id, {name}, {url}, {enabled}, {rule_json}, {report_json}, {raw_json},
+                {created_at}, {updated_at}, {test_ok}, {test_msg}
+           FROM {schema}.sources",
+        name = col_expr(cols, "name", "''"),
+        url = col_expr(cols, "url", "''"),
+        enabled = col_expr(cols, "enabled", "1"),
+        rule_json = col_expr(cols, "rule_json", "'{}'"),
+        report_json = col_expr(cols, "report_json", "'{}'"),
+        raw_json = col_expr(cols, "raw_json", "'{}'"),
+        created_at = col_expr(cols, "created_at", "0"),
+        updated_at = col_expr(cols, "updated_at", "0"),
+        test_ok = col_expr(cols, "test_ok", "NULL"),
+        test_msg = col_expr(cols, "test_msg", "NULL"),
+    )
+}
+
+fn read_book_row(row: &Row) -> rusqlite::Result<BookRow> {
+    Ok(BookRow {
+        id: row.get(0)?,
+        source_id: row.get(1)?,
+        url: row.get(2)?,
+        name: row.get(3)?,
+        author: row.get(4)?,
+        cover: row.get(5)?,
+        intro: row.get(6)?,
+        kind: row.get(7)?,
+        word_count: row.get(8)?,
+        last_chapter: row.get(9)?,
+        toc_url: row.get(10)?,
+        total_chapters: row.get(11)?,
+        current_chapter_idx: row.get(12)?,
+        current_chapter_title: row.get(13)?,
+        current_page_idx: row.get(14)?,
+        current_scroll_pct: row.get(15)?,
+        toc_synced_at: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+        group_name: row.get(19)?,
+        last_read_at: row.get(20)?,
+    })
+}
+
+fn read_source_row(row: &Row) -> rusqlite::Result<SourceRow> {
+    Ok(SourceRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        url: row.get(2)?,
+        enabled: row.get(3)?,
+        rule_json: row.get(4)?,
+        report_json: row.get(5)?,
+        raw_json: row.get(6)?,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        test_ok: row.get(9)?,
+        test_msg: row.get(10)?,
+    })
+}
+
+fn load_book_row(
+    conn: &Connection,
+    schema: &str,
+    cols: &[String],
+    id: &str,
+) -> Result<Option<BookRow>, String> {
+    let sql = format!("{} WHERE id = ?1", book_select(schema, cols));
+    conn.query_row(&sql, params![id], read_book_row)
+        .optional()
+        .map_err(|e| format!("读取书籍失败: {e}"))
+}
+
+fn load_source_row(
+    conn: &Connection,
+    schema: &str,
+    cols: &[String],
+    id: &str,
+) -> Result<Option<SourceRow>, String> {
+    let sql = format!("{} WHERE id = ?1", source_select(schema, cols));
+    conn.query_row(&sql, params![id], read_source_row)
+        .optional()
+        .map_err(|e| format!("读取书源失败: {e}"))
+}
+
+fn load_book_rows(
+    conn: &Connection,
+    schema: &str,
+    cols: &[String],
+) -> Result<HashMap<String, BookRow>, String> {
+    let sql = book_select(schema, cols);
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], read_book_row)
+        .map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let row = row.map_err(|e| e.to_string())?;
+        map.insert(row.id.clone(), row);
+    }
+    Ok(map)
+}
+
+fn load_source_rows(
+    conn: &Connection,
+    schema: &str,
+    cols: &[String],
+) -> Result<HashMap<String, SourceRow>, String> {
+    let sql = source_select(schema, cols);
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], read_source_row)
+        .map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let row = row.map_err(|e| e.to_string())?;
+        map.insert(row.id.clone(), row);
+    }
+    Ok(map)
+}
+
+fn upsert_book(conn: &Connection, row: &BookRow) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO books (id, source_id, url, name, author, cover, intro, kind, word_count, last_chapter,
+                            toc_url, total_chapters, current_chapter_idx, current_chapter_title,
+                            current_page_idx, current_scroll_pct, toc_synced_at, created_at, updated_at,
+                            group_name, last_read_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+         ON CONFLICT(id) DO UPDATE SET
+           source_id = excluded.source_id, url = excluded.url, name = excluded.name,
+           author = excluded.author, cover = excluded.cover, intro = excluded.intro,
+           kind = excluded.kind, word_count = excluded.word_count, last_chapter = excluded.last_chapter,
+           toc_url = excluded.toc_url, total_chapters = excluded.total_chapters,
+           current_chapter_idx = excluded.current_chapter_idx,
+           current_chapter_title = excluded.current_chapter_title,
+           current_page_idx = excluded.current_page_idx,
+           current_scroll_pct = excluded.current_scroll_pct,
+           toc_synced_at = excluded.toc_synced_at, updated_at = excluded.updated_at,
+           group_name = excluded.group_name, last_read_at = excluded.last_read_at",
+        params![
+            row.id,
+            row.source_id,
+            row.url,
+            row.name,
+            row.author,
+            row.cover,
+            row.intro,
+            row.kind,
+            row.word_count,
+            row.last_chapter,
+            row.toc_url,
+            row.total_chapters,
+            row.current_chapter_idx,
+            row.current_chapter_title,
+            row.current_page_idx,
+            row.current_scroll_pct,
+            row.toc_synced_at,
+            row.created_at,
+            row.updated_at,
+            row.group_name,
+            row.last_read_at,
+        ],
+    )
+    .map_err(|e| format!("写入书籍失败: {e}"))?;
+    Ok(())
+}
+
+fn upsert_source(conn: &Connection, row: &SourceRow) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json,
+                              created_at, updated_at, test_ok, test_msg)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name, url = excluded.url, enabled = excluded.enabled,
+           rule_json = excluded.rule_json, report_json = excluded.report_json,
+           raw_json = excluded.raw_json, updated_at = excluded.updated_at,
+           test_ok = excluded.test_ok, test_msg = excluded.test_msg",
+        params![
+            row.id,
+            row.name,
+            row.url,
+            row.enabled,
+            row.rule_json,
+            row.report_json,
+            row.raw_json,
+            row.created_at,
+            row.updated_at,
+            row.test_ok,
+            row.test_msg,
+        ],
+    )
+    .map_err(|e| format!("写入书源失败: {e}"))?;
+    Ok(())
+}
+
+fn book_summary(row: &BookRow) -> String {
+    if row.current_chapter_idx < 0 {
+        return "未开始".into();
+    }
+    if row.current_chapter_title.is_empty() {
+        return format!("第 {} 章", row.current_chapter_idx + 1);
+    }
+    format!(
+        "第 {} 章 {}",
+        row.current_chapter_idx + 1,
+        row.current_chapter_title
+    )
+}
+
+fn book_item(local: Option<&BookRow>, remote: Option<&BookRow>) -> DiffItem {
+    let pick = remote.or(local);
+    DiffItem {
+        id: pick.map(|r| r.id.clone()).unwrap_or_default(),
+        name: pick
+            .map(|r| {
+                if r.author.is_empty() {
+                    r.name.clone()
+                } else {
+                    format!("{}（{}）", r.name, r.author)
+                }
+            })
+            .unwrap_or_default(),
+        local: local.map(book_summary).unwrap_or_else(|| "本地没有".into()),
+        remote: remote
+            .map(book_summary)
+            .unwrap_or_else(|| "云端没有".into()),
+    }
+}
+
+fn source_item(local: Option<&SourceRow>, remote: Option<&SourceRow>) -> DiffItem {
+    let pick = remote.or(local);
+    DiffItem {
+        id: pick.map(|r| r.id.clone()).unwrap_or_default(),
+        name: pick.map(|r| r.name.clone()).unwrap_or_default(),
+        local: local
+            .map(|r| r.url.clone())
+            .unwrap_or_else(|| "本地没有".into()),
+        remote: remote
+            .map(|r| r.url.clone())
+            .unwrap_or_else(|| "云端没有".into()),
+    }
+}
+
+fn build_diff(
+    conn: &Connection,
+    cloud_stamp: Option<ChangeStamp>,
+    threshold: i64,
+) -> Result<BackupDiff, String> {
+    let mut diff = BackupDiff {
+        cloud_stamp,
+        ..Default::default()
+    };
+
+    let bak_books = load_book_rows(conn, "bak", &table_columns(conn, "bak", "books")?)?;
+    let main_books = load_book_rows(conn, "main", &table_columns(conn, "main", "books")?)?;
+    for (id, remote) in &bak_books {
+        match main_books.get(id) {
+            None => diff.books_added.push(book_item(None, Some(remote))),
+            Some(local) if local == remote => {}
+            Some(local) if remote.updated_at > local.updated_at => {
+                diff.books_updated.push(book_item(Some(local), Some(remote)))
+            }
+            // 本地更新：云端这条是旧的，保留本地。
+            Some(local) => diff.books_kept.push(book_item(Some(local), Some(remote))),
+        }
+    }
+    for (id, local) in &main_books {
+        if bak_books.contains_key(id) {
+            continue;
+        }
+        if local.updated_at > threshold {
+            diff.books_kept.push(book_item(Some(local), None));
+        } else {
+            diff.books_deleted.push(book_item(Some(local), None));
+        }
+    }
+
+    let bak_sources = load_source_rows(conn, "bak", &table_columns(conn, "bak", "sources")?)?;
+    let main_sources = load_source_rows(conn, "main", &table_columns(conn, "main", "sources")?)?;
+    for (id, remote) in &bak_sources {
+        match main_sources.get(id) {
+            None => diff.sources_added.push(source_item(None, Some(remote))),
+            Some(local) if local == remote => {}
+            Some(local) if remote.updated_at > local.updated_at => {
+                diff
+                    .sources_updated
+                    .push(source_item(Some(local), Some(remote)))
+            }
+            Some(local) => diff.sources_kept.push(source_item(Some(local), Some(remote))),
+        }
+    }
+    for (id, local) in &main_sources {
+        if bak_sources.contains_key(id) {
+            continue;
+        }
+        if local.updated_at > threshold {
+            diff.sources_kept.push(source_item(Some(local), None));
+        } else {
+            diff.sources_deleted.push(source_item(Some(local), None));
+        }
+    }
+
+    // 排序固定，界面每次打开顺序一致。
+    for group in [
+        &mut diff.books_added,
+        &mut diff.books_updated,
+        &mut diff.books_deleted,
+        &mut diff.books_kept,
+        &mut diff.sources_added,
+        &mut diff.sources_updated,
+        &mut diff.sources_deleted,
+        &mut diff.sources_kept,
+    ] {
+        group.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    }
+    Ok(diff)
 }
 
 #[cfg(test)]
@@ -1749,11 +2776,11 @@ mod tests {
         assert!(status.migration_pending);
         assert!(!status.newer_than_app);
         assert_eq!(status.db_version, 0);
-        assert_eq!(status.pending_steps.len(), 2, "跳版本要能看到全部待执行步骤");
+        assert_eq!(status.pending_steps.len(), 4, "跳版本要能看到全部待执行步骤");
         assert_eq!(db.overview().unwrap().chapters, 0, "迁移前新表应为空");
 
         let report = db.migrate_schema().unwrap();
-        assert_eq!(report.steps.len(), 2, "v0 → v1 → v2 必须逐步执行");
+        assert_eq!(report.steps.len(), 4, "v0 → v1 → v2 → v3 → v4 必须逐步执行");
         assert_eq!(report.from_version, 0);
         assert_eq!(report.to_version, DB_SCHEMA_VERSION);
         assert_eq!(db.overview().unwrap().chapters, 3);
@@ -2269,4 +3296,472 @@ mod tests {
         }
     }
 
+    #[test]
+    fn change_tracking_counts_only_tables_that_are_backed_up() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(db.change_stamp().unwrap().rev, 0, "全新库的 rev 应为 0");
+
+        // 备份包含的三张表：各写一次，rev 各 +1
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO sources (id,name,url,enabled,rule_json,report_json,raw_json,created_at,updated_at)
+                 VALUES ('s','源','https://example.com',1,'{}','{}','{}',1,1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at)
+                 VALUES ('b','s','https://example.com/b','书',1,1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO source_positions (book_id,source_id,book_url,chapter_url,chapter_title,page,scroll)
+                 VALUES ('b','s','https://example.com/b','https://example.com/c1','第1章',0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        let after_content = db.change_stamp().unwrap();
+        assert_eq!(after_content.rev, 3, "书源 / 书籍 / 阅读位置各算一次变更");
+        assert!(after_content.updated_at > 0, "变更时间应被记录");
+
+        // 正文缓存不进备份：下载正文不算「数据有变更」，否则每 5 分钟都会白备份一次
+        db.save_cached_content("b", 0, "第1章", "正文").unwrap();
+        assert_eq!(db.change_stamp().unwrap().rev, 3, "正文缓存不应算变更");
+
+        // 本机备份记账不算变更，否则「备份 → 记账 → rev 变化 → 再备份」会死循环
+        db.update_backup_state(|s| {
+            s.last_backup_at = 123;
+            s.last_backup_rev = 3;
+        })
+        .unwrap();
+        assert_eq!(db.change_stamp().unwrap().rev, 3, "写本机备份状态不应算数据变更");
+        assert_eq!(db.backup_state().unwrap().last_backup_rev, 3);
+
+        // 目录保存会改 books（total_chapters / toc_synced_at），这些列是进备份的，必须算变更
+        db.save_chapters(
+            "b",
+            "https://example.com/toc",
+            &[Chapter { idx: 0, title: "第1章".into(), url: "https://example.com/1".into() }],
+        )
+        .unwrap();
+        assert_eq!(db.change_stamp().unwrap().rev, 4, "书籍列变动应算变更");
+
+        // 设置进备份
+        let mut settings = db.get_settings();
+        settings.shelf_columns = 4;
+        db.save_settings(&settings).unwrap();
+        assert_eq!(db.change_stamp().unwrap().rev, 5, "设置变动应算变更");
+    }
+
+    #[test]
+    fn backup_carries_change_log_but_not_local_backup_state() {
+        let db = Db::open_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO books (id,source_id,url,name,created_at,updated_at)
+                 VALUES ('b','s','https://example.com/b','书',1,1)",
+                [],
+            )
+            .unwrap();
+        }
+        db.update_backup_state(|s| {
+            s.last_backup_at = 999;
+            s.last_backup_rev = 1;
+        })
+        .unwrap();
+
+        let path = std::env::temp_dir().join(format!("boobox-change-log-{}.db.gz", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        db.export_to(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut decoded = Vec::new();
+        GzDecoder::new(&bytes[..]).read_to_end(&mut decoded).unwrap();
+        let sqlite_path = std::env::temp_dir().join(format!("boobox-change-log-{}.sqlite", std::process::id()));
+        std::fs::write(&sqlite_path, &decoded).unwrap();
+        {
+            let snap = Connection::open(&sqlite_path).unwrap();
+            // 变更戳必须跟着备份走，否则云端无法判断「云端是否比本地新」
+            let rev: i64 = snap.query_row("SELECT rev FROM change_log WHERE id = 1", [], |r| r.get(0)).unwrap();
+            assert_eq!(rev, 1, "备份里必须带着变更戳");
+            // 本机记账不能跟着走：它是每台设备自己的，导过去只会把对方的判断搞乱
+            let state_rows: i64 = snap.query_row("SELECT COUNT(*) FROM backup_state", [], |r| r.get(0)).unwrap();
+            assert_eq!(state_rows, 0, "本机备份状态不应进备份");
+        }
+        std::fs::remove_file(&sqlite_path).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn migration_moves_backup_times_out_of_settings() {
+        let path = std::env::temp_dir().join(format!("boobox-backup-state-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE chapters (
+                    book_id TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    PRIMARY KEY (book_id, idx)
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO settings (key, value) VALUES
+                    ('app_settings', '{"lastBackupAt":1700000000000,"lastAutoBackupAt":1700000001000,"shelfColumns":3}');
+                "#,
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.schema_status().unwrap().migration_pending);
+        db.migrate_schema().unwrap();
+
+        let state = db.backup_state().unwrap();
+        assert_eq!(state.last_backup_at, 1_700_000_000_000, "旧设置里的备份时间应迁到本机状态表");
+        assert_eq!(state.last_auto_backup_at, 1_700_000_001_000);
+        assert_eq!(state.last_backup_rev, -1, "从未按 rev 备份过，首次检查应判定为有变更");
+        // 迁移不许动 settings 本身。这里故意读原始行而不是 get_settings()：
+        // 夹具里的 JSON 缺 theme 等必填字段，解析失败会回退默认值，断言会假红。
+        {
+            let conn = db.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row("SELECT value FROM settings WHERE key = 'app_settings'", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                raw.contains("\"lastBackupAt\":1700000000000") && raw.contains("\"shelfColumns\":3"),
+                "设置本身不能被迁移改动：{raw}"
+            );
+        }
+
+        // 迁移只补空值：重复执行不会把已有的记账改回去
+        db.update_backup_state(|s| s.last_backup_at = 42).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let report = |_: i64, _: i64| {};
+            migrate_v2_to_v3(&conn, &report).unwrap();
+        }
+        assert_eq!(db.backup_state().unwrap().last_backup_at, 42, "重复迁移不得覆盖已有记账");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
+    }
+
+    // ---------- 云端差异与合并 ----------
+
+    fn seed_source(db: &Db, id: &str, name: &str, updated_at: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sources (id,name,url,enabled,rule_json,report_json,raw_json,created_at,updated_at)
+             VALUES (?1,?2,?3,1,'{}','{}','{}',?4,?4)",
+            params![id, name, format!("https://example.com/{id}"), updated_at],
+        )
+        .unwrap();
+    }
+
+    /// 夹具里的 `updated_at` 是手写的小数字，而触发器写进 `change_log` 的是真实 `now_ms()`。
+    /// 不固定的话，云端快照的变更时间会比所有夹具记录都新，「本地新增」全被误判成「云端删除」。
+    fn pin_stamp(db: &Db, updated_at: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE change_log SET rev = 1, updated_at = ?1 WHERE id = 1",
+            params![updated_at],
+        )
+        .unwrap();
+    }
+
+    /// `save_chapters` / `update_progress` 这类调用会把 `books.updated_at` 写成真实时间，
+    /// 夹具里要的是手写值，所以调完之后回写一次。
+    fn pin_book_updated_at(db: &Db, id: &str, updated_at: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE books SET updated_at = ?2 WHERE id = ?1",
+            params![id, updated_at],
+        )
+        .unwrap();
+    }
+
+    fn seed_book(db: &Db, id: &str, source_id: &str, name: &str, idx: i64, updated_at: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO books (id,source_id,url,name,current_chapter_idx,current_chapter_title,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+            params![
+                id,
+                source_id,
+                format!("https://example.com/book/{id}"),
+                name,
+                idx,
+                format!("第{}章", idx + 1),
+                updated_at
+            ],
+        )
+        .unwrap();
+    }
+
+    fn export_to_temp(db: &Db, tag: &str, stamp_at: i64) -> std::path::PathBuf {
+        pin_stamp(db, stamp_at);
+        let path = std::env::temp_dir().join(format!(
+            "boobox-merge-{tag}-{}.db.gz",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        db.export_to(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn cloud_diff_separates_added_updated_deleted_and_local_new() {
+        // 云端快照：s1、b1（第 5 章）、b2；本地：s1、b1（第 2 章，旧）、b3（本地新增）
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b1", "s1", "共有的书", 4, 2_000);
+        seed_book(&cloud, "b2", "s1", "云端新增的书", 0, 2_000);
+        let path = export_to_temp(&cloud, "groups", 2_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_book(&local, "b1", "s1", "共有的书", 1, 1_500);
+        // 本地新增：updated_at 晚于云端快照的 change_log.updated_at
+        seed_book(&local, "b3", "s1", "本地新增的书", 0, 9_000);
+        // 云端删除候选：本地有、云端没有，且本地记录比云端快照旧
+        seed_book(&local, "b4", "s1", "云端已删的书", 0, 1_000);
+
+        let diff = local.diff_backup(&path).unwrap();
+        assert_eq!(diff.books_added.len(), 1, "云端新增应进 added");
+        assert_eq!(diff.books_added[0].id, "b2");
+        assert_eq!(diff.books_updated.len(), 1, "云端进度更新应进 updated");
+        assert_eq!(diff.books_updated[0].id, "b1");
+        assert!(diff.books_updated[0].remote.contains("第 5 章"));
+        assert!(diff.books_updated[0].local.contains("第 2 章"));
+        assert_eq!(diff.books_deleted.len(), 1, "云端已删且本地较旧才进 deleted");
+        assert_eq!(diff.books_deleted[0].id, "b4");
+        let kept: Vec<&str> = diff.books_kept.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(kept, vec!["b3"], "本地新增必须进 kept，绝不能进删除清单");
+        assert!(diff.sources_added.is_empty() && diff.sources_deleted.is_empty());
+        assert!(diff.has_changes());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sync_applies_every_group_and_never_touches_catalog_or_cache() {
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b1", "s1", "共有的书", 4, 2_000);
+        seed_book(&cloud, "b2", "s1", "云端新增的书", 0, 2_000);
+        let path = export_to_temp(&cloud, "apply", 2_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_book(&local, "b1", "s1", "共有的书", 1, 1_500);
+        seed_book(&local, "b4", "s1", "云端已删的书", 0, 1_000);
+        // 本地目录与正文缓存：同步后必须原样保留
+        local
+            .save_chapters(
+                "b1",
+                "https://example.com/toc",
+                &[Chapter {
+                    idx: 0,
+                    title: "第1章".into(),
+                    url: "https://example.com/1".into(),
+                }],
+            )
+            .unwrap();
+        local.save_cached_content("b1", 0, "第1章", "正文").unwrap();
+        // 上面两步把 books.updated_at 写成了真实时间；夹具要的是「本地比云端旧」。
+        pin_book_updated_at(&local, "b1", 1_500);
+
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.books_added, 1);
+        assert_eq!(report.books_updated, 1);
+        assert_eq!(report.books_deleted, 1, "云端删了就跟着删，不问用户");
+        assert!(local.get_book("b4").unwrap().is_none());
+        assert_eq!(
+            local.get_book("b1").unwrap().unwrap().current_chapter_idx,
+            4,
+            "进度变了就跟着变"
+        );
+        assert!(local.get_book("b2").unwrap().is_some());
+
+        // 目录与正文缓存一个字节都不能动
+        assert_eq!(local.get_chapters("b1").unwrap().len(), 1, "目录不得被云端覆盖清空");
+        assert!(
+            local.get_cached_content("b1", 0).unwrap().is_some(),
+            "正文缓存不得被清空"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sync_deletes_books_and_sources_the_cloud_removed() {
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        let path = export_to_temp(&cloud, "delete", 1_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_source(&local, "s2", "云端已删的书源", 1_000);
+        seed_book(&local, "b1", "s1", "书", 0, 1_000);
+        seed_book(&local, "b2", "s2", "挂在待删书源上的书", 0, 1_000);
+
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.books_deleted, 2, "云端删了就跟着删");
+        assert!(local.get_book("b1").unwrap().is_none());
+        assert_eq!(report.sources_deleted, 1);
+        assert_eq!(report.sources_deleted_names, vec!["云端已删的书源"]);
+        assert!(local.get_source("s2").unwrap().is_none());
+        assert!(
+            report.orphaned_books.is_empty(),
+            "书已经先删了，书源不会留下孤儿书"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sync_deletes_a_source_even_when_books_still_use_it() {
+        // 用户在另一台设备上删了书源：本地必须跟着删，绝不能替他拦下来，
+        // 否则他永远也删不掉这个书源。删完把失去书源的书名报出来。
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        let path = export_to_temp(&cloud, "orphan", 1_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_source(&local, "s2", "云端已删的书源", 1_000);
+        // 这本书本地比云端新，属于「本地自己产生的」，书留着不动
+        seed_book(&local, "b2", "s2", "留在本地的书", 0, 9_000);
+
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.sources_deleted, 1, "仍有书在用也照删");
+        assert!(local.get_source("s2").unwrap().is_none());
+        assert!(local.get_book("b2").unwrap().is_some(), "书源没了，书不替用户删");
+        assert_eq!(report.orphaned_books.len(), 1, "必须报出哪些书失去了书源");
+        assert!(report.orphaned_books[0].contains("留在本地的书"));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn local_records_newer_than_last_upload_are_never_treated_as_cloud_deletions() {
+        // 云端快照比本机上次上传还旧：之后本地新增的书绝不能被当成「云端删除」。
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        let path = export_to_temp(&cloud, "threshold", 1_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        // updated_at 比云端快照旧，但比本机上次上传时间新
+        seed_book(&local, "b1", "s1", "上传后新增的书", 0, 6_000);
+        local
+            .update_backup_state(|s| s.last_cloud_backup_at = 5_000)
+            .unwrap();
+
+        let diff = local.diff_backup(&path).unwrap();
+        assert!(
+            diff.books_deleted.is_empty(),
+            "本机上传之后新增的记录不能进删除清单：{:?}",
+            diff.books_deleted
+        );
+        assert_eq!(diff.books_kept.len(), 1);
+        assert!(!diff.has_changes());
+
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.books_deleted, 0, "同步也绝不能删掉本机刚加的书");
+        assert!(local.get_book("b1").unwrap().is_some());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sync_skips_a_book_whose_source_is_missing_instead_of_inventing_one() {
+        // 云端备份里的书指向一个备份里根本不存在的书源：不替用户凭空补书源。
+        let cloud = Db::open_memory().unwrap();
+        seed_book(&cloud, "b9", "s9", "云端新书", 0, 2_000);
+        let path = export_to_temp(&cloud, "forced", 2_000);
+
+        let local = Db::open_memory().unwrap();
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.books_added, 0);
+        assert_eq!(report.books_skipped.len(), 1, "缺书源的书必须跳过并说明原因");
+        assert!(local.get_source("s9").unwrap().is_none(), "绝不能凭空造书源");
+        assert!(local.get_book("b9").unwrap().is_none());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sync_leaves_settings_and_local_backup_state_untouched() {
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        let mut cloud_settings = cloud.get_settings();
+        cloud_settings.shelf_columns = 6;
+        cloud.save_settings(&cloud_settings).unwrap();
+        let path = export_to_temp(&cloud, "settings", 1_000);
+
+        let local = Db::open_memory().unwrap();
+        let mut local_settings = local.get_settings();
+        local_settings.shelf_columns = 2;
+        local.save_settings(&local_settings).unwrap();
+        local
+            .update_backup_state(|s| {
+                s.last_backup_at = 777;
+                s.last_backup_rev = 3;
+            })
+            .unwrap();
+
+        local.merge_backup(&path).unwrap();
+        assert_eq!(
+            local.get_settings().shelf_columns,
+            2,
+            "同步绝不能覆盖本机设置"
+        );
+        assert_eq!(local.backup_state().unwrap().last_backup_at, 777);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn diff_reads_legacy_backups_without_change_log() {
+        // v3 之前导出的备份没有 change_log：仍然要能比对，只是无法判断云端时间。
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b1", "s1", "书", 0, 1_000);
+        let path = export_to_temp(&cloud, "legacy", 1_000);
+        {
+            let bytes = std::fs::read(&path).unwrap();
+            let mut decoded = Vec::new();
+            GzDecoder::new(&bytes[..]).read_to_end(&mut decoded).unwrap();
+            let raw = std::env::temp_dir().join(format!(
+                "boobox-merge-legacy-raw-{}.sqlite",
+                std::process::id()
+            ));
+            std::fs::write(&raw, &decoded).unwrap();
+            let conn = Connection::open(&raw).unwrap();
+            conn.execute_batch("DROP TABLE change_log;").unwrap();
+            drop(conn);
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&std::fs::read(&raw).unwrap()).unwrap();
+            std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+            std::fs::remove_file(&raw).ok();
+        }
+
+        assert!(read_backup_stamp(&path).unwrap().is_none());
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        let diff = local.diff_backup(&path).unwrap();
+        assert!(diff.cloud_stamp.is_none());
+        assert_eq!(diff.books_added.len(), 1, "没有变更戳也要能比对出新增");
+
+        std::fs::remove_file(&path).ok();
+    }
 }

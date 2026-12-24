@@ -88,10 +88,42 @@ export const api = {
   restoreBackup: (path: string) =>
     call<AppSettings>("restore_backup", { path }),
   autoFiles: () => call<string[]>("auto_files"),
+  /** 本地自动备份轮询：数据没变就什么都不做 */
+  backupTick: (tzOffsetMinutes: number) =>
+    call<{ backedUp: boolean; lastBackupAt: number; lastAutoBackupAt: number; rev: number }>(
+      "backup_tick",
+      { tzOffsetMinutes },
+    ),
+  /** 连上 WiFi 时调用：有变更就顺手传云端 */
+  backupOnWifi: (tzOffsetMinutes: number) =>
+    call<{ backedUp: boolean; lastBackupAt: number; lastAutoBackupAt: number; rev: number }>(
+      "backup_on_wifi",
+      { tzOffsetMinutes },
+    ),
+  backupState: () =>
+    call<{
+      lastBackupAt: number;
+      lastAutoBackupAt: number;
+      lastBackupRev: number;
+      lastCloudCheckAt: number;
+      lastCloudBackupAt: number;
+      lastCloudRev: number;
+    }>("backup_state"),
+  /** 启动期结构迁移的结果；成功时 attempted 为 false 或 ok 为 true，前端无需提示 */
+  migrationOutcome: () => call<import("@/components/SchemaGate").MigrationOutcome | null>("migration_outcome"),
+  /** 迁移错误日志清单（新的在前） */
+  migrationLogs: () => call<{ name: string; path: string; at: number }[]>("migration_logs"),
+  readMigrationLog: (path: string) => call<string>("read_migration_log", { path }),
+  /** 手动重试迁移：同样先写完整快照再迁移 */
+  retrySchemaMigration: () =>
+    call<import("@/components/SchemaGate").MigrationOutcome>("retry_schema_migration"),
   webdavFiles: (url:string,user:string,pass:string,folder:string) => call<string[]>("webdav_files",{url,user,pass,folder}),
   webdavTest: (url:string,user:string,pass:string,folder:string) => call<string>("webdav_test",{url,user,pass,folder}),
   webdavBackup: (url:string,user:string,pass:string,folder:string) => call<import("./types").BackupInfo>("webdav_backup",{url,user,pass,folder}),
   webdavRestore: (url:string,user:string,pass:string,folder:string,name:string) => call<AppSettings>("webdav_restore",{url,user,pass,folder,name}),
+  /** 与云端同步一次：云端增就增、删就删、进度变了就覆盖。不询问，直接同步 */
+  cloudSync: (force = false) =>
+    call<import("./types").CloudSyncResult>("cloud_sync", { force }),
   /** 站点验证检测器清单（内置 + 自定义） */
   listGuardDetectors: () => call<GuardDetector[]>("list_guard_detectors"),
   /** 设置页新增一个自定义检测器 */

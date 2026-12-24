@@ -30,6 +30,7 @@ class MainActivity : TauriActivity() {
   private var backgroundTaskWakeLock: PowerManager.WakeLock? = null
   /** 当前是否已在书架首页：此时关闭回调，让系统直接处理返回手势。 */
   private var backAtRoot = false
+  private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
   /**
    * 站内返回。非书架页交给前端按站内历史/页面层级返回；
@@ -86,6 +87,40 @@ class MainActivity : TauriActivity() {
     }
     applyStatusBar()
     preloadOnnxRuntime()
+    registerWifiTrigger()
+  }
+
+  /**
+   * 连上 WiFi 时通知前端检查一次云端同步。
+   *
+   * 只覆盖 App 存活期间——进程被杀后没有任何回调能救你，这是 Android 的现实。
+   * 本地数据由前端 5 分钟轮询兜底，云端只是异地副本，不值得为它引入 WorkManager + 拉起 Activity。
+   */
+  private fun registerWifiTrigger() {
+    try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+      val request = android.net.NetworkRequest.Builder()
+        .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        .build()
+      val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+          runJs("(function(){try{window.__BBAndroidWifi&&window.__BBAndroidWifi()}catch(e){}})()")
+        }
+      }
+      cm.registerNetworkCallback(request, callback)
+      networkCallback = callback
+    } catch (t: Throwable) {
+      Log.w("BooBox", "WiFi 触发注册失败", t)
+    }
+  }
+
+  private fun unregisterWifiTrigger() {
+    try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+      networkCallback?.let { cm.unregisterNetworkCallback(it) }
+    } catch (_: Throwable) {
+    }
+    networkCallback = null
   }
 
   /**
@@ -451,6 +486,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    unregisterWifiTrigger()
     setTtsKeepAlive(false)
     setBackgroundTaskKeepAlive(false)
     try {

@@ -111,6 +111,37 @@ export interface BackupInfo {
   remoteUrl?: string;
 }
 
+/** 一次云端同步的结果 */
+export interface MergeReport {
+  booksAdded: number;
+  booksUpdated: number;
+  booksDeleted: number;
+  sourcesAdded: number;
+  sourcesUpdated: number;
+  sourcesDeleted: number;
+  /** 被同步删除的书名 */
+  booksDeletedNames: string[];
+  /** 被同步删除的书源名 */
+  sourcesDeletedNames: string[];
+  /** 因书源被删而失去书源的书：「书源名：书名、书名」 */
+  orphanedBooks: string[];
+  /** 因本地没有对应书源而跳过的书 */
+  booksSkipped: string[];
+}
+
+export interface CloudSyncResult {
+  /** 本次是否真的去云端了（没到间隔、没配 WebDAV 时为 false） */
+  checked: boolean;
+  /** 本次是否真的改了本地库 */
+  changed: boolean;
+  /** 云端备份文件名 */
+  name: string;
+  /** 云端快照的变更时间 */
+  cloudUpdatedAt: number;
+  /** 同步结果；没同步时为 null */
+  report: MergeReport | null;
+}
+
 /** 自定义检测器的匹配方式 */
 export type CustomDetectorKind = "body" | "header" | "status";
 
@@ -447,6 +478,8 @@ export interface AppSettings {
   backupDir?: string;
   /** 每日自动备份到 WebDAV（先本地后云端） */
   webdavAutoBackup?: boolean;
+  /** 本地每日备份保留天数；0 或留空 = 永久保留 */
+  localBackupKeepDays?: number;
   webdavUrl: string;
   webdavUser: string;
   webdavPass: string;

@@ -36,11 +36,13 @@ import {
   Volume2,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { syncWithCloud } from "@/lib/cloudSync";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
 import { Switch } from "@/components/ui/controls";
 import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
+import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type AppSettings, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
@@ -84,6 +86,10 @@ const PAPER_THEMES: { value: "paper" | "sepia" | "green" | "night"; label: strin
   { value: "green", label: "护眼", bg: "#E2ECE1", fg: "#1F3022" },
   { value: "night", label: "夜间", bg: "#121316", fg: "#C9C5BC" },
 ];
+
+// 本地备份保留天数的档位。0 = 永久保留。旧设置里不在档位上的值（比如手填的 45）
+// 照样能加减：adjacentStep 会落到最近的档位上。
+const KEEP_DAY_STEPS: readonly number[] = [0, 1, 2, 3, 5, 7, 10, 14, 21, 30, 60, 90, 180, 365];
 
 function StorageStepper({label,hint,values,value,display,onChange}:{
   label:string; hint:string; values:readonly number[]; value:number; display:string;
@@ -1390,6 +1396,100 @@ function GuardSection() {
 
 
 type Migration = Awaited<ReturnType<typeof api.importLegadoBackup>>;
+
+/**
+ * 迁移错误日志。
+ *
+ * 结构迁移在启动时静默执行（先备份、再迁移），成功不提示。
+ * 失败时后端已回滚并写了日志，这里只是把它摆出来：可读、可复制、可一键带到 GitHub issue。
+ * 平时没有日志就整块不渲染，不给用户添噪音。
+ */
+function MigrationLogs() {
+  const [logs, setLogs] = useState<{ name: string; path: string; at: number }[]>([]);
+  const [openLog, setOpenLog] = useState<{ name: string; body: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = useCallback(() => {
+    void api.migrationLogs().then(setLogs).catch(() => setLogs([]));
+  }, []);
+  useEffect(reload, [reload]);
+
+  const retry = async () => {
+    setBusy(true);
+    try {
+      const outcome = await api.retrySchemaMigration();
+      if (outcome.ok) { toast.success("迁移完成", "数据结构已升级，可以继续使用"); setLogs([]); }
+      else toast.error("迁移仍然失败", "已自动回滚并重新备份，详情见下方日志");
+      reload();
+    } catch (e) { toast.error("重试迁移失败", cleanError(e)); }
+    finally { setBusy(false); }
+  };
+
+  const open = async (path: string, name: string) => {
+    try { setOpenLog({ name, body: await api.readMigrationLog(path) }); }
+    catch (e) { toast.error("打开日志失败", cleanError(e)); }
+  };
+
+  const copy = async () => {
+    if (!openLog) return;
+    try { await navigator.clipboard.writeText(openLog.body); toast.success("日志已复制"); }
+    catch { toast.error("复制失败", "请手动选中日志内容复制"); }
+  };
+
+  const toGithub = () => {
+    if (!openLog) return;
+    // issue 正文走 URL 参数，长度有限；超长时截断，完整内容仍可用「复制」贴上去。
+    const body = `数据结构迁移失败\n\n\`\`\`\n${openLog.body.slice(0, 6000)}\n\`\`\``;
+    const url = `https://github.com/l0rraine/BooBox/issues/new?title=${encodeURIComponent("数据结构迁移失败")}&body=${encodeURIComponent(body)}`;
+    void openExternalUrl(url).then(ok => { if (!ok) toast.error("无法打开浏览器", "请手动复制日志到 GitHub 提交"); });
+  };
+
+  if (!logs.length) return null;
+
+  return (
+    <>
+      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">迁移日志</p>
+      <section className="paper-card mb-5 p-5">
+        <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          结构升级失败时，数据库已自动回滚、升级前的完整快照也已保留，所以你的数据没有损坏。
+          下面是失败原因，可以打开查看或提交到 GitHub 让我们修。
+        </p>
+        <div className="mt-3 space-y-1">
+          {logs.map(log => (
+            <button key={log.path} type="button"
+              onClick={() => void open(log.path, log.name)}
+              className="flex w-full items-center justify-between gap-3 rounded-xl px-2 py-2 text-left text-sm hover:bg-[var(--ux-surface-2)]">
+              <span className="min-w-0 truncate">{log.at > 0 ? new Date(log.at).toLocaleString() : log.name}</span>
+              <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ux-ink-3)]" />
+            </button>
+          ))}
+        </div>
+        <button type="button" disabled={busy} onClick={() => void retry()}
+          className="mt-3 inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] px-3.5 text-xs font-medium disabled:opacity-50">
+          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+          重试迁移
+        </button>
+      </section>
+
+      <Sheet open={!!openLog} onClose={() => setOpenLog(null)} title={openLog?.name ?? "迁移日志"}>
+        <pre className="max-h-[55vh] overflow-auto whitespace-pre-wrap break-words rounded-xl bg-[var(--ux-surface-2)] p-3 font-mono text-[11px] leading-relaxed text-[var(--ux-ink-2)]">
+          {openLog?.body}
+        </pre>
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <button type="button" onClick={() => void copy()}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium">
+            复制日志
+          </button>
+          <button type="button" onClick={toGithub}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-[13px] font-medium text-[var(--ux-on-accent)]">
+            提交到 GitHub
+          </button>
+        </div>
+      </Sheet>
+    </>
+  );
+}
+
 function LegadoImport({ onImport, busy, result }: { result?: Migration; onImport: (path: string) => Promise<void>; busy: boolean }) {
   const choose = async () => {
     try {
@@ -1527,7 +1627,7 @@ function BackupSection() {
   const refreshAll = useAppStore((s) => s.refreshAll);
 
   const [localBusy, setLocalBusy] = useState<"export" | "restore" | "dir" | null>(null);
-  const [remoteBusy, setRemoteBusy] = useState<null | "backup" | "restore">(null);
+  const [remoteBusy, setRemoteBusy] = useState<null | "backup" | "restore" | "sync">(null);
   const [davOpen,setDavOpen] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote"; name:string }>(null);
   const [files,setFiles] = useState<{remote:boolean; paths:string[]} | null>(null);
@@ -1539,7 +1639,13 @@ function BackupSection() {
   const user = settings.webdavUser ?? "";
   const pass = settings.webdavPass ?? "";
   const backupDir = (settings.backupDir ?? "").trim();
-  const lastAt = settings.lastBackupAt ?? 0;
+  // 备份时间走后端 backup_state（不写 settings，否则会顶高变更戳造成「备份→又有变更」死循环）
+  const [backupState, setBackupState] = useState<{ lastBackupAt: number; lastCloudBackupAt: number } | null>(null);
+  useEffect(() => {
+    void api.backupState().then(setBackupState).catch(() => setBackupState(null));
+  }, [files, localBusy, remoteBusy]);
+  const lastAt = backupState?.lastBackupAt ?? 0;
+  const keepDays = settings.localBackupKeepDays ?? 0;
 
   const pickBackupDir = async () => {
     setLocalBusy("dir");
@@ -1563,7 +1669,6 @@ function BackupSection() {
         const path = await saveFile({ title: "保存栖页备份", defaultPath: `boobox-backup-${Date.now()}.db.gz` });
         if (!path) return;
         const info = await api.exportDocument(path);
-        await persistSettings({ lastBackupAt: info.createdAt });
         toast.success("备份已导出", formatBytes(info.size));
         return;
       }
@@ -1574,7 +1679,7 @@ function BackupSection() {
       }
       setLocalBusy("export");
       const info = await api.exportBackup(dir);
-      await persistSettings({ backupDir: dir, lastBackupAt: info.createdAt });
+      await persistSettings({ backupDir: dir });
       toast.success("备份已导出", `${info.name} · ${formatBytes(info.size)}`);
     } catch (e) {
       toast.error("导出失败", cleanError(e));
@@ -1665,7 +1770,7 @@ function BackupSection() {
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader
         title="备份与恢复"
-        desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。自动备份每天最多一次：切到后台或退出时检查；同时开启时先保存本地，再上传 WebDAV。"
+        desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。本地每 5 分钟检查一次，有改动就备份，每天只留一个文件；连上 WiFi 时会顺手把改动同步到云端。"
       />
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
@@ -1678,9 +1783,41 @@ function BackupSection() {
             <p className="mt-1 text-xs text-[var(--ux-ink-2)]">{lastText}</p>
           </div>
           <div className="flex shrink-0 items-center gap-2 text-xs">
-            每日自动备份
+            自动备份
             <Switch checked={!!settings.localAutoBackup} onCheckedChange={localAutoBackup=>
               void persistSettings({localAutoBackup}).catch(e=>toast.error("保存本地备份设置失败",cleanError(e)))}/>
+          </div>
+        </div>
+        <div className="mt-3 flex items-center justify-between gap-2">
+          <span className="min-w-0 text-xs text-[var(--ux-ink-2)]">保留天数</span>
+          <div role="group" aria-label="保留天数" className="flex shrink-0 items-center rounded-full bg-[var(--ux-surface-2)]">
+            <button
+              type="button"
+              aria-label="减少保留天数"
+              disabled={keepDays <= KEEP_DAY_STEPS[0]}
+              onClick={() => {
+                const next = adjacentStep(KEEP_DAY_STEPS, keepDays, -1);
+                if (next === undefined) return;
+                void persistSettings({ localBackupKeepDays: next })
+                  .catch(err => toast.error("保存保留天数失败", cleanError(err)));
+              }}
+              className="grid size-8 place-items-center rounded-full text-[var(--ux-accent)] active:bg-[var(--ux-accent-soft)] disabled:opacity-30"
+            ><Minus size={15}/></button>
+            <output className="min-w-16 text-center text-xs font-medium tabular-nums text-[var(--ux-ink)]">
+              {keepDays <= 0 ? "永久" : `${keepDays} 天`}
+            </output>
+            <button
+              type="button"
+              aria-label="增加保留天数"
+              disabled={keepDays >= KEEP_DAY_STEPS[KEEP_DAY_STEPS.length - 1]}
+              onClick={() => {
+                const next = adjacentStep(KEEP_DAY_STEPS, keepDays, 1);
+                if (next === undefined) return;
+                void persistSettings({ localBackupKeepDays: next })
+                  .catch(err => toast.error("保存保留天数失败", cleanError(err)));
+              }}
+              className="grid size-8 place-items-center rounded-full text-[var(--ux-accent)] active:bg-[var(--ux-accent-soft)] disabled:opacity-30"
+            ><Plus size={15}/></button>
           </div>
         </div>
         {!mobile && <div className="mt-3 flex items-center justify-between gap-2">
@@ -1724,9 +1861,10 @@ function BackupSection() {
         {files?.paths.map(path=>{
           const name=path.split(/[\\/]/).pop()!;
           const stamp=Number(name.match(/\d{13}/)?.[0]);
+          const day=name.match(/(\d{4}-\d{2}-\d{2})/)?.[1];
           return <button key={path} className="block w-full border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
             setConfirmRestore(files.remote ? {kind:"remote",name} : {kind:"local",name,path}); setFiles(null);
-          }}>{stamp ? new Date(stamp).toLocaleString() : "最近一次备份"}</button>;
+          }}>{stamp ? new Date(stamp).toLocaleString() : day ? `${day} 的备份` : "最近一次备份"}</button>;
         })}
       </Sheet>
       {/* WebDAV */}
@@ -1734,7 +1872,7 @@ function BackupSection() {
       <section className="paper-card p-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm">
-            每日自动备份
+            连 WiFi 时自动同步
             <Switch checked={!!settings.webdavAutoBackup} onCheckedChange={enabled=>{
               if (enabled && !url) {setDavOpen(true);return;}
               void persistSettings({webdavAutoBackup:enabled}).catch(e=>toast.error("保存云端备份设置失败",cleanError(e)));
@@ -1763,8 +1901,36 @@ function BackupSection() {
             从云端拉取
           </button>
         </div>
+        <button
+          type="button"
+          disabled={remoteBusy !== null}
+          onClick={() => void (async () => {
+            if (!url) { setDavOpen(true); return; }
+            setRemoteBusy("sync");
+            try {
+              const changed = await syncWithCloud(true);
+              if (changed) {
+                await refreshAll();
+              } else {
+                toast.info("已是最新", "云端没有本地缺少的内容");
+              }
+            } catch (e) {
+              toast.error("云端同步失败", cleanError(e));
+            } finally {
+              setRemoteBusy(null);
+            }
+          })()}
+          className="mt-2 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line)] text-[13px] text-[var(--ux-ink)] disabled:opacity-50"
+        >
+          {remoteBusy === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+          立即与云端同步
+        </button>
       </section>
       {davOpen && <WebdavSettings initial={{url,folder,user,pass}} onClose={()=>setDavOpen(false)}/>}
+
+      <div className="mt-5">
+        <MigrationLogs />
+      </div>
 
       <ConfirmDialog
         open={confirmRestore !== null}
