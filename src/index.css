@@ -879,6 +879,48 @@ button {
   }
 }
 
+/* 书籍详情：刷新目录后章节数弹跳与新增章节徽标 */
+.chapter-delta-pop {
+  animation: chapterDeltaPop 0.55s var(--ux-spring) both;
+  transform-origin: center;
+}
+
+@keyframes chapterDeltaPop {
+  0% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.55);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.18);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.chapter-count-pulse {
+  animation: chapterCountPulse 0.9s ease-out both;
+}
+
+@keyframes chapterCountPulse {
+  0% {
+    color: var(--ux-ink-3);
+    transform: scale(1);
+  }
+  30% {
+    color: var(--ux-accent);
+    transform: scale(1.18);
+    text-shadow: 0 0 14px rgb(var(--ux-accent-rgb) / 0.45);
+  }
+  100% {
+    color: var(--ux-ink-3);
+    transform: scale(1);
+    text-shadow: 0 0 0 rgb(var(--ux-accent-rgb) / 0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

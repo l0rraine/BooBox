@@ -88,6 +88,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [cacheBusy, setCacheBusy] = useState(false);
   const [chapterLimit, setChapterLimit] = useState(4);
   const [chapterReverse, setChapterReverse] = useState(true);
+  const [refreshNotice, setRefreshNotice] = useState<{ id: number; delta: number } | null>(null);
+  const refreshNoticeTimer = useRef<number | null>(null);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogStart, setCatalogStart] = useState<number | undefined>(undefined);
 
@@ -146,6 +148,10 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => () => {
+    if (refreshNoticeTimer.current !== null) window.clearTimeout(refreshNoticeTimer.current);
+  }, []);
 
   useEffect(() => {
     setBookmarks(readJson<Bookmark[]>(BOOKMARK_KEY, []).filter((b) => b.bookId === id));
@@ -208,12 +214,21 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     if (!book) return;
     setRefreshing(true);
     try {
+      const previousCount = Math.max(book.totalChapters, chapters.length);
       const res = await api.refreshBook(book.id);
       const [b, chs] = await Promise.all([api.getBook(book.id), api.getChapters(book.id)]);
+      const nextCount = chs.length || res.total;
+      const delta = nextCount - previousCount;
       setBook(b);
       setChapters(chs);
+      setRefreshNotice({ id: Date.now(), delta });
+      if (refreshNoticeTimer.current !== null) window.clearTimeout(refreshNoticeTimer.current);
+      refreshNoticeTimer.current = window.setTimeout(() => setRefreshNotice(null), 6000);
       await Promise.all([refreshBookshelf(), refreshOverview()]);
-      toast.success("目录已更新", `共 ${res.total} 章 · ${(res.ms / 1000).toFixed(1)}s`);
+      toast.success(
+        "目录已更新",
+        `${delta > 0 ? `新增 ${delta} 章 · ` : delta === 0 ? "已是最新 · " : ""}共 ${res.total} 章 · ${(res.ms / 1000).toFixed(1)}s`,
+      );
     } catch (e) {
       toast.error("刷新目录失败", cleanError(e));
     } finally {
@@ -610,7 +625,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </div>
         <div className="mt-4 w-full min-w-0 flex-1 md:mt-0">
           <div className="flex items-center justify-center gap-1.5 md:justify-start">
-            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">
+            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink-2)] md:text-[26px]">
               {book.name}
             </h1>
             <button
@@ -836,10 +851,44 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
 
       {/* 目录预览 */}
       <section className="paper-card mt-3.5 overflow-hidden rounded-[18px]">
-        <div className="flex items-center justify-between px-4 pb-2 pt-4 md:px-5">
-          <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-[var(--ux-ink-3)]">{chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}</span>
+        <div className="flex items-start justify-between gap-2 px-4 pb-2 pt-4 md:px-5">
+          <div className="min-w-0">
+            <p className="text-[13.5px] font-semibold text-[var(--ux-ink)]">目录预览</p>
+            <p
+              className="mt-0.5 text-[11px] leading-tight text-[var(--ux-ink-3)]"
+              title={book.tocSyncedAt > 0 ? new Date(book.tocSyncedAt).toLocaleString() : undefined}
+            >
+              {book.tocSyncedAt > 0 ? `上次更新：${formatRelativeTime(book.tocSyncedAt)}` : "尚未同步目录"}
+            </p>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+            <span
+              key={`chapter-count-${refreshNotice?.id ?? 0}`}
+              aria-live="polite"
+              className={cn(
+                "inline-block text-xs tabular-nums text-[var(--ux-ink-3)]",
+                refreshNotice && "chapter-count-pulse",
+              )}
+            >
+              {chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}
+            </span>
+            {refreshNotice && (
+              <span
+                key={`chapter-delta-${refreshNotice.id}`}
+                className={cn(
+                  "chapter-delta-pop inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold leading-none",
+                  refreshNotice.delta > 0
+                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_4px_12px_rgb(var(--ux-accent-rgb)/0.35)]"
+                    : "bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]",
+                )}
+              >
+                {refreshNotice.delta > 0
+                  ? `+${refreshNotice.delta} 章`
+                  : refreshNotice.delta < 0
+                    ? `${refreshNotice.delta} 章`
+                    : "已是最新"}
+              </span>
+            )}
             {chapters.length > 1 && (
               <button
                 type="button"
