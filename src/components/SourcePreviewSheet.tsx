@@ -55,7 +55,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
       // A position previously saved for this exact source is authoritative. A
       // title-based alignment is a guess and must not override it just because
       // its index happens to be larger (ducks / duplicated chapter names).
-      const start=data.previous ?? data.aligned ?? (book.currentChapterIdx<0 ? 0 : data.titles.length-1);
+      const start=data.previous ?? data.aligned ?? data.indexFallback ?? (book.currentChapterIdx<0 ? 0 : data.titles.length-1);
       setIndex(start);
       setCatalog(data);
     }).catch(err=>{if(live)setIssue(cleanError(err));});
@@ -142,7 +142,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
       {!catalog?<div className="min-h-0 flex-1">{issue?errorBox(issue,()=>retry(x=>x+1)):busy("正在读取新源目录")}</div>:<>
         <div className={cn("min-h-0 flex-1 flex-col",trial===null?"flex":"hidden")}>
           {(fallback||mismatch)&&<div className="mx-4 mt-3 space-y-1 text-xs">
-            {fallback&&<p className={cn(active,"font-medium")}>未找到可靠对应章，已定位到末章。可另选起读章。</p>}
+            {fallback&&<p className={cn(active,"font-medium")}>{catalog.indexFallback!==null?"未找到可靠的对应章节，已按当前阅读序号定位。可另选起读章。":"未找到可靠对应章，已定位到末章。可另选起读章。"}</p>}
             {mismatch&&<p className="font-semibold text-[var(--ux-danger)]">书名或作者与原书不同，请先核对。</p>}
           </div>}
           <div className="mx-4 my-3 flex items-center gap-2">

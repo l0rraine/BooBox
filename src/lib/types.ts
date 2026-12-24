@@ -272,6 +272,8 @@ export interface SourcePreview {
   author: string;
   titles: string[];
   aligned: number | null;
+  /** 原书目录未加载时按当前阅读章节序号得到的定位；不是可靠章名匹配。 */
+  indexFallback: number | null;
   previous: number | null;
   bookmarks: (number | null)[];
 }

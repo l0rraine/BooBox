@@ -42,8 +42,20 @@ pub struct Catalog {
     author: String,
     titles: Vec<String>,
     aligned: Option<usize>,
+    index_fallback: Option<usize>,
     previous: Option<usize>,
     bookmarks: Vec<Option<usize>>,
+}
+
+/// 原书目录尚未加载（如从备份恢复后）时没有章名可比，只能沿用当前阅读章节
+/// 的序号；新源章节不足时夹到末章。
+fn fallback_by_index(old_is_empty: bool, current_chapter_idx: i64, new_len: usize) -> Option<usize> {
+    if !old_is_empty || new_len == 0 {
+        return None;
+    }
+    usize::try_from(current_chapter_idx)
+        .ok()
+        .map(|idx| idx.min(new_len - 1))
 }
 
 fn restored(
@@ -96,6 +108,11 @@ pub async fn preview_source(
     let aligned = usize::try_from(book.current_chapter_idx)
         .ok()
         .and_then(|i| matches.locate(i));
+    let index_fallback = fallback_by_index(
+        old.is_empty(),
+        book.current_chapter_idx,
+        toc.chapters.len(),
+    );
     let previous = restored(saved, &toc.chapters, &detail.name);
     // Catalog requests may have completed a site verification and updated
     // the saved cookies. Confirm against the revision that actually loaded
@@ -110,6 +127,7 @@ pub async fn preview_source(
         author: detail.author.clone(),
         titles: toc.chapters.iter().map(|c| c.title.clone()).collect(),
         aligned,
+        index_fallback,
         previous: previous.map(|x| x.0),
         bookmarks: bookmarks
             .into_iter()
@@ -194,6 +212,7 @@ pub async fn preview_catalog(
         author: detail.author.clone(),
         titles: toc.chapters.iter().map(|c| c.title.clone()).collect(),
         aligned: None,
+        index_fallback: None,
         previous: None,
         bookmarks: Vec::new(),
     };
@@ -246,6 +265,7 @@ pub fn preview_local_catalog(
         author: book.author.clone(),
         titles: chapters.iter().map(|c| c.title.clone()).collect(),
         aligned: None,
+        index_fallback: None,
         previous: None,
         bookmarks: Vec::new(),
     };
@@ -375,6 +395,15 @@ pub fn confirm_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_fallback_only_when_old_catalog_missing() {
+        assert_eq!(fallback_by_index(true, 9, 100), Some(9));
+        assert_eq!(fallback_by_index(true, 150, 100), Some(99));
+        assert_eq!(fallback_by_index(true, -1, 100), None);
+        assert_eq!(fallback_by_index(false, 9, 100), None);
+        assert_eq!(fallback_by_index(true, 0, 0), None);
+    }
+
     #[test]
     fn previous_position_follows_url_after_reorder() {
         let chapters = [Chapter {
