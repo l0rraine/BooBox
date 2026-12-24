@@ -65,13 +65,179 @@ fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, S
     }
 }
 
-/// 库结构版本。1 = 目录平铺在 `chapters` 表；2 = 目录压缩存放在 `chapter_lists`。
-/// 每次打开都会校验：库版本高于本程序时直接拒绝启动，避免旧代码把新结构写坏。
+/// 库结构版本。0 = 未标记的历史库（章节目录平铺在 `chapters`）；
+/// 1 = 补齐 `books` 历史缺失列；2 = 章节目录压缩存放在 `chapter_lists`。
+/// 库版本高于本程序时**不拒绝启动**：只打开不改动，禁用备份导入，界面提示用户更新。
 pub const DB_SCHEMA_VERSION: i64 = 2;
+
+/// 迁移进度，供前端轮询。
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationProgress {
+    pub running: bool,
+    pub finished: bool,
+    pub from_version: i64,
+    pub to_version: i64,
+    pub step_from: i64,
+    pub step_name: String,
+    pub done: i64,
+    pub total: i64,
+    pub error: Option<String>,
+}
+
+/// 迁移结果。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationReport {
+    pub from_version: i64,
+    pub to_version: i64,
+    pub steps: Vec<String>,
+}
+
+/// 库结构状态。`newer_than_app` = 库由更新版本写入；`migration_pending` = 需要迁移。
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaStatus {
+    pub app_version: i64,
+    pub db_version: i64,
+    pub newer_than_app: bool,
+    pub migration_pending: bool,
+    pub pending_steps: Vec<String>,
+}
+
+/// 单步迁移：把库从 `from` 升到 `from + 1`。
+/// 必须幂等、必须在调用方给的事务里执行、**不得删除旧表**。
+struct MigrationStep {
+    from: i64,
+    name: &'static str,
+    run: fn(&Connection, &dyn Fn(i64, i64)) -> Result<(), String>,
+}
+
+/// 迁移链。跳版本时按 `from` 依次执行，所以从任何旧版本都能一步一步升上来。
+/// 新增结构变更时**必须**在这里补上对应步骤，见仓库根 AGENT.md。
+const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        from: 0,
+        name: "补齐书籍历史缺失列",
+        run: migrate_v0_to_v1,
+    },
+    MigrationStep {
+        from: 1,
+        name: "章节目录改为压缩存储",
+        run: migrate_v1_to_v2,
+    },
+];
+
+fn read_user_version(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+/// 幂等补齐历史上零散加过的列。加法操作，对任何版本都安全。
+fn ensure_columns(conn: &Connection) -> Result<(), String> {
+    if !conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs') WHERE name='failures_json')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?
+    {
+        conn.execute(
+            "ALTER TABLE cache_jobs ADD COLUMN failures_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let existing_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(books)")
+            .map_err(|e| format!("检查数据库结构失败: {}", e))?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            names.push(row.get::<_, String>(1).map_err(|e| e.to_string())?);
+        }
+        names
+    };
+    for (col, ddl) in [
+        ("last_read_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("toc_synced_at", "INTEGER NOT NULL DEFAULT 0"),
+        ("current_page_idx", "INTEGER NOT NULL DEFAULT 0"),
+        ("current_scroll_pct", "REAL NOT NULL DEFAULT 0"),
+        ("group_name", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !existing_cols.iter().any(|c| c == col) {
+            conn.execute(&format!("ALTER TABLE books ADD COLUMN {} {}", col, ddl), [])
+                .map_err(|e| format!("升级数据库结构失败: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// v0 → v1：把历史上零散加过的列补齐，建立版本基线。纯加法，无数据搬移。
+fn migrate_v0_to_v1(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    ensure_columns(conn)?;
+    report(1, 1);
+    Ok(())
+}
+
+/// v1 → v2：新建 `chapter_lists`，把 `chapters` 里的目录逐本压缩灌进去。
+/// **保留 `chapters` 表不删**——回退到旧版程序时它还要靠它读目录。
+fn migrate_v1_to_v2(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    let has_legacy: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查旧目录表失败: {e}"))?;
+    if !has_legacy {
+        report(0, 0);
+        return Ok(());
+    }
+    let groups: Vec<(String, Vec<Chapter>)> = {
+        let mut stmt = conn
+            .prepare("SELECT book_id, idx, title, url FROM chapters ORDER BY book_id ASC, idx ASC")
+            .map_err(|e| format!("读取旧目录失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Chapter {
+                        idx: row.get(1)?,
+                        title: row.get(2)?,
+                        url: row.get(3)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("读取旧目录失败: {e}"))?;
+        let mut grouped: HashMap<String, Vec<Chapter>> = HashMap::new();
+        for row in rows {
+            let (book_id, chapter) = row.map_err(|e| format!("读取旧目录失败: {e}"))?;
+            grouped.entry(book_id).or_default().push(chapter);
+        }
+        grouped.into_iter().collect()
+    };
+    let total = groups.len() as i64;
+    report(0, total);
+    for (i, (book_id, chapters)) in groups.iter().enumerate() {
+        let blob = encode_chapter_list(chapters)?;
+        conn.execute(
+            "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO UPDATE SET chapter_count=excluded.chapter_count, data=excluded.data",
+            params![book_id, chapters.len() as i64, blob],
+        )
+        .map_err(|e| format!("迁移目录失败: {e}"))?;
+        report(i as i64 + 1, total);
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    progress: Arc<Mutex<MigrationProgress>>,
 }
 
 pub fn now_ms() -> i64 {
@@ -104,6 +270,7 @@ impl Db {
         let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {}", e))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            progress: Arc::new(Mutex::new(MigrationProgress::default())),
         };
         db.init()?;
         Ok(db)
@@ -114,24 +281,27 @@ impl Db {
         let conn = Connection::open_in_memory().map_err(|e| format!("打开内存数据库失败: {}", e))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            progress: Arc::new(Mutex::new(MigrationProgress::default())),
         };
         db.init()?;
         Ok(db)
     }
 
     fn init(&self) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        // 版本守卫：库比本程序新时拒绝启动，绝不让旧代码继续读写新结构。
-        let db_version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let db_version = read_user_version(&conn);
         if db_version > DB_SCHEMA_VERSION {
-            return Err(format!(
-                "数据库结构版本 {} 高于本程序支持的 {}。请升级到最新版栖页后再打开，已拒绝启动以免破坏数据。",
-                db_version, DB_SCHEMA_VERSION
-            ));
+            // 库由更新版本写入：只打开连接，不建表、不补列、不改 PRAGMA，一个字节都不动。
+            // 备份导入与迁移都会被拦截，界面提示用户更新程序。
+            return Ok(());
         }
-        let needs_migration = db_version < DB_SCHEMA_VERSION;
+        let had_tables: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -223,85 +393,126 @@ impl Db {
             "#,
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
-        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('cache_jobs') WHERE name='failures_json')", [], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
-            conn.execute("ALTER TABLE cache_jobs ADD COLUMN failures_json TEXT NOT NULL DEFAULT '[]'", []).map_err(|e| e.to_string())?;
-        }
-        // 旧库迁移：补充缺失的列（toc_synced_at / 页内进度）
-        let existing_cols: Vec<String> = {
-            let mut stmt = conn
-                .prepare("PRAGMA table_info(books)")
-                .map_err(|e| format!("检查数据库结构失败: {}", e))?;
-            let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-            let mut names = Vec::new();
-            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                names.push(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-            }
-            names
-        };
-        for (col, ddl) in [
-            ("last_read_at", "INTEGER NOT NULL DEFAULT 0"),
-            ("toc_synced_at", "INTEGER NOT NULL DEFAULT 0"),
-            ("current_page_idx", "INTEGER NOT NULL DEFAULT 0"),
-            ("current_scroll_pct", "REAL NOT NULL DEFAULT 0"),
-            ("group_name", "TEXT NOT NULL DEFAULT ''"),
-        ] {
-            if !existing_cols.iter().any(|c| c == col) {
-                conn.execute(&format!("ALTER TABLE books ADD COLUMN {} {}", col, ddl), [])
-                    .map_err(|e| format!("升级数据库结构失败: {}", e))?;
-            }
-        }
-        // 旧库把 5 万多行章节平铺在 chapters 表里；迁移成每本书一个压缩 BLOB。
-        // 只在库版本落后时执行，且**保留 chapters 表不删**：旧版程序仍靠它读目录，
-        // 删掉会让回退到旧版的用户看到所有书变成 0 章。空间收益留给用户主动清理。
-        let has_legacy_chapters: bool = needs_migration
-            && conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-        if has_legacy_chapters {
-            let groups: Vec<(String, Vec<Chapter>)> = {
-                let mut stmt = conn
-                    .prepare("SELECT book_id, idx, title, url FROM chapters ORDER BY book_id ASC, idx ASC")
-                    .map_err(|e| format!("读取旧目录失败: {e}"))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            Chapter {
-                                idx: row.get(1)?,
-                                title: row.get(2)?,
-                                url: row.get(3)?,
-                            },
-                        ))
-                    })
-                    .map_err(|e| format!("读取旧目录失败: {e}"))?;
-                let mut grouped: HashMap<String, Vec<Chapter>> = HashMap::new();
-                for row in rows {
-                    let (book_id, chapter) = row.map_err(|e| format!("读取旧目录失败: {e}"))?;
-                    grouped.entry(book_id).or_default().push(chapter);
-                }
-                grouped.into_iter().collect()
-            };
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            for (book_id, chapters) in &groups {
-                let blob = encode_chapter_list(chapters)?;
-                tx.execute(
-                    "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(book_id) DO UPDATE SET chapter_count=excluded.chapter_count, data=excluded.data",
-                    params![book_id, chapters.len() as i64, blob],
-                )
-                .map_err(|e| format!("迁移目录失败: {e}"))?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-        }
-        if needs_migration {
+        ensure_columns(&conn)?;
+        if !had_tables {
+            // 全新库直接就是最新结构，不需要走迁移链。
             conn.execute_batch(&format!("PRAGMA user_version = {}", DB_SCHEMA_VERSION))
-                .map_err(|e| format!("写入数据库版本失败: {e}"))?;
+                .map_err(|e| format!("写入数据库版本失败: {}", e))?;
         }
         Ok(())
+    }
+
+    // ---------- 结构版本与迁移 ----------
+    pub fn db_version(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        Ok(read_user_version(&conn))
+    }
+
+    pub fn schema_status(&self) -> Result<SchemaStatus, String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let db_version = read_user_version(&conn);
+        let pending_steps = MIGRATIONS
+            .iter()
+            .filter(|m| m.from >= db_version && m.from < DB_SCHEMA_VERSION)
+            .map(|m| format!("v{} → v{}：{}", m.from, m.from + 1, m.name))
+            .collect();
+        Ok(SchemaStatus {
+            app_version: DB_SCHEMA_VERSION,
+            db_version,
+            newer_than_app: db_version > DB_SCHEMA_VERSION,
+            migration_pending: db_version < DB_SCHEMA_VERSION,
+            pending_steps,
+        })
+    }
+
+    pub fn migration_progress(&self) -> MigrationProgress {
+        self.progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    /// 逐级执行迁移链。每步一个独立事务，失败时停在当前版本，下次启动可以接着升，
+    /// 所以跳版本也能一步一步走完。
+    pub fn migrate_schema(&self) -> Result<MigrationReport, String> {
+        let start = self.db_version()?;
+        if start > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "数据库结构版本 {start} 高于本程序支持的 {DB_SCHEMA_VERSION}，无法迁移。请先更新程序。"
+            ));
+        }
+        {
+            let mut p = self
+                .progress
+                .lock()
+                .map_err(|_| "迁移状态锁失败".to_string())?;
+            if p.running {
+                return Err("数据结构迁移正在进行中".into());
+            }
+            *p = MigrationProgress {
+                running: true,
+                finished: false,
+                from_version: start,
+                to_version: DB_SCHEMA_VERSION,
+                step_from: start,
+                step_name: String::new(),
+                done: 0,
+                total: 0,
+                error: None,
+            };
+        }
+        let result = self.run_migrations(start);
+        if let Ok(mut p) = self.progress.lock() {
+            p.running = false;
+            match &result {
+                Ok(_) => p.finished = true,
+                Err(e) => p.error = Some(e.clone()),
+            }
+        }
+        result
+    }
+
+    fn run_migrations(&self, start: i64) -> Result<MigrationReport, String> {
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let mut current = start;
+        let mut steps = Vec::new();
+        while current < DB_SCHEMA_VERSION {
+            let step = MIGRATIONS.iter().find(|m| m.from == current).ok_or_else(|| {
+                format!(
+                    "缺少从版本 {current} 升到 {} 的迁移步骤，迁移链不完整",
+                    current + 1
+                )
+            })?;
+            if let Ok(mut p) = self.progress.lock() {
+                p.step_from = current;
+                p.step_name = step.name.to_string();
+                p.done = 0;
+                p.total = 0;
+            }
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("迁移 v{current} 失败: {e}"))?;
+            let progress = self.progress.clone();
+            let report = move |done: i64, total: i64| {
+                if let Ok(mut p) = progress.lock() {
+                    p.done = done;
+                    p.total = total;
+                }
+            };
+            (step.run)(&tx, &report)
+                .map_err(|e| format!("迁移 v{current} → v{} 失败：{e}", current + 1))?;
+            tx.execute_batch(&format!("PRAGMA user_version = {}", current + 1))
+                .map_err(|e| format!("写入数据库版本失败: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("迁移 v{current} 提交失败: {e}"))?;
+            steps.push(format!("v{} → v{}：{}", current, current + 1, step.name));
+            current += 1;
+        }
+        Ok(MigrationReport {
+            from_version: start,
+            to_version: DB_SCHEMA_VERSION,
+            steps,
+        })
     }
 
     // ---------- 书源 ----------
@@ -1218,6 +1429,16 @@ impl Db {
     /// 从备份文件恢复（支持新版 gzip 与旧版裸 SQLite）：逐表覆盖当前库。
     /// 备份不包含目录与正文缓存，恢复后两者为空，需要联网刷新目录。
     pub fn import_from(&self, path: &Path) -> Result<(), String> {
+        // 库由更新版本写入时必须先更新程序：旧结构读不懂新备份，硬导会写坏数据。
+        let db_version = self.db_version()?;
+        if db_version > DB_SCHEMA_VERSION {
+            return Err(format!(
+                "数据库由更新版本的栖页写入（结构版本 {db_version}，本程序支持 {DB_SCHEMA_VERSION}）。请先更新程序，再导入备份。"
+            ));
+        }
+        if db_version < DB_SCHEMA_VERSION {
+            return Err("数据结构尚未升级，请先完成迁移再导入备份。".into());
+        }
         let gzip = {
             let mut header = [0u8; 2];
             let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开备份文件: {e}"))?;
@@ -1488,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_chapter_rows_are_migrated_to_compressed_lists() {
+    fn legacy_chapter_rows_are_migrated_step_by_step() {
         let path = std::env::temp_dir().join(format!("boobox-legacy-chapters-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
@@ -1511,7 +1732,23 @@ mod tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
+
+        // 打开时不迁移：迁移由界面在锁定状态下触发，打开阶段一个字节都不搬。
+        let status = db.schema_status().unwrap();
+        assert!(status.migration_pending);
+        assert!(!status.newer_than_app);
+        assert_eq!(status.db_version, 0);
+        assert_eq!(status.pending_steps.len(), 2, "跳版本要能看到全部待执行步骤");
+        assert_eq!(db.overview().unwrap().chapters, 0, "迁移前新表应为空");
+
+        let report = db.migrate_schema().unwrap();
+        assert_eq!(report.steps.len(), 2, "v0 → v1 → v2 必须逐步执行");
+        assert_eq!(report.from_version, 0);
+        assert_eq!(report.to_version, DB_SCHEMA_VERSION);
         assert_eq!(db.overview().unwrap().chapters, 3);
+        assert!(!db.schema_status().unwrap().migration_pending);
+        assert_eq!(db.db_version().unwrap(), DB_SCHEMA_VERSION);
+
         // 旧表必须保留：回退到旧版程序时它还要靠 chapters 读目录。
         let has_legacy = {
             let conn = db.conn.lock().unwrap();
@@ -1523,11 +1760,10 @@ mod tests {
             .unwrap()
         };
         assert!(has_legacy, "迁移后不应删除 chapters 表");
-        let version: i64 = {
-            let conn = db.conn.lock().unwrap();
-            conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
-        };
-        assert_eq!(version, DB_SCHEMA_VERSION);
+
+        // 已到最新版本时再迁移是空操作。
+        assert!(db.migrate_schema().unwrap().steps.is_empty());
+
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
@@ -1547,21 +1783,58 @@ mod tests {
     }
 
     #[test]
-    fn newer_database_is_refused_instead_of_silently_rewritten() {
+    fn newer_database_opens_untouched_and_blocks_import() {
         let path = std::env::temp_dir().join(format!("boobox-newer-db-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("PRAGMA user_version = {}", DB_SCHEMA_VERSION + 1))
-                .unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 CREATE TABLE books (id TEXT PRIMARY KEY);
+                 INSERT INTO books (id) VALUES ('b1');",
+                DB_SCHEMA_VERSION + 1
+            ))
+            .unwrap();
         }
-        let err = Db::open(&path).err().expect("高版本库必须拒绝打开");
-        assert!(err.contains("高于本程序"), "错误信息应说明版本过高: {err}");
+        // 不再拒绝启动。
+        let db = Db::open(&path).expect("高版本库必须能打开");
+        let status = db.schema_status().unwrap();
+        assert!(status.newer_than_app);
+        assert!(!status.migration_pending);
+        assert!(status.pending_steps.is_empty());
+
+        // 旧程序不得对高版本库做任何 DDL。
+        {
+            let conn = db.conn.lock().unwrap();
+            let created: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+                     ('sources','settings','chapter_lists','chapter_cache','cache_jobs','host_states','source_positions')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(created, 0, "高版本库不应被旧程序建表");
+        }
+
+        // 迁移与备份导入都必须被拒绝，并提示更新。
+        assert!(db.migrate_schema().is_err());
+        let err = db.import_from(&path).err().expect("备份导入必须被拦截");
+        assert!(err.contains("更新程序"), "应提示用户更新: {err}");
+
+        // 库内容一个字节都不能变。
+        {
+            let conn = db.conn.lock().unwrap();
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 1);
+        }
+        drop(db);
         let _ = std::fs::remove_file(&path);
         for suffix in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
         }
     }
+
 
     #[test]
     fn reimport_source_refreshes_import_time() {

@@ -2520,6 +2520,25 @@ fn write_before_restore_snapshot(app: &AppHandle, st: &AppState) -> Result<std::
     Ok(target)
 }
 
+#[tauri::command]
+fn schema_status(state: State<'_, AppState>) -> Result<db::SchemaStatus, String> {
+    state.db.schema_status()
+}
+
+#[tauri::command]
+fn migration_progress(state: State<'_, AppState>) -> db::MigrationProgress {
+    state.db.migration_progress()
+}
+
+/// 执行数据结构迁移。前台执行，界面在迁移期间锁定并轮询 `migration_progress`。
+#[tauri::command]
+async fn start_schema_migration(state: State<'_, AppState>) -> Result<db::MigrationReport, String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || db.migrate_schema())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 fn read_backup_into_app(
     app: &AppHandle,
     state: &AppState,
@@ -3668,6 +3687,9 @@ pub fn run() {
             lookup_word,
             export_document,
             restore_backup,
+            schema_status,
+            migration_progress,
+            start_schema_migration,
             webdav_test,
             webdav_files,
             auto_files,
