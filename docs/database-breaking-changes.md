@@ -46,8 +46,9 @@
 
 1. **先说明，再动手。** 任何可能清空、迁移、覆盖用户数据的改动，动手前必须说明：
    会发生什么、风险、备份建议、回滚方案。不要先改完再解释。
-2. **旧结构只增不减。** 加表、加列、加索引可以；`DROP TABLE`、`DROP COLUMN`、改列类型、
-   改字段语义一律禁止。旧表保留，空间回收交给用户主动触发。
+2. **迁移完成后不留废弃结构。** 数据搬进新结构后必须删掉旧表/旧列，迁移后的库要和全新库
+   一模一样。回退靠迁移前的完整快照，不靠保留旧表。
+   （2026-12-24 20:10 用户明确要求，取代了此前「旧结构只增不减」的决定）
 3. **失败必须让用户知道，成功可以无感。** 迁移成功不打扰用户；失败必须告知，
    并且必须告诉用户备份已经做好了。
 4. **不替用户做决定。** 该同步就同步，该删就删，但静默删东西必须提示。
@@ -83,10 +84,13 @@
 | 决定 | 状态 | 说明 |
 |---|---|---|
 | 版本守卫：拒绝启动 | **否决** | 用户否决，改为延迟迁移 |
-| 迁移方式：新建表，把老表数据灌进去 | **采纳** | 保留老表不删 |
+| 迁移方式：新建表，把老表数据灌进去，**然后删掉老表** | **采纳** | 2026-12-24 20:10 用户修订：迁移后必须删掉废弃结构，让库和全新库完全相同 |
+| 迁移后保留旧表以便回退旧版 | **否决** | 用户否决。回退改靠 `before-migration-*.db.gz` 完整快照 |
 | 不回退读旧表 | **采纳** | 用户原话：「不显示就不显示」。`load_chapter_list` 只查 `chapter_lists`，不加 `chapters` 回退 |
 | 逐级迁移链，支持跳版本 | **采纳** | `MIGRATIONS` 按 `from` 依次执行，v0 库会跑完 v0→v1→v2→…→最新。找不到 `from == current` 的步骤直接报错，链断了立刻暴露 |
-| 单步幂等、独立事务、只做加法、保留旧表、可观测 | **采纳** | 见 AGENT.md 1.3 |
+| 单步幂等、独立事务、可观测 | **采纳** | 见 AGENT.md 1.3 |
+| 补灌时不覆盖已有新数据 | **采纳** | 只填新结构里缺失的记录。用户迁移后可能已刷新过目录，用旧数据覆盖等于回退 |
+| 迁移后 `VACUUM` 回收空间 | **采纳** | 删表只把页面标记为空闲，文件不会变小。所有步骤提交后在事务外 `VACUUM` 一次；失败只记日志 |
 | 全屏遮罩 + 进度条 + 锁定界面 + 强制迁移 | **否决** | 用户否决。原话：迁移不到一秒，弹全屏遮罩没有意义。**不要再加回全屏遮罩或进度条** |
 | `setup()` 里静默迁移，失败才提示 | **采纳** | 见下 |
 
@@ -111,8 +115,8 @@
 - `migration_chain_covers_every_version_without_gaps` —— 从 0 到 `DB_SCHEMA_VERSION` 每一级都必须有步骤；
   `from` 不得超出当前版本、不得重复。改了版本号忘写迁移，测试直接红。
 - `fresh_and_migrated_schemas_match` —— 全新库（`init()` 直接建最新结构、**从不走迁移链**）与旧库升级后的
-  表和列必须完全一致；升级库多出来的表只允许是 `LEGACY_TABLES = ["chapters"]`。
-  迁移建了表而 `init()` 忘了建，或 `init()` 加了列而 `ensure_columns` 没补，都会红。
+  表和列必须完全一致，**升级库不许比新装库多任何一张表**（不再有 `LEGACY_TABLES` 豁免名单）。
+  迁移建了表而 `init()` 忘了建、`init()` 加了列而 `ensure_columns` 没补、或迁移后没删掉废弃结构，都会红。
 
 两个测试都做过变异验证（证明不是摆设）：
 
@@ -136,7 +140,7 @@
 
 | 位置 | 内容 |
 |---|---|
-| `src-tauri/src/db.rs` | `DB_SCHEMA_VERSION = 4`；`MIGRATIONS`（v0→v1 补齐历史列、v1→v2 章节目录压缩、v2→v3 变更追踪与本机备份状态、v3→v4 记录已处理的云端版本）；`init()`、`ensure_columns`、`schema_status`、`migrate_schema`、`run_migrations`、`export_to`、`export_full_to`、`import_from` |
+| `src-tauri/src/db.rs` | `DB_SCHEMA_VERSION = 5`；`MIGRATIONS`（v0→v1 补齐历史列、v1→v2 章节目录压缩并删旧表、v2→v3 变更追踪与本机备份状态、v3→v4 记录已处理的云端版本、v4→v5 清理残留旧表）；`init()`、`ensure_columns`、`schema_status`、`migrate_schema`、`run_migrations`（末尾事务外 `VACUUM`）、`export_to`、`export_full_to`、`import_from` |
 | `src-tauri/src/lib.rs` | `setup()` 里 `run_migration_with_backup`；命令 `schema_status` / `migration_outcome` / `migration_logs` / `read_migration_log` / `retry_schema_migration`；`write_before_restore_snapshot`；常量 `MIGRATION_SNAPSHOT_KEEP = 5`、`MIGRATION_LOG_KEEP = 20`、`BEFORE_RESTORE_KEEP = 5` |
 | `src/components/SchemaGate.tsx` | 只剩「库比程序新」提示条 + 迁移失败 toast。**不再有全屏遮罩、进度条、`start_schema_migration`** |
 | `src/App.tsx` | 闸门 `onSettled` 放行后才挂载业务界面、`refreshAll` 放行后才跑 |
@@ -146,15 +150,16 @@
 
 ## 五、已知代价与未做的事
 
-1. **主库体积只增不减。** 保留 `chapters` 老表意味着 12MB 还在。备份不受影响（本来就不含目录）。
-   想回收空间得等确认不再回退旧版之后，再加显式清理动作。
-2. **迁移后不要再用旧 exe。** 老 `chapters` 表保留但不再更新，新目录只写 `chapter_lists`。
-   旧 exe 读 `chapters`，会看到旧目录——不是数据丢了，是它看不见新表。
-3. **迁移尚未真机验证。** 桌面端最后一次构建的 exe 不含静默迁移改动；用户要求迁移由他本人启动客户端触发。
-4. **只拷 `boobox.db` 得到的快照是残缺的。** WAL 里可能有十几 MB 未 checkpoint 的内容。
+1. **迁移后不能回退旧版程序。** 删掉 `chapters` 后，旧版程序的 `init()` 里有
+   `CREATE TABLE IF NOT EXISTS chapters`，会重建一张空表，所有书变 0 章。
+   回退必须靠 `app_data_dir/migration/before-migration-<时间戳>.db.gz` 完整快照覆盖回去。
+   这是「库要干净」换来的代价，用户已确认接受。
+2. **迁移已真机跑过一次。** 2026-12-24 19:xx 用户启动新客户端，库已从 v0 迁到 v4
+   （`chapter_lists` 88 本 / 54878 章，与 `chapters` 逐本一致）。v4→v5 的删表步骤尚未在真机上跑过。
+3. **手工拷 `boobox.db` 得到的副本可能残缺。** 库开着 WAL（`journal_mode = WAL`），
+   未 checkpoint 的写入留在 `boobox.db-wal` 里，只拷主文件会丢这部分。
    正确做法：`sqlite3.connect('file:...?mode=ro', uri=True).backup(dst)`，或连 `-wal` / `-shm` 一起拷。
-5. **`setup()` 里 `fatal_startup_message` 的注释已过时。** 注释写着「库结构比本程序新等情况」，
-   但现在高版本库不会走到这里——只有 `Db::open` 真失败（文件损坏、路径不可写）才弹。
+   程序自己的备份走 `VACUUM INTO`，不受影响。
 
 ---
 
