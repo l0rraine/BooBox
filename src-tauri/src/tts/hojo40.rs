@@ -381,6 +381,10 @@ impl Hojo {
             cur_len += 1;
         }
         let decode_ms = t_dec.elapsed().as_millis();
+        if next != self.id_speech_end {
+            // 到达 max_new 仍没吐出结束符：后续音频只会是截断/拖尾噪声，明确报错而不是静默返回半句。
+            bail!("Hojo 40M 生成达到上限 {max_new} 仍未收尾，请调高「长句上限」或缩短分段");
+        }
 
         // audio token 位置
         let mut positions: Vec<usize> = Vec::new();
