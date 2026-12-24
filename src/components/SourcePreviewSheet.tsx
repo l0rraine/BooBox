@@ -8,6 +8,7 @@ import { api } from "@/lib/api";
 import { cleanError, cn } from "@/lib/utils";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { toast } from "@/store/toast";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 
 type Props = {
   book: Book;
@@ -15,6 +16,10 @@ type Props = {
   bookmarks: {chapterIdx:number}[];
   onConfirmed: (item:SearchItem, data:SourcePreview, idx:number)=>Promise<void>;
   backLabel:string;
+  /** 由父级管理开关（内嵌在阅读页/换源弹层时不改浏览器历史）。 */
+  onClose?: () => void;
+  /** 阅读页主题类，弹层内映射到当前纸张与夜间配色。 */
+  themeClass?: string;
 };
 
 const rowHeight=50;
@@ -23,10 +28,12 @@ const muted="text-[var(--ux-ink-3)]";
 const pill="inline-flex items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium disabled:opacity-40";
 const primary="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-white disabled:opacity-40";
 
-export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:Props) {
+export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,onClose,themeClass}:Props) {
   const navigate=useNavigate();
   const location=useLocation();
-  const trial:number|null=location.state?.trial ?? null;
+  const controlled=onClose!==undefined;
+  const [innerTrial,setInnerTrial]=useState<number|null>(null);
+  const trial:number|null=controlled ? innerTrial : (location.state?.trial ?? null);
   const list=useRef<HTMLDivElement>(null);
   const token=useRef("");
   const [catalog,setCatalog]=useState<SourcePreview|null>(null);
@@ -40,10 +47,13 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
   const [read,setRead]=useState<{idx:number;lines?:string[];error?:string}|null>(null);
   const [refresh,again]=useState(0);
   const current=read?.idx===trial ? read : null;
-  const back=()=>{if(!saving)navigate(-1);};
-  const open=(idx:number)=>navigate(location.pathname+location.search,{
-    replace:trial!==null,state:{...location.state,trial:idx}
-  });
+  const back=()=>{if(saving)return;if(controlled)onClose();else navigate(-1);};
+  const open=(idx:number)=>{
+    if(controlled){setInnerTrial(idx);return;}
+    navigate(location.pathname+location.search,{
+      replace:trial!==null,state:{...location.state,trial:idx}
+    });
+  };
 
   useEffect(()=>{
     const id=crypto.randomUUID();
@@ -62,10 +72,14 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
     return ()=>{ live=false; void api.discardPreview(id).catch(()=>{}); };
   },[attempt,book.id,item.sourceId,item.bookUrl]);
   useEffect(()=>{
-    const handler=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!saving){e.preventDefault();navigate(-1);}};
+    const handler=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!saving){e.preventDefault();back();}};
     window.addEventListener("keydown",handler);
     return ()=>window.removeEventListener("keydown",handler);
-  },[saving,navigate]);
+  },[saving,controlled,onClose,navigate]);
+  useEffect(()=>{
+    if(!controlled)return;
+    return registerBackInterceptor(()=>{back();return true;});
+  },[controlled,onClose,saving]);
 
   useEffect(()=>{
     if(trial===null || !catalog)return;
@@ -121,12 +135,12 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel}:P
     setSaving(true);
     try{
       await api.confirmSource(token.current,index);
-      navigate(-1);
+      if(controlled)onClose();else navigate(-1);
       await onConfirmed(item,catalog,index);
     }catch(err){toast.error("换源失败",cleanError(err));setSaving(false);}
   }
 
-  return createPortal(<div className="fixed inset-0 z-[76] flex items-end justify-center bg-black/40 md:items-center" onClick={e=>{if(e.target===e.currentTarget)back();}}>
+  return createPortal(<div role="presentation" className={cn("fixed inset-0 z-[76] flex items-end justify-center bg-black/40 md:items-center",themeClass&&`${themeClass} reader-speech`)} onClick={e=>{if(e.target===e.currentTarget)back();}}>
     <motion.section initial={{opacity:0,y:26}} animate={{opacity:1,y:0}} transition={{duration:0.18}} role="dialog" aria-modal="true" aria-label="换源预览"
       className="flex h-[90dvh] max-h-[850px] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-2xl md:rounded-[26px]">
       <header className="shrink-0 border-b border-[var(--ux-line)] px-5 pb-3 pt-4">

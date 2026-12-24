@@ -8,6 +8,8 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Ellipsis,
   Headphones,
   Download,
   List,
@@ -18,6 +20,7 @@ import {
   Pause,
   Play,
   Plus,
+  Repeat2,
   RotateCw,
   Search,
   Settings2,
@@ -31,10 +34,14 @@ import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
 import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
-import { cleanError, loginRequiredMessage, webPreviewMessage } from "@/lib/utils";
+import { cleanError, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { copyText } from "@/lib/copyText";
+import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
+import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from "@/lib/sourceSwitch";
 import { observeCacheJob } from "@/store/cacheTasks";
 import { toast } from "@/store/toast";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
@@ -53,7 +60,7 @@ import {
   isCustomFontLoaded,
   loadCustomFont, fontTitle, rememberTitle, systemFontLabel,
 } from "@/lib/customFonts";
-import type { AppSettings, Book, Chapter, ChapterContent } from "@/lib/types";
+import type { AppSettings, Book, Chapter, ChapterContent, SearchItem, SourcePreview } from "@/lib/types";
 
 const themeOptions: { value: AppSettings["readerTheme"]; label: string; swatch: string }[] = [
   { value: "paper", label: "日间", swatch: "#F7F3EA" },
@@ -232,6 +239,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
 
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(() => searchParams.get("settings") === "1");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [sourceSwitchOpen, setSourceSwitchOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const requestTokenRef = useRef(0);
@@ -290,8 +299,20 @@ export function ReaderPage({visible, entry, onPlayback}: {
     setSettingsOpen(false);
     setGridOpen(false);
     setTtsSetupOpen(false);
+    setMoreOpen(false);
+    setSourceSwitchOpen(false);
     setBarsVisible(false);
   }, [visible]);
+  useEffect(() => {
+    if (!barsVisible) setMoreOpen(false);
+  }, [barsVisible]);
+  useEffect(() => {
+    if (!moreOpen) return;
+    return registerBackInterceptor(() => {
+      setMoreOpen(false);
+      return true;
+    });
+  }, [moreOpen]);
   const [ttsPhase, setTtsPhase] = useState<"idle" | "buffering" | "playing" | "paused">("idle");
   // 当前正在读的段落下标，用来画高亮 + 对齐翻页
   const bufferingTimer = useRef<number | undefined>(undefined);
@@ -671,21 +692,47 @@ export function ReaderPage({visible, entry, onPlayback}: {
         return;
       }
       if (e.key === "Escape") {
+        if (moreOpen) setMoreOpen(false);
         if (tocOpen) setTocOpen(false);
         if (settingsOpen) setSettingsOpen(false);
         return;
       }
-      if (tocOpen || settingsOpen) return;
+      if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tocOpen, settingsOpen, visible, gridOpen, ttsSetupOpen]);
+  }, [moreOpen, tocOpen, settingsOpen, sourceSwitchOpen, visible, gridOpen, ttsSetupOpen]);
 
   const paragraphs = useMemo(() => content ? readingParagraphs(content) : [], [content]);
 
   const currentChapter = currentIdx >= 0 ? chapters[currentIdx] : undefined;
+  const chapterLink = currentIdx >= 0 ? resolveChapterUrl(chapters[currentIdx]?.url ?? "", book?.url) : "";
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx >= 0 && currentIdx < chapters.length - 1;
+
+  const copyChapterUrl = async () => {
+    setMoreOpen(false);
+    if (!chapterLink) {
+      toast.info("暂无可复制的链接", "当前章节还没有加载章节地址");
+      return;
+    }
+    try {
+      await copyText(chapterLink);
+      toast.success("已复制本章链接", chapterLink);
+    } catch {
+      toast.error("复制失败", "请手动长按选择文字");
+    }
+  };
+
+  const downloadFollowing = async () => {
+    if (!bookId || currentIdx < 0) return;
+    try {
+      observeCacheJob(await api.startBulkCache(bookId, currentIdx, null));
+      toast.success("已加入下载队列", "从当前章缓存到末章，可在书籍详情查看进度");
+    } catch (e) {
+      toast.error("下载失败", cleanError(e));
+    }
+  };
 
   // ---------- 分页排版 ----------
   const paged = settings.pageTurn !== "scroll";
@@ -1263,6 +1310,47 @@ export function ReaderPage({visible, entry, onPlayback}: {
     setSpeakPara(-1);
   }, []);
 
+  const switchSource = async (item: SearchItem, result: SourcePreview, idx: number) => {
+    if (!bookId) return;
+    const currentBook = bookRef.current;
+    if (!currentBook) return;
+    rememberSwitchCandidate(bookId, item);
+    remapBookmarksForSwitch(
+      bookId,
+      currentBook.sourceId,
+      readBookmarks().filter((mark) => mark.bookId === bookId),
+      item,
+      result,
+    );
+    stopSpeak();
+    setSourceSwitchOpen(false);
+    setBarsVisible(false);
+    try {
+      const [nextBook, nextChapters] = await Promise.all([api.getBook(bookId), api.getChapters(bookId)]);
+      if (!nextChapters.length) throw new Error("新书源目录为空");
+      const target = Math.max(0, Math.min(idx, nextChapters.length - 1));
+      chapterWindow.current.clear();
+      bookRef.current = nextBook;
+      setBook(nextBook);
+      chaptersRef.current = nextChapters;
+      setChapters(nextChapters);
+      setContent(null);
+      setContentError(null);
+      setLoginRequired(false);
+      setWebPreview(false);
+      setCurrentIdx(target);
+      currentIdxRef.current = target;
+      toast.success("已切换到" + item.sourceName, result.titles[target] ?? nextChapters[target]?.title ?? "");
+      await loadChapter(target);
+      await Promise.all([
+        useAppStore.getState().refreshBookshelf(),
+        useAppStore.getState().refreshOverview(),
+      ]);
+    } catch (e) {
+      toast.error("切换书源后加载失败", cleanError(e));
+    }
+  };
+
   // 提前合成下一章开头（读到本章倒数第二段时触发一次），翻章时就不用再等
   const warmNextChapter = useCallback(() => {
     if (!bookId) return;
@@ -1406,7 +1494,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       ) {
         return;
       }
-      if (tocOpen || settingsOpen) return;
+      if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         advancePage(-1);
@@ -1417,7 +1505,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [advancePage, tocOpen, settingsOpen, visible, gridOpen, ttsSetupOpen]);
+  }, [advancePage, moreOpen, tocOpen, settingsOpen, sourceSwitchOpen, visible, gridOpen, ttsSetupOpen]);
 
   const readerThemeClass =
     settings.readerTheme === "paper"
@@ -1435,8 +1523,6 @@ export function ReaderPage({visible, entry, onPlayback}: {
           bookName={book?.name ?? "阅读"}
           chapterTitle=""
           onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
-          onReload={() => {}}
-          disableTools
         />
         <div className="scroll-area flex-1 overflow-y-auto p-5 md:p-8">
           <div className="mx-auto max-w-xl">
@@ -1482,19 +1568,93 @@ export function ReaderPage({visible, entry, onPlayback}: {
           bookName={book?.name ?? "阅读"}
           chapterTitle={currentChapter?.title ?? ""}
           onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
-          onDownload={async () => {
-            if (!bookId || currentIdx < 0) return;
-            try {
-              observeCacheJob(await api.startBulkCache(bookId, currentIdx, null));
-              toast.success("已加入下载队列", "从当前章缓存到末章，可在书籍详情查看进度");
-            } catch (e) {
-              toast.error("下载失败", cleanError(e));
-            }
-          }}
-          onReload={() => reloadChapter(true)}
-          loading={contentLoading}
+          onMore={() => setMoreOpen((v) => !v)}
+          moreOpen={moreOpen}
         />
       </motion.div>
+
+      <AnimatePresence>
+        {moreOpen && (
+          <motion.div
+            key="reader-more"
+            className="fixed inset-0 z-[55]"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            onClick={() => setMoreOpen(false)}
+          >
+            <div className="absolute inset-0 bg-black/10" aria-hidden />
+            <motion.div
+              role="menu"
+              aria-label="更多操作"
+              initial={{ opacity: 0, y: -8, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.97 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="absolute right-3 top-[calc(var(--android-status-bar,0px)+54px)] w-[min(80vw,276px)] overflow-hidden rounded-[18px] border border-[var(--rd-line)] bg-[var(--rd-surface)] p-1.5 text-[var(--rd-ink)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!chapterLink}
+                onClick={() => void copyChapterUrl()}
+                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
+              >
+                <Copy className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[13px] font-medium">复制本章链接</span>
+                  <span className="mt-0.5 block truncate text-[11px] text-[var(--rd-muted)]">{chapterLink || "当前章节暂无链接"}</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMoreOpen(false);
+                  setBarsVisible(false);
+                  setSourceSwitchOpen(true);
+                }}
+                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)]"
+              >
+                <Repeat2 className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[13px] font-medium">换源</span>
+                  <span className="mt-0.5 block truncate text-[11px] text-[var(--rd-muted)]">搜索其他书源并预览</span>
+                </span>
+              </button>
+              <div className="my-1 h-px bg-[var(--rd-line)]" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={contentLoading || currentIdx < 0}
+                onClick={() => {
+                  setMoreOpen(false);
+                  void downloadFollowing();
+                }}
+                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
+              >
+                <Download className="h-[17px] w-[17px] shrink-0" />
+                <span className="block text-[13px] font-medium">下载后续章节</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={contentLoading || currentIdx < 0}
+                onClick={() => {
+                  setMoreOpen(false);
+                  reloadChapter(true);
+                }}
+                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
+              >
+                <RotateCw className={`h-[17px] w-[17px] shrink-0 ${contentLoading ? "animate-spin" : ""}`} />
+                <span className="block text-[13px] font-medium">重新加载本章</span>
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
           <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
             <div className="reader-paper-texture" />
@@ -1851,6 +2011,16 @@ export function ReaderPage({visible, entry, onPlayback}: {
         pageWidthMatters={pageWidthMatters}
       />
 
+      {sourceSwitchOpen && book && (
+        <SourceSwitchSheet
+          book={book}
+          bookmarks={readBookmarks().filter((mark) => mark.bookId === book.id)}
+          themeClass={readerThemeClass}
+          onClose={() => setSourceSwitchOpen(false)}
+          onSwitched={switchSource}
+        />
+      )}
+
       {visible && <>
         <ReaderTools article={articleRef} />
         {gridOpen && <TapSettings grid={grid} save={changeGrid} close={() => setGridOpen(false)} />}
@@ -2148,18 +2318,14 @@ function ReaderTopBar({
   bookName,
   chapterTitle,
   onBack,
-  onDownload,
-  onReload,
-  loading,
-  disableTools,
+  onMore,
+  moreOpen,
 }: {
   bookName: string;
   chapterTitle: string;
   onBack: () => void;
-  onDownload?: () => void;
-  onReload: () => void;
-  loading?: boolean;
-  disableTools?: boolean;
+  onMore?: () => void;
+  moreOpen?: boolean;
 }) {
   return (
     <header style={{paddingTop:"var(--android-status-bar, 0px)", height:"calc(48px + var(--android-status-bar, 0px))"}} className="flex items-center gap-1 border-b border-[var(--rd-line)] bg-[var(--rd-surface)] px-2 md:px-4">
@@ -2170,22 +2336,19 @@ function ReaderTopBar({
         <span className="truncate text-sm font-semibold leading-5">{bookName}</span>
         <span className="truncate text-xs text-[var(--rd-muted)]">{chapterTitle}</span>
       </div>
-      {onDownload && (
-        <button type="button" title="下载当前章及后续章节" aria-label="下载当前章及后续章节"
-          className={iconButtonClass(loading)} disabled={loading} onClick={onDownload}>
-          <Download className="h-4 w-4" />
+      {onMore && (
+        <button
+          type="button"
+          aria-label="更多操作"
+          aria-haspopup="menu"
+          aria-expanded={moreOpen}
+          title="更多操作"
+          className={`${iconButtonClass()} ${moreOpen ? "bg-[rgb(var(--rd-ink-rgb)_/_0.08)]" : ""}`}
+          onClick={onMore}
+        >
+          <Ellipsis className="h-[18px] w-[18px]" />
         </button>
       )}
-      <button
-        type="button"
-        aria-label="重新加载当前章节"
-        title="重新加载当前章节（忽略缓存）"
-        className={iconButtonClass(disableTools || loading)}
-        onClick={onReload}
-        disabled={disableTools || loading}
-      >
-        <RotateCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-      </button>
     </header>
   );
 }

@@ -11,6 +11,17 @@ export function formatMs(ms: number): string {
   return `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s`;
 }
 
+/** 章节地址一般是绝对 URL；旧数据里的相对路径按当前书址补全。 */
+export function resolveChapterUrl(chapterUrl: string, bookUrl?: string): string {
+  const raw = chapterUrl.trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw, bookUrl || undefined).href;
+  } catch {
+    return raw;
+  }
+}
+
 export function formatRelativeTime(ts: number): string {
   if (!ts) return "";
   const diff = Math.max(0, Date.now() - ts);
