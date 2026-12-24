@@ -530,8 +530,8 @@ pub struct TtsModelParams {
 impl Default for TtsModelParams {
     fn default() -> Self {
         Self {
-            temperature: 0.8,
-            top_p: 0.95,
+            temperature: 0.9,
+            top_p: 0.96,
             repetition_penalty: 1.1,
             max_new_tokens: 2048,
             seed: 42,

@@ -76,11 +76,13 @@ export function SpeechStyle({provider, params, save}: {
     { label: "自然", scene: "日常旁白", temperature: 0.8, topP: 0.95, hint: "语调有适度起伏。拿不准时，先用这一档。" },
     { label: "生动", scene: "人物对白", temperature: provider === "hojo40" ? 0.86 : 0.93, topP: provider === "hojo40" ? 0.95 : 0.97,
       hint: "语气变化更明显，适合人物对白。个别字音可能不够稳定。" },
+    { label: "感情充沛", scene: "沉浸朗读", temperature: 0.9, topP: 0.96,
+      hint: "默认档：起伏更饱满、停顿更有戏。若出现怪音可退回「自然」。" },
   ];
   const active = styles.find(s => Math.abs(params.temperature - s.temperature) < 0.0001 && Math.abs(params.topP - s.topP) < 0.0001);
   return <div className="min-w-0 space-y-3">
     <p className="text-sm font-medium">朗读风格</p>
-    <div className="grid grid-cols-3 gap-2">
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {styles.map(s => <button type="button" className={choice} key={s.label} aria-pressed={s === active}
         onClick={() => save({temperature:s.temperature, topP:s.topP})}>
           {s.label}<span className="mt-0.5 block text-[11px] font-normal">{s.scene}</span>

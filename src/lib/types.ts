@@ -350,8 +350,8 @@ export interface TtsModelParams {
 
 /** 官方 onnx_model.py 的默认采样参数 */
 export const TTS_PARAMS_DEFAULT: TtsModelParams = {
-  temperature: 0.8,
-  topP: 0.95,
+  temperature: 0.9,
+  topP: 0.96,
   repetitionPenalty: 1.1,
   maxNewTokens: 2048,
   seed: 42,
