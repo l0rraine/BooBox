@@ -8,6 +8,7 @@ import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
 import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
+import { useRecentAdds } from "@/store/recentAdds";
 import { toast } from "@/store/toast";
 import type { Book, SearchItem } from "@/lib/types";
 
@@ -82,6 +83,15 @@ export function SearchPage() {
     for (const b of books) m.set(`${b.sourceId}|${b.url}`, b);
     return m;
   }, [books]);
+
+  // 搜索会话是保活的（结果不因切页丢失），但「已在书架」必须和最新书架对齐：
+  // 回到搜索页 / 应用回到前台时重新拉一次书架，不依赖别的页面有没有刷新过。
+  useEffect(() => {
+    void refreshBookshelf();
+    const onVisible = () => { if (!document.hidden) void refreshBookshelf(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [refreshBookshelf]);
 
   const pushHistory = useCallback((q: string) => {
     setHistory((prev) => {
@@ -170,6 +180,8 @@ export function SearchPage() {
       });
       await refreshBookshelf();
       void useAppStore.getState().refreshSources();
+      // 记录这次加入的书：回书架时把它排到当前分组第一位。
+      if (book.id) useRecentAdds.getState().record([book.id]);
       toast.success("已加入书架", book.name || item.name);
       setNewGroup("");
       setAddTarget(item);

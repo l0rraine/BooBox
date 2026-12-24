@@ -24,6 +24,7 @@ import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask, showBackgroundTaskPanel } from "@/store/backgroundTasks";
+import { useRecentAdds } from "@/store/recentAdds";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { Book, ShelfRefreshEvent, ShelfRefreshResult } from "@/lib/types";
 
@@ -191,12 +192,23 @@ export function BookshelfPage() {
     return () => main.removeEventListener("scroll", saveScroll);
   }, []);
 
+  // 搜索页刚加入书架的书：进入当前分组时排最前。记录在 store 里（会话内有效），
+  // 去详情页刷新目录再回来 etc. 不会丢；刷新时也不能被默认排序挤到最后。
+  const recentIds = useRecentAdds((s) => s.ids);
+
   const visible = useMemo(() => {
     const filtered = books.filter((b) =>
       group === ALL || (group === UNGROUPED ? !b.group : b.group === group)
     );
-    return settings.shelfByAdded ? filtered.sort((a, b) => b.createdAt - a.createdAt) : filtered;
-  }, [books, group, settings.shelfByAdded]);
+    const base = settings.shelfByAdded
+      ? [...filtered].sort((a, b) => b.createdAt - a.createdAt)
+      : filtered;
+    if (!recentIds.length) return base;
+    const fresh = base.filter((b) => recentIds.includes(b.id));
+    const rest = base.filter((b) => !recentIds.includes(b.id));
+    // 刚加入的书排最前（按加入时间倒序），其余保持原有排序。
+    return [...fresh.sort((a, b) => b.createdAt - a.createdAt), ...rest];
+  }, [books, group, settings.shelfByAdded, recentIds]);
 
   const hero = useMemo(() => books.find((b) => b.currentChapterIdx >= 0) ?? books[0], [books]);
   const heroSourceOk = hero ? sourcePassedById.get(hero.sourceId) === true : true;

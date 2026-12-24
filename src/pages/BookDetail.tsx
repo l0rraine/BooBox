@@ -26,6 +26,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { useRecentAdds } from "@/store/recentAdds";
 import { observeCacheJob } from "@/store/cacheTasks";
 import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
 import {
@@ -285,6 +286,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       setAddedId(created.id);
       await refreshBookshelf();
       void useAppStore.getState().refreshSources();
+      // 记录这次加入的书：回书架时把它排到当前分组第一位（与搜索页直加一致）。
+      if (created.id) useRecentAdds.getState().record([created.id]);
       toast.success("已加入书架", created.name);
       setNewGroup("");
       setAddOpen(true);
