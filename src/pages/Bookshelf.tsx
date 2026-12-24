@@ -50,10 +50,11 @@ interface ShelfRefreshState {
   label: string;
   done: number;
   total: number;
-  updatingBookIds: string[];
+  /** 正在更新的书（可能来自不同站点同时进行），书卡据此显示“更新中” */
+  updatingBooks: { id: string; name: string }[];
 }
 
-const SHELF_REFRESH_IDLE = { scope: null, label: "", done: 0, total: 0, updatingBookIds: [] as string[] };
+const SHELF_REFRESH_IDLE = { scope: null, label: "", done: 0, total: 0, updatingBooks: [] as { id: string; name: string }[] };
 
 const useShelfRefresh = create<ShelfRefreshState>(() => ({ busy: false, ...SHELF_REFRESH_IDLE }));
 function beginRefresh() {
@@ -63,7 +64,7 @@ function beginRefresh() {
   return true;
 }
 function beginShelfUpdate(scope: ShelfUpdateScope, label: string, total: number) {
-  useShelfRefresh.setState({ scope, label, done: 0, total, updatingBookIds: [] });
+  useShelfRefresh.setState({ scope, label, done: 0, total, updatingBooks: [] });
 }
 function finishShelfUpdate() {
   useShelfRefresh.setState({ ...SHELF_REFRESH_IDLE });
@@ -103,7 +104,7 @@ export function BookshelfPage() {
   const updateLabel = useShelfRefresh((s) => s.label);
   const updateDone = useShelfRefresh((s) => s.done);
   const updateTotal = useShelfRefresh((s) => s.total);
-  const updatingBookIds = useShelfRefresh((s) => s.updatingBookIds);
+  const updatingBooks = useShelfRefresh((s) => s.updatingBooks);
   const refreshing = localRefreshing || updateScope !== null;
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
@@ -225,35 +226,46 @@ export function BookshelfPage() {
         total: targetIds.length,
         cancel: () => api.cancelCatalogRefresh(),
         run: async (ctx) => {
+          const reportProgress = (total?: number) => {
+            const state = useShelfRefresh.getState();
+            const names = state.updatingBooks.map((book) => book.name);
+            const detail = names.length === 0
+              ? "正在更新目录"
+              : names.length <= 2
+                ? `正在更新：${names.join("、")}`
+                : `正在更新：${names[0]}、${names[1]} 等 ${names.length} 本`;
+            ctx.progress(state.done, total || state.total, detail);
+          };
           const onProgress = (event: ShelfRefreshEvent) => {
             if (event.phase === "book") {
               const bookId = event.bookId;
               if (!bookId) return;
               useShelfRefresh.setState((state) => (
-                state.updatingBookIds.includes(bookId)
+                state.updatingBooks.some((book) => book.id === bookId)
                   ? state
-                  : { updatingBookIds: [...state.updatingBookIds, bookId] }
+                  : { updatingBooks: [...state.updatingBooks, { id: bookId, name: event.bookName || "未命名" }] }
               ));
+              reportProgress(event.total);
               return;
             }
             if (event.phase === "done") {
               useShelfRefresh.setState((state) => ({
                 done: event.done,
                 total: event.total || state.total,
-                updatingBookIds: [],
+                updatingBooks: [],
               }));
               return;
             }
             if (event.phase !== "start" && event.phase !== "progress") return;
-            ctx.progress(event.done, event.total, event.bookName ? `正在更新：${event.bookName}` : "正在更新目录");
             const bookId = event.bookId;
             useShelfRefresh.setState((state) => ({
               done: event.done,
               total: event.total || state.total,
-              updatingBookIds: event.phase === "progress" && bookId
-                ? state.updatingBookIds.filter((id) => id !== bookId)
-                : state.updatingBookIds,
+              updatingBooks: event.phase === "progress" && bookId
+                ? state.updatingBooks.filter((book) => book.id !== bookId)
+                : state.updatingBooks,
             }));
+            reportProgress(event.total);
           };
           toast.info(
             scope === "all" ? "正在更新全部书籍" : `正在更新${scopeText}`,
@@ -749,7 +761,7 @@ export function BookshelfPage() {
         <div style={gridStyle} className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
-            const updating = updatingBookIds.includes(b.id);
+            const updating = updatingBooks.some((book) => book.id === b.id);
             const sourceOk = sourcePassedById.get(b.sourceId) === true;
             return (
               <button
@@ -804,7 +816,7 @@ export function BookshelfPage() {
         <div className="flex flex-col gap-2.5">
           {visible.map((b) => {
             const badge = unreadBadgeText(b.unread);
-            const updating = updatingBookIds.includes(b.id);
+            const updating = updatingBooks.some((book) => book.id === b.id);
             const sourceOk = sourcePassedById.get(b.sourceId) === true;
             const pct = progressPct(b);
             return (
