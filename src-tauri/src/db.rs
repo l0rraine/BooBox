@@ -67,9 +67,10 @@ fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, S
 
 /// 库结构版本。0 = 未标记的历史库（章节目录平铺在 `chapters`）；
 /// 1 = 补齐 `books` 历史缺失列；2 = 章节目录压缩存放在 `chapter_lists`；
-/// 3 = 新增变更追踪（`change_log` + 触发器）与本机备份状态（`backup_state`）。
+/// 3 = 新增变更追踪（`change_log` + 触发器）与本机备份状态（`backup_state`）；
+/// 4 = `backup_state` 记录已处理过的云端版本；5 = 删除迁移后残留的 `chapters` 旧表。
 /// 库版本高于本程序时**不拒绝启动**：只打开不改动，禁用备份导入，界面提示用户更新。
-pub const DB_SCHEMA_VERSION: i64 = 4;
+pub const DB_SCHEMA_VERSION: i64 = 5;
 
 /// 迁移进度，供前端轮询。
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -107,7 +108,8 @@ pub struct SchemaStatus {
 }
 
 /// 单步迁移：把库从 `from` 升到 `from + 1`。
-/// 必须幂等、必须在调用方给的事务里执行、**不得删除旧表**。
+/// 必须幂等、必须在调用方给的事务里执行。
+/// 数据搬进新结构后**必须删掉废弃的旧结构**——迁移完成后的库要和全新库一模一样。
 struct MigrationStep {
     from: i64,
     name: &'static str,
@@ -136,6 +138,11 @@ const MIGRATIONS: &[MigrationStep] = &[
         from: 3,
         name: "记录已处理过的云端版本",
         run: migrate_v3_to_v4,
+    },
+    MigrationStep {
+        from: 4,
+        name: "清理迁移后残留的旧目录表",
+        run: migrate_v4_to_v5,
     },
 ];
 
@@ -268,8 +275,9 @@ fn migrate_v0_to_v1(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), 
     Ok(())
 }
 
-/// v1 → v2：新建 `chapter_lists`，把 `chapters` 里的目录逐本压缩灌进去。
-/// **保留 `chapters` 表不删**——回退到旧版程序时它还要靠它读目录。
+/// v1 → v2：新建 `chapter_lists`，把 `chapters` 里的目录逐本压缩灌进去，**灌完立刻删掉旧表**。
+/// 迁移完成后升级库与全新库结构完全一致，不留废弃结构。
+/// 回退到旧版程序要靠迁移前的完整快照（`before-migration-*.db.gz`），不靠保留旧表。
 fn migrate_v1_to_v2(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
     let has_legacy: bool = conn
         .query_row(
@@ -317,6 +325,9 @@ fn migrate_v1_to_v2(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), 
         .map_err(|e| format!("迁移目录失败: {e}"))?;
         report(i as i64 + 1, total);
     }
+    // 数据已全部搬进新表，旧表立刻删除：迁移后的库必须与全新库结构完全一致。
+    conn.execute_batch("DROP TABLE chapters")
+        .map_err(|e| format!("删除旧目录表失败: {e}"))?;
     Ok(())
 }
 
@@ -365,6 +376,66 @@ fn migrate_v3_to_v4(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), 
         .map_err(|e| format!("迁移备份状态失败: {e}"))?;
     }
     report(1, 1);
+    Ok(())
+}
+
+/// v4 → v5：清掉 v2 之后仍然残留的 `chapters` 旧表，让升级库与全新库结构完全一致。
+///
+/// 幂等：表不存在就直接返回。**只补灌 `chapter_lists` 里缺失的书，绝不覆盖已有目录**——
+/// 迁移到 v2 之后用户可能已经刷新过目录，新数据只在 `chapter_lists` 里，覆盖等于回退。
+fn migrate_v4_to_v5(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    let has_legacy: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查旧目录表失败: {e}"))?;
+    if !has_legacy {
+        report(1, 1);
+        return Ok(());
+    }
+    let groups: Vec<(String, Vec<Chapter>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT book_id, idx, title, url FROM chapters
+                 WHERE book_id NOT IN (SELECT book_id FROM chapter_lists)
+                 ORDER BY book_id ASC, idx ASC",
+            )
+            .map_err(|e| format!("读取旧目录失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Chapter {
+                        idx: row.get(1)?,
+                        title: row.get(2)?,
+                        url: row.get(3)?,
+                    },
+                ))
+            })
+            .map_err(|e| format!("读取旧目录失败: {e}"))?;
+        let mut grouped: HashMap<String, Vec<Chapter>> = HashMap::new();
+        for row in rows {
+            let (book_id, chapter) = row.map_err(|e| format!("读取旧目录失败: {e}"))?;
+            grouped.entry(book_id).or_default().push(chapter);
+        }
+        grouped.into_iter().collect()
+    };
+    let total = groups.len() as i64;
+    report(0, total);
+    for (i, (book_id, chapters)) in groups.iter().enumerate() {
+        let blob = encode_chapter_list(chapters)?;
+        conn.execute(
+            "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES (?1, ?2, ?3)
+             ON CONFLICT(book_id) DO NOTHING",
+            params![book_id, chapters.len() as i64, blob],
+        )
+        .map_err(|e| format!("补灌目录失败: {e}"))?;
+        report(i as i64 + 1, total);
+    }
+    conn.execute_batch("DROP TABLE chapters")
+        .map_err(|e| format!("删除旧目录表失败: {e}"))?;
     Ok(())
 }
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -743,6 +814,13 @@ impl Db {
                 .map_err(|e| format!("迁移 v{current} 提交失败: {e}"))?;
             steps.push(format!("v{} → v{}：{}", current, current + 1, step.name));
             current += 1;
+        }
+        // 删表只是把页面标记为空闲，文件不会变小。所有步骤提交后在事务外 VACUUM 一次，
+        // 把删掉旧结构腾出的空间真正还给文件系统。失败不影响迁移结果（结构已经对了），只记日志。
+        if !steps.is_empty() {
+            if let Err(e) = conn.execute_batch("VACUUM") {
+                eprintln!("迁移后压缩数据库失败（不影响结构）: {e}");
+            }
         }
         Ok(MigrationReport {
             from_version: start,
@@ -2776,18 +2854,18 @@ mod tests {
         assert!(status.migration_pending);
         assert!(!status.newer_than_app);
         assert_eq!(status.db_version, 0);
-        assert_eq!(status.pending_steps.len(), 4, "跳版本要能看到全部待执行步骤");
+        assert_eq!(status.pending_steps.len(), 5, "跳版本要能看到全部待执行步骤");
         assert_eq!(db.overview().unwrap().chapters, 0, "迁移前新表应为空");
 
         let report = db.migrate_schema().unwrap();
-        assert_eq!(report.steps.len(), 4, "v0 → v1 → v2 → v3 → v4 必须逐步执行");
+        assert_eq!(report.steps.len(), 5, "v0 → v1 → … → v5 必须逐步执行");
         assert_eq!(report.from_version, 0);
         assert_eq!(report.to_version, DB_SCHEMA_VERSION);
         assert_eq!(db.overview().unwrap().chapters, 3);
         assert!(!db.schema_status().unwrap().migration_pending);
         assert_eq!(db.db_version().unwrap(), DB_SCHEMA_VERSION);
 
-        // 旧表必须保留：回退到旧版程序时它还要靠 chapters 读目录。
+        // 旧表必须删掉：迁移完成后的库要和全新库结构完全一致，不留废弃结构。
         let has_legacy = {
             let conn = db.conn.lock().unwrap();
             conn.query_row(
@@ -2797,7 +2875,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(has_legacy, "迁移后不应删除 chapters 表");
+        assert!(!has_legacy, "迁移完成后必须删除 chapters 表");
 
         // 已到最新版本时再迁移是空操作。
         assert!(db.migrate_schema().unwrap().steps.is_empty());
@@ -3166,7 +3244,7 @@ mod tests {
     fn fresh_and_migrated_schemas_match() {
         // 全新库直接标记为最新版本、从不走迁移链；升级库靠迁移链补结构。
         // 两条路径必须得到同一套表和列，否则新装用户和升级用户会看到不同的结构。
-        const LEGACY_TABLES: &[&str] = &["chapters"];
+        // 迁移完成后不允许留下任何废弃表——所以这里没有任何豁免名单。
 
         let path = std::env::temp_dir().join(format!("boobox-schema-match-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -3235,12 +3313,9 @@ mod tests {
             assert_eq!(&found.unwrap().1, cols, "表 {table} 的列在两条路径上不一致");
         }
         for (table, _) in &migrated_schema {
-            if fresh_schema.iter().any(|(t, _)| t == table) {
-                continue;
-            }
             assert!(
-                LEGACY_TABLES.contains(&table.as_str()),
-                "升级库多出表 {table}，新装库却没有：迁移建了表但 init() 忘了建，新装用户会缺这张表"
+                fresh_schema.iter().any(|(t, _)| t == table),
+                "升级库多出表 {table}，新装库却没有：迁移建了表但 init() 忘了建，或迁移后没删掉废弃结构"
             );
         }
 
@@ -3764,4 +3839,98 @@ mod tests {
 
         std::fs::remove_file(&path).ok();
     }
+
+    #[test]
+    fn residual_legacy_table_is_dropped_without_overwriting_newer_catalogs() {
+        // v4 库里还留着 chapters（v1→v2 当时保留了旧表）。v4→v5 必须删掉它，
+        // 但**只能补灌 chapter_lists 里缺失的书**——已有的新目录是用户迁移后刷新出来的，
+        // 用旧表覆盖等于把用户刚更新的目录回退掉。
+        let path = std::env::temp_dir().join(format!("boobox-residual-legacy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = 4;
+                 CREATE TABLE chapters (
+                     book_id TEXT NOT NULL,
+                     idx INTEGER NOT NULL,
+                     title TEXT NOT NULL,
+                     url TEXT NOT NULL,
+                     PRIMARY KEY (book_id, idx)
+                 );
+                 INSERT INTO chapters (book_id, idx, title, url) VALUES
+                     ('b_new', 0, '旧表里的第1章', 'https://example.com/old/0.html'),
+                     ('b_only_old', 0, '只有旧表有', 'https://example.com/only/0.html');",
+            ))
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            // get_chapters 要求 books 里有对应行，否则直接返回空目录。
+            for id in ["b_new", "b_only_old"] {
+                conn.execute(
+                    "INSERT INTO books (id,source_id,url,name,created_at,updated_at) VALUES (?1,'s',?1,'书',1,1)",
+                    params![id],
+                )
+                .unwrap();
+            }
+            // b_new 在 chapter_lists 里已有**更新过**的目录，v4→v5 不许覆盖它。
+            let newer = encode_chapter_list(&[Chapter {
+                idx: 0,
+                title: "刷新后的第1章".into(),
+                url: "https://example.com/new/0.html".into(),
+            }])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chapter_lists (book_id, chapter_count, data) VALUES ('b_new', 1, ?1)",
+                params![newer],
+            )
+            .unwrap();
+        }
+
+        let status = db.schema_status().unwrap();
+        assert!(status.migration_pending);
+        assert_eq!(status.db_version, 4);
+        assert_eq!(status.pending_steps.len(), 1, "只剩 v4 → v5 一步");
+
+        let report = db.migrate_schema().unwrap();
+        assert_eq!(report.steps.len(), 1);
+        assert_eq!(report.from_version, 4);
+        assert_eq!(report.to_version, DB_SCHEMA_VERSION);
+
+        // 旧表必须消失。
+        {
+            let conn = db.conn.lock().unwrap();
+            let has_legacy: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chapters')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has_legacy, "v4→v5 必须删除残留的 chapters 表");
+        }
+
+        // 已有目录不能被旧表覆盖。
+        let kept = db.get_chapters("b_new").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].title, "刷新后的第1章", "已有目录被旧表覆盖了");
+        assert_eq!(kept[0].url, "https://example.com/new/0.html");
+
+        // 旧表独有的书必须补灌进来，不能随删表一起丢。
+        let rescued = db.get_chapters("b_only_old").unwrap();
+        assert_eq!(rescued.len(), 1);
+        assert_eq!(rescued[0].url, "https://example.com/only/0.html");
+
+        // 重复执行是空操作。
+        assert!(db.migrate_schema().unwrap().steps.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.to_string_lossy(), suffix));
+        }
+    }
+
 }

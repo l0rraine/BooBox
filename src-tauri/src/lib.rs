@@ -4209,7 +4209,6 @@ pub fn run() {
             let db = match Db::open(&data_dir.join("boobox.db")) {
                 Ok(db) => db,
                 Err(e) => {
-                    // 库结构比本程序新等情况：必须让用户看见原因，绝不静默失败或继续读写。
                     let message = format!("无法初始化数据库：{e}");
                     fatal_startup_message("栖页无法启动", &message);
                     return Err(message.into());
