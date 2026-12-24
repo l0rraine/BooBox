@@ -29,7 +29,7 @@ import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
-import { toast } from "@/store/toast";
+import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
 const GUARD_MODES: { value: GuardMode; label: string }[] = [
@@ -342,6 +342,10 @@ export function SourceDetailPage() {
           toast.error(
             `有 ${res.failed.length} 本目录更新失败`,
             res.failed.slice(0, 2).map((item) => `${item.name}：${item.error}`).join("；"),
+            {
+              durationMs: FAILURE_TOAST_DURATION_MS,
+              details: res.failed.map((item) => ({ label: item.name, description: item.error })),
+            },
           );
         } else {
           toast.success(

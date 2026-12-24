@@ -24,7 +24,7 @@ import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask } from "@/store/backgroundTasks";
-import { toast } from "@/store/toast";
+import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { Book, ShelfRefreshEvent, ShelfRefreshResult } from "@/lib/types";
 
 const ALL = "全部";
@@ -296,6 +296,10 @@ export function BookshelfPage() {
                 .slice(0, 2)
                 .map((f) => `${f.name}：${f.error}`)
                 .join("；"),
+              {
+                durationMs: FAILURE_TOAST_DURATION_MS,
+                details: res.failed.map((f) => ({ label: f.name, description: f.error })),
+              },
             );
           } else if (res.refreshed === 0 && res.skipped > 0) {
             toast.info(
