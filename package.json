@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build:fast": "powershell.exe -NoProfile -File ./build-fast.ps1",
+    "tag:release": "node .github/tag-release.cjs",
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",

@@ -24,6 +24,37 @@ function local(tags, previous) {
   return { name: version + "-local." + (code % 1000), code };
 }
 
+function latestStableTag(tags) {
+  return tags
+    .filter((tag) => (ordinal(tag) ?? 0) > 0)
+    .sort((a, b) => ordinal(b) - ordinal(a))[0] ?? null;
+}
+
+// 下一次正式发版的版本号 = 上一枚正式 tag + 自上次 tag 以来的本地 build 次数。
+// 没有本地构建时至少递增一个 patch，保证每次发版版本号严格变大。
+function nextTag(tags, localBuilds = 0) {
+  const last = latestStableTag(tags);
+  if (!last) throw Error("No stable release tag found");
+  const index = ordinal(last);
+  let major = Math.floor(index / 1_000_000);
+  let minor = Math.floor(index / 1000) % 1000;
+  let patch = index % 1000;
+  const count = Number.isFinite(Number(localBuilds)) ? Math.max(0, Math.trunc(Number(localBuilds))) : 0;
+  patch += Math.max(1, count);
+  if (patch > 999) {
+    minor += Math.floor(patch / 1000);
+    patch %= 1000;
+  }
+  if (minor > 999) {
+    major += Math.floor(minor / 1000);
+    minor %= 1000;
+  }
+  if (major > 2100 || minor > 999 || patch > 999) {
+    throw Error("Next release version is out of range: " + last + " + " + count + " local builds");
+  }
+  return `v${major}.${minor}.${patch}`;
+}
+
 if (require.main === module) {
   if (process.argv[2] === "--local") {
     const counter = process.argv[3];
@@ -40,4 +71,4 @@ if (require.main === module) {
     fs.appendFileSync(process.env.GITHUB_OUTPUT, "name=" + name + "\ncode=" + code + "\n");
   }
 }
-module.exports = { release, local };
+module.exports = { release, local, ordinal, latestStableTag, nextTag };
