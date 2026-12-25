@@ -84,8 +84,7 @@ class MainActivity : TauriActivity() {
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     if (event.keyCode == KeyEvent.KEYCODE_BACK) {
       if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0 && !event.isCanceled) {
-        if (backCallback.isEnabled) backCallback.handleOnBackPressed()
-        else handBackToSystem()
+        onBackPressedDispatcher.onBackPressed()
       }
       return true
     }
@@ -511,6 +510,12 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     mainWebView = webView
+    // Wry 的 setWebView 刚注册了一个「WebView 历史后退」的 OnBackPressedCallback。
+    // OnBackPressedDispatcher 按后注册先执行，它排在我们 onCreate 注册的 backCallback
+    // 前面，Android 15+/预测性返回 会绕过前端拦截器直接 WebView.goBack()（半高弹层
+    // 一点返回就退回书架）。把 backCallback 重新挂到栈顶，让系统返回统一先走前端。
+    backCallback.remove()
+    onBackPressedDispatcher.addCallback(this, backCallback)
     browserBridge?.attachMain(webView)
     try {
       webView.addJavascriptInterface(UiJsInterface(), "__BBAndroidUi")
