@@ -1242,6 +1242,8 @@ pub async fn fetch_detail_with_priority(
     book_url: &str,
     priority: Priority,
 ) -> Result<BookInfoData, String> {
+    let cleaned_url = super::legado::clean_request_url(book_url);
+    let book_url = cleaned_url.as_str();
     let page = if let Some(options) = &source.book_info.render {
         render_stage_page(
             ctx,
@@ -1392,6 +1394,8 @@ pub async fn fetch_toc_with_priority(
     toc_url: &str,
     priority: Priority,
 ) -> Result<TocData, String> {
+    let cleaned_url = super::legado::clean_request_url(toc_url);
+    let toc_url = cleaned_url.as_str();
     let started = Instant::now();
     let mut current = toc_url.to_string();
     let mut visited: HashSet<String> = HashSet::new();

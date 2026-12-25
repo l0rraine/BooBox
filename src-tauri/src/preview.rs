@@ -193,6 +193,14 @@ pub async fn preview_source(
         .get_source(&source_id)?
         .ok_or("目标书源不存在")?
         .updated_at;
+    let book_url = crate::rules::legado::clean_request_url(&book_url);
+    if !crate::rules::legado::is_http_book_url(&book_url) {
+        return Err("目标书源地址不受支持".into());
+    }
+    let saved = state.db.source_position(&book_id, &source_id, &book_url)?;
+    book.source_id = source_id.clone();
+    book.url = book_url;
+    book.toc_url.clear();
     let (detail, toc) = load_remote_catalog(
         &app,
         &state,
@@ -202,10 +210,6 @@ pub async fn preview_source(
         force.unwrap_or(false),
     )
     .await?;
-    let saved = state.db.source_position(&book_id, &source_id, &book_url)?;
-    book.source_id = source_id.clone();
-    book.url = book_url;
-    book.toc_url.clear();
     if toc.chapters.is_empty() {
         return Err("新源目录为空，原书未改动".into());
     }
@@ -281,6 +285,10 @@ pub async fn preview_catalog(
         .get_source(&source_id)?
         .ok_or("书源不存在")?;
     let source_revision = source.updated_at;
+    let book_url = crate::rules::legado::clean_request_url(&book_url);
+    if !crate::rules::legado::is_http_book_url(&book_url) {
+        return Err("该书源地址不受支持".into());
+    }
     let mut book = Book {
         id: String::new(),
         source_id: source_id.clone(),

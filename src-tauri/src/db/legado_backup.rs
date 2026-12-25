@@ -141,11 +141,21 @@ impl Db {
         }
         for book in data.remove("bookshelf.json").unwrap_or_default() {
             let name = text(&book, "name");
-            let url = text(&book, "bookUrl");
+            let url = legado::clean_request_url(text(&book, "bookUrl"));
             if name.is_empty() || url.is_empty() {
                 report.issues.push(format!("书籍缺少书名或地址：{name}"));
                 continue;
             }
+            if !legado::is_http_book_url(&url) {
+                report.issues.push(format!("跳过仅 Legado 支持的专有地址：《{name}》"));
+                continue;
+            }
+            let raw_toc_url = legado::clean_request_url(text(&book, "tocUrl"));
+            let toc_url = if legado::is_http_book_url(&raw_toc_url) {
+                raw_toc_url
+            } else {
+                String::new()
+            };
             let origin = text(&book, "origin").trim_end_matches('/');
             let source = origins.get(origin);
             let sid = source.cloned().unwrap_or_else(|| {
@@ -161,7 +171,7 @@ impl Db {
             let added=tx.execute(
                 "INSERT INTO books (id,source_id,url,name,author,cover,intro,kind,word_count,last_chapter,toc_url,current_chapter_idx,current_chapter_title,group_name,created_at,updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15) ON CONFLICT DO NOTHING",
-                params![legado::make_book_id(&sid,url),sid,url,name,text(&book,"author"),text(&book,"coverUrl"),text(&book,"intro"),text(&book,"kind"),text(&book,"wordCount"),text(&book,"latestChapterTitle"),text(&book,"tocUrl"),idx,text(&book,"durChapterTitle"),group,now]
+                params![legado::make_book_id(&sid,&url),sid,url.as_str(),name,text(&book,"author"),text(&book,"coverUrl"),text(&book,"intro"),text(&book,"kind"),text(&book,"wordCount"),text(&book,"latestChapterTitle"),toc_url.as_str(),idx,text(&book,"durChapterTitle"),group,now]
             )?;
             if added == 0 {
                 report.skipped += 1;
@@ -197,7 +207,7 @@ mod tests {
             ),
             (
                 "dir/bookshelf.json",
-                r#"[{"name":"甲","bookUrl":"a","origin":"https://one","group":5,"durChapterIndex":7},{"name":"乙","bookUrl":"b","origin":"missing"}]"#,
+                r#"[{"name":"甲","bookUrl":"https://one/book/a","origin":"https://one","group":5,"durChapterIndex":7},{"name":"乙","bookUrl":"https://missing/book/b","origin":"missing"},{"name":"丙","bookUrl":"data:;base64,eyJhIjoxfQ==, { \"type\":\"qingtian\" }","origin":"https://one"},{"name":"丁","bookUrl":"https://one/book/d,{\"webView\":true}","origin":"https://one"}]"#,
             ),
         ] {
             zip.start_file(name, zip::write::SimpleFileOptions::default())
@@ -208,12 +218,11 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let mut cfg = AppSettings::default();
         let r = db.merge_legado(Cursor::new(&bytes), &mut cfg).unwrap();
-        assert_eq!((r.sources, r.books, r.groups, r.unmatched), (1, 2, 1, 1));
-        assert!(db
-            .list_books()
-            .unwrap()
-            .iter()
-            .any(|b| b.group == "文学" && b.current_chapter_idx == 7));
+        assert_eq!((r.sources, r.books, r.groups, r.unmatched), (1, 3, 1, 1));
+        let books = db.list_books().unwrap();
+        assert!(books.iter().any(|b| b.group == "文学" && b.current_chapter_idx == 7));
+        assert!(books.iter().all(|b| b.url.starts_with("https://")), "不得入库 base64 等专有地址");
+        assert!(books.iter().any(|b| b.url == "https://one/book/d"), "入库前去掉 webView 选项尾巴");
         let r = db.merge_legado(Cursor::new(bytes), &mut cfg).unwrap();
         assert_eq!((r.sources, r.books, r.groups), (0, 0, 0));
     }

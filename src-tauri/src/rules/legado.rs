@@ -152,6 +152,24 @@ pub fn strip_legado_options(raw: &str) -> (String, Option<Value>) {
     (text.to_string(), None)
 }
 
+/// 请求用的干净地址：去掉旧导入遗留的 `,{"webView":...}` 选项尾巴。
+pub fn clean_request_url(raw: &str) -> String {
+    strip_legado_options(raw).0
+}
+
+/// 原生引擎只能访问 http/https 地址；data:、base64、javascript: 等 Legado 专有地址一律不支持。
+pub fn is_http_book_url(url: &str) -> bool {
+    let u = url.trim();
+    let rest = if u.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
+        u.get(7..)
+    } else if u.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        u.get(8..)
+    } else {
+        None
+    };
+    rest.is_some_and(|r| !r.trim().is_empty())
+}
+
 fn options_has_webview(options: &Option<Value>) -> bool {
     options
         .as_ref()
@@ -1436,6 +1454,30 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_http_book_urls_are_allowed() {
+        assert!(super::is_http_book_url("https://book.washai.net/book/1.html"));
+        assert!(super::is_http_book_url("HTTP://example.org/a"));
+        assert!(!super::is_http_book_url("data:;base64,eyJhIjoxfQ==, {\"type\":\"qingtian\"}"));
+        assert!(!super::is_http_book_url("data:detailsUrl;base64,abc"));
+        assert!(!super::is_http_book_url("javascript:void(0)"));
+        assert!(!super::is_http_book_url(""));
+        assert!(!super::is_http_book_url("https://"));
+    }
+
+    #[test]
+    fn request_url_drops_legacy_legado_options() {
+        let dirty = r#"https://book.washai.net/book/indexList-1262260513468570101.html,{"webView":true,"webJs":"(function(){return 1})()"}"#;
+        assert_eq!(
+            super::clean_request_url(dirty),
+            "https://book.washai.net/book/indexList-1262260513468570101.html"
+        );
+        assert_eq!(
+            super::clean_request_url("https://book.washai.net/book/1.html"),
+            "https://book.washai.net/book/1.html"
+        );
+    }
+
     #[test]
     #[ignore = "set BOOBOX_CORPUS to local Legado JSON arrays separated by the platform path separator"]
     fn corpus_audit() {
