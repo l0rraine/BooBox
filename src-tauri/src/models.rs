@@ -548,7 +548,7 @@ pub struct AppSettings {
     pub script_get_sources: Vec<String>,
     /// dark | light | system
     pub theme: String,
-    /// paper | sepia | green | night
+    /// paper | sepia | green（仅浅色外观下的纸色；深色外观由 theme 决定使用夜间配色）
     pub reader_theme: String,
     /// serif | sans | kai | custom:<id>
     pub font_family: String,

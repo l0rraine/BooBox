@@ -36,6 +36,7 @@ import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid,
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
+import { resolveReaderThemeClass } from "@/lib/readerTheme";
 import { copyText } from "@/lib/copyText";
 import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
 import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from "@/lib/sourceSwitch";
@@ -67,7 +68,6 @@ const themeOptions: { value: AppSettings["readerTheme"]; label: string; swatch: 
   { value: "paper", label: "日间", swatch: "#F7F3EA" },
   { value: "sepia", label: "羊皮纸", swatch: "#EDE2CB" },
   { value: "green", label: "护眼", swatch: "#DCE8DC" },
-  { value: "night", label: "夜间", swatch: "#111218" },
 ];
 
 const fontOptions: { value: AppSettings["fontFamily"]; label: string }[] = [
@@ -222,7 +222,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const lastEntry = useRef(entry.key);
 
   const settings = useAppStore((s) => s.settings);
+  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
   const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
+  // 是否夜间只看外观模式；浅色外观下才使用保存的阅读纸色。
+  const readerThemeClass = resolveReaderThemeClass(settings.readerTheme, resolvedTheme);
 
   const [book, setBook] = useState<Book | null>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
@@ -613,9 +616,8 @@ export function ReaderPage({visible, entry, onPlayback}: {
     return () => document.body.classList.remove("reader-active");
   }, [visible]);
 
-  // 状态栏透明，背景就是页面顶部留白区。阅读页主题可能是浅色（纸色/护眼绿），
-  // 必须把留白区刷成阅读桌面色，否则状态栏会是一条黑带、图标也看不见。
-  const readerTheme = settings.readerTheme;
+  // 状态栏透明，背景就是页面顶部留白区。阅读页可能随外观模式或所选纸色变浅/变深，
+  // 必须把留白区刷成实际阅读桌面色，否则状态栏会是一条异色带、图标也看不见。
   useEffect(() => {
     if (!visible || !isAndroid()) return;
     const id = window.requestAnimationFrame(() => {
@@ -625,7 +627,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       if (desk) setStatusBarBackground(desk);
     });
     return () => window.cancelAnimationFrame(id);
-  }, [readerTheme, visible]);
+  }, [readerThemeClass, visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -1541,15 +1543,6 @@ export function ReaderPage({visible, entry, onPlayback}: {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [advancePage, moreOpen, tocOpen, settingsOpen, sourceSwitchOpen, visible, gridOpen, ttsSetupOpen]);
-
-  const readerThemeClass =
-    settings.readerTheme === "paper"
-      ? "reader-paper"
-      : settings.readerTheme === "sepia"
-        ? "reader-sepia"
-        : settings.readerTheme === "green"
-          ? "reader-green"
-          : "reader-night";
 
   if (fatal) {
     return (
@@ -2662,6 +2655,8 @@ function ReaderSettingsSheet({
 }) {
   const [fontOpen, setFontOpen] = useState(false);
   const [,refreshTitles] = useState(0);
+  // 深色外观下阅读配色自动使用夜间；纸色按钮只代表浅色外观下的选择，不冒充当前生效项。
+  const autoNight = themeClass === "reader-night";
   useEffect(()=>{
     if (!open) return;
     let alive=true;
@@ -2763,16 +2758,19 @@ function ReaderSettingsSheet({
         {/* 主题 */}
         <section>
           <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">背景主题</p>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             {themeOptions.map((opt) => {
-              const active = settings.readerTheme === opt.value;
+              const active = !autoNight && settings.readerTheme === opt.value;
               return (
                 <button
                   key={opt.value}
                   type="button"
+                  disabled={autoNight}
                   onClick={() => onPatch({ readerTheme: opt.value })}
                   className={`flex flex-col items-center gap-2 rounded-2xl border p-2.5 transition-all ${
-                    active
+                    autoNight
+                      ? "cursor-not-allowed border-[var(--rd-line)] opacity-45"
+                      : active
                       ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
                       : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
                   }`}
@@ -2781,7 +2779,7 @@ function ReaderSettingsSheet({
                     className="grid h-9 w-9 place-items-center rounded-full border border-[var(--rd-line)] text-[11px] font-semibold"
                     style={{
                       background: opt.swatch,
-                      color: opt.value === "night" ? "#D8D4CA" : "#3A3228",
+                      color: "#3A3228",
                     }}
                   >
                     Aa
@@ -2791,6 +2789,11 @@ function ReaderSettingsSheet({
               );
             })}
           </div>
+          {autoNight && (
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
+              深色外观下阅读配色自动跟随外观，切回浅色外观后恢复这里选择的纸色。
+            </p>
+          )}
         </section>
 
         {/* 字体：字体 / 字号 / 字重 */}

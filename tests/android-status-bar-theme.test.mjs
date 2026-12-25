@@ -146,6 +146,7 @@ test("启动时按已保存的深色主题刷新 Android 状态栏留白和图�
 
   await phone.store.getState().loadSettings();
   assert.equal(phone.root.dataset.theme, "dark");
+  assert.equal(phone.store.getState().resolvedTheme, "dark");
   assert.equal(
     phone.root.style.getPropertyValue("--android-status-bar-bg"),
     DARK_PAGE,
@@ -162,11 +163,13 @@ test("设置页切换深色/浅色时同步 Android 状态栏", async () => {
 
   await phone.store.getState().persistSettings({ theme: "dark" });
   assert.equal(phone.root.dataset.theme, "dark");
+  assert.equal(phone.store.getState().resolvedTheme, "dark");
   assert.equal(phone.root.style.getPropertyValue("--android-status-bar-bg"), DARK_PAGE);
   assert.equal(lastLightCall(phone), false);
 
   await phone.store.getState().persistSettings({ theme: "light" });
   assert.equal(phone.root.dataset.theme, "light");
+  assert.equal(phone.store.getState().resolvedTheme, "light");
   assert.equal(phone.root.style.getPropertyValue("--android-status-bar-bg"), LIGHT_PAGE);
   assert.equal(lastLightCall(phone), true);
 });
@@ -179,11 +182,13 @@ test("跟随系统时系统切换深浅色也会同步 Android 状态栏", async
   phone.android.initStatusBar();
   await phone.store.getState().loadSettings();
   assert.equal(phone.root.dataset.theme, "dark");
+  assert.equal(phone.store.getState().resolvedTheme, "dark");
   assert.equal(phone.root.style.getPropertyValue("--android-status-bar-bg"), DARK_PAGE);
   assert.equal(lastLightCall(phone), false);
 
   phone.setSystemDark(false);
   assert.equal(phone.root.dataset.theme, "light");
+  assert.equal(phone.store.getState().resolvedTheme, "light");
   assert.equal(phone.root.style.getPropertyValue("--android-status-bar-bg"), LIGHT_PAGE);
   assert.equal(lastLightCall(phone), true);
   cleanup();
@@ -200,4 +205,12 @@ test("阅读页自己的桌面底色不会被主题同步覆盖", () => {
   phone.android.syncStatusBarWithTheme();
   assert.equal(phone.root.style.getPropertyValue("--android-status-bar-bg"), "#F5EFE2");
   assert.equal(phone.native.length, callsBefore);
+});
+
+test("旧版本保存的夜间纸色加载为日间，外观模式保持原样", async () => {
+  const phone = createPhone();
+  phone.setSettings({ theme: "light", readerTheme: "night", ttsProvider: "system" });
+  await phone.store.getState().loadSettings();
+  assert.equal(phone.store.getState().settings.readerTheme, "paper");
+  assert.equal(phone.store.getState().resolvedTheme, "light");
 });

@@ -444,7 +444,8 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["dark", "light", "system"].contains(&s.theme.as_str()) {
         s.theme = "dark".into();
     }
-    if !["paper", "sepia", "green", "night"].contains(&s.reader_theme.as_str()) {
+    // 夜间不再是可选纸色，阅读器是否深色只跟外观模式走；旧版本存的 night 回落为日间。
+    if !["paper", "sepia", "green"].contains(&s.reader_theme.as_str()) {
         s.reader_theme = "paper".into();
     }
     // 只保留文件仍存在的自定义字体，避免设置里残留幽灵字体
@@ -4746,6 +4747,22 @@ mod integration_tests {
     use super::*;
     use crate::rules::engine::{run_source_test, EngineContext};
     use crate::rules::legado::convert_legado;
+
+    #[test]
+    fn reader_paper_theme_only_keeps_light_papers_and_migrates_legacy_night() {
+        for paper in ["paper", "sepia", "green"] {
+            let mut settings = AppSettings::default();
+            settings.reader_theme = paper.into();
+            assert_eq!(sanitize_settings(settings).reader_theme, paper);
+        }
+        // 旧数据只改纸色，不改用户的外观模式；深色外观下阅读器会按外观自动使用夜间配色。
+        let mut legacy = AppSettings::default();
+        legacy.theme = "dark".into();
+        legacy.reader_theme = "night".into();
+        let clean = sanitize_settings(legacy);
+        assert_eq!(clean.reader_theme, "paper");
+        assert_eq!(clean.theme, "dark");
+    }
 
     #[test]
     fn detection_refreshes_stale_render_without_losing_raw_or_repeating_work() {

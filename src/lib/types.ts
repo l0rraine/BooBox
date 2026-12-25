@@ -414,7 +414,8 @@ export interface AppSettings {
   scriptGetSources?: string[];
   engineMode?: "saver" | "balanced" | "performance";
   theme: "dark" | "light" | "system";
-  readerTheme: "paper" | "sepia" | "green" | "night";
+  /** 阅读纸色只影响浅色外观；深色外观由外观模式自动决定。 */
+  readerTheme: "paper" | "sepia" | "green";
   /** serif | sans | kai | custom:<字体 id> */
   fontFamily: "serif" | "sans" | "kai" | `custom:${string}` | `system:${string}`;
   fontSize: number;

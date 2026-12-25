@@ -87,11 +87,10 @@ const GUARD_OPTIONS = [
   { value: "off", label: "禁用守卫", desc: "不检测站点验证" },
 ] as const;
 
-const PAPER_THEMES: { value: "paper" | "sepia" | "green" | "night"; label: string; bg: string; fg: string }[] = [
+const PAPER_THEMES: { value: AppSettings["readerTheme"]; label: string; bg: string; fg: string }[] = [
   { value: "paper", label: "日间", bg: "#FAF8F4", fg: "#24211D" },
   { value: "sepia", label: "羊皮", bg: "#F0E6D2", fg: "#3A2E20" },
   { value: "green", label: "护眼", bg: "#E2ECE1", fg: "#1F3022" },
-  { value: "night", label: "夜间", bg: "#121316", fg: "#C9C5BC" },
 ];
 
 // 本地备份保留天数的档位。0 = 永久保留。旧设置里不在档位上的值（比如手填的 45）
@@ -236,10 +235,10 @@ function SettingsHome() {
             </span>
             <div>
               <p className="text-[14.5px] font-medium text-[var(--ux-ink)]">默认阅读纸色</p>
-              <p className="mt-0.5 text-xs text-[var(--ux-ink-3)]">进入阅读器时使用的默认纸色，可随时切换</p>
+              <p className="mt-0.5 text-xs text-[var(--ux-ink-3)]">浅色外观下使用的纸色；深色外观会自动切换为深色阅读配色</p>
             </div>
           </div>
-          <div className="mt-3 grid grid-cols-4 gap-2">
+          <div className="mt-3 grid grid-cols-3 gap-2">
             {PAPER_THEMES.map((t) => {
               const active = (settings.readerTheme ?? "paper") === t.value;
               return (
