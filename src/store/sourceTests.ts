@@ -4,6 +4,7 @@ import type { SourceRecord, SourceTestResult, TestProgress, TestStep } from "@/l
 import { cleanError } from "@/lib/utils";
 import { DEFAULT_TEST_WORD, DEFAULT_TEST_WORDS } from "../lib/sourceTestLabels";
 import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "./backgroundTasks";
+import { revealIntro } from "./backgroundTips";
 import { toast } from "./toast";
 import { useAppStore } from "./app";
 
@@ -181,6 +182,7 @@ export function verifyAll(): Promise<number | undefined> {
   const handle = enqueueBackgroundTask<number>({
     kind: "source-test",
     key: SOURCE_TEST_ALL_KEY,
+    presentation: "inline",
     title: "检测全部书源",
     detail: `准备检测 ${captured.length} 个书源`,
     total: captured.length,
@@ -210,5 +212,6 @@ export function verifyAll(): Promise<number | undefined> {
       }
     },
   });
+  if (handle) revealIntro("sources-test-all");
   return handle ? handle.done : Promise.resolve(undefined);
 }

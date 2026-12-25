@@ -60,7 +60,7 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,on
     token.current=id;
     let live=true;
     setIssue("");
-    api.previewSource(id,book.id,item.sourceId,item.bookUrl,bookmarks.map(b=>b.chapterIdx)).then(data=>{
+    api.previewSource(id,book.id,item.sourceId,item.bookUrl,bookmarks.map(b=>b.chapterIdx),attempt>0).then(data=>{
       if(!live)return;
       // A position previously saved for this exact source is authoritative. A
       // title-based alignment is a guess and must not override it just because

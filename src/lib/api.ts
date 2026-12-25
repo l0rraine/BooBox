@@ -70,10 +70,10 @@ export const api = {
   /** 批量更换书籍归属书源（只改归属字段） */
   batchChangeBookSource: (bookIds: string[], sourceId: string) =>
     call<number>("batch_change_book_source", { bookIds, sourceId }),
-  previewSource: (token:string,bookId:string,sourceId:string,bookUrl:string,bookmarks:number[]) =>
-    call<import("./types").SourcePreview>("preview_source",{token,bookId,sourceId,bookUrl,bookmarks}),
-  previewCatalog: (token:string,sourceId:string,bookUrl:string) =>
-    call<import("./types").SourcePreview>("preview_catalog",{token,sourceId,bookUrl}),
+  previewSource: (token:string,bookId:string,sourceId:string,bookUrl:string,bookmarks:number[],force?:boolean) =>
+    call<import("./types").SourcePreview>("preview_source",{token,bookId,sourceId,bookUrl,bookmarks,force}),
+  previewCatalog: (token:string,sourceId:string,bookUrl:string,force?:boolean) =>
+    call<import("./types").SourcePreview>("preview_catalog",{token,sourceId,bookUrl,force}),
   previewLocalCatalog: (token:string,bookId:string) =>
     call<import("./types").SourcePreview>("preview_local_catalog",{token,bookId}),
   previewContent: (token:string,idx:number) => call<string[]>("preview_content",{token,idx}),

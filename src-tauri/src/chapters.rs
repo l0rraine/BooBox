@@ -34,6 +34,11 @@ static NOTE: LazyLock<Regex> = LazyLock::new(|| {
     r"\s*[（(【](?:求月票|求推荐票?|求订阅|求收藏|求打赏|加更|补更|免费章节|本章完)[！!。 ]*[）)】]\s*$"
 ).unwrap()
 });
+static CHAPTER_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"第\s*([0-9０-９零〇一二三四五六七八九十百千万两廿壹贰叁肆伍陆柒捌玖拾佰仟]+)(?:[.．][0-9]+)?\s*[章节回话集篇幕]"
+    ).unwrap()
+});
 
 pub fn book_title(raw: &str) -> String {
     let s = raw.trim();
@@ -121,10 +126,65 @@ fn subtitle(t: &str) -> String {
         .collect()
 }
 
+fn parse_chinese_number(s: &str) -> Option<u64> {
+    let normalized: String = s
+        .chars()
+        .map(|c| match c {
+            '〇' => '零', '壹' => '一', '贰' => '二', '叁' => '三', '肆' => '四',
+            '伍' => '五', '陆' => '六', '柒' => '七', '捌' => '八', '玖' => '九',
+            '拾' => '十', '佰' => '百', '仟' => '千', '两' => '二', '廿' => '廿',
+            other => other,
+        })
+        .collect();
+    let mut total = 0u64;
+    let mut section = 0u64;
+    let mut number = 0u64;
+    for c in normalized.chars() {
+        match c {
+            '零' => {}
+            '廿' => { section += 20; }
+            '万' => { total += (section + number) * 10000; section = 0; number = 0; }
+            '一' => number = 1,
+            '二' => number = 2,
+            '三' => number = 3,
+            '四' => number = 4,
+            '五' => number = 5,
+            '六' => number = 6,
+            '七' => number = 7,
+            '八' => number = 8,
+            '九' => number = 9,
+            '十' => { section += if number == 0 { 1 } else { number } * 10; number = 0; }
+            '百' => { section += if number == 0 { 1 } else { number } * 100; number = 0; }
+            '千' => { section += if number == 0 { 1 } else { number } * 1000; number = 0; }
+            _ => return None,
+        }
+    }
+    let value = total + section + number;
+    (value > 0).then_some(value)
+}
+
+fn chapter_number(raw: &str) -> Option<u64> {
+    let cleaned = title(raw, "");
+    let token = CHAPTER_NUMBER.captures(&cleaned)?.get(1)?.as_str();
+    let ascii: String = token
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            other => other,
+        })
+        .collect();
+    if ascii.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return ascii.split('.').next()?.parse::<u64>().ok().filter(|n| *n > 0);
+    }
+    parse_chinese_number(&ascii)
+}
+
 pub struct Alignment {
     old: Vec<String>,
     new: Vec<String>,
     positions: HashMap<String, Vec<usize>>,
+    old_numbers: Vec<Option<u64>>,
+    numbers: HashMap<u64, Vec<usize>>,
 }
 
 impl Alignment {
@@ -135,22 +195,36 @@ impl Alignment {
                 .map(|c| subtitle(&c.title))
                 .collect::<Vec<_>>()
         };
-        let old = keys(old);
-        let new = keys(new);
+        let old_keys = keys(old);
+        let new_keys = keys(new);
         let mut positions = HashMap::<String, Vec<usize>>::new();
-        for (i, k) in new.iter().enumerate() {
+        for (i, k) in new_keys.iter().enumerate() {
             if k.chars().count() >= 2 {
                 positions.entry(k.clone()).or_default().push(i);
             }
         }
+        let old_numbers = old.iter().map(|c| chapter_number(&c.title)).collect();
+        let mut numbers = HashMap::<u64, Vec<usize>>::new();
+        for (i, c) in new.iter().enumerate() {
+            if let Some(n) = chapter_number(&c.title) {
+                numbers.entry(n).or_default().push(i);
+            }
+        }
         Self {
-            old,
-            new,
+            old: old_keys,
+            new: new_keys,
             positions,
+            old_numbers,
+            numbers,
         }
     }
 
     pub fn locate(&self, idx: usize) -> Option<usize> {
+        self.locate_by_title(idx).or_else(|| self.locate_by_number(idx))
+    }
+
+    /// 首选去掉章节序号后的章节名匹配；对应不上再按章节序号找。
+    fn locate_by_title(&self, idx: usize) -> Option<usize> {
         let key = self.old.get(idx)?;
         let candidates = self
             .positions
@@ -179,7 +253,7 @@ impl Alignment {
             }
         }
         // When the title is missing or duplicated, require two independent
-        // neighbouring titles to agree. Never fall back to the numeric index.
+        // neighbouring titles to agree; otherwise fall back to chapter numbers.
         let mut supported = votes
             .iter()
             .filter(|(i, v)| **v >= 2 && (candidates.is_empty() || candidates.contains(i)));
@@ -195,6 +269,16 @@ impl Alignment {
             return None;
         }
         Some(best)
+    }
+
+    fn locate_by_number(&self, idx: usize) -> Option<usize> {
+        let num = self.old_numbers.get(idx).copied().flatten()?;
+        let candidates = self.numbers.get(&num)?.as_slice();
+        // 同一序号出现多次时，优先取离原位置最近的那个。
+        candidates
+            .iter()
+            .copied()
+            .min_by_key(|&i| i.abs_diff(idx))
     }
 }
 
@@ -256,8 +340,29 @@ mod tests {
         assert_eq!(Alignment::new(&missing, &new).locate(1), Some(2));
         assert_eq!(
             Alignment::new(&old, &toc(&["第135章 勃勃生机", "第138章 勃勃生机"])).locate(1),
-            None
+            Some(1),
+            "章节名歧义时按章节序号 138 对齐"
         );
-        assert_eq!(Alignment::new(&missing, &toc(&["第138章"])).locate(1), None);
+        assert_eq!(
+            Alignment::new(&missing, &toc(&["第138章"])).locate(1),
+            Some(0),
+            "旧章无副标题时按章节序号对齐"
+        );
+    }
+    #[test]
+    fn title_match_wins_over_number_and_number_wins_over_nothing() {
+        let old = toc(&["第137章 远行", "第138章 勃勃生机", "第139章 再会"]);
+        // 章节名重新编号：章节名优先于同号但不同名的第138章
+        let renumbered = toc(&["第133章 勃勃生机", "第138章 别离", "第139章 再会"]);
+        assert_eq!(Alignment::new(&old, &renumbered).locate(1), Some(0));
+        // 章节名完全换掉时按序号对齐，中文数字同样支持
+        let rewritten = toc(&["第140章 开篇", "第一百八十三节 风起", "第185章 尾声"]);
+        let cn_old = toc(&["第140章 甲", "第183章 乙", "第185章 丙"]);
+        assert_eq!(chapter_number("第一百八十三节 风起"), Some(183));
+        assert_eq!(chapter_number("第183章 乙"), Some(183));
+        assert_eq!(Alignment::new(&cn_old, &rewritten).locate(1), Some(1));
+        // 既无同名也无同号：返回 None，由预览定位到最后一章
+        let unrelated = toc(&["序章", "第一章 开始"]);
+        assert_eq!(Alignment::new(&old, &unrelated).locate(1), None);
     }
 }

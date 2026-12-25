@@ -141,6 +141,7 @@ fn page_field(rule: &FieldRule, doc: &Html, json: Option<&Value>, url: &str) -> 
     extract_from_doc(rule, doc, url)
 }
 
+#[derive(Clone)]
 pub struct BookInfoData {
     pub name: String,
     pub author: String,
@@ -152,6 +153,7 @@ pub struct BookInfoData {
     pub toc_url: String,
 }
 
+#[derive(Clone)]
 pub struct TocData {
     pub chapters: Vec<Chapter>,
     pub pages: usize,

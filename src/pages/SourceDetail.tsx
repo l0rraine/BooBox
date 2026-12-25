@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { copyText } from "@/lib/copyText";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { LoginDialog, isGuangyuSource } from "@/components/LoginDialog";
 import { Switch } from "@/components/ui/controls";
 import { Sheet, PromptSheet } from "@/components/ui/sheet";
@@ -28,7 +29,8 @@ import { truncateTestWord, verifyResultLabel } from "@/lib/sourceTestLabels";
 import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import { enqueueBackgroundTask, isActiveBackgroundTask, showBackgroundTaskPanel, useBackgroundTasks } from "@/store/backgroundTasks";
+import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { revealIntro, toggleProgress } from "@/store/backgroundTips";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
@@ -323,6 +325,7 @@ export function SourceDetailPage() {
     const handle = enqueueBackgroundTask<ShelfRefreshResult>({
       kind: "catalog",
       key: batchCatalogKey(source.id, bookIds),
+      presentation: "inline",
       title: `批量更新目录（${bookIds.length} 本）`,
       detail: "正在准备更新所选书籍的目录",
       total: bookIds.length,
@@ -357,10 +360,8 @@ export function SourceDetailPage() {
         return res;
       },
     });
-    if (!handle) {
-      toast.info("该批次已在后台队列中", "可关闭面板，目录仍会继续更新");
-      return;
-    }
+    if (!handle) return;
+    revealIntro("source-detail-batch");
     const res = await handle.done;
     if (!res) return;
     if (res.failed.length > 0) {
@@ -909,27 +910,28 @@ export function SourceDetailPage() {
                 <p className="rounded-[14px] bg-[var(--ux-surface-2)] px-3 py-2.5 text-xs leading-relaxed text-[var(--ux-ink-2)]">
                   拉取所选书籍的最新目录，保留阅读进度；仅当目录重排时才会清理对应正文缓存。
                 </p>
-                <button
-                  type="button"
-                  disabled={selectedBookIds.size === 0 || (batchBusy && !batchRunning)}
-                  title={batchRunning ? "点击查看后台更新进度" : undefined}
-                  onClick={() => {
-                    // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
-                    if (batchRunning) {
-                      showBackgroundTaskPanel();
-                      return;
-                    }
-                    void runBatchRefresh();
-                  }}
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
-                >
-                  {batchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                  {batchBusy
-                    ? batchProgress
-                      ? `正在批量更新目录 ${batchProgress.done}/${batchProgress.total}`
-                      : "正在准备更新…"
-                    : `批量更新目录（${selectedBookIds.size} 本）`}
-                </button>
+                <InlineTaskTip anchor="source-detail-batch" task={batchTask} align="full" placement="above">
+                  <button
+                    type="button"
+                    disabled={selectedBookIds.size === 0 || (batchBusy && !batchRunning)}
+                    title={batchRunning ? "点击查看后台更新进度" : undefined}
+                    onClick={() => {
+                      if (batchRunning) {
+                        toggleProgress("source-detail-batch");
+                        return;
+                      }
+                      void runBatchRefresh();
+                    }}
+                    className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+                  >
+                    {batchBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                    {batchBusy
+                      ? batchProgress
+                        ? `正在批量更新目录 ${batchProgress.done}/${batchProgress.total}`
+                        : "正在准备更新…"
+                      : `批量更新目录（${selectedBookIds.size} 本）`}
+                  </button>
+                </InlineTaskTip>
               </>
             ) : (
               <>

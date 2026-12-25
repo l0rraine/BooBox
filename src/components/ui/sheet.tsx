@@ -1,7 +1,9 @@
+import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 
 /**
  * 统一弹层：移动端从底部升起（圆角顶部），桌面端居中卡片。
@@ -23,6 +25,15 @@ export function Sheet({
   footer?: React.ReactNode;
   className?: string;
 }) {
+  // 非全屏底部弹层统一消费一次返回：只关闭弹层，不退到上一级页面。
+  useEffect(() => {
+    if (!open) return;
+    return registerBackInterceptor(() => {
+      onClose();
+      return true;
+    });
+  }, [open, onClose]);
+
   return createPortal(
     <AnimatePresence>
       {open && (

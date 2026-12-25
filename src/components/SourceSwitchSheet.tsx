@@ -3,7 +3,7 @@ import { Loader2, Search as SearchIcon, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { SourcePreviewSheet } from "@/components/SourcePreviewSheet";
 import { Sheet } from "@/components/ui/sheet";
-import { editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
+import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
 import { cachedSwitchCandidates } from "@/lib/sourceSwitch";
 import { cn } from "@/lib/utils";
@@ -126,6 +126,13 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
               <div className="flex items-center gap-3 rounded-[18px] border border-[var(--ux-line)] px-4 py-3">
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--ux-accent)]" />
                 <p role="status" className="text-[13px] text-[var(--ux-ink-2)]">正在搜索书源 · 已完成 <span className="tabular-nums">{searchCompleted}/{searchTotal || "…"}</span></p>
+                <button
+                  type="button"
+                  onClick={cancelSearch}
+                  className="ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ux-danger)]"
+                >
+                  停止
+                </button>
               </div>
             )}
             {sourceSearchError && <p role="alert" className="p-4 text-sm text-[var(--ux-danger)]">搜索失败，{sourceSearchError}</p>}

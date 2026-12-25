@@ -18,12 +18,14 @@ import {
 } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { UnverifiedCoverMark } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
-import { enqueueBackgroundTask, showBackgroundTaskPanel } from "@/store/backgroundTasks";
+import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { revealIntro, toggleProgress } from "@/store/backgroundTips";
 import { useRecentAdds } from "@/store/recentAdds";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import type { Book, ShelfRefreshEvent, ShelfRefreshResult } from "@/lib/types";
@@ -107,6 +109,8 @@ export function BookshelfPage() {
   const updateTotal = useShelfRefresh((s) => s.total);
   const updatingBooks = useShelfRefresh((s) => s.updatingBooks);
   const refreshing = localRefreshing || updateScope !== null;
+  const shelfTask = useBackgroundTasks((s) =>
+    [...s.tasks].reverse().find((task) => task.key === SHELF_REFRESH_KEY && isActiveBackgroundTask(task)));
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
   const [actionBook, setActionBook] = useState<Book | null>(null);
@@ -218,12 +222,7 @@ export function BookshelfPage() {
     async (scope: ShelfUpdateScope) => {
       const current = useShelfRefresh.getState();
       if (current.busy || current.scope !== null) {
-        const currentText = current.scope === "all"
-          ? "全部"
-          : current.scope === "category"
-            ? `分类「${current.label}」`
-            : "书籍";
-        toast.info("正在更新中", `${currentText}的更新尚未完成`);
+        toggleProgress("shelf-refresh");
         return;
       }
       const scopeText = scope === "all" ? "全部" : `分类「${group}」`;
@@ -247,6 +246,7 @@ export function BookshelfPage() {
       const handle = enqueueBackgroundTask<ShelfRefreshResult>({
         kind: "catalog",
         key: SHELF_REFRESH_KEY,
+        presentation: "inline",
         title: scope === "all" ? "更新全部书籍" : `更新${scopeText}`,
         detail: "正在准备更新目录",
         total: targetIds.length,
@@ -293,10 +293,6 @@ export function BookshelfPage() {
             }));
             reportProgress(event.total);
           };
-          toast.info(
-            scope === "all" ? "正在更新全部书籍" : `正在更新${scopeText}`,
-            "同一站点的书籍会排队更新",
-          );
           const res = await api.refreshBooks(targetIds, true, onProgress);
           if (ctx.cancelled) return res;
           if (res.failed.length > 0) {
@@ -330,9 +326,10 @@ export function BookshelfPage() {
       });
       if (!handle) {
         finishShelfUpdate();
-        toast.info("正在更新中", "请等待当前更新完成");
+        toggleProgress("shelf-refresh");
         return;
       }
+      revealIntro("shelf-refresh");
       await handle.done;
       finishShelfUpdate();
     },
@@ -501,6 +498,7 @@ export function BookshelfPage() {
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <InlineTaskTip anchor="shelf-refresh" task={shelfTask} align="right">
           <div ref={refreshMenuRef} className="relative">
             <div
               className={cn(
@@ -516,9 +514,8 @@ export function BookshelfPage() {
                 title={refreshing ? "点击查看后台更新进度" : refreshLabel}
                 onClick={() => {
                   setRefreshMenuOpen(false);
-                  // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
-                  if (refreshing) {
-                    showBackgroundTaskPanel();
+                  if (shelfTask) {
+                    toggleProgress("shelf-refresh");
                     return;
                   }
                   void doRefresh("category");
@@ -597,6 +594,7 @@ export function BookshelfPage() {
               </div>
             )}
           </div>
+          </InlineTaskTip>
           <button
             type="button"
             aria-label="书架显示设置"

@@ -1,7 +1,13 @@
 //! Temporary catalog for a source switch. No content, progress or book is
 //! written until the user confirms an index from this exact catalog.
 use crate::{cache, chapters, engine, models::*, remote_catalog, AppState, EngineContext};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
 use tauri::{AppHandle, State};
 
 struct Pending {
@@ -13,12 +19,73 @@ struct Pending {
     allow_confirm: bool,
 }
 
+#[derive(Clone)]
+struct CachedRemote {
+    source_revision: i64,
+    at: Instant,
+    detail: engine::BookInfoData,
+    chapters: Vec<Chapter>,
+}
+
+/// 换源与搜索中「查看章节列表」的短期目录缓存（2 分钟）。
+/// 只缓存远端目录数据，每次预览仍会为当前 token 建立独立的 Pending 会话，
+/// 因此确认换源/试读的流程与鉴权校验都不受影响。
 #[derive(Default)]
-pub struct Store(Mutex<Option<(String, Option<Arc<Pending>>)>>);
+struct CatalogCache(Mutex<HashMap<String, CachedRemote>>);
+
+impl CatalogCache {
+    fn get(&self, key: &str, revision: i64) -> Option<(engine::BookInfoData, engine::TocData)> {
+        let guard = self.0.lock().ok()?;
+        let hit = guard.get(key)?;
+        if hit.source_revision != revision || hit.at.elapsed() > CATALOG_CACHE_TTL {
+            return None;
+        }
+        let chapters = hit.chapters.clone();
+        Some((
+            hit.detail.clone(),
+            engine::TocData { chapters, pages: 1, ms: 0 },
+        ))
+    }
+
+    fn put(&self, key: &str, revision: i64, detail: &engine::BookInfoData, chapters: &[Chapter]) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.retain(|_, v| v.at.elapsed() <= CATALOG_CACHE_TTL);
+            guard.insert(
+                key.to_owned(),
+                CachedRemote {
+                    source_revision: revision,
+                    at: Instant::now(),
+                    detail: detail.clone(),
+                    chapters: chapters.to_vec(),
+                },
+            );
+        }
+    }
+
+    fn invalidate(&self, key: &str) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.remove(key);
+        }
+    }
+}
+
+pub struct Store {
+    pending: Mutex<Option<(String, Option<Arc<Pending>>)>>,
+    catalogs: CatalogCache,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            catalogs: CatalogCache::default(),
+        }
+    }
+}
 
 impl Store {
     fn get(&self, id: &str) -> Result<Arc<Pending>, String> {
-        self.0
+        self.pending
             .lock()
             .map_err(|_| "预览忙")?
             .as_ref()
@@ -27,12 +94,39 @@ impl Store {
             .ok_or_else(|| "预览已关闭，请重新选择书源".into())
     }
     fn discard(&self, id: &str) {
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = self.pending.lock() {
             if slot.as_ref().is_some_and(|(key, _)| key == id) {
                 *slot = None;
             }
         }
     }
+}
+
+fn cache_key(source_id: &str, book_url: &str) -> String {
+    format!("{source_id}\0{book_url}")
+}
+
+async fn load_remote_catalog(
+    app: &AppHandle,
+    state: &AppState,
+    store: &Store,
+    book: &Book,
+    source_revision: i64,
+    force: bool,
+) -> Result<(engine::BookInfoData, engine::TocData), String> {
+    let key = cache_key(&book.source_id, &book.url);
+    if !force {
+        if let Some(hit) = store.catalogs.get(&key, source_revision) {
+            return Ok(hit);
+        }
+    } else {
+        store.catalogs.invalidate(&key);
+    }
+    let (detail, toc) = remote_catalog(app, state, book).await?;
+    if !toc.chapters.is_empty() {
+        store.catalogs.put(&key, source_revision, &detail, &toc.chapters);
+    }
+    Ok((detail, toc))
 }
 
 #[derive(serde::Serialize)]
@@ -89,18 +183,29 @@ pub async fn preview_source(
     source_id: String,
     book_url: String,
     bookmarks: Vec<usize>,
+    force: Option<bool>,
 ) -> Result<Catalog, String> {
-    *store.0.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
+    *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let mut book = state.db.get_book(&book_id)?.ok_or("书籍不存在")?;
     let old = state.db.get_chapters(&book_id)?;
-    if state.db.get_source(&source_id)?.is_none() {
-        return Err("目标书源不存在".into());
-    }
+    let source_revision = state
+        .db
+        .get_source(&source_id)?
+        .ok_or("目标书源不存在")?
+        .updated_at;
+    let (detail, toc) = load_remote_catalog(
+        &app,
+        &state,
+        &store,
+        &book,
+        source_revision,
+        force.unwrap_or(false),
+    )
+    .await?;
     let saved = state.db.source_position(&book_id, &source_id, &book_url)?;
     book.source_id = source_id.clone();
     book.url = book_url;
     book.toc_url.clear();
-    let (detail, toc) = remote_catalog(&app, &state, &book).await?;
     if toc.chapters.is_empty() {
         return Err("新源目录为空，原书未改动".into());
     }
@@ -141,7 +246,7 @@ pub async fn preview_source(
     book.last_chapter = detail.last_chapter;
     book.kind = detail.kind;
     book.word_count = detail.word_count;
-    let mut slot = store.0.lock().map_err(|_| "预览忙")?;
+    let mut slot = store.pending.lock().map_err(|_| "预览忙")?;
     let (_, data) = slot
         .as_mut()
         .filter(|(id, _)| *id == token)
@@ -168,12 +273,14 @@ pub async fn preview_catalog(
     token: String,
     source_id: String,
     book_url: String,
+    force: Option<bool>,
 ) -> Result<Catalog, String> {
-    *store.0.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
+    *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let source = state
         .db
         .get_source(&source_id)?
         .ok_or("书源不存在")?;
+    let source_revision = source.updated_at;
     let mut book = Book {
         id: String::new(),
         source_id: source_id.clone(),
@@ -198,7 +305,15 @@ pub async fn preview_catalog(
         created_at: 0,
         updated_at: 0,
     };
-    let (detail, toc) = remote_catalog(&app, &state, &book).await?;
+    let (detail, toc) = load_remote_catalog(
+        &app,
+        &state,
+        &store,
+        &book,
+        source_revision,
+        force.unwrap_or(false),
+    )
+    .await?;
     if toc.chapters.is_empty() {
         return Err("书源目录为空".into());
     }
@@ -224,7 +339,7 @@ pub async fn preview_catalog(
     book.word_count = detail.word_count;
     book.last_chapter = detail.last_chapter;
     book.toc_url = detail.toc_url;
-    let mut slot = store.0.lock().map_err(|_| "预览忙")?;
+    let mut slot = store.pending.lock().map_err(|_| "预览忙")?;
     let (_, data) = slot
         .as_mut()
         .filter(|(id, _)| *id == token)
@@ -249,7 +364,7 @@ pub fn preview_local_catalog(
     token: String,
     book_id: String,
 ) -> Result<Catalog, String> {
-    *store.0.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
+    *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let book = state.db.get_book(&book_id)?.ok_or("书籍不存在")?;
     let chapters = state.db.get_chapters(&book_id)?;
     if chapters.is_empty() {
@@ -269,7 +384,7 @@ pub fn preview_local_catalog(
         previous: None,
         bookmarks: Vec::new(),
     };
-    let mut slot = store.0.lock().map_err(|_| "预览忙")?;
+    let mut slot = store.pending.lock().map_err(|_| "预览忙")?;
     let (_, data) = slot
         .as_mut()
         .filter(|(id, _)| *id == token)
@@ -419,5 +534,44 @@ mod tests {
             ),
             Some((0, 3, 0.4))
         );
+    }
+
+    fn cached_entry(key: &str, revision: i64, age: Duration) -> CatalogCache {
+        let cache = CatalogCache::default();
+        cache.put(
+            key,
+            revision,
+            &engine::BookInfoData {
+                name: "书".into(),
+                author: String::new(),
+                cover: String::new(),
+                intro: String::new(),
+                kind: String::new(),
+                word_count: String::new(),
+                last_chapter: String::new(),
+                toc_url: String::new(),
+            },
+            &[Chapter { idx: 0, title: "第1章 甲".into(), url: "/1".into() }],
+        );
+        if let Ok(mut guard) = cache.0.lock() {
+            if let Some(entry) = guard.get_mut(key) {
+                entry.at = Instant::now() - age;
+            }
+        }
+        cache
+    }
+
+    #[test]
+    fn preview_catalog_cache_expires_after_two_minutes() {
+        let key = cache_key("s1", "/book/1");
+        let fresh = cached_entry(&key, 7, Duration::from_secs(10));
+        assert_eq!(fresh.get(&key, 7).map(|(_, toc)| toc.chapters.len()), Some(1));
+        assert_eq!(fresh.get(&key, 8).map(|(_, toc)| toc.chapters.len()), None, "书源更新后缓存失效");
+
+        let stale = cached_entry(&key, 7, Duration::from_secs(121));
+        assert_eq!(stale.get(&key, 7).map(|(_, toc)| toc.chapters.len()), None, "超过 2 分钟失效");
+
+        stale.invalidate(&key);
+        assert!(stale.get(&key, 7).is_none());
     }
 }

@@ -4,6 +4,17 @@ $ErrorActionPreference = 'Stop'
 Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
 Set-Location -LiteralPath $PSScriptRoot
 
+# 给系统预留约 15% CPU：编译线程只用 85% 的逻辑核心，避免占满导致界面卡顿。
+$cpuCores = [Environment]::ProcessorCount
+$reservedCores = [Math]::Max(1, [int][Math]::Ceiling($cpuCores * 0.15))
+$buildJobs = [Math]::Max(1, $cpuCores - $reservedCores)
+if ($env:CARGO_BUILD_JOBS) {
+    $buildJobs = [Math]::Min($buildJobs, [Math]::Max(1, [int]$env:CARGO_BUILD_JOBS))
+}
+$env:CARGO_BUILD_JOBS = [string]$buildJobs
+$gradleWorkers = [Math]::Min(8, $buildJobs)
+Write-Host "CPU budget: $buildJobs / $cpuCores cores (reserved $reservedCores)"
+
 function Invoke-BuildStep([string]$Name, [scriptblock]$Command) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     & $Command
@@ -84,7 +95,7 @@ if ($Target -ne 'exe') {
 
   Set-Location gen/android
   Invoke-BuildStep 'APK' {
-    .\gradlew.bat :app:assembleArm64Release -x rustBuildArm64Release -PbooboxFast=true --build-cache --console=plain
+    .\gradlew.bat :app:assembleArm64Release -x rustBuildArm64Release -PbooboxFast=true --build-cache --console=plain --max-workers=$gradleWorkers
   }
   Get-ChildItem app/build/fast/outputs/apk/arm64/release/*.apk | Select-Object FullName, Length
   Set-Location -LiteralPath (Join-Path $PSScriptRoot 'src-tauri')

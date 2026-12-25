@@ -945,3 +945,47 @@ body.reader-active::before { display: none; }
   --ux-accent: var(--rd-accent);
   --ux-accent-soft: rgb(var(--rd-accent-rgb) / 0.10);
 }
+
+/* 按钮锚定 tip 的小尖角 */
+.tip-caret::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  right: 20px;
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  background: inherit;
+  border-left: 1px solid var(--ux-line);
+  border-top: 1px solid var(--ux-line);
+}
+.tip-caret.tip-intro::before {
+  border-color: rgb(var(--ux-accent-rgb) / 0.4);
+}
+.tip-caret.tip-above::before {
+  display: none;
+}
+.tip-caret.tip-above::after {
+  content: "";
+  position: absolute;
+  bottom: -5px;
+  right: 20px;
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  background: inherit;
+  border-right: 1px solid var(--ux-line);
+  border-bottom: 1px solid var(--ux-line);
+}
+.tip-caret.tip-above.tip-intro::after {
+  border-color: rgb(var(--ux-accent-rgb) / 0.4);
+}
+
+/* 切页后仍在实际运行的安静感知：顶部 2px 均匀呼吸 */
+@keyframes ambient-breathe {
+  0%, 100% { opacity: 0.16; }
+  50% { opacity: 0.82; }
+}
+.ambient-activity-line {
+  animation: ambient-breathe 2.8s ease-in-out infinite;
+}

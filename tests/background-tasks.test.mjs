@@ -249,3 +249,26 @@ test("a failed task reports an error and the queue continues", async () => {
   assert.equal(t.toasts.some((toast) => toast.kind === "error" && toast.description.includes("网络中断")), true);
   assert.deepEqual(t.nativeActive, [true, false]);
 });
+
+test("inline 呈现的批量任务不弹开始 toast，也不进入悬浮动作条", async () => {
+  const t = load();
+  let release;
+  const handle = t.q.enqueueBackgroundTask({
+    kind: "catalog",
+    presentation: "inline",
+    key: "inline-batch",
+    title: "批量更新目录",
+    async run() { await new Promise((resolve) => { release = resolve; }); return 1; },
+  });
+  assert.ok(handle);
+  const task = t.q.useBackgroundTasks.getState().tasks.find((item) => item.id === handle.id);
+  assert.equal(task.presentation, "inline");
+  assert.equal(t.toasts.length, 0, "inline 任务入队时不应弹任何开始 toast");
+  assert.deepEqual(t.nativeActive, [true], "仍需持有 Android 保活");
+
+  release();
+  assert.equal(await handle.done, 1);
+  await flush();
+  assert.equal(t.q.useBackgroundTasks.getState().tasks.find((item) => item.id === handle.id).status, "done");
+  assert.deepEqual(t.nativeActive, [true, false]);
+});

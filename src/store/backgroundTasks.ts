@@ -5,11 +5,14 @@ import { toast } from "./toast";
 
 export type BackgroundTaskKind = "source-test" | "catalog" | "search" | "other";
 export type BackgroundTaskStatus = "queued" | "running" | "stopping" | "done" | "failed" | "cancelled";
+/** inline：由发起按钮锚定的 tip 展示，切页自动收起；floating：底部动作条。 */
+export type BackgroundTaskPresentation = "inline" | "floating";
 
 export interface BackgroundTask {
   id: string;
   key: string;
   kind: BackgroundTaskKind;
+  presentation: BackgroundTaskPresentation;
   title: string;
   detail: string;
   done: number;
@@ -32,6 +35,8 @@ export interface EnqueueBackgroundTask<T> {
   title: string;
   /** 同一个 key 处于排队或运行时不会重复入队。 */
   key?: string;
+  /** 默认 floating；批量更新/检测书源这类后台任务用 inline。 */
+  presentation?: BackgroundTaskPresentation;
   detail?: string;
   total?: number;
   run(context: BackgroundTaskContext): Promise<T>;
@@ -83,6 +88,7 @@ interface Runner {
   id: string;
   key: string;
   kind: BackgroundTaskKind;
+  presentation: BackgroundTaskPresentation;
   title: string;
   detail: string;
   total: number;
@@ -215,6 +221,7 @@ export function enqueueBackgroundTask<T>(spec: EnqueueBackgroundTask<T>): Backgr
     id,
     key,
     kind: spec.kind,
+    presentation: spec.presentation ?? "floating",
     title: spec.title,
     detail: spec.detail ?? "",
     total: Math.max(0, Math.trunc(spec.total ?? 0)),
@@ -228,6 +235,7 @@ export function enqueueBackgroundTask<T>(spec: EnqueueBackgroundTask<T>): Backgr
       id,
       key,
       kind: spec.kind,
+      presentation: runner.presentation,
       title: spec.title,
       detail: spec.detail ?? "",
       done: 0,
@@ -238,7 +246,7 @@ export function enqueueBackgroundTask<T>(spec: EnqueueBackgroundTask<T>): Backgr
   }));
   pending.push(runner);
   syncQueueActivity();
-  notifyBackgroundTaskStarted();
+  if (runner.presentation === "floating") notifyBackgroundTaskStarted();
   void pump();
   return { id, done };
 }

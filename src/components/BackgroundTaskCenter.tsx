@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, Pause, Play, RefreshCw, Search, Square, X } from "lucide-react";
+import { ChevronDown, ChevronUp, HardDriveDownload, Loader2, Pause, Play, RefreshCw, Square, X } from "lucide-react";
 import { cleanError, cn } from "@/lib/utils";
 import type { CacheJob } from "@/lib/types";
 import { useAppStore } from "@/store/app";
@@ -20,12 +20,11 @@ import {
   syncCacheJobs,
   useCacheTasks,
 } from "@/store/cacheTasks";
-import { cancelSearch, useSearchSession } from "@/store/search";
 import { toast } from "@/store/toast";
 
 interface ActiveEntry {
   id: string;
-  kind: "queue" | "cache" | "search";
+  kind: "queue" | "cache";
   title: string;
   detail: string;
   done: number;
@@ -47,11 +46,6 @@ export function BackgroundTaskCenter() {
   const panelVisible = useBackgroundTasks((state) => state.panelVisible);
   const cacheJobs = useCacheTasks((state) => state.jobs);
   const books = useAppStore((state) => state.books);
-  const searchLoading = useSearchSession((state) => state.loading);
-  const searchRetrying = useSearchSession((state) => state.retrying);
-  const searchKeyword = useSearchSession((state) => state.lastQuery || state.keyword);
-  const searchCompleted = useSearchSession((state) => state.completed);
-  const searchTotal = useSearchSession((state) => state.total);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
@@ -74,6 +68,7 @@ export function BackgroundTaskCenter() {
 
   const queueEntries: ActiveEntry[] = tasks
     .filter(isActiveBackgroundTask)
+    .filter((task) => task.presentation !== "inline")
     .map((task) => ({
       id: task.id,
       kind: "queue",
@@ -111,30 +106,14 @@ export function BackgroundTaskCenter() {
       };
     });
 
-  const searchEntry: ActiveEntry | null = searchLoading || searchRetrying
-    ? {
-        id: "active-search",
-        kind: "search",
-        title: searchLoading ? `搜索《${searchKeyword}》` : `重试搜索：${searchRetrying}`,
-        detail: searchLoading ? "正在搜索全部书源" : `正在检索《${searchKeyword}》`,
-        done: searchCompleted,
-        total: searchLoading ? searchTotal : 1,
-        status: searchLoading ? "搜索中" : "重试中",
-        stopping: false,
-        stop: cancelSearch,
-      }
-    : null;
-
-  const allEntries = [...queueEntries, ...(searchEntry ? [searchEntry] : []), ...cacheEntries];
-  // 队列与缓存都有发起按钮可以再点开，默认隐藏；搜索没有按钮，用户在等结果时照旧常显。
-  const hasButtonTask = queueEntries.length > 0 || cacheEntries.length > 0;
-  // 这两类任务一结束就收起动作条，保证下一次任务重新从隐藏开始。
+  const allEntries = [...queueEntries, ...cacheEntries];
+  // 动作条默认隐藏，队列与缓存都有发起按钮可以再点开。
+  const hasButtonTask = allEntries.length > 0;
+  // 任务一结束就收起动作条，保证下一次任务重新从隐藏开始。
   useEffect(() => {
     if (!hasButtonTask && panelVisible) hideBackgroundTaskPanel();
   }, [hasButtonTask, panelVisible]);
-  const active = hasButtonTask && !panelVisible
-    ? (searchEntry ? [searchEntry] : [])
-    : allEntries;
+  const active = hasButtonTask && !panelVisible ? [] : allEntries;
   if (active.length === 0) return null;
   const current = active.find((entry) => entry.status === "进行中" || entry.status === "缓存中")
     ?? active.find((entry) => entry.stopping) ?? active[0];
@@ -150,9 +129,7 @@ export function BackgroundTaskCenter() {
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[12px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">
             {current.kind === "queue"
               ? <Loader2 className="h-4 w-4 animate-spin" />
-              : current.kind === "search"
-                ? <Search className="h-4 w-4" />
-                : current.paused
+              : current.paused
                   ? <HardDriveDownload className="h-4 w-4" />
                   : <Loader2 className="h-4 w-4 animate-spin" />}
           </span>
@@ -222,7 +199,6 @@ export function BackgroundTaskCenter() {
                 aria-label="停止全部后台任务"
                 onClick={() => {
                   cancelAllBackgroundTasks();
-                  if (searchLoading || searchRetrying) cancelSearch();
                   for (const entry of cacheEntries) entry.stop();
                 }}
                 className="text-[11px] font-medium text-[var(--ux-danger)]"
@@ -235,9 +211,7 @@ export function BackgroundTaskCenter() {
                 <div key={entry.id} className="flex items-center gap-2 rounded-[12px] bg-[var(--ux-surface-2)] px-2.5 py-2">
                   {entry.kind === "queue"
                     ? <RefreshCw className={cn("h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]", !entry.stopping && "animate-spin")} />
-                    : entry.kind === "search"
-                      ? <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
-                      : entry.paused
+                    : entry.paused
                         ? <HardDriveDownload className="h-3.5 w-3.5 shrink-0 text-[var(--ux-accent)]" />
                         : <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--ux-accent)]" />}
                   <div className="min-w-0 flex-1">

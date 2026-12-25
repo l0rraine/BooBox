@@ -22,13 +22,15 @@ function load(sources) {
     window: { setTimeout() { return 1; }, clearTimeout() {} },
     localStorage: { getItem: () => null, setItem() {} },
     require: () => ({
-      create(init) {
-        const state = init();
-        return {
-          getState: () => state,
-          setState(change) { Object.assign(state, typeof change === "function" ? change(state) : change); },
-        };
-      },
+       create(init) {
+         let state;
+         const set = (change) => {
+           Object.assign(state, typeof change === "function" ? change(state) : change);
+         };
+         const get = () => state;
+         state = init(set, get);
+         return { getState: get, setState: set };
+       },
       useAppStore: {
         getState: () => ({ sources, settings: { timeoutMs: 30000 } }),
         setState() {},

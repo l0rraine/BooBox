@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
 import { useAppStore } from "@/store/app";
 import type { GuardStatusEvent } from "@/lib/types";
+import { AmbientActivityLine } from "@/components/AmbientActivityLine";
 
 const navItems = [
   {
@@ -95,6 +96,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="relative h-full bg-[var(--ux-page)]">
+      <AmbientActivityLine />
       {/* ---------- 桌面端侧栏（Windows） ---------- */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[236px] flex-col border-r border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-7 md:flex">
         <div className="mb-9 flex items-center gap-3 px-2">

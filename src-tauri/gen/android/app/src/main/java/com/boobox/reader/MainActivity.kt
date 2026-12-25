@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -49,6 +50,22 @@ class MainActivity : TauriActivity() {
         if (result != "true") handBackToSystem()
       }
     }
+  }
+
+  /**
+   * WebView 默认会把 KEYCODE_BACK 当作自身历史后退直接消费，
+   * 导致前端弹层返回拦截永远收不到事件。这里统一交给 onBackPressedDispatcher，
+   * 由前端决定是关闭弹层还是后退一级页面。
+   */
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+      if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0 && !event.isCanceled) {
+        if (backCallback.isEnabled) backCallback.handleOnBackPressed()
+        else handBackToSystem()
+      }
+      return true
+    }
+    return super.dispatchKeyEvent(event)
   }
 
   private fun handBackToSystem() {

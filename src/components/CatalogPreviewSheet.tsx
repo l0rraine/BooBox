@@ -76,7 +76,7 @@ export function CatalogPreviewSheet({
     textCache.current.clear();
     const request = bookId
       ? api.previewLocalCatalog(id, bookId)
-      : api.previewCatalog(id, sourceId ?? "", bookUrl ?? "");
+        : api.previewCatalog(id, sourceId ?? "", bookUrl ?? "", attempt > 0);
     request.then((data) => {
       if (!live) return;
       const preferred = startIdx ?? currentIdx;

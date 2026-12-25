@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { BookmarkPlus, BookmarkCheck, BookOpen, ChevronRight, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
+import { BookmarkPlus, BookOpen, ChevronRight, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
@@ -702,12 +702,12 @@ export function SearchPage() {
                           }}
                           className={`absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full border transition-transform active:scale-95 disabled:opacity-50 ${
                             existing
-                              ? "border-[var(--ux-mint)] bg-[var(--ux-mint)] text-[var(--ux-surface)]"
-                              : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-accent)]"
+                              ? "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-danger)] hover:border-[var(--ux-danger)]"
+                              : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]"
                           }`}
                         >
                           {adding === key ? <Loader2 size={18} className="animate-spin" /> :
-                            existing ? <BookmarkCheck size={18} /> : <BookmarkPlus size={18} />}
+                            existing ? <Trash2 size={18} /> : <BookmarkPlus size={18} />}
                         </button>
                       </div>
                     );

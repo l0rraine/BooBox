@@ -1,6 +1,8 @@
 import {SOURCE_TEST_ALL_KEY,useTests,verifyAll} from "@/store/sourceTests";
-import { isActiveBackgroundTask, showBackgroundTaskPanel, useBackgroundTasks } from "@/store/backgroundTasks";
+import { isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
+import { toggleProgress } from "@/store/backgroundTips";
 import {ConfirmDialog} from "@/components/ConfirmDialog";
+import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
@@ -377,25 +379,26 @@ export function SourcesPage() {
                 </span>
               </button>
             ))}
-            <button
-              className="ml-auto py-2 font-semibold text-[var(--ux-accent)] disabled:opacity-50"
-              disabled={!sourceTestTask && (tests.manual || busy)}
-              title={sourceTestTask ? "点击查看后台检测进度" : undefined}
-              onClick={() => {
-                // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
-                if (sourceTestTask) {
-                  showBackgroundTaskPanel();
-                  return;
-                }
-                void verifyAll();
-              }}
-            >
-              {sourceTestTask && <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />}
-              {sourceTestTask
-                ? sourceTestTask.status === "queued"
-                  ? "检测任务已排队"
-                  : "检测中 "+tests.done+"/"+tests.total
-                : tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
+            <InlineTaskTip anchor="sources-test-all" task={sourceTestTask} align="right" className="ml-auto">
+              <button
+                className="py-2 font-semibold text-[var(--ux-accent)] disabled:opacity-50"
+                disabled={!sourceTestTask && (tests.manual || busy)}
+                title={sourceTestTask ? "点击查看后台检测进度" : undefined}
+                onClick={() => {
+                  if (sourceTestTask) {
+                    toggleProgress("sources-test-all");
+                    return;
+                  }
+                  void verifyAll();
+                }}
+              >
+                {sourceTestTask && <Loader2 className="mr-1 inline h-3.5 w-3.5 animate-spin" />}
+                {sourceTestTask
+                  ? sourceTestTask.status === "queued"
+                    ? "检测任务已排队"
+                    : "检测中 "+tests.done+"/"+tests.total
+                  : tests.total ? "检测中 "+tests.done+"/"+tests.total : "检测全部书源"}</button>
+            </InlineTaskTip>
           </div>
         </div>
       )}

@@ -16,6 +16,7 @@ import {
   Loader2,
   RefreshCw,
   Repeat2,
+  Trash2,
 } from "lucide-react";
 import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
 import { CatalogPreviewSheet } from "@/components/CatalogPreviewSheet";
@@ -249,12 +250,18 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   };
 
   const removeBook = async () => {
-    if (!book) return;
+    const targetId = preview ? existing?.id : book?.id;
+    if (!targetId) return;
     setRemoving(true);
     try {
-      await api.removeBook(book.id);
+      await api.removeBook(targetId);
       await Promise.all([refreshBookshelf(), refreshOverview()]);
-      toast.success("已移出书架", book.name);
+      toast.success("已移出书架", previewItem?.name ?? book?.name);
+      if (preview) {
+        setRemoveOpen(false);
+        setAddOpen(false);
+        return;
+      }
       navigate("/", { replace: true });
     } catch (e) {
       toast.error("移出失败", cleanError(e));
@@ -266,10 +273,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   // 加入书架立即生效，默认进入「未分组」；分组选择弹层只是可选项
   const addToShelf = async () => {
     if (!previewItem || adding) return;
-    if (existing) {
-      navigate(`/book/${existing.id}`);
-      return;
-    }
+    if (existing) return;
     setAdding(true);
     try {
       const created = await api.addBook({
@@ -371,23 +375,23 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           <BackBar onBack={() => navigate(-1)} label="返回搜索" bare />
           <button
             type="button"
-            disabled={adding}
-            aria-label={existing ? "已在书架" : "加入书架"}
-            title={existing ? "已在书架 · 点击查看详情" : "点击立即加入书架"}
+            disabled={adding || removing}
+            aria-label={existing ? "移出书架" : "加入书架"}
+            title={existing ? "点击移出书架" : "点击立即加入书架"}
             onClick={() => {
-              if (existing) navigate(`/book/${existing.id}`);
+              if (existing) setRemoveOpen(true);
               else void addToShelf();
             }}
             className={cn(
               "grid h-9 w-9 place-items-center rounded-full border transition-all active:scale-95 disabled:opacity-60",
               existing
-                ? "border-[var(--ux-accent)] bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
+                ? "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-danger)] hover:border-[var(--ux-danger)]"
                 : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]",
             )}
           >
-            {adding
+            {adding || removing
               ? <Loader2 className="h-4 w-4 animate-spin" />
-              : existing ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
+              : existing ? <Trash2 className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
           </button>
         </div>
         <div className="paper-card overflow-hidden p-5 md:p-7">
@@ -441,13 +445,24 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           )}
           <div className="mt-6 flex gap-2.5">
             {existing ? (
-              <button
-                type="button"
-                onClick={() => navigate(`/book/${existing.id}`)}
-                className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)]"
-              >
-                已在书架 · 查看详情
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={removing}
+                  onClick={() => setRemoveOpen(true)}
+                  className="inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line-2)] bg-[var(--ux-surface)] px-4 text-sm font-medium text-[var(--ux-ink-2)] disabled:opacity-60"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  移出书架
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(`/read/${existing.id}`)}
+                  className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)]"
+                >
+                  去阅读
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -526,11 +541,21 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           bookName={it.name}
           sourceName={it.sourceName}
           author={it.author}
-          bookId={existing?.id}
-          sourceId={existing ? undefined : it.sourceId}
-          bookUrl={existing ? undefined : it.bookUrl}
+          bookId={undefined}
+          sourceId={it.sourceId}
+          bookUrl={it.bookUrl}
           currentIdx={existing?.currentChapterIdx}
           closeLabel="返回书籍预览"
+        />
+        <ConfirmDialog
+          open={removeOpen}
+          onOpenChange={setRemoveOpen}
+          title="移出书架？"
+          description={`将《${it.name}》移出书架，已缓存的目录、正文与阅读进度会一并删除。`}
+          confirmLabel="移出书架"
+          danger
+          loading={removing}
+          onConfirm={removeBook}
         />
       </div>
     );
