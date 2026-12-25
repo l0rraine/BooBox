@@ -281,7 +281,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
   // 切到上一章时置位：等新章内容排好版后直接落到最后一页/最底部，而不是从开头读
   const landAtEndRef = useRef(false);
   // 打开书/重新加载时要恢复到的页内位置（分页列号 + 滚动比例）
-  const restoreProgressRef = useRef<{ page: number; scrollPct: number } | null>(null);
+  const restoreProgressRef = useRef<{ page: number; scrollPct: number; pageRatio?: number } | null>(null);
   // 正文排版/恢复完成前不回写页号，避免加载瞬间的 0 覆盖已保存进度
   const progressReadyRef = useRef(false);
   const [waitingForPosition, setWaitingForPosition] = useState(false);
@@ -403,7 +403,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       target: number,
       force = false,
       landAtEnd = false,
-      restore: { page: number; scrollPct: number } | null = null,
+      restore: { page: number; scrollPct: number; pageRatio?: number } | null = null,
     ) => {
       if (!bookId) return;
       const list = chaptersRef.current;
@@ -450,29 +450,33 @@ export function ReaderPage({visible, entry, onPlayback}: {
         // 恢复打开书时的页进度；换新章/上一章先写 0，排版完成后再写实际页号
         const initPage = restore && !landAtEnd ? Math.max(0, Math.round(restore.page)) : 0;
         const initPct = restore && !landAtEnd ? Math.max(0, Math.min(1, restore.scrollPct)) : 0;
-        // 更新阅读进度（异步，不阻塞阅读）
-        void api
-          .updateReadingProgress(bookId, target, title, initPage, initPct)
-          .then((updated) => {
-            if (token !== requestTokenRef.current) return;
-            setBook((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    currentChapterIdx: updated.currentChapterIdx,
-                    currentChapterTitle: updated.currentChapterTitle,
-                    currentPageIdx: updated.currentPageIdx,
-                    currentScrollPct: updated.currentScrollPct,
-                  }
-                : prev,
-            );
-            // 进度接口已经返回了本书的最新记录。缓存统计在打开设置时刷新。
-            useAppStore.setState(state => {
-              if (!state.books.some(entry => entry.id === bookId)) return state;
-              return { books: [updated, ...state.books.filter(entry => entry.id !== bookId)] };
-            });
-          })
-          .catch(() => {});
+        // 更新阅读进度（异步，不阻塞阅读）。
+        // 换源后按比例恢复页号时新章节页数尚未测量，等排版完成由 persistProgress 写入最终页号，
+        // 避免这里先写一个 0 与后面的正确页号产生竞态。
+        if (restore?.pageRatio == null) {
+          void api
+            .updateReadingProgress(bookId, target, title, initPage, initPct)
+            .then((updated) => {
+              if (token !== requestTokenRef.current) return;
+              setBook((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      currentChapterIdx: updated.currentChapterIdx,
+                      currentChapterTitle: updated.currentChapterTitle,
+                      currentPageIdx: updated.currentPageIdx,
+                      currentScrollPct: updated.currentScrollPct,
+                    }
+                  : prev,
+              );
+              // 进度接口已经返回了本书的最新记录。缓存统计在打开设置时刷新。
+              useAppStore.setState(state => {
+                if (!state.books.some(entry => entry.id === bookId)) return state;
+                return { books: [updated, ...state.books.filter(entry => entry.id !== bookId)] };
+              });
+            })
+            .catch(() => {});
+        }
         // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
         const st = useAppStore.getState().settings;
         const prefetchCount = prefetchForMode(st.engineMode, st.prefetchChapters);
@@ -836,7 +840,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
       if (restore) {
         // 重新打开书：回到上次读到的页（排版变化时按新页数夹取并落到整屏起始列）
         restoreProgressRef.current = null;
-        const clamped = Math.max(0, Math.min(Math.round(restore.page), n - 1));
+        const requested = restore.pageRatio != null
+          ? Math.round(restore.pageRatio * Math.max(0, n - 1))
+          : Math.round(restore.page);
+        const clamped = Math.max(0, Math.min(requested, n - 1));
         const aligned = Math.min(maxStart, clamped - (clamped % colsPerView));
         setWaitingForPosition(false);
         setPageIdx(aligned);
@@ -1325,6 +1332,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
     if (!bookId) return;
     const currentBook = bookRef.current;
     if (!currentBook) return;
+    // 换源前记录当前章节内的阅读进度：分页模式记页比例，滚动模式记滚动百分比。
+    const oldMaxStart = Math.max(0, (Math.ceil(pageCount / colsPerView) - 1) * colsPerView);
+    const oldPageRatio = oldMaxStart > 0 ? Math.max(0, Math.min(1, pageIdxRef.current / oldMaxStart)) : 0;
+    const oldScrollPct = Math.max(0, Math.min(1, scrollProgressRef.current));
     rememberSwitchCandidate(bookId, item);
     remapBookmarksForSwitch(
       bookId,
@@ -1340,6 +1351,19 @@ export function ReaderPage({visible, entry, onPlayback}: {
       const [nextBook, nextChapters] = await Promise.all([api.getBook(bookId), api.getChapters(bookId)]);
       if (!nextChapters.length) throw new Error("新书源目录为空");
       const target = Math.max(0, Math.min(idx, nextChapters.length - 1));
+      const mismatched = result.name !== currentBook.name
+        || (!!currentBook.author && !!result.author && result.author !== currentBook.author);
+      const lastIdx = Math.max(0, result.titles.length - 1);
+      let restore: { page: number; scrollPct: number; pageRatio?: number } | null = null;
+      if (result.previous === target) {
+        // 这个书源以前读过：沿用后端恢复的该源专属位置。
+        restore = { page: nextBook.currentPageIdx ?? 0, scrollPct: nextBook.currentScrollPct ?? 0 };
+      } else if (result.aligned === target || (mismatched && target === lastIdx)) {
+        // 对应章节（或书名/作者不同直落末章）：保留原章节内的页比例 / 滚动百分比，不回到章节首页。
+        restore = paged
+          ? { page: 0, scrollPct: 0, pageRatio: oldPageRatio }
+          : { page: 0, scrollPct: oldScrollPct };
+      }
       chapterWindow.current.clear();
       bookRef.current = nextBook;
       setBook(nextBook);
@@ -1352,7 +1376,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
       setCurrentIdx(target);
       currentIdxRef.current = target;
       toast.success("已切换到" + item.sourceName, result.titles[target] ?? nextChapters[target]?.title ?? "");
-      await loadChapter(target);
+      await loadChapter(target, false, false, restore);
       await Promise.all([
         useAppStore.getState().refreshBookshelf(),
         useAppStore.getState().refreshOverview(),

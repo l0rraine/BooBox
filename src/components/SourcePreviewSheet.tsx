@@ -62,10 +62,12 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,on
     setIssue("");
     api.previewSource(id,book.id,item.sourceId,item.bookUrl,bookmarks.map(b=>b.chapterIdx),attempt>0).then(data=>{
       if(!live)return;
+      const mismatched = data.name!==book.name || (!!book.author&&!!data.author&&data.author!==book.author);
       // A position previously saved for this exact source is authoritative. A
       // title-based alignment is a guess and must not override it just because
       // its index happens to be larger (ducks / duplicated chapter names).
-      const start=data.previous ?? data.aligned ?? data.indexFallback ?? (book.currentChapterIdx<0 ? 0 : data.titles.length-1);
+      // 书名或作者不同的书不尝试匹配，直接定位到最后一章。
+      const start=mismatched ? Math.max(0,data.titles.length-1) : (data.previous ?? data.aligned ?? data.indexFallback ?? (book.currentChapterIdx<0 ? 0 : data.titles.length-1));
       setIndex(start);
       setCatalog(data);
     }).catch(err=>{if(live)setIssue(cleanError(err));});
@@ -126,8 +128,8 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,on
   const first=Math.max(0,Math.floor(scroll/rowHeight)-5);
   const busy=(label:string)=><div className="flex h-full items-center justify-center gap-2 text-sm opacity-70"><Loader2 className="size-4 animate-spin"/>{label}</div>;
   const errorBox=(text:string,cb:()=>void)=><div className="grid h-full place-content-center gap-3 px-6 text-center text-sm"><p className="break-words">{text}</p><button className={cn(active,pill)} onClick={cb}>重新加载</button></div>;
-  const fallback=catalog && book.currentChapterIdx>=0 && catalog.aligned===null && catalog.previous===null;
   const mismatch=catalog && (catalog.name!==book.name || (book.author&&catalog.author&&catalog.author!==book.author));
+  const fallback=catalog && !mismatch && book.currentChapterIdx>=0 && catalog.aligned===null && catalog.previous===null;
   const count=catalog?.titles.length??0;
   const choose=(i:number)=>{setIndex(i);setQuery("");requestAnimationFrame(()=>jump(i));};
   async function confirm(){

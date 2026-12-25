@@ -80,6 +80,9 @@ let listPosition: {
   top: number;
 } | undefined;
 
+// 按「校验通过 / 校验未通过 / 全部」分别记住各自的纵向滚动位置。
+const sourceScrollByStatus: Record<number, number> = {};
+
 export function SourcesPage() {
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
@@ -88,6 +91,8 @@ export function SourcesPage() {
 
   const location = useLocation();
   const listRef = useRef<HTMLDivElement>(null);
+  const filterBarRef = useRef<HTMLDivElement>(null);
+  const pendingScrollRef = useRef<number | null>(null);
   const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
   const [pending,setPending] = useState<{body:string;message:string}|null>(null);
   const [status,setStatus] = useState(restore?.status ?? 1);
@@ -111,6 +116,7 @@ export function SourcesPage() {
     main.scrollTop = anchor
       ? anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - restore.offset
       : restore.top;
+    sourceScrollByStatus[restore.status] = main.scrollTop;
   }, [restore, sourcesLoaded]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -146,6 +152,33 @@ export function SourcesPage() {
     }
     return filtered;
   }, [sources, filter, status, recentImport]);
+
+  // 切换分类后，等新分类的书源列表渲染完成，再恢复该分类自己的滚动位置。
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (pending === null) return;
+    const main = listRef.current?.closest("main");
+    if (!main) return;
+    pendingScrollRef.current = null;
+    main.scrollTop = pending;
+    sourceScrollByStatus[status] = main.scrollTop;
+  }, [status, visible]);
+
+  function selectStatus(next: number, forceTop = false) {
+    if (next === status && !forceTop) return;
+    const main = listRef.current?.closest("main");
+    const current = main?.scrollTop ?? 0;
+    sourceScrollByStatus[status] = current;
+    const bar = filterBarRef.current;
+    // 筛选栏已经吸顶时，未访问过的新分类沿用当前滚动位置，不跳回顶部露出页头。
+    const sticky = !!main && current > 0 && !!bar
+      && bar.getBoundingClientRect().top <= main.getBoundingClientRect().top + 1;
+    const saved = sourceScrollByStatus[next];
+    const target = forceTop ? 0 : (saved ?? (sticky ? current : 0));
+    sourceScrollByStatus[next] = target;
+    pendingScrollRef.current = target;
+    setStatus(next);
+  }
 
   function openSource(index: number, row: HTMLElement) {
     const list = listRef.current;
@@ -220,7 +253,7 @@ export function SourcesPage() {
       if (res.imported.length > 0) {
         // 新导入的书源尚未校验：切到「校验未通过」并把它们排到该分类第一位。
         setRecentImport(res.imported.map((item) => item.id));
-        setStatus(2);
+        selectStatus(2, true);
         setFilter("");
         const notices = [];
         if (res.errors.length) notices.push(`${res.errors.length} 项失败`);
@@ -348,7 +381,7 @@ export function SourcesPage() {
         confirmLabel="覆盖并导入" onConfirm={()=>{if (pending) void doImportPayload(pending.body,true);setPending(null);}}/>
       {/* 筛选 */}
       {sources.length > 0 && (
-        <div className="mb-3.5">
+        <div ref={filterBarRef} className="sticky top-0 z-30 -mx-1 mb-3.5 bg-[var(--ux-page)] px-1 py-2">
           <input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -371,7 +404,7 @@ export function SourcesPage() {
                     ? "bg-[var(--ux-ink)] font-semibold text-[var(--ux-page)]"
                     : "bg-transparent font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
                 )}
-                onClick={() => setStatus(status === value ? 0 : value)}
+                onClick={() => selectStatus(status === value ? 0 : value)}
               >
                 {label}
                 <span className={cn("text-[11px] tabular-nums", status === value ? "opacity-65" : "opacity-55")}>

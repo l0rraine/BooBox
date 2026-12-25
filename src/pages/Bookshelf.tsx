@@ -34,7 +34,12 @@ const ALL = "全部";
 const UNGROUPED = "未分组";
 
 // 返回书架时恢复离开前的分组与滚动位置（详情、阅读等站内返回共用）。
-const shelfMemory = { group: ALL, scrollTop: 0, restoreScroll: false };
+// positions 按分组分别记住各自的纵向滚动位置，切换分组互不覆盖。
+const shelfMemory: { group: string; positions: Record<string, number>; restoreScroll: boolean } = {
+  group: ALL,
+  positions: {},
+  restoreScroll: false,
+};
 
 function progressPct(b: Book): number {
   if (b.totalChapters <= 0 || b.currentChapterIdx < 0) return 0;
@@ -84,6 +89,8 @@ export function BookshelfPage() {
   const persistSettings = useAppStore((s) => s.persistSettings);
 
   const shelfRef = useRef<HTMLDivElement>(null);
+  const groupBarRef = useRef<HTMLDivElement>(null);
+  const pendingScrollRef = useRef<number | null>(null);
   const restoredRef = useRef(false);
   const [group, setGroup] = useState<string>(() => shelfMemory.group || ALL);
   const [displayOpen, setDisplayOpen] = useState(false);
@@ -161,9 +168,11 @@ export function BookshelfPage() {
 
   useEffect(() => {
     if (!groups.includes(group)) {
-      shelfMemory.group = groups[0];
-      shelfMemory.scrollTop = 0;
-      setGroup(groups[0]);
+      const fallback = groups[0];
+      shelfMemory.group = fallback;
+      shelfMemory.positions[fallback] = 0;
+      pendingScrollRef.current = 0;
+      setGroup(fallback);
     }
   }, [group, groups]);
 
@@ -177,12 +186,23 @@ export function BookshelfPage() {
     if (!main) return;
     restoredRef.current = true;
     if (shelfMemory.restoreScroll) {
-      main.scrollTop = shelfMemory.scrollTop;
+      main.scrollTop = shelfMemory.positions[group] ?? 0;
       shelfMemory.restoreScroll = false;
     } else {
       main.scrollTop = 0;
     }
   }, [booksLoaded, settingsLoaded, group, groups]);
+
+  // 切换分组后，在新分组的书籍列表完成渲染再恢复它的滚动位置。
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (pending === null) return;
+    const main = shelfRef.current?.closest("main");
+    if (!main) return;
+    pendingScrollRef.current = null;
+    main.scrollTop = pending;
+    shelfMemory.positions[group] = main.scrollTop;
+  }, [group]);
 
   useEffect(() => {
     const main = shelfRef.current?.closest("main");
@@ -190,11 +210,11 @@ export function BookshelfPage() {
     const saveScroll = () => {
       // 进入详情等子页时会先把主滚动区归零；返回前的这次归零不能覆盖书架原位置。
       if (shelfMemory.restoreScroll) return;
-      shelfMemory.scrollTop = main.scrollTop;
+      shelfMemory.positions[group] = main.scrollTop;
     };
     main.addEventListener("scroll", saveScroll, { passive: true });
     return () => main.removeEventListener("scroll", saveScroll);
-  }, []);
+  }, [group]);
 
   // 搜索页刚加入书架的书：进入当前分组时排最前。记录在 store 里（会话内有效），
   // 去详情页刷新目录再回来 etc. 不会丢；刷新时也不能被默认排序挤到最后。
@@ -341,18 +361,27 @@ export function BookshelfPage() {
   const rememberShelfPosition = useCallback(() => {
     const main = shelfRef.current?.closest("main");
     shelfMemory.group = group;
-    shelfMemory.scrollTop = main?.scrollTop ?? 0;
+    shelfMemory.positions[group] = main?.scrollTop ?? 0;
     shelfMemory.restoreScroll = true;
   }, [group]);
 
   const selectGroup = useCallback((next: string) => {
-    shelfMemory.group = next;
-    shelfMemory.scrollTop = 0;
-    shelfMemory.restoreScroll = false;
-    setGroup(next);
+    if (next === group) return;
     const main = shelfRef.current?.closest("main");
-    if (main) main.scrollTop = 0;
-  }, []);
+    const current = main?.scrollTop ?? 0;
+    shelfMemory.positions[group] = current;
+    // 分组栏已经吸顶（书架滚动过首页推荐区）时，未访问过的新分组沿用当前滚动位置，
+    // 不把页面拉回顶部露出「正在阅读」卡片；访问过的分组恢复它自己记住的位置。
+    const bar = groupBarRef.current;
+    const sticky = !!main && current > 0 && !!bar
+      && bar.getBoundingClientRect().top <= main.getBoundingClientRect().top + 1;
+    const target = shelfMemory.positions[next] ?? (sticky ? current : 0);
+    shelfMemory.positions[next] = target;
+    shelfMemory.group = next;
+    shelfMemory.restoreScroll = false;
+    pendingScrollRef.current = target;
+    setGroup(next);
+  }, [group]);
 
   const openBookDetail = useCallback((book: Book) => {
     rememberShelfPosition();
@@ -391,7 +420,7 @@ export function BookshelfPage() {
     try {
       await persistSettings({ shelfGroups: [...customGroups, name] });
       setNewGroup("");
-      setGroup(name);
+      selectGroup(name);
       toast.success("已新建分组", name);
     } catch (e) {
       toast.error("新建分组失败", cleanError(e));
@@ -402,6 +431,7 @@ export function BookshelfPage() {
     if (name === ALL || name === UNGROUPED) return;
     try {
       await persistSettings({ shelfGroups: customGroups.filter((x) => x !== name) });
+      delete shelfMemory.positions[name];
       for (const b of books.filter((x) => x.group === name)) {
         await api.setBookGroup(b.id, "").catch(() => {});
       }
@@ -692,7 +722,7 @@ export function BookshelfPage() {
       )}
 
       {/* 自定义分组：单行横向滚动 + 右侧管理按钮 */}
-      <div className="sticky top-0 z-30 mb-4 flex items-center gap-2 bg-[var(--ux-page)] py-2 md:mb-5">
+      <div ref={groupBarRef} className="sticky top-0 z-30 mb-4 flex items-center gap-2 bg-[var(--ux-page)] py-2 md:mb-5">
         <div
           className={cn(
             "no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 pl-0.5",

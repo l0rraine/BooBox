@@ -15,8 +15,15 @@ struct Pending {
     chapters: Vec<Chapter>,
     aligned: Option<usize>,
     previous: Option<(usize, i64, f64)>,
+    /// 新书源返回的书名或作者与原书不一致，未做任何章节匹配，直接定位末章。
+    mismatch: bool,
     source_revision: i64,
     allow_confirm: bool,
+}
+
+fn metadata_mismatch(old_name: &str, old_author: &str, new_name: &str, new_author: &str) -> bool {
+    old_name != new_name
+        || (!old_author.trim().is_empty() && !new_author.trim().is_empty() && old_author != new_author)
 }
 
 #[derive(Clone)]
@@ -213,16 +220,31 @@ pub async fn preview_source(
     if toc.chapters.is_empty() {
         return Err("新源目录为空，原书未改动".into());
     }
-    let matches = chapters::Alignment::new(&old, &toc.chapters);
-    let aligned = usize::try_from(book.current_chapter_idx)
-        .ok()
-        .and_then(|i| matches.locate(i));
-    let index_fallback = fallback_by_index(
-        old.is_empty(),
-        book.current_chapter_idx,
-        toc.chapters.len(),
-    );
-    let previous = restored(saved, &toc.chapters, &detail.name);
+    // 书名或作者与原书不同时不是同一本书：完全不尝试章节名/序号匹配，
+    // 也不复用旧位置或书签映射，预览直接定位到末章。
+    let mismatch = metadata_mismatch(&book.name, &book.author, &detail.name, &detail.author);
+    let matches = if mismatch {
+        None
+    } else {
+        Some(chapters::Alignment::new(&old, &toc.chapters))
+    };
+    let aligned = if mismatch {
+        None
+    } else {
+        matches
+            .as_ref()
+            .and_then(|m| usize::try_from(book.current_chapter_idx).ok().and_then(|i| m.locate(i)))
+    };
+    let index_fallback = if mismatch {
+        None
+    } else {
+        fallback_by_index(old.is_empty(), book.current_chapter_idx, toc.chapters.len())
+    };
+    let previous = if mismatch {
+        None
+    } else {
+        restored(saved, &toc.chapters, &detail.name)
+    };
     // Catalog requests may have completed a site verification and updated
     // the saved cookies. Confirm against the revision that actually loaded
     // this catalog, not the pre-verification record.
@@ -240,7 +262,7 @@ pub async fn preview_source(
         previous: previous.map(|x| x.0),
         bookmarks: bookmarks
             .into_iter()
-            .map(|idx| matches.locate(idx))
+            .map(|idx| matches.as_ref().and_then(|m| m.locate(idx)))
             .collect(),
     };
     book.toc_url = detail.toc_url;
@@ -260,6 +282,7 @@ pub async fn preview_source(
         chapters: toc.chapters,
         aligned,
         previous,
+        mismatch,
         source_revision,
         allow_confirm: true,
     }));
@@ -357,6 +380,7 @@ pub async fn preview_catalog(
         chapters: toc.chapters,
         aligned: None,
         previous: None,
+        mismatch: false,
         source_revision,
         allow_confirm: false,
     }));
@@ -402,6 +426,7 @@ pub fn preview_local_catalog(
         chapters,
         aligned: None,
         previous: None,
+        mismatch: false,
         source_revision,
         allow_confirm: false,
     }));
@@ -499,10 +524,11 @@ pub fn confirm_source(
     } else {
         chapter.title.clone()
     };
+    let fallback_last = p.mismatch && idx + 1 == p.chapters.len();
     if let Some((_, page, scroll)) = p.previous.filter(|x| x.0 == idx) {
         book.current_page_idx = page;
         book.current_scroll_pct = scroll;
-    } else if p.aligned != Some(idx) {
+    } else if p.aligned != Some(idx) && !fallback_last {
         book.current_page_idx = 0;
         book.current_scroll_pct = 0.;
     }
@@ -518,6 +544,14 @@ pub fn confirm_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_mismatch_skips_alignment() {
+        assert!(!metadata_mismatch("书", "作者", "书", "作者"));
+        assert!(!metadata_mismatch("书", "作者", "书", ""));
+        assert!(metadata_mismatch("旧书", "作者", "新书", "作者"));
+        assert!(metadata_mismatch("书", "作者", "书", "另一作者"));
+    }
+
     #[test]
     fn index_fallback_only_when_old_catalog_missing() {
         assert_eq!(fallback_by_index(true, 9, 100), Some(9));
