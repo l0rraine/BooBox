@@ -184,16 +184,30 @@ export function updateBackgroundTaskStatus(
   }
 }
 
+/**
+ * 把状态栏留白区同步成应用当前页面底色，并更新图标明暗。
+ *
+ * 应用主题（包括「跟随系统」时的系统切换）可能在 initStatusBar 之后才加载或变化，
+ * 所以每次主题生效后都要重新同步；否则深色模式下会一直停在启动时的浅色留白。
+ * 阅读页有自己的桌面底色，由 Reader 管理，这里不能把书架的底色盖上去。
+ */
+export function syncStatusBarWithTheme(): void {
+  if (!bridge()) return;
+  if (document.body?.classList.contains("reader-active")) return;
+  const page = window
+    .getComputedStyle(document.documentElement)
+    .getPropertyValue("--ux-page")
+    .trim();
+  const fallback = document.documentElement.dataset.theme === "dark" ? "#0F1012" : "#F6F4EF";
+  setStatusBarBackground(page || fallback);
+}
+
 /** 状态栏默认显示：应用启动时调用一次，把留白量写好（此时桥可能尚未注入，忽略失败）。 */
 export function initStatusBar(): void {
   if (!bridge()) return;
   setStatusBarHidden(false);
   // 默认跟随应用主题的页面底色
-  const page = window
-    .getComputedStyle(document.documentElement)
-    .getPropertyValue("--ux-page")
-    .trim();
-  setStatusBarBackground(page || "#07080D");
+  syncStatusBarWithTheme();
 }
 
 /** 从 URL 提取小写 host（不含端口，与后端 siteguard::host_of 保持一致），失败返回空串。 */

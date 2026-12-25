@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { customFontIdOf, loadCustomFont } from "@/lib/customFonts";
 import { api } from "@/lib/api";
+import { syncStatusBarWithTheme } from "@/lib/android";
 import type { AppOverview, AppSettings, Book, SourceRecord } from "@/lib/types";
 import { defaultSettings } from "./toast";
 
@@ -20,6 +21,8 @@ function applyTheme(theme: ThemeSetting) {
   document
     .querySelector('meta[name="theme-color"]')
     ?.setAttribute("content", resolved === "dark" ? "#0F1012" : "#F6F4EF");
+  // Android 状态栏留白不会自己跟着 CSS 变量变色，主题生效后要重新同步底色和图标明暗。
+  syncStatusBarWithTheme();
 }
 
 interface AppStore {
