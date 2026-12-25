@@ -3103,7 +3103,7 @@ fn write_local_snapshot(
 async fn run_auto_backup(
     app: &AppHandle,
     st: &AppState,
-    with_cloud: bool,
+    allow_cloud: bool,
 ) -> Result<AutoBackupResult, String> {
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = RUNNING.lock().await;
@@ -3113,9 +3113,16 @@ async fn run_auto_backup(
     let mut changed = state.last_backup_rev != stamp.rev;
 
     let cloud_configured = !s.webdav_url.trim().is_empty();
-    let cloud_enabled = with_cloud && s.webdav_auto_backup && cloud_configured;
-    // 只有本地真有变更要推时，才值得先跑一趟网络。
-    let want_push = changed && cloud_enabled;
+    let cloud_enabled = allow_cloud && cloud_configured;
+    // 云端推送看自己的水印：本地 5/30 分钟备份不能吃掉云端待推送标记。
+    let mut cloud_changed = state.last_cloud_rev != stamp.rev;
+    let want_push = cloud_changed && cloud_enabled;
+    let creds = DavCreds {
+        url: &s.webdav_url,
+        user: &s.webdav_user,
+        pass: &s.webdav_pass,
+        folder: &s.webdav_folder,
+    };
 
     // 和 cloud_sync、webdav_backup 共用同一把锁，**从拉取一直持有到上传结束**。
     // 中途放掉的话，另一个同步插进来就会拿到「拉取前」的判断再推一次。
@@ -3123,12 +3130,6 @@ async fn run_auto_backup(
     let mut push_allowed = want_push;
     let _cloud = if want_push {
         let guard = CLOUD_LOCK.lock().await;
-        let creds = DavCreds {
-            url: &s.webdav_url,
-            user: &s.webdav_user,
-            pass: &s.webdav_pass,
-            folder: &s.webdav_folder,
-        };
         match pull_from_cloud(app, st, &creds).await {
             Ok(pull) => {
                 report = pull.and_then(|p| p.report);
@@ -3136,6 +3137,7 @@ async fn run_auto_backup(
                 stamp = st.db.change_stamp()?;
                 state = st.db.backup_state()?;
                 changed = state.last_backup_rev != stamp.rev;
+                cloud_changed = state.last_cloud_rev != stamp.rev;
             }
             Err(e) => {
                 // 拉不到就无法判断云端是不是更新，这一轮宁可不推。
@@ -3149,7 +3151,7 @@ async fn run_auto_backup(
     };
 
     let local_due = changed && s.local_auto_backup;
-    let remote_due = changed && push_allowed;
+    let remote_due = cloud_changed && push_allowed;
     if !local_due && !remote_due {
         return Ok(auto_backup_result(st, false, stamp.rev, report));
     }
@@ -3202,10 +3204,13 @@ async fn run_auto_backup(
             &name,
             &bytes,
         )
-        .await
+            .await
         {
             Ok(_) => cloud_ok = true,
             Err(e) => eprintln!("自动 WebDAV 备份失败: {e}"),
+        }
+        if cloud_ok {
+            apply_cloud_stamp(st, &creds, stamp.updated_at).await;
         }
     }
 
@@ -3216,33 +3221,35 @@ async fn run_auto_backup(
             b.last_auto_backup_at = now;
             if local_ok {
                 b.last_backup_at = now;
+                b.last_backup_rev = stamp.rev;
             }
             if cloud_ok {
                 b.last_cloud_backup_at = now;
                 b.last_cloud_rev = stamp.rev;
             }
-            b.last_backup_rev = stamp.rev;
         })?;
     }
     Ok(auto_backup_result(st, local_ok || cloud_ok, stamp.rev, report))
 }
 
-/// 前端每 5 分钟、以及切后台时调用。`tz_offset_minutes` 是 `Date#getTimezoneOffset()`，
+/// 前端每 30 分钟、以及切后台时调用。`tz_offset_minutes` 是 `Date#getTimezoneOffset()`，
 /// 用来把「每天一个文件」切在本地零点而不是 UTC 零点。
+/// `allow_cloud` 由前端按网络类型与「使用流量自动同步」开关决定；本地写成功后自动云备份。
 #[tauri::command]
 async fn backup_tick(
     app: AppHandle,
     state: State<'_, AppState>,
     tz_offset_minutes: Option<i32>,
+    allow_cloud: Option<bool>,
 ) -> Result<AutoBackupResult, String> {
     let st = state.inner().clone();
     if let Some(offset) = tz_offset_minutes {
         st.set_tz_offset_minutes(offset);
     }
-    run_auto_backup(&app, &st, false).await
+    run_auto_backup(&app, &st, allow_cloud.unwrap_or(false)).await
 }
 
-/// 连上 WiFi 时调用：有变更就顺手传云端（本地那份由 5 分钟轮询负责）。
+/// 连上 WiFi 时调用：不需要用户选择，必然允许云端同步（本地那份由 30 分钟轮询负责）。
 #[tauri::command]
 async fn backup_on_wifi(
     app: AppHandle,
@@ -3263,12 +3270,12 @@ fn backup_state(state: State<'_, AppState>) -> Result<db::BackupState, String> {
 }
 
 #[tauri::command]
-fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<AutoFilesResult, String> {
     let dir = auto_dir(&app, &state.settings())?;
     if !dir.exists() {
-        return Ok(vec![]);
+        return Ok(AutoFilesResult { dir: dir.to_string_lossy().into_owned(), files: vec![] });
     }
-    let mut files: Vec<_> = std::fs::read_dir(dir)
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
         .flatten()
         .filter(|f| {
@@ -3276,10 +3283,36 @@ fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>,
             f.file_type().is_ok_and(|t| t.is_file())
                 && (backup_stamp(&name).is_some() || dated_backup_day(&name).is_some())
         })
-        .map(|f| f.path().to_string_lossy().into_owned())
+        .filter_map(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let meta = f.metadata().ok()?;
+            let fallback = backup_stamp(&name)
+                .map(|s| s as i64)
+                .or_else(|| dated_backup_day(&name).map(|d| d * 86_400_000))
+                .unwrap_or(0);
+            let updated_at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(fallback);
+            Some(BackupFileInfo {
+                name,
+                size: meta.len() as i64,
+                updated_at,
+                path: Some(f.path().to_string_lossy().into_owned()),
+            })
+        })
         .collect();
-    files.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(files)
+    files.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.name.cmp(&a.name)));
+    Ok(AutoFilesResult { dir: dir.to_string_lossy().into_owned(), files })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoFilesResult {
+    dir: String,
+    files: Vec<BackupFileInfo>,
 }
 
 async fn dav_dir(
@@ -3375,7 +3408,7 @@ async fn dav_find(
         .basic_auth(user.trim(), Some(pass))
         .header("Depth", depth)
         .header("Content-Type", "application/xml")
-        .body("<propfind xmlns='DAV:'><prop><resourcetype/></prop></propfind>")
+        .body("<propfind xmlns='DAV:'><prop><resourcetype/><getcontentlength/><getlastmodified/></prop></propfind>")
         .timeout(std::time::Duration::from_secs(25))
         .send()
         .await
@@ -3405,13 +3438,63 @@ async fn webdav_files(
     user: String,
     pass: String,
     folder: String,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<BackupFileInfo>, String> {
     let xml = dav_find(&state, &url, &user, &pass, &folder, "1").await?;
-    Ok(dav_names(&xml))
+    Ok(dav_entries(&xml))
+}
+
+fn parse_http_date(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.trim().split_whitespace().collect();
+    let i = if parts.first().is_some_and(|p| p.ends_with(',')) { 1 } else { 0 };
+    let day: i64 = parts.get(i)?.parse().ok()?;
+    let mon = match *parts.get(i + 1)? {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
+        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.get(i + 2)?.parse().ok()?;
+    let mut time = parts.get(i + 3)?.split(':');
+    let h: i64 = time.next()?.parse().ok()?;
+    let m: i64 = time.next()?.parse().ok()?;
+    let sec: i64 = time.next()?.parse().ok()?;
+    Some((days_from_ymd(year, mon, day) * 86_400 + h * 3600 + m * 60 + sec) * 1000)
+}
+
+/// 从 PROPFIND 响应里解析备份文件名、大小与更新时间。
+fn dav_entries(xml: &str) -> Vec<BackupFileInfo> {
+    let response = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?response\b[^>]*>(.*?)</(?:[\w.-]+:)?response>").unwrap();
+    let href = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?href\b[^>]*>([^<]+)<").unwrap();
+    let length = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?getcontentlength\b[^>]*>\s*(\d+)\s*<").unwrap();
+    let modified = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?getlastmodified\b[^>]*>([^<]+)<").unwrap();
+    let mut files: Vec<BackupFileInfo> = Vec::new();
+    for cap in response.captures_iter(xml) {
+        let block = &cap[1];
+        let Some(h) = href.captures(block) else { continue };
+        let name = h[1].trim().rsplit('/').next().unwrap_or("");
+        if cloud_backup_key(name).is_none()
+            && name != LATEST_BACKUP_NAME
+            && name != LEGACY_LATEST_BACKUP_NAME
+        {
+            continue;
+        }
+        let size = length.captures(block).and_then(|c| c[1].parse().ok()).unwrap_or(0);
+        let updated_at = modified
+            .captures(block)
+            .and_then(|c| parse_http_date(&c[1]))
+            .or_else(|| cloud_backup_key(name))
+            .unwrap_or(0);
+        files.push(BackupFileInfo { name: name.to_owned(), size, updated_at, path: None });
+    }
+    files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    files.dedup_by(|a, b| a.name == b.name);
+    files.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.name.cmp(&a.name)));
+    files
 }
 
 const LATEST_BACKUP_NAME: &str = "boobox-backup-latest.db.gz";
 const LEGACY_LATEST_BACKUP_NAME: &str = "boobox-backup-latest.db";
+/// 云端最新备份的 `change_log.updated_at` 镜像，供同步前用极小请求判断是否需要下载大备份。
+const CLOUD_STAMP_NAME: &str = "boobox-stamp.txt";
 
 fn dav_names(xml: &str) -> Vec<String> {
     let href = regex::Regex::new(r"(?is)<(?:[\w.-]+:)?href\b[^>]*>([^<]+)<").unwrap();
@@ -3477,6 +3560,41 @@ fn lists_dav_snapshots_once_newest_first() {
     // latest 没有可信时间，永远排不到带时间的备份前面
     assert_eq!(cloud_backup_key(LATEST_BACKUP_NAME), None);
     assert!(cloud_backup_key("boobox-backup-2026-12-24.db.gz").is_some());
+}
+
+#[test]
+fn cloud_stamp_and_dav_entries_report_time_and_size() {
+    assert_eq!(parse_cloud_stamp(" 1798200495867 \n").unwrap(), Some(1798200495867));
+    assert_eq!(parse_cloud_stamp("").unwrap(), None);
+    assert!(parse_cloud_stamp("not-a-number").is_err());
+    // Fri, 25 Dec 2026 13:00:00 GMT
+    assert_eq!(parse_http_date("Fri, 25 Dec 2026 13:00:00 GMT"), Some(1798203600000));
+
+    let xml = r#"
+      <d:multistatus xmlns:d="DAV:">
+        <d:response>
+          <d:href>/dav/boobox-stamp.txt</d:href>
+          <d:propstat><d:prop><d:getcontentlength>13</d:getcontentlength></d:prop></d:propstat>
+        </d:response>
+        <d:response>
+          <d:href>/dav/boobox-backup-2026-12-25.db.gz</d:href>
+          <d:propstat><d:prop><d:getcontentlength>2048</d:getcontentlength>
+            <d:getlastmodified>Fri, 25 Dec 2026 13:00:00 GMT</d:getlastmodified></d:prop></d:propstat>
+        </d:response>
+        <d:response>
+          <d:href>/dav/boobox-backup-1790000000000.db.gz</d:href>
+          <d:propstat><d:prop><d:getcontentlength>1024</d:getcontentlength></d:prop></d:propstat>
+        </d:response>
+      </d:multistatus>"#;
+    let entries = dav_entries(xml);
+    assert_eq!(entries.len(), 2, "时间戳探针不进备份列表");
+    assert_eq!(entries[0].name, "boobox-backup-2026-12-25.db.gz");
+    assert_eq!(entries[0].size, 2048);
+    assert_eq!(entries[0].updated_at, 1798203600000);
+    assert_eq!(entries[1].name, "boobox-backup-1790000000000.db.gz");
+    assert_eq!(entries[1].size, 1024);
+    assert_eq!(entries[1].updated_at, 1790000000000);
+    assert!(dav_names(xml).iter().all(|n| n != CLOUD_STAMP_NAME));
 }
 
 #[test]
@@ -3674,6 +3792,76 @@ async fn put_webdav_backup(
     })
 }
 
+/// 把当前上传快照的 `change_log.updated_at` 写到 WebDAV 的小时间戳文件。
+/// 这个文件不是备份，只是数据库里已有字段的镜像，让下次同步不必下载整个 .db.gz。
+async fn put_cloud_stamp(state: &AppState, creds: &DavCreds<'_>, updated_at: i64) -> Result<(), String> {
+    let base = dav_dir(state, creds.url, creds.user, creds.pass, creds.folder).await?;
+    let remote = format!("{base}/{CLOUD_STAMP_NAME}");
+    let resp = state
+        .client
+        .put(&remote)
+        .basic_auth(
+            creds.user.trim(),
+            if creds.pass.is_empty() { None } else { Some(creds.pass) },
+        )
+        .header(reqwest::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .timeout(std::time::Duration::from_secs(30))
+        .body(updated_at.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("写入云端时间戳失败: {e}"))?;
+    if !(200..300).contains(&resp.status().as_u16()) {
+        return Err(format!("写入云端时间戳失败：HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
+}
+
+/// 读取云端时间戳文件的内容；404 时返回 None（旧云端没有探针，调用方回退到大备份比对）。
+async fn read_cloud_stamp(state: &AppState, creds: &DavCreds<'_>) -> Result<Option<i64>, String> {
+    let base = dav_dir(state, creds.url, creds.user, creds.pass, creds.folder).await?;
+    let remote = format!("{base}/{CLOUD_STAMP_NAME}");
+    let resp = state
+        .client
+        .get(&remote)
+        .basic_auth(
+            creds.user.trim(),
+            if creds.pass.is_empty() { None } else { Some(creds.pass) },
+        )
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("读取云端时间戳失败: {e}"))?;
+    let code = resp.status().as_u16();
+    if code == 404 {
+        return Ok(None);
+    }
+    if code == 401 || code == 403 {
+        return Err("认证失败：请检查用户名与密码".into());
+    }
+    if !(200..300).contains(&code) {
+        return Err(format!("读取云端时间戳失败：HTTP {code}"));
+    }
+    let text = resp.text().await.map_err(|e| format!("读取云端时间戳失败: {e}"))?;
+    parse_cloud_stamp(&text)
+}
+
+fn parse_cloud_stamp(text: &str) -> Result<Option<i64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| "云端时间戳格式无效".into())
+}
+
+async fn apply_cloud_stamp(state: &AppState, creds: &DavCreds<'_>, updated_at: i64) {
+    if let Err(e) = put_cloud_stamp(state, creds, updated_at).await {
+        eprintln!("云端时间戳写入失败，下次同步将回退大备份比对: {e}");
+    }
+}
+
 /// 手动「备份到云端」的结果：上传本身 + 上传前从云端拉取合并的报告。
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3707,6 +3895,8 @@ async fn upload_backup_to_webdav(
         local_date_string(db::now_ms(), state.tz_offset_minutes())
     );
     let info = put_webdav_backup(state, url, user, pass, folder, &name, &bytes).await?;
+    let creds = DavCreds { url, user, pass, folder };
+    apply_cloud_stamp(state, &creds, state.db.change_stamp()?.updated_at).await;
     Ok(CloudBackupResult {
         info,
         report: pull.and_then(|p| p.report),
@@ -3904,9 +4094,14 @@ async fn pull_from_cloud(
     st: &AppState,
     creds: &DavCreds<'_>,
 ) -> Result<Option<CloudPull>, String> {
+    // 先用极小的时间戳文件判断云端是否更新，命中时零 PROPFIND、零大备份下载。
+    let seen = st.db.backup_state()?.last_cloud_seen_at;
+    if let Some(stamp) = read_cloud_stamp(st, creds).await? {
+        if stamp > 0 && stamp <= seen {
+            return Ok(None);
+        }
+    }
     let Some(name) = newest_cloud_backup(st, creds).await? else {
-        st.db
-            .update_backup_state(|b| b.last_cloud_check_at = db::now_ms())?;
         return Ok(None);
     };
     let path = download_cloud_backup(app, st, creds, &name).await?;
@@ -3921,7 +4116,6 @@ async fn pull_from_cloud(
             .unwrap_or(0);
         // 这个云端版本上次已经同步过，什么都不用做。
         if seen > 0 && seen <= db.backup_state()?.last_cloud_seen_at {
-            db.update_backup_state(|b| b.last_cloud_check_at = db::now_ms())?;
             return Ok(CloudPull {
                 name: String::new(),
                 cloud_updated_at: seen,
@@ -3932,7 +4126,6 @@ async fn pull_from_cloud(
         eprintln!("同步云端前已备份当前数据到 {}", snapshot.display());
         let report = db.merge_backup(&path_for_task)?;
         db.update_backup_state(|b| {
-            b.last_cloud_check_at = db::now_ms();
             if seen > 0 {
                 b.last_cloud_seen_at = seen;
             }
@@ -3991,7 +4184,10 @@ async fn cloud_sync(
         pass: &s.webdav_pass,
         folder: &s.webdav_folder,
     };
-    let Some(pull) = pull_from_cloud(&app, &st, &creds).await? else {
+    let pull = pull_from_cloud(&app, &st, &creds).await?;
+    st.db
+        .update_backup_state(|b| b.last_cloud_check_at = db::now_ms())?;
+    let Some(pull) = pull else {
         return Ok(empty);
     };
     let changed = pull.report.as_ref().is_some_and(report_changed);
@@ -4508,15 +4704,21 @@ pub fn run() {
                 }
                 let state = app.state::<AppState>();
                 let s = state.settings();
-                let auto_enabled =
-                    s.local_auto_backup || (s.webdav_auto_backup && !s.webdav_url.trim().is_empty());
+                let cloud_enabled = !s.webdav_url.trim().is_empty();
+                let local_enabled = s.local_auto_backup;
+                if !local_enabled && !cloud_enabled {
+                    return;
+                }
                 let unchanged = state
                     .db
                     .backup_state()
                     .ok()
                     .zip(state.db.change_stamp().ok())
-                    .is_some_and(|(b, c)| b.last_backup_rev == c.rev);
-                if !auto_enabled || unchanged {
+                    .is_some_and(|(b, c)| {
+                        (!local_enabled || b.last_backup_rev == c.rev)
+                            && (!cloud_enabled || b.last_cloud_rev == c.rev)
+                    });
+                if unchanged {
                     return;
                 }
                 api.prevent_exit();

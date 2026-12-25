@@ -111,6 +111,19 @@ export interface BackupInfo {
   remoteUrl?: string;
 }
 
+/** 备份列表条目：文件名、字节大小与更新时间（毫秒） */
+export interface BackupFileInfo {
+  name: string;
+  size: number;
+  updatedAt: number;
+  path?: string;
+}
+
+export interface AutoFilesResult {
+  dir: string;
+  files: BackupFileInfo[];
+}
+
 /** 一次云端同步的结果 */
 export interface MergeReport {
   booksAdded: number;
@@ -485,6 +498,8 @@ export interface AppSettings {
   backupDir?: string;
   /** 每日自动备份到 WebDAV（先本地后云端） */
   webdavAutoBackup?: boolean;
+  /** 使用移动流量自动同步；连 WiFi 时始终自动同步，不受此开关限制 */
+  webdavMobileSync?: boolean;
   /** 本地每日备份保留天数；0 或留空 = 永久保留 */
   localBackupKeepDays?: number;
   webdavUrl: string;

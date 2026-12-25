@@ -21,6 +21,8 @@ interface AndroidUi {
   statusBarHeight: () => number;
   /** 当前是否已在书架首页；是则把系统返回手势交还给 Android。 */
   setBackAtRoot?: (atRoot: boolean) => void;
+  /** 当前是否连着 WiFi；用于决定自动同步是否允许使用流量。 */
+  isWifiConnected?: () => boolean;
   /** 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏不中断 */
   setUpdateActive?: (active:boolean) => void;
   setTtsKeepAlive?: (active: boolean) => void;
@@ -214,6 +216,11 @@ export function setUpdateActive(active:boolean) {
 /** 告诉原生层当前是否在书架首页，决定系统返回手势是否继续交给系统。 */
 export function setBackAtRoot(atRoot: boolean) {
   try { bridge()?.setBackAtRoot?.(atRoot); } catch { /* 旧版本桥没有该能力时忽略。 */ }
+}
+
+/** 当前是否连着 WiFi；非 Android 或旧桥返回 false。 */
+export function isWifiConnected(): boolean {
+  try { return bridge()?.isWifiConnected?.() === true; } catch { return false; }
 }
 
 /**

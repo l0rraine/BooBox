@@ -142,8 +142,9 @@ BooBox 是双端（Windows + Android）本地应用，用户数据只存在本�
 `rev` 是每台设备自己的计数器，两台设备各写各的，跨设备比大小毫无意义。
 
 - `cloud_sync`：下载云端快照 → `merge_backup()` 一步到位。同步前先写完整快照兜底
-- 频率：启动一次；之后从后台回前台且距上次 ≥ 6 小时（`CLOUD_SYNC_INTERVAL_MS`）才再同步。
-  同一个云端版本（`updated_at` ≤ `backup_state.last_cloud_seen_at`）直接跳过
+- 频率：启动且设置加载完成后一次；之后 30 分钟轮询、回前台、连 WiFi 都触发，实际拉取由 6 小时间隔（`CLOUD_SYNC_INTERVAL_MS`）控制。
+  连接 WiFi 必然自动同步；流量下由「使用流量自动同步」开关（默认开）控制。
+  先读 WebDAV 的 `boobox-stamp.txt`（内容即数据库 `change_log.updated_at`）与 `backup_state.last_cloud_seen_at` 比较，未变则跳过，不下载大备份；探针 404 时回退到大备份比对
 - 同步**不是整库覆盖**：只动书籍、书源、阅读位置。设置、章节目录、正文缓存一律不碰
 - 差异仍分四组：`added` / `updated` / `deleted` / `kept`，全部自动应用
   - `kept` 是本地自己产生的记录，**一律保留**，绝不进删除清单

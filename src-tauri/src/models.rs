@@ -653,6 +653,9 @@ pub struct AppSettings {
     pub webdav_folder: String,
     #[serde(default)]
     pub local_auto_backup: bool,
+    /// 使用移动流量自动同步；连 WiFi 时不受此开关限制，始终自动同步。
+    #[serde(default = "default_true")]
+    pub webdav_mobile_sync: bool,
     /// 全局站点验证策略：auto | ask | off
     #[serde(default = "default_guard_mode")]
     pub global_guard_mode: String,
@@ -788,6 +791,7 @@ impl Default for AppSettings {
             shelf_columns: 0,
             webdav_folder: String::new(),
             local_auto_backup: false,
+            webdav_mobile_sync: true,
             global_guard_mode: "auto".into(),
             tts_pitch: 1.0,
             tts_keep_alive: true,
@@ -932,4 +936,16 @@ pub struct BackupInfo {
     /// 远端（WebDAV）备份的地址
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+}
+
+/// 备份列表条目：文件名、大小与更新时间（毫秒时间戳）
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFileInfo {
+    pub name: String,
+    pub size: i64,
+    pub updated_at: i64,
+    /// 本地文件的完整路径；云端条目为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }

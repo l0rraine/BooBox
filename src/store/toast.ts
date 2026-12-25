@@ -135,6 +135,7 @@ export const defaultSettings: AppSettings = {
   lastAutoBackupAt: 0,
   backupDir: "",
   webdavAutoBackup: false,
+  webdavMobileSync: true,
   localBackupKeepDays: 0,
   webdavUrl: "",
   webdavUser: "",

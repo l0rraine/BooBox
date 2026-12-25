@@ -32,6 +32,7 @@ class MainActivity : TauriActivity() {
   /** 当前是否已在书架首页：此时关闭回调，让系统直接处理返回手势。 */
   private var backAtRoot = false
   private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+  private var wifiConnected = false
 
   /**
    * 站内返回。非书架页交给前端按站内历史/页面层级返回；
@@ -121,7 +122,11 @@ class MainActivity : TauriActivity() {
         .build()
       val callback = object : android.net.ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: android.net.Network) {
+          wifiConnected = true
           runJs("(function(){try{window.__BBAndroidWifi&&window.__BBAndroidWifi()}catch(e){}})()")
+        }
+        override fun onLost(network: android.net.Network) {
+          wifiConnected = false
         }
       }
       cm.registerNetworkCallback(request, callback)
@@ -435,6 +440,10 @@ class MainActivity : TauriActivity() {
         backCallback.isEnabled = !atRoot
       }
     }
+
+    /** 当前是否连着 WiFi。连 WiFi 时自动同步不受「使用流量自动同步」开关限制。 */
+    @JavascriptInterface
+    fun isWifiConnected(): Boolean = wifiConnected
   }
 
   /** 按 [statusBarHidden] 应用状态栏显隐。隐藏后仍可下拉临时唤出，松开后自动收回。 */

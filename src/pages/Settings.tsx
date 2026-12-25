@@ -45,7 +45,7 @@ import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type AppSettings, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
+import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -53,6 +53,13 @@ function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function formatDateTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "时间未知";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
@@ -1630,7 +1637,7 @@ function BackupSection() {
   const [remoteBusy, setRemoteBusy] = useState<null | "backup" | "restore" | "sync">(null);
   const [davOpen,setDavOpen] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote"; name:string }>(null);
-  const [files,setFiles] = useState<{remote:boolean; paths:string[]} | null>(null);
+  const [files,setFiles] = useState<{remote:boolean; dir?:string; items:BackupFileInfo[]} | null>(null);
 
   const original = settings.webdavUrl ?? "";
   const legacy = !settings.webdavFolder && original.match(/\/(boobox)\/?$/i);
@@ -1640,7 +1647,7 @@ function BackupSection() {
   const pass = settings.webdavPass ?? "";
   const backupDir = (settings.backupDir ?? "").trim();
   // 备份时间走后端 backup_state（不写 settings，否则会顶高变更戳造成「备份→又有变更」死循环）
-  const [backupState, setBackupState] = useState<{ lastBackupAt: number; lastCloudBackupAt: number } | null>(null);
+  const [backupState, setBackupState] = useState<{ lastBackupAt: number; lastCloudBackupAt: number; lastCloudCheckAt?: number } | null>(null);
   useEffect(() => {
     void api.backupState().then(setBackupState).catch(() => setBackupState(null));
   }, [files, localBusy, remoteBusy]);
@@ -1726,8 +1733,8 @@ function BackupSection() {
 
   const readLocal = async () => {
     try {
-      const paths = await api.autoFiles();
-      if (paths.length) { setFiles({remote:false,paths}); return; }
+      const result = await api.autoFiles();
+      if (result.files.length) { setFiles({remote:false, dir:result.dir, items:result.files}); return; }
     } catch { /* 目录不可访问时仍可用系统文件选择器。 */ }
     await pickRestoreLocal();
   };
@@ -1737,7 +1744,7 @@ function BackupSection() {
     setRemoteBusy(kind);
     try {
       if (kind === "restore") {
-        setFiles({remote:true, paths:await api.webdavFiles(url,user,pass,folder)});
+        setFiles({remote:true, items:await api.webdavFiles(url,user,pass,folder)});
       } else {
         // 上传前后端会先拉取合并：云端比本地新时先同步进来，再把并集传上去。
         const result = await api.webdavBackup(url, user, pass, folder);
@@ -1745,7 +1752,7 @@ function BackupSection() {
           notify(result.report);
           await refreshAll();
         }
-        toast.success("云端备份已上传");
+        toast.success("云端备份已上传", `${result.info.name} · ${formatBytes(result.info.size)}`);
       }
     } catch (e) {
       toast.error(kind === "restore" ? "读取失败" : "上传失败", cleanError(e));
@@ -1775,7 +1782,7 @@ function BackupSection() {
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader
         title="备份与恢复"
-        desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。本地每 5 分钟检查一次，有改动就备份，每天只留一个文件；连上 WiFi 时会顺手把改动同步到云端。"
+        desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。本地每 30 分钟检查一次，有改动就备份，每天只留一个文件，随后自动同步到云端；连上 WiFi 时必然自动同步。"
       />
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
@@ -1862,30 +1869,38 @@ function BackupSection() {
       <Sheet open={!!files} onClose={()=>setFiles(null)} title={files?.remote?"选择云端备份":"选择本地备份"}>
         {files && !files.remote && <button className="w-full py-3 text-left text-sm text-[var(--ux-accent)]"
           onClick={()=>{setFiles(null);void pickRestoreLocal();}}>选择其他文件…</button>}
-        {!files?.paths.length && <p className="py-6 text-center text-sm">暂无备份</p>}
-        {files?.paths.map(path=>{
-          const name=path.split(/[\\/]/).pop()!;
-          const stamp=Number(name.match(/\d{13}/)?.[0]);
-          const day=name.match(/(\d{4}-\d{2}-\d{2})/)?.[1];
-          return <button key={path} className="block w-full border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
-            setConfirmRestore(files.remote ? {kind:"remote",name} : {kind:"local",name,path}); setFiles(null);
-          }}>{stamp ? new Date(stamp).toLocaleString() : day ? `${day} 的备份` : "最近一次备份"}</button>;
-        })}
+        {files && !files.remote && files.dir && (
+          <p className="break-all px-1 pb-2 text-[11px] text-[var(--ux-ink-3)]">读取目录：{files.dir}</p>
+        )}
+        {!files?.items.length && <p className="py-6 text-center text-sm">暂无备份</p>}
+        {files?.items.map(item=>(
+          <button key={item.name} className="flex w-full items-center justify-between gap-3 border-b border-[var(--ux-line)] py-3 text-left text-sm" onClick={()=>{
+            setConfirmRestore(files.remote
+              ? {kind:"remote",name:item.name}
+              : {kind:"local",name:item.name,path:item.path ?? `${files.dir ?? ""}/${item.name}`});
+            setFiles(null);
+          }}>
+            <span className="min-w-0 truncate tabular-nums">{formatDateTime(item.updatedAt)}</span>
+            <span className="shrink-0 text-xs tabular-nums text-[var(--ux-ink-3)]">{formatBytes(item.size)}</span>
+          </button>
+        ))}
       </Sheet>
       {/* WebDAV */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">WebDAV 备份</p>
       <section className="paper-card p-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm">
-            连 WiFi 时自动同步
-            <Switch checked={!!settings.webdavAutoBackup} onCheckedChange={enabled=>{
-              if (enabled && !url) {setDavOpen(true);return;}
-              void persistSettings({webdavAutoBackup:enabled}).catch(e=>toast.error("保存云端备份设置失败",cleanError(e)));
+            使用流量自动同步
+            <Switch checked={settings.webdavMobileSync !== false} onCheckedChange={enabled=>{
+              void persistSettings({webdavMobileSync:enabled}).catch(e=>toast.error("保存同步设置失败",cleanError(e)));
             }}/>
           </div>
           <button className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs font-medium" aria-label="WebDAV 设置"
             disabled={!!remoteBusy} onClick={()=>setDavOpen(true)}>设置</button>
         </div>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+          连接 WiFi 时必然自动同步，不受此开关限制。上次自动检查：{backupState?.lastCloudCheckAt ? formatDateTime(backupState.lastCloudCheckAt) : "尚未检查"}
+        </p>
         <div className="mt-3 grid grid-cols-2 gap-2">
           <button
             type="button"

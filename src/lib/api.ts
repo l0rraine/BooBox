@@ -87,16 +87,16 @@ export const api = {
   /** 从本地备份文件恢复，返回恢复后的设置 */
   restoreBackup: (path: string) =>
     call<AppSettings>("restore_backup", { path }),
-  autoFiles: () => call<string[]>("auto_files"),
+  autoFiles: () => call<import("./types").AutoFilesResult>("auto_files"),
   /** 本地自动备份轮询：数据没变就什么都不做 */
-  backupTick: (tzOffsetMinutes: number) =>
+  backupTick: (tzOffsetMinutes: number, allowCloud: boolean) =>
     call<{
       backedUp: boolean;
       lastBackupAt: number;
       lastAutoBackupAt: number;
       rev: number;
       report: import("./types").MergeReport | null;
-    }>("backup_tick", { tzOffsetMinutes }),
+    }>("backup_tick", { tzOffsetMinutes, allowCloud }),
   /** 连上 WiFi 时调用：有变更就顺手传云端（推送前会先拉取合并） */
   backupOnWifi: (tzOffsetMinutes: number) =>
     call<{
@@ -114,6 +114,7 @@ export const api = {
       lastCloudCheckAt: number;
       lastCloudBackupAt: number;
       lastCloudRev: number;
+      lastCloudSeenAt: number;
     }>("backup_state"),
   /** 启动期结构迁移的结果；成功时 attempted 为 false 或 ok 为 true，前端无需提示 */
   migrationOutcome: () => call<import("@/components/SchemaGate").MigrationOutcome | null>("migration_outcome"),
@@ -123,7 +124,7 @@ export const api = {
   /** 手动重试迁移：同样先写完整快照再迁移 */
   retrySchemaMigration: () =>
     call<import("@/components/SchemaGate").MigrationOutcome>("retry_schema_migration"),
-  webdavFiles: (url:string,user:string,pass:string,folder:string) => call<string[]>("webdav_files",{url,user,pass,folder}),
+  webdavFiles: (url:string,user:string,pass:string,folder:string) => call<import("./types").BackupFileInfo[]>("webdav_files",{url,user,pass,folder}),
   webdavTest: (url:string,user:string,pass:string,folder:string) => call<string>("webdav_test",{url,user,pass,folder}),
   webdavBackup: (url:string,user:string,pass:string,folder:string) => call<import("./types").CloudBackupResult>("webdav_backup",{url,user,pass,folder}),
   webdavRestore: (url:string,user:string,pass:string,folder:string,name:string) => call<AppSettings>("webdav_restore",{url,user,pass,folder,name}),

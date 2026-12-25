@@ -1,4 +1,4 @@
-import { isAndroid, onWifiConnected, setBackAtRoot } from "@/lib/android";
+import { isAndroid, isWifiConnected, onWifiConnected, setBackAtRoot } from "@/lib/android";
 import { resetBackgroundActivity } from "@/lib/backgroundActivity";
 import { fallbackBackPath, runBackInterceptors } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
@@ -165,26 +165,46 @@ export default function App() {
     resetBackgroundActivity();
   }, []);
   useEffect(() => {
-    // 本地备份每 5 分钟查一次：后端只看「数据有没有变」，没变就什么都不做。
+    // 本地备份每 30 分钟查一次：后端只看「数据有没有变」，没变就什么都不做。
+    // 本地写成功后自动做云备份；顺带按 6 小时间隔检查云端是否有新存档。
     // 切到后台时也查一次，尽量把最后一次改动落盘。Android 上从最近任务划掉卡片
-    // 系统直接 SIGKILL，没有时机可挂，最坏丢 5 分钟。
+    // 系统直接 SIGKILL，没有时机可挂，最坏丢 30 分钟。
+    const allowCloud = () => {
+      const settings = useAppStore.getState().settings;
+      if (!settings.webdavUrl?.trim()) return false;
+      return !isAndroid() || isWifiConnected() === true || settings.webdavMobileSync !== false;
+    };
     const tick = () => {
       const settings = useAppStore.getState().settings;
-      if (!settings.localAutoBackup) return;
-      void invoke<{ backedUp: boolean; lastBackupAt: number }>("backup_tick", {
-        tzOffsetMinutes: new Date().getTimezoneOffset(),
-      }).catch((e) => console.warn("自动备份失败", e));
+      if (settings.localAutoBackup || allowCloud()) {
+        void invoke<{ backedUp: boolean; lastBackupAt: number; report: MergeReport | null }>("backup_tick", {
+          tzOffsetMinutes: new Date().getTimezoneOffset(),
+          allowCloud: allowCloud(),
+        })
+          .then((result) => {
+            if (!result.report) return;
+            notify(result.report);
+            void useAppStore.getState().refreshAll();
+          })
+          .catch((e) => console.warn("自动备份失败", e));
+      }
+      if (settings.webdavUrl?.trim()) {
+        void syncWithCloud(false)
+          .then((changed) => {
+            if (changed) void useAppStore.getState().refreshAll();
+          })
+          .catch((e) => console.warn("云端同步失败", e));
+      }
     };
     const onHidden = () => {
       if (document.hidden) tick();
     };
-    const timer = window.setInterval(tick, 5 * 60 * 1000);
+    const timer = window.setInterval(tick, 30 * 60 * 1000);
     document.addEventListener("visibilitychange", onHidden);
-    // 连上 WiFi：本地那份照常兜底，有变更就顺手传云端。
-    // 推送前后端会先拉取合并；云端较新时把结果带回来，提示用户并刷新界面。
-    const offWifi = onWifiConnected(() => {
+    // 连上 WiFi：不需要用户选择，必然自动同步（本地那份由 30 分钟轮询负责）。
+    const onWifi = () => {
       const settings = useAppStore.getState().settings;
-      if (!settings.webdavAutoBackup || !settings.webdavUrl?.trim()) return;
+      if (!settings.webdavUrl?.trim()) return;
       void invoke<{ report: MergeReport | null }>("backup_on_wifi", {
         tzOffsetMinutes: new Date().getTimezoneOffset(),
       })
@@ -194,7 +214,11 @@ export default function App() {
           void useAppStore.getState().refreshAll();
         })
         .catch((e) => console.warn("WiFi 云端备份失败", e));
-    });
+      void syncWithCloud(false).catch((e) => console.warn("WiFi 云端同步失败", e));
+    };
+    const offWifi = onWifiConnected(onWifi);
+    // 启动时 WiFi 可能已经连着，NetworkCallback 的 onAvailable 早于 JS 注册，这里补一次。
+    if (isWifiConnected()) onWifi();
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onHidden);
@@ -202,10 +226,11 @@ export default function App() {
     };
   }, []);
   const refreshAll = useAppStore((s) => s.refreshAll);
+  const settingsLoaded = useAppStore((s) => s.settingsLoaded);
   // 云端同步：启动同步一次，之后从后台回前台时再同步（后端判 6 小时间隔）。
   // 不询问用户——云端增就增、删就删、进度变了就覆盖。
   useEffect(() => {
-    if (!schemaSettled) return;
+    if (!schemaSettled || !settingsLoaded) return;
     let cancelled = false;
     const sync = () => {
       const settings = useAppStore.getState().settings;
@@ -225,7 +250,7 @@ export default function App() {
       cancelled = true;
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [schemaSettled, refreshAll]);
+  }, [schemaSettled, settingsLoaded, refreshAll]);
 
   useEffect(() => {
     if (!schemaSettled) return;
