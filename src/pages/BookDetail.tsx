@@ -292,7 +292,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
       void useAppStore.getState().refreshSources();
       // 记录这次加入的书：回书架时把它排到当前分组第一位（与搜索页直加一致）。
       if (created.id) useRecentAdds.getState().record([created.id]);
-      toast.success("已加入书架", created.name);
+      // 弹层本身就是「已加入书架」的反馈，不再叠一条顶部成功提示。
       setNewGroup("");
       setAddOpen(true);
     } catch (e) {

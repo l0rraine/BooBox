@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { useLocation } from "react-router-dom";
 import { AlertCircle, CheckCircle2, ChevronDown, Info, X } from "lucide-react";
 import { useToastStore, type ToastItem } from "@/store/toast";
 import { cn } from "@/lib/utils";
@@ -121,8 +122,17 @@ function ToastCard({ toast: t, dismiss }: { toast: ToastItem; dismiss: (id: numb
 
 export function ToastViewport() {
   const { toasts, dismiss } = useToastStore();
+  const { pathname } = useLocation();
+  // 搜索预览页第一行是「返回搜索」和书架操作按钮；提示从这一行下方出现，
+  // 否则成功提示会整行盖住返回入口（窄屏下尤其明显），看起来像这一行消失了。
+  const clearBackBar = pathname === "/preview";
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-[max(calc(var(--android-status-bar,0px)+14px),calc(env(safe-area-inset-top,0px)+14px))] z-[10000] flex flex-col items-center gap-2 px-4 md:inset-x-auto md:right-6 md:top-5 md:items-end">
+    <div className={cn(
+      "pointer-events-none fixed inset-x-0 z-[10000] flex flex-col items-center gap-2 px-4 md:inset-x-auto md:right-6 md:items-end",
+      clearBackBar
+        ? "top-[max(calc(var(--android-status-bar,0px)+60px),calc(env(safe-area-inset-top,0px)+60px))] md:top-[84px]"
+        : "top-[max(calc(var(--android-status-bar,0px)+14px),calc(env(safe-area-inset-top,0px)+14px))] md:top-5",
+    )}>
       <AnimatePresence>
         {toasts.map((t) => (
           <ToastCard key={t.id} toast={t} dismiss={dismiss} />

@@ -285,8 +285,8 @@ export default function App() {
             <BackgroundTaskCenter />
           </>
         )}
+        <ToastViewport />
       </HashRouter>
-      <ToastViewport />
     </AppErrorBoundary>
   );
 }
