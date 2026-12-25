@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, type RefObject } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Sheet } from "./ui/sheet";
@@ -153,19 +153,58 @@ function Lookup({term, close}: Close & {term:string}) {
 
 export function ReaderTools({article}:{article: RefObject<HTMLDivElement | null>}) {
   const [text,select] = useState("");
+  const [anchor, setAnchor] = useState<{centerX:number; top:number; bottom:number} | null>(null);
+  const [place, setPlace] = useState<{left:number; top:number} | null>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const [word,edit] = useState("");
   const [term,lookup] = useState("");
   useEffect(() => {
     function read() {
       const sel = window.getSelection();
-      select(sel && article.current?.contains(sel.anchorNode) && article.current.contains(sel.focusNode) ? sel.toString().trim() : "");
+      const root = article.current;
+      const value = sel && root?.contains(sel.anchorNode) && root.contains(sel.focusNode) ? sel.toString().trim() : "";
+      select(value);
+      if (!value || !sel || sel.rangeCount === 0) { setAnchor(null); return; }
+      const range = sel.getRangeAt(0);
+      const rects = Array.from(range.getClientRects()).filter(r =>
+        r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth);
+      if (!rects.length) { setAnchor(null); return; }
+      const top = Math.min(...rects.map(r => r.top));
+      const bottom = Math.max(...rects.map(r => r.bottom));
+      // 多行选区取第一行（或当前可见的第一行）的左右边界作为工具条的水平中心。
+      const first = rects[0];
+      const line = rects.filter(r => Math.abs(r.top - first.top) < Math.max(4, first.height / 2));
+      const centerX = (Math.min(...line.map(r => r.left)) + Math.max(...line.map(r => r.right))) / 2;
+      setAnchor({centerX, top, bottom});
     }
     document.addEventListener("selectionchange",read);
-    return () => document.removeEventListener("selectionchange",read);
+    const onScroll = () => { if (window.getSelection()?.toString().trim()) read(); };
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    window.visualViewport?.addEventListener("scroll", onScroll);
+    window.visualViewport?.addEventListener("resize", onScroll);
+    return () => {
+      document.removeEventListener("selectionchange",read);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+      window.visualViewport?.removeEventListener("scroll", onScroll);
+      window.visualViewport?.removeEventListener("resize", onScroll);
+    };
   },[article]);
-  function clear() { window.getSelection()?.removeAllRanges(); select(""); }
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    if (!text || !anchor || !bar) { setPlace(null); return; }
+    const margin = 10, gap = 14;
+    const w = bar.offsetWidth, h = bar.offsetHeight;
+    const left = Math.max(margin, Math.min(anchor.centerX - w / 2, window.innerWidth - w - margin));
+    let top = anchor.top - h - gap;
+    if (top < margin) top = anchor.bottom + gap;
+    top = Math.max(margin, Math.min(top, window.innerHeight - h - margin));
+    setPlace({left, top});
+  }, [text, anchor]);
+  function clear() { window.getSelection()?.removeAllRanges(); select(""); setAnchor(null); setPlace(null); }
   return <>
-    {text && <div onMouseDown={e => e.preventDefault()} className="fixed inset-x-0 bottom-[12%] z-50 mx-auto flex w-fit max-w-full gap-4 rounded-2xl bg-[var(--ux-surface)] px-4 py-3 text-sm text-[var(--ux-ink)] shadow-lg">
+    {text && <div ref={barRef} onMouseDown={e => e.preventDefault()} onPointerDown={e => e.preventDefault()} style={{left: place?.left ?? 0, top: place?.top ?? 0, visibility: place ? "visible" : "hidden"}} className="fixed z-50 flex w-max max-w-[calc(100vw-20px)] items-center gap-3 whitespace-nowrap rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)]">
       <button onClick={() => void copyText(text).then(() => {clear(); toast.success("已复制");}).catch(() => toast.error("复制失败"))}>复制</button>
       <button onClick={() => {if (text.length > 40) return toast.info("请选择较短的字词"); lookup(text); clear();}}>在线查词</button>
       <button onClick={() => {edit(text); clear();}}>添加到多音字</button>

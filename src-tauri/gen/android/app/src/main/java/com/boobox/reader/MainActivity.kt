@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
+import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
@@ -33,6 +34,28 @@ class MainActivity : TauriActivity() {
   private var backAtRoot = false
   private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
   private var wifiConnected = false
+  /** 只在阅读页显示期间屏蔽系统选词工具条。 */
+  @Volatile private var readerSelectionMode = false
+
+  /**
+   * 阅读页选字时禁止系统自带的 ActionMode 工具条（复制/翻译等）：
+   * 清空菜单并隐藏悬浮条，保留系统选区和拖动手柄，由页面内自绘工具条接管。
+   */
+  override fun onActionModeStarted(mode: ActionMode?) {
+    super.onActionModeStarted(mode)
+    if (mode == null || !readerSelectionMode) return
+    // 不能调用 invalidate()，否则 WebView 会立刻重新填充系统菜单。
+    // 先清空并隐藏；系统可能在本次回调后再弹一次，下一帧再清一次兜底。
+    val hide = Runnable {
+      try {
+        if (mode.menu.size() > 0) mode.menu.clear()
+        mode.hide(0L)
+      } catch (_: Throwable) {
+      }
+    }
+    hide.run()
+    mainWebView?.postDelayed(hide, 80L)
+  }
 
   /**
    * 站内返回。非书架页交给前端按站内历史/页面层级返回；
@@ -444,6 +467,11 @@ class MainActivity : TauriActivity() {
     /** 当前是否连着 WiFi。连 WiFi 时自动同步不受「使用流量自动同步」开关限制。 */
     @JavascriptInterface
     fun isWifiConnected(): Boolean = wifiConnected
+
+    @JavascriptInterface
+    fun setReaderSelectionMode(active: Boolean) {
+      readerSelectionMode = active
+    }
   }
 
   /** 按 [statusBarHidden] 应用状态栏显隐。隐藏后仍可下拉临时唤出，松开后自动收回。 */

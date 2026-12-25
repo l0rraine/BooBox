@@ -23,6 +23,8 @@ interface AndroidUi {
   setBackAtRoot?: (atRoot: boolean) => void;
   /** 当前是否连着 WiFi；用于决定自动同步是否允许使用流量。 */
   isWifiConnected?: () => boolean;
+  /** 阅读页显示期间屏蔽系统选词 ActionMode 工具条，改用自绘工具条。 */
+  setReaderSelectionMode?: (active: boolean) => void;
   /** 朗读期间通知原生保持 WebView 运行 + WakeLock，切后台/熄屏不中断 */
   setUpdateActive?: (active:boolean) => void;
   setTtsKeepAlive?: (active: boolean) => void;
@@ -221,6 +223,10 @@ export function setBackAtRoot(atRoot: boolean) {
 /** 当前是否连着 WiFi；非 Android 或旧桥返回 false。 */
 export function isWifiConnected(): boolean {
   try { return bridge()?.isWifiConnected?.() === true; } catch { return false; }
+}
+
+export function setReaderSelectionMode(active: boolean): void {
+  try { bridge()?.setReaderSelectionMode?.(active); } catch { /* 旧版本桥没有该能力时忽略。 */ }
 }
 
 /**

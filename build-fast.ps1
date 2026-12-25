@@ -37,6 +37,14 @@ $env:BOOBOX_VERSION_NAME = $version.name
 $env:BOOBOX_VERSION_CODE = [string]$version.code
 $env:TAURI_CONFIG = @{ version = $version.name } | ConvertTo-Json -Compress
 Write-Host "Local build: $($version.name) (Android $($version.code))"
+$artifactTag = "v$($version.name)"
+
+function Publish-VersionedArtifact([string]$Source, [string]$FileName) {
+    if (!(Test-Path -LiteralPath $Source)) { throw "Missing build artifact: $Source" }
+    $destination = Join-Path (Split-Path -Parent $Source) $FileName
+    Copy-Item -LiteralPath $Source -Destination $destination -Force
+    Get-Item -LiteralPath $destination | Select-Object FullName, Length
+}
 
 # Vite recreates dist. Preserve timestamps only for byte-identical assets
 # so Cargo can reuse the embedded frontend on a no-change build.
@@ -97,13 +105,13 @@ if ($Target -ne 'exe') {
   Invoke-BuildStep 'APK' {
     .\gradlew.bat :app:assembleArm64Release -x rustBuildArm64Release -PbooboxFast=true --build-cache --console=plain --max-workers=$gradleWorkers
   }
-  Get-ChildItem app/build/fast/outputs/apk/arm64/release/*.apk | Select-Object FullName, Length
+  Publish-VersionedArtifact 'app/build/fast/outputs/apk/arm64/release/app-arm64-release.apk' "BooBox-$artifactTag-Android-arm64.apk"
   Set-Location -LiteralPath (Join-Path $PSScriptRoot 'src-tauri')
 }
 
 if ($Target -ne 'arm64') {
   Invoke-BuildStep 'Windows' { cargo build --profile fast --features tauri/custom-protocol --bin boobox --timings }
-  Get-Item target/fast/boobox.exe | Select-Object FullName, Length
+  Publish-VersionedArtifact 'target/fast/boobox.exe' "BooBox-$artifactTag-Windows-x64.exe"
 }
 if ($Target -eq 'exe') { return }
 

@@ -32,7 +32,7 @@ import {
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid } from "@/lib/android";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderSelectionMode } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -202,6 +202,10 @@ export function ReaderPage({visible, entry, onPlayback}: {
   const { bookId } = useParams<{ bookId: string }>();
   const cacheJob = useCacheTasks((state) => (bookId ? state.jobs[bookId] : undefined));
   const cacheActive = isActiveCacheJob(cacheJob);
+  useEffect(() => {
+    setReaderSelectionMode(visible);
+    return () => setReaderSelectionMode(false);
+  }, [visible]);
   useEffect(() => {
     const stop = () => { void api.stopPrefetch().catch(() => {}); };
     const visibility = () => { if (document.hidden) stop(); };
