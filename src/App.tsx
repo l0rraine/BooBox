@@ -15,7 +15,8 @@ import {
 } from "react-router-dom";
 import { AlertTriangle, RotateCw } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { syncWithCloud } from "@/lib/cloudSync";
+import { notify, syncWithCloud } from "@/lib/cloudSync";
+import type { MergeReport } from "@/lib/types";
 import { SchemaGate } from "@/components/SchemaGate";
 import { ToastViewport } from "@/components/Toast";
 import { BookshelfPage } from "@/pages/Bookshelf";
@@ -180,10 +181,18 @@ export default function App() {
     const timer = window.setInterval(tick, 5 * 60 * 1000);
     document.addEventListener("visibilitychange", onHidden);
     // 连上 WiFi：本地那份照常兜底，有变更就顺手传云端。
+    // 推送前后端会先拉取合并；云端较新时把结果带回来，提示用户并刷新界面。
     const offWifi = onWifiConnected(() => {
       const settings = useAppStore.getState().settings;
       if (!settings.webdavAutoBackup || !settings.webdavUrl?.trim()) return;
-      void invoke("backup_on_wifi", { tzOffsetMinutes: new Date().getTimezoneOffset() })
+      void invoke<{ report: MergeReport | null }>("backup_on_wifi", {
+        tzOffsetMinutes: new Date().getTimezoneOffset(),
+      })
+        .then((result) => {
+          if (!result.report) return;
+          notify(result.report);
+          void useAppStore.getState().refreshAll();
+        })
         .catch((e) => console.warn("WiFi 云端备份失败", e));
     });
     return () => {

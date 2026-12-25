@@ -142,6 +142,13 @@ export interface CloudSyncResult {
   report: MergeReport | null;
 }
 
+/** 手动「备份到云端」的结果：上传本身 + 上传前先拉取合并的报告 */
+export interface CloudBackupResult {
+  info: BackupInfo;
+  /** 上传前从云端拉取合并的结果；云端没有本机没见过的版本时为 null */
+  report: MergeReport | null;
+}
+
 /** 自定义检测器的匹配方式 */
 export type CustomDetectorKind = "body" | "header" | "status";
 

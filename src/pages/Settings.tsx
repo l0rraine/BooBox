@@ -36,7 +36,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { syncWithCloud } from "@/lib/cloudSync";
+import { notify, syncWithCloud } from "@/lib/cloudSync";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
 import { Switch } from "@/components/ui/controls";
@@ -1739,7 +1739,12 @@ function BackupSection() {
       if (kind === "restore") {
         setFiles({remote:true, paths:await api.webdavFiles(url,user,pass,folder)});
       } else {
-        await api.webdavBackup(url, user, pass, folder);
+        // 上传前后端会先拉取合并：云端比本地新时先同步进来，再把并集传上去。
+        const result = await api.webdavBackup(url, user, pass, folder);
+        if (result.report) {
+          notify(result.report);
+          await refreshAll();
+        }
         toast.success("云端备份已上传");
       }
     } catch (e) {

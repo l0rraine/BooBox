@@ -3849,6 +3849,44 @@ mod tests {
     }
 
     #[test]
+    fn merging_a_newer_cloud_backup_bumps_rev_so_snapshots_must_be_retaken() {
+        // 「先拉后推」的落脚点：合并会写库并顶高 rev。
+        // 推送路径若在拉取之前就取好了变更戳和快照，上传的仍是拉取前的旧库，
+        // 云端那份更新的数据就白拉了——所以拉完必须重取。
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b_cloud", "s1", "云端新增的书", 0, 2_000);
+        let path = export_to_temp(&cloud, "retake", 2_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        // 本地自己的书比云端快照新：属于「本地新增」，合并必须留着。
+        seed_book(&local, "b_local", "s1", "本地自己的书", 0, 3_000);
+
+        let before = local.change_stamp().unwrap();
+        let report = local.merge_backup(&path).unwrap();
+        assert_eq!(report.books_added, 1);
+        assert_eq!(report.books_deleted, 0, "本地较新的书不能被当成云端删除");
+
+        let after = local.change_stamp().unwrap();
+        assert!(
+            after.rev > before.rev,
+            "合并必须推进 rev，否则推送路径不会重新出快照"
+        );
+        assert!(after.updated_at >= before.updated_at);
+
+        // 基于合并后的库再导出，才同时带着两边的书。
+        let merged = export_to_temp(&local, "retake-merged", after.updated_at);
+        let probe = Db::open_memory().unwrap();
+        probe.merge_backup(&merged).unwrap();
+        assert!(probe.get_book("b_cloud").unwrap().is_some(), "合并后的快照必须带上云端的书");
+        assert!(probe.get_book("b_local").unwrap().is_some(), "合并后的快照必须保留本地的书");
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&merged).ok();
+    }
+
+    #[test]
     fn diff_reads_legacy_backups_without_change_log() {
         // v3 之前导出的备份没有 change_log：仍然要能比对，只是无法判断云端时间。
         let cloud = Db::open_memory().unwrap();

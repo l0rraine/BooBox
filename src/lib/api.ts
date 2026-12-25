@@ -90,16 +90,22 @@ export const api = {
   autoFiles: () => call<string[]>("auto_files"),
   /** 本地自动备份轮询：数据没变就什么都不做 */
   backupTick: (tzOffsetMinutes: number) =>
-    call<{ backedUp: boolean; lastBackupAt: number; lastAutoBackupAt: number; rev: number }>(
-      "backup_tick",
-      { tzOffsetMinutes },
-    ),
-  /** 连上 WiFi 时调用：有变更就顺手传云端 */
+    call<{
+      backedUp: boolean;
+      lastBackupAt: number;
+      lastAutoBackupAt: number;
+      rev: number;
+      report: import("./types").MergeReport | null;
+    }>("backup_tick", { tzOffsetMinutes }),
+  /** 连上 WiFi 时调用：有变更就顺手传云端（推送前会先拉取合并） */
   backupOnWifi: (tzOffsetMinutes: number) =>
-    call<{ backedUp: boolean; lastBackupAt: number; lastAutoBackupAt: number; rev: number }>(
-      "backup_on_wifi",
-      { tzOffsetMinutes },
-    ),
+    call<{
+      backedUp: boolean;
+      lastBackupAt: number;
+      lastAutoBackupAt: number;
+      rev: number;
+      report: import("./types").MergeReport | null;
+    }>("backup_on_wifi", { tzOffsetMinutes }),
   backupState: () =>
     call<{
       lastBackupAt: number;
@@ -119,7 +125,7 @@ export const api = {
     call<import("@/components/SchemaGate").MigrationOutcome>("retry_schema_migration"),
   webdavFiles: (url:string,user:string,pass:string,folder:string) => call<string[]>("webdav_files",{url,user,pass,folder}),
   webdavTest: (url:string,user:string,pass:string,folder:string) => call<string>("webdav_test",{url,user,pass,folder}),
-  webdavBackup: (url:string,user:string,pass:string,folder:string) => call<import("./types").BackupInfo>("webdav_backup",{url,user,pass,folder}),
+  webdavBackup: (url:string,user:string,pass:string,folder:string) => call<import("./types").CloudBackupResult>("webdav_backup",{url,user,pass,folder}),
   webdavRestore: (url:string,user:string,pass:string,folder:string,name:string) => call<AppSettings>("webdav_restore",{url,user,pass,folder,name}),
   /** 与云端同步一次：云端增就增、删就删、进度变了就覆盖。不询问，直接同步 */
   cloudSync: (force = false) =>
