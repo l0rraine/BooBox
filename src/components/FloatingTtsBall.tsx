@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
+import { Loader2, Pause, Play, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
 import { BookCover } from "./BookCover";
 import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
@@ -21,11 +21,22 @@ type DragSession = {
   moved: boolean;
 };
 
-/** 完整形态只保留设置胶囊、引擎倍速与停止按钮；频谱在封面圆内显示 */
-const FULL_WIDTH = 220;
+/** 完整形态：封面/开始、设置、退出三个图标一行，设置与退出在注释文字上方 */
+const FULL_WIDTH = 188;
 const FULL_HEIGHT = 72;
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
+
+/** 原生 2:1 横向滑块图标，保持圆形滑钮不变形 */
+function LongSettingsIcon() {
+  return <svg aria-hidden="true" viewBox="0 0 48 24" className="h-[22px] w-[44px]"
+    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+    <path d="M2 5h9M19 5h27M2 12h26M36 12h10M2 19h15M25 19h21" />
+    <circle cx="15" cy="5" r="3.2" />
+    <circle cx="32" cy="12" r="3.2" />
+    <circle cx="21" cy="19" r="3.2" />
+  </svg>;
+}
 
 export type FloatingTtsBallProps = {
   visible: boolean;
@@ -241,7 +252,7 @@ export function FloatingTtsBall({
   const fullWidth = Math.min(FULL_WIDTH, vp.width - BALL_MARGIN * 2);
   const fullLeft = isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left;
   const fullTop = clamp(
-    effectivePos.top + (BALL_SIZE - FULL_HEIGHT) / 2,
+    effectivePos.top,
     vp.topMargin, vp.height - FULL_HEIGHT - BALL_MARGIN,
   );
   const box = drag
@@ -308,23 +319,22 @@ export function FloatingTtsBall({
         {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="2" fill="var(--ux-accent)" />}
       </svg>
     </div>
-    {/* 完整形态控件：同一容器内淡入淡出，缩回时向迷你球收拢 */}
+    {/* 完整形态控件：设置与红色退出在上，引擎倍速作为下方小字注释 */}
     <div className={cn(
-      "flex min-w-0 flex-1 items-center gap-1.5 pr-1 transition-opacity duration-150",
-      isRight && "flex-row-reverse",
+      "flex h-[72px] min-w-0 flex-1 flex-col items-center justify-start pt-[18px] transition-opacity duration-150",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      <div className="flex h-[60px] min-w-0 flex-1 flex-col items-center justify-between">
+      <div className={cn("flex items-center justify-center gap-2", isRight && "flex-row-reverse")}>
         <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
-          className="flex h-7 w-full items-center justify-center rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-ink-rgb)/0.08)] text-[var(--ux-ink-2)] transition-colors hover:bg-[rgb(var(--ux-ink-rgb)/0.14)] hover:text-[var(--ux-ink)] active:scale-95">
-          <Settings2 className="h-[15px] w-[15px]" />
+          className="flex h-7 w-[46px] shrink-0 items-center justify-center text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)] active:scale-95">
+          <LongSettingsIcon />
         </button>
-        <p className="w-full truncate text-center text-[9px] leading-[11px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>
+        <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-danger)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.12)] active:scale-95">
+          <X className="h-[18px] w-[18px]" />
+        </button>
       </div>
-      <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
-        className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
-        <X className="h-[18px] w-[18px]" />
-      </button>
+      <p className="mt-1 w-full truncate text-center text-[9px] leading-[11px] text-[var(--ux-ink-3)]">{engineLabel} · {speedLabel}</p>
     </div>
   </div>, document.body);
 }

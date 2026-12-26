@@ -61,9 +61,10 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态只剩设置胶囊、引擎行与停止按钮：宽度收窄到 220
-  assert.match(ball, /const FULL_WIDTH = 220;/);
-  assert.match(ball, /flex min-w-0 flex-1 items-center gap-1\.5 pr-1 transition-opacity/);
+  // 完整形态：封面/开始、设置、退出三图标一行，下方是注释；宽 188、高 72
+  assert.match(ball, /const FULL_WIDTH = 188;/);
+  assert.match(ball, /const FULL_HEIGHT = 72;/);
+  assert.match(ball, /flex h-\[72px\] min-w-0 flex-1 flex-col items-center justify-start pt-\[18px\] transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   assert.match(ball, /const fullLeft = isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left/);
   assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);
@@ -100,11 +101,19 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /!showFull && ttsPhase === "paused"/);
   assert.doesNotMatch(ball, /statusTitle|正在朗读|已暂停|正在准备语音/);
   assert.doesNotMatch(ball, /viewBox="0 0 46 46"|ringR|ringOffset/);
-  // 设置按钮横向拉长成胶囊放在引擎行上方，引擎与倍速 10px 靠下居中
-  assert.match(ball, /flex h-7 w-full items-center justify-center rounded-full border border-\[var\(--ux-line\)\] bg-\[rgb\(var\(--ux-ink-rgb\)\/0\.08\)\]/);
-  assert.match(ball, /<Settings2 className="h-\[15px\] w-\[15px\]" \/>/);
-  assert.match(ball, /flex h-\[60px\] min-w-0 flex-1 flex-col items-center justify-between/);
-  assert.match(ball, /text-center text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-2\)\]">\{engineLabel\} · \{speedLabel\}<\/p>/);
+  // 自绘原生 2:1 横向滑块图标（不拉伸圆滑钮），设置和红色退出并排放在注释文字上方
+  assert.match(ball, /function LongSettingsIcon\(\)/);
+  assert.match(ball, /<svg aria-hidden="true" viewBox="0 0 48 24" className="h-\[22px\] w-\[44px\]"/);
+  assert.match(ball, /<circle cx="15" cy="5" r="3\.2" \/>/);
+  assert.match(ball, /<circle cx="32" cy="12" r="3\.2" \/>/);
+  assert.match(ball, /<circle cx="21" cy="19" r="3\.2" \/>/);
+  assert.doesNotMatch(ball, /SlidersHorizontal|preserveAspectRatio="none"|<Settings2/);
+  assert.match(ball, /<LongSettingsIcon \/>/);
+  assert.match(ball, /flex h-7 w-\[46px\] shrink-0 items-center justify-center text-\[var\(--ux-ink-2\)\] transition-colors/);
+  assert.match(ball, /flex items-center justify-center gap-2[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
+  assert.doesNotMatch(ball, /<Settings2/);
+  // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3）
+  assert.match(ball, /<p className="mt-1 w-full truncate text-center text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]">\{engineLabel\} · \{speedLabel\}<\/p>/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   // 不创建任何 Web Audio 输出节点，朗读始终由原生 <audio> 直接播放
