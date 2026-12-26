@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   ENVELOPE_FPS, SPECTRUM_BARS,
-  analyzeWavDataUrl, computeEnvelope, levelsAtTime, parseWavDataUrl,
+  analyzeWavDataUrl, computeEnvelope, decodePcm16Base64, levelsAtTime, parseWavDataUrl,
 } from "../src/lib/wavEnvelope.ts";
 
 const RATE = 24000;
@@ -108,4 +108,13 @@ test("同一 WAV 片段分析走缓存，坏数据返回 null", () => {
   const b = analyzeWavDataUrl(url);
   assert.ok(a && a === b);
   assert.equal(analyzeWavDataUrl("data:audio/wav;base64,AAAA"), null);
+});
+
+test("系统 TTS 推送的 16bit 小端 PCM base64 能解码为相同波形", () => {
+  const values = [0, 32767, -32768, -5, 1000, -1234];
+  const buf = Buffer.alloc(values.length * 2);
+  values.forEach((v, i) => buf.writeInt16LE(v, i * 2));
+  const decoded = decodePcm16Base64(buf.toString("base64"));
+  assert.equal(decoded.length, values.length);
+  values.forEach((v, i) => assert.ok(Math.abs(decoded[i] - v / 32768) < 1e-6));
 });

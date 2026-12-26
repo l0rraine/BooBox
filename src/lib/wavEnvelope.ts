@@ -39,6 +39,19 @@ export type Envelope = {
   peakDb: number;
 };
 
+/** 解码原生 onAudioAvailable 传来的 16bit 小端单声道 PCM base64 */
+export function decodePcm16Base64(base64: string): Float32Array {
+  const binary = atob(base64);
+  const count = binary.length >> 1;
+  const samples = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    let v = binary.charCodeAt(i * 2) | (binary.charCodeAt(i * 2 + 1) << 8);
+    if (v & 0x8000) v -= 0x10000;
+    samples[i] = v / 32768;
+  }
+  return samples;
+}
+
 /** 按原生 <audio>.currentTime 取当前帧柱高；越界时间钳制到首/尾帧。 */
 export function levelsAtTime(envelope: Envelope, seconds: number): Float32Array | null {
   if (envelope.levels.length === 0) return null;

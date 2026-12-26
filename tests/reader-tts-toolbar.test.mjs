@@ -131,3 +131,28 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(read("src/lib/systemTts.ts"), /readonly audioElement: HTMLAudioElement \| null = null/);
   assert.doesNotMatch(read("src/components/ReaderTools.tsx"), /ReaderSelectionTracker|setPointerCapture/);
 });
+
+test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改变播放路径", () => {
+  const bridge = read("src-tauri/gen/android/app/src/main/java/com/boobox/reader/SystemTtsBridge.kt");
+  assert.match(bridge, /override fun onAudioAvailable\(utteranceId: String\?, audio: ByteArray\?\)/);
+  assert.match(bridge, /android\.util\.Base64\.encodeToString\(audio, android\.util\.Base64\.NO_WRAP\)/);
+  assert.match(bridge, /obj\.put\("type", "audio"\)/);
+  assert.doesNotMatch(bridge, /__bbAudioProbe|audioCallbacks/);
+
+  const system = read("src/lib/systemTts.ts");
+  assert.match(system, /export function subscribeSystemTtsAudio/);
+  assert.match(system, /if \(ev\.type === "audio"\)/);
+  assert.match(system, /for \(const listener of audioListeners\)/);
+  assert.match(system, /this\.phase !== "paused" && this\.phase !== "idle"/);
+
+  const spectrum = read("src/lib/useAudioSpectrum.ts");
+  assert.match(spectrum, /import \{ subscribeSystemTtsAudio \} from "\.\/systemTts"/);
+  assert.match(spectrum, /const SYSTEM_TTS_SAMPLE_RATE = 24000;/);
+  assert.match(spectrum, /decodePcm16Base64\(base64\)/);
+  assert.match(spectrum, /computeEnvelope\(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS\)\.levels\[0\]/);
+  assert.match(spectrum, /if \(current === "paused" \|\| current === "idle"\) \{ reset\(\); paintFloor\(\); return; \}/);
+  assert.match(spectrum, /if \(current !== "playing"\) \{ paintFloor\(\); return; \}/);
+
+  const wav = read("src/lib/wavEnvelope.ts");
+  assert.match(wav, /export function decodePcm16Base64/);
+});

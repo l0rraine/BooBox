@@ -68,8 +68,15 @@ class SystemTtsBridge(private val activity: MainActivity) {
 
     /** 已经给前端报过 start 的 utterance（onRangeStart 兜底只补报一次） */
     @Volatile private var startedId: String? = null
-
     private val progressListener = object : UtteranceProgressListener() {
+        override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
+            if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+            val obj = JSONObject()
+            obj.put("id", utteranceId)
+            obj.put("type", "audio")
+            obj.put("data", android.util.Base64.encodeToString(audio, android.util.Base64.NO_WRAP))
+            activity.runJs("(function(){try{if(window.__bbTtsEvent){window.__bbTtsEvent(${obj.toString()});}}catch(e){}})();")
+        }
         override fun onStart(utteranceId: String?) {
             main.post {
                 if (utteranceId != null && utteranceId == speakingId && startedId != utteranceId) {
