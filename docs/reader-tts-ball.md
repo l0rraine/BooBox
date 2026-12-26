@@ -1,0 +1,448 @@
+# 朗读悬浮球与实时频谱设计
+
+状态：已实施（2026-12-27）。
+
+本文记录阅读页朗读悬浮球这一轮改动的目标、最终交互、音频/频谱数据流、原生桥约束以及踩过的坑。后续再改朗读 UI 或频谱时，请先读这份文档，尤其是「经验与坑」一节。
+
+---
+
+## 1. 背景与最终体验
+
+改造前有两个朗读控件：
+
+- 阅读页内的「朗读悬浮条」（带三根 CSS 波形和朗读设置/暂停/关闭）；
+- 切到其他页面后显示的「朗读胶囊」（封面 + 进度环播放键 + 关闭）。
+
+两者外观不同、位置各自为政、切换生硬，而且没有真实频谱。这一轮之后统一为一个**全局悬浮球**：
+
+### 1.1 两种形态
+
+| 形态 | 外观 | 出现时机 |
+|---|---|---|
+| **mini 球** | 72×72 圆形封面 + 外圈章节进度弧（带进度端点圆点） | 起播 3 秒后；播放中；从暂停恢复后 |
+| **完整形态** | 164×72 横向胶囊：封面/开始按钮 + 设置图标 + 红色退出叉在同一行；下方一行 9px 弱化的「引擎 · 倍速」注释 | 首次起播时短暂显示 3 秒；**暂停时自动展开并常驻** |
+
+两种形态是**同一个 DOM 容器**在 `left/top/width/height` 上的连续形变（180ms ease），不是两个元素切换。锚点始终是封面球所在的端点。
+
+### 1.2 交互规则
+
+| 当前状态 | 用户操作 | 结果 |
+|---|---|---|
+| 开始朗读（首次挂载） | 自动 | 展开完整形态，显示 3 秒后缩回 mini |
+| 播放中 · mini | 点击球/封面 | 切换暂停；暂停后自动展开完整形态并常驻 |
+| 暂停 · 完整形态 | 点击封面上的橙色开始按钮 | 恢复播放，直接缩回 mini 频谱 |
+| 暂停 · 完整形态 | 点击红色退出叉 | 停止朗读并关闭悬浮球 |
+| 任意 · 完整形态 | 点击设置图标 | 打开 `VoicePicker` 朗读设置（模型/音色/语速） |
+| 加载中（buffering） | 自动 | 封面内显示大号旋转忙碌圈 + 秒数（32px 圈，数字居中）；不显示频谱 |
+| 暂停 | 自动 | 封面内显示橙色圆形开始按钮；不显示频谱 |
+| 播放中（mini 或完整封面内） | 自动 | 封面内显示白色频谱柱（渲染在封面圆内的半透明深色叠层上）；系统 TTS 在拿不到 PCM 时不显示 |
+| 任意页面 | 点击 mini（非阅读页同样） | **原地**切换暂停/播放并展开暂停面板，不再跳回阅读页 |
+| 任意页面 | 拖动球/面板 | 移动本身，不触发点击；详见第 4 节 |
+| 暂停 · 切到其他页面 | 自动 | 暂停面板继续保留；阅读页隐藏期间组件仍由 `ReadingSessions` 保活 |
+
+没有「正在朗读 / 已暂停 / 正在准备语音」状态文案；状态由图标、封面叠层和开始按钮表达。引擎/倍速文字只是一行低优先级注释。
+
+### 1.3 不再保留的行为
+
+- 已删除旧的「朗读悬浮条」「拖到底部展平」双形态逻辑；
+- 已删除「非阅读页点球先跳转阅读页」逻辑（`onBackToReader` 已移除）；
+- 已删除完整形态中的大播放按钮、状态文案、频谱占位；
+- 不再显示「正在播放第 N 段」。
+
+---
+
+## 2. 文件地图
+
+| 文件 | 职责 |
+|---|---|
+| `src/components/FloatingTtsBall.tsx` | 悬浮球全部 UI、mini/full 状态机、自动收起定时器、拖动/吸附、封面叠层、镜像布局 |
+| `src/lib/readerToolbar.ts` | 悬浮球位置读写（`reader.tts.ball.v1`）、边缘吸附、视口/安全区钳制、贴边方向判定 |
+| `src/lib/useAudioSpectrum.ts` | 频谱驱动 hook：本地/MiMo 的 WAV 离线分析路径 + 系统 TTS 的实时 PCM 流路径 |
+| `src/lib/wavEnvelope.ts` | 纯函数：解析后端 WAV、1024 点 Hann/800 步长 FFT、6 频段包络、RMS 响度、PCM base64 解码 |
+| `src/lib/tts.ts` | `TtsPlayerLike.audioElement`（合成音频播放器暴露同一 `<audio>` 供离线分析读取 `src/currentTime`） |
+| `src/lib/systemTts.ts` | 系统 TTS 播放器：接收原生 `audio` 事件并按 session token 过滤后转发给 `subscribeSystemTtsAudio`；转发每句 `start` 事件 |
+| `src-tauri/gen/android/app/src/main/java/com/boobox/reader/SystemTtsBridge.kt` | 原生系统 TTS 桥：`UtteranceProgressListener.onAudioAvailable` 把 PCM 分成 base64 事件推给 WebView |
+| `src/pages/Reader.tsx` | 提供 `ttsPhase`、`audioElement`、书名/封面/进度/引擎/倍速；仅在 `ttsOn` 时挂载一个 `FloatingTtsBall` |
+| `src/index.css` | `.tts-spectrum` / `.tts-spectrum-bar` / `.tts-spectrum-dark` 频谱柱样式 |
+| `tests/reader-tts-toolbar.test.mjs` | 交互状态机、布局、频谱数据源、原生桥协议与防回归断言 |
+| `tests/wav-envelope.test.mjs` | WAV 解析、FFT 包络、频率归属、PCM base64 解码、流式/离线窗一致性 |
+
+---
+
+## 3. 悬浮球状态机
+
+### 3.1 组件状态
+
+- `mode: "mini" | "full"`：UI 形态；
+- `drag: {left, top} | null`：拖动中的迷你球跟手位置（非空时强制按迷你几何渲染）；
+- `ttsPhase` 由上层 `Reader` 传入：`idle | buffering | playing | paused`；
+- `timerRef`：播放态的 3 秒自动收起定时器（暂停态必须为空）；
+- `prevPhase` / `prevVisible`：检测相位和页面可见性变化。
+
+### 3.2 关键函数
+
+```ts
+clearTimer();                    // 清除自动收起定时器
+collapse();                      // 清除定时器 + mode = "mini"
+openFull(autoCollapse: boolean); // 清除定时器 + mode = "full"
+                                // true: 3 秒后自动 mini；false: 常驻完整形态
+```
+
+`AUTO_COLLAPSE_MS = 3000`。
+
+### 3.3 状态迁移
+
+```
+首次挂载（ttsOn 变 true）
+        │
+        ▼
+  openFull(true) ──3s──▶ mini（播放/加载中）
+        ▲                    │
+        │              点击球/封面（onToggleSpeak）
+        │                    ▼
+        │              ttsPhase = paused
+        │                    │
+        │              openFull(false)（暂停常驻，无定时器）
+        │                    │
+        └──点击封面开始按钮（恢复）──┘
+                prevPhase === "paused" 且当前 !== paused
+                        │
+                        ▼
+                    collapse() → mini
+```
+
+补充规则：
+
+- **暂停**：`ttsPhase === "paused"` 时立刻 `openFull(false)`（包括在起播 3 秒内暂停），并清除定时器；
+- **恢复**：检测 `prevPhase === "paused"` 且当前相位不再是 paused 时 `collapse()`，不等待 3 秒；
+- **切页**：`visible` 改变时，如果当前是 paused 则保持/恢复完整形态常驻；否则 `collapse()` 回 mini（`pendingExpand` 已删除，切页不强制展开）；
+- **拖动结束**：拖动前是完整形态时，暂停态 `openFull(false)`，播放态 `openFull(true)` 重新计时；拖动前是 mini 则保持 mini；
+- **隐藏**：阅读页上出现上下工具条或排版面板时，通过 `hidden` prop 传 `true`（`Reader` 中 `hidden={visible && (barsVisible || settingsOpen)}`），组件返回 `createPortal(null, document.body)`，不卸载 hook/计时器。
+
+### 3.4 点击与拖动互斥
+
+- `pointerdown` 只记录起点，**绝不调用 `setPointerCapture` / `preventDefault`**：否则会吞掉内部按钮 click，并干扰 Android 系统边缘返回手势（这是前几轮踩过的真实问题）。
+- 移动超过 6px 才进入拖拽；用 window 级 `pointermove/pointerup/pointercancel` 监听。
+- 拖动结束后的 300ms 内通过 `suppressClickUntil` 屏蔽补发的 click，防止拖拽误触暂停/继续。
+- 整球在 mini 态是 `role="button"`；完整态外层是 `role="region"`，封面区域本身成为 `role="button"`（`aria-label` = 暂停/继续朗读）。设置和退出是独立按钮。
+
+---
+
+## 4. 位置、吸附与形变
+
+- 尺寸常量：`BALL_SIZE = 72`、`BALL_MARGIN = 10`、`FULL_WIDTH = 164`、`FULL_HEIGHT = 72`。
+- 位置存 `{ left, top }`（迷你球左上角，视口 CSS 像素）到 `localStorage["reader.tts.ball.v1"]`。
+- 读取/保存时按当前视口与安全区钳制：顶部取 `max(10, statusBarHeightCss() + 8)`；非阅读页底部避让由 `hostPathname` 计算（详情页 96，隐藏底栏页 24，带底栏页 92）；桌面/大屏同用视口宽度钳制。
+- **边缘吸附**：松手时 `snapBallToEdge()` 把球吸到最近左/右边缘，垂直位置自由保留。
+- **展开方向**：`ballSide(pos, vp)`——球在右半边时 `side = "left"`（完整形态向左展开，封面留在右端）；在左半边时向右展开。主容器与图标行/文字对齐都会随方向镜像（`flex-row-reverse` 或条件对齐）。
+- **拖动过程中**：无论当前是 mini 还是 full，都按 72×72 迷你球几何跟手移动（整屏水平自由），不会受完整形态宽度限制；松手后按拖动前 mode 恢复。
+- **形变**：`left/top/width/height` 带 180ms 过渡；拖动中 `transition: none`。mini/full 是同一元素，封面 DOM 在锚点端着不动，其余控件只做 opacity 淡入淡出。
+- 完整形态宽度没有为频谱预留任何宽度；频谱叠层在封面圆内。
+
+---
+
+## 5. 完整形态最终布局
+
+```
+左边缘锚定（向右展开）：                 右边缘锚定（向左展开）：
+
+┌───────────────────────────┐          ┌───────────────────────────┐
+│  ┌──────┐                 │          │         ┌──────┐          │
+│  │ 封面 │   ⚙     ✕       │          │   ✕     ⚙  │ 封面 │          │
+│  │/开始 │                 │          │         │/开始 │          │
+│  └──────┘  Hojo 40M · 1×  │          │ Hojo 40M · 1×└──────┘          │
+└───────────────────────────┘          └───────────────────────────┘
+```
+
+- 三个图标垂直中心对齐：封面叠层开始按钮（橙色 32px 圆底）、`Settings2` 标准设置图标、红色 `X`（`--ux-danger`，hover 淡红底）。
+- 设置和退出并排放在注释文字上方；封面容器宽度 72px（44px 圆封面 + 四周 14px 让外圈进度弧可见）。
+- 注释文字：`text-[9px] leading-[11px] text-[var(--ux-ink-3)]`，引擎/倍速居中于设置+退出列下方；总体靠封面一侧对齐（左锚定左对齐，右锚定右对齐，`pl-0.5`/`pr-0.5`）。
+- 各代宽度调整：345 → 316 → 220 → 188 → **164**；设置图标尝试过加边框胶囊、拉伸 `SlidersHorizontal`、自绘长条滑块，最终**回到原标准 `Settings2` 图标**（不要再给设置按钮加胶囊边框或拉伸变形）。
+
+---
+
+## 6. 频谱整体架构
+
+频谱有三条可能路径，取决于朗读引擎：
+
+| 引擎 | 播放路径 | 频谱数据源 |
+|---|---|---|
+| Hojo 40M / 80M（本地 WAV） | 原生 `HTMLAudioElement` 直接播放 `data:audio/wav;base64,...` | 离线解析同一 WAV 的 PCM，按 `audio.currentTime` 取帧 |
+| MiMo（在线合成 WAV） | 同上 | 同上 |
+| Android 系统 TTS | 系统 `TextToSpeech.speak` 在引擎进程内播放，WebView 拿不到 `<audio>` | 原生 `UtteranceProgressListener.onAudioAvailable` 实时 PCM 分片 → JS 流式分析 |
+
+**所有路径都不创建 AudioContext，也不接管任何播放输出。** 系统 TTS 发声路径完全没变；本地/MiMo 的 `<audio>` 仍直接播放，音量与加入频谱前一致。
+
+---
+
+## 7. 本地 / MiMo 频谱：WAV 离线分析
+
+### 7.1 输入格式
+
+后端 `src-tauri/src/tts/mod.rs::wav_data_url()` 把合成结果编码为固定格式：
+
+- WAV RIFF，PCM 16bit，单声道；
+- 采样率 `SAMPLE_RATE = 24_000`；
+- 前端拿到 `data:audio/wav;base64,...`，`TtsPlayer` 将它赋给复用的 `HTMLAudioElement.src`；
+- `TtsPlayerLike.audioElement` 暴露这个元素；`SystemTtsPlayer.audioElement = null`。
+
+### 7.2 管线
+
+```
+audio.src (data:audio/wav;base64,...)
+   │ analyzeWavDataUrl(src)（按 src 字符串缓存，最多 6 段）
+   ▼
+parseWavDataUrl：校验 RIFF/WAVE、PCM16 单声道、读 fmt/data chunk
+   ▼
+computeEnvelope(samples, 24000, fps=30)
+   │ 每帧：1024 点 Hann 窗 FFT，步长 hop=800 样本（约 224 重叠）
+   │      RMS dBFS 同时记录在 rmsDb
+   ▼
+6 个频段： [80,200] [200,350] [350,520] [520,760] [760,1060] [1060,1500] Hz
+   │ 频段内 RMS 能量 → amp；bar = clamp(0.12, 1, amp * 6)
+   ▼
+rAF 按 audio.currentTime 取 levelsAtTime(envelope, currentTime)
+   ▼
+直接写 6 根柱子的 style.transform = scaleY(level)（不进 React state）
+```
+
+- `levelsAtTime` 对越界时间做首/尾帧钳制；解析失败返回 `null`，不显示频谱但不影响播放；
+- 解析在 `setTimeout(0)` 中做，避免卡切换片段的播放启动；
+- 暂停/缓冲/隐藏时柱子落回 `scaleY(0.12)`；
+- `audioElement` 的来源是 `Reader` 的 `playerRef.current?.audioElement ?? null`。
+
+### 7.3 为什么不用 Web Audio 实时分析？
+
+这台 Android WebView 上测过两条 Web Audio 路线，都不理想：
+
+1. `createMediaElementSource(audio)` → analyser → destination：
+   - 会接管整条 `<audio>` 输出链路，实测输出音量变轻；
+   - 加 `GainNode(value=1.35)` 补偿只是经验值，无法保证不同设备/音量下等同原生。
+2. `audio.captureStream()` → `MediaStreamAudioSource` → analyser（不接 destination）：
+   - 理论上旁路取样不动输出，但实测 Android WebView 上会间歇性静音：状态仍 `running`，analyser 却长时间全 0；重新 capture 也只能弱恢复。
+
+因此彻底改为**离线 WAV 分析**：输出路径 100% 原生，不走音频节点，音量零改动。
+
+---
+
+## 8. 系统 TTS 实时频谱：`onAudioAvailable`
+
+### 8.1 为什么能拿到
+
+`SystemTtsBridge` 使用标准 Android `TextToSpeech`，其 `UtteranceProgressListener` 从 **Android 8.0（API 26）** 起有公开回调：
+
+```kotlin
+override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
+    if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+    val obj = JSONObject()
+    obj.put("id", utteranceId)
+    obj.put("type", "audio")
+    obj.put("data", Base64.encodeToString(audio, Base64.NO_WRAP))
+    activity.runJs("... window.__bbTtsEvent(${obj.toString()}) ...")
+}
+```
+
+- 这是 Android 公共 API，不是荣耀/Harmony 私有接口，不含任何厂商包名；
+- **是否调用由系统 TTS 引擎实现决定**：有的第三方引擎可能不回调，此时不显示频谱、朗读照常；
+- API < 26 没有此回调（项目 minSdk 24，Android 7.x 系统 TTS 无频谱）；
+- 在本机（荣耀 PTP-AN10，Android WebView 151，系统 TTS 引擎）实测：回调持续实时返回 PCM，分片字节数 8192 / 512 / 2048 等，24kHz 单声道 16bit **小端**（由 AudioPolicy 日志的 AudioTrack 采样率与回调数据验证），且每句回调提前于播放（引擎会提前合成当前句甚至排队后续句）。因此必须按句隔离并用 `onStart` 对齐。
+
+### 8.2 JS 事件与订阅
+
+```
+native onAudioAvailable
+  → window.__bbTtsEvent({id:"t2-...-0:1", type:"audio", data:"<base64 pcm>"})
+  → systemTts.ts window.__bbTtsEvent 路由：id.split(":")[0] 找到当前 SystemTtsPlayer listener
+  → SystemTtsPlayer.handleEvent(my token 校验通过)
+       ├─ type "audio": phase 非 paused/idle → audioListeners.forEach(l => l({type:"audio", id, data}))
+       └─ type "start": 更新 idx/curId/phase=playing → 通知 l({type:"start", id})
+  → useAudioSpectrum 的系统分支订阅这些事件
+```
+
+- `subscribeSystemTtsAudio(listener)` 返回取消订阅函数；
+- 系统分支只在 `audio === null` 时启用；
+- 旧 session 的事件被 `my !== this.token` 过滤；暂停/停止时 `pause()/stop()` 清空原生队列并递增 token。
+
+### 8.3 流式分析：每句独立队列（关键！）
+
+最初把所有 PCM 帧塞进一个全局队列，会出现严重延迟与错位，原因有两个：
+
+1. **引擎预合成**：当前句播放期间，系统引擎会提前合成本句剩余部分，甚至排队后面几句。回调产生速度可快于 30fps 的消费速度，全局队列不断变大直到上限，频谱越来越滞后。
+2. **rAF 节拍漂移**：之前用 `if (now - last < 33) return` 做 30fps 节流，在 60Hz rAF 抖动下实际常掉到约 20–24fps，队列必然增长。
+
+当前实现：
+
+```
+onAudioAvailable(audio, utteranceId)
+   │  base64 → decodePcm16Base64 → Float32Array
+   │  按 utteranceId 取 residuals[id]（不足 1024 的余量）
+   ▼
+合并 → 当累计 ≥ 1024 样本：
+   │  frame = 前 1024 样本
+   │  levels = computeEnvelope(frame, 24000, 30).levels[0]  // 与本地离线同窗
+   │  queues[utteranceId].push(levels)
+   │  offset += 800（保留 224 样本重叠）
+   ▼
+每句 onStart 通知：
+   │  丢弃上句队列；activeId = ev.id
+   │  activeQueue = queues[ev.id]（若音频先到则已有预缓存帧）
+   │  nextFrameAt = performance.now()   // 从第一帧重新计时
+   ▼
+rAF tick（仅 phase === "playing" 时消费）：
+   while activeQueue 非空 && now >= nextFrameAt && painted < 3：
+       paintLevels(activeQueue.shift())
+       nextFrameAt += 1000/30        // 绝对时间节拍，不受 rAF 帧率抖动影响
+```
+
+其它细节：
+
+- 单句队列上限 `MAX_SYSTEM_FRAMES = 1800`（约 60 秒），只防异常，不再用 3 秒上限误删长句；
+- 暂停/停止/`document.hidden` 时 `reset()`：清空所有 `queues`/`residuals`、清 `enabled`、柱子落回低位；
+- `visibilitychange` 时清空队列，回前台靠新分片继续；
+- 开头 `phase === "buffering"` 时只收集不消费，等真正的 `start` 事件与 `phase = "playing"` 后从第一帧开始；
+- `onStart` 事件到 React `ttsPhase` 更新有一帧以内延迟；`nextFrameAt` 已在事件回调里按 `performance.now()` 记下，因此最多晚一帧，不会累计错位；
+- 分片开头或句首有静音时，频谱会自然落低；这是真实 PCM 的静音，不是卡死；
+- 系统引擎若不是回调式实时流，而是整句先合成完再播，JS 会在该句 `queues[id]` 里缓存整句帧，`onStart` 后按 30fps 逐帧播放，仍保持同步（只要不超 1800 帧上限）。
+
+实测数据（埋点临时加入，已移除）：
+
+- 45 次采样中 28 次有有效柱形、28 种不同柱形组合，说明确实随语音变化；
+- 修复后每句 `onStart` 开始时本句队列约 24 帧（引擎预合成余量），句内稳定在 20–28 帧，句尾自然排空到 1 帧，然后下一句重新开始——**不再跨句累积到上限**。
+
+### 8.4 系统 TTS 文本/时间轴
+
+系统 TTS 的「暂停」实际是 `TextToSpeech.stop()` 并记录当前句字位偏移，恢复时从该偏移重新 `speak`；因此暂停会中断原生说话，恢复时是新的 utterance（新的 `id`），`onStart` 会重新对齐频谱队列。系统 TTS 的 `onAudioAvailable` 数据无法被 JS 主动拉取，只能被动接收；不要试图在 JS 侧缓存跨暂停的旧队列。
+
+---
+
+## 9. 原生事件协议与数据结构
+
+### 9.1 `SystemTtsBridge.kt` → JS
+
+现有 `window.__bbTtsEvent` 事件增加音频类型：
+
+```json
+{ "id": "t2-my4pvh88-0:1", "type": "audio", "data": "<base64 16bit LE mono PCM>" }
+```
+
+- `id` 与 `start/done/error` 相同（基础句 id 带 `:序号` 后缀）；
+- `data` 仅 `type === "audio"` 存在；
+- 每次 `onAudioAvailable` 直接推送，原生不缓存、不改播放；
+- `speakingId == null` 或 audio 为空时丢弃。
+
+### 9.2 `systemTts.ts`
+
+```ts
+export type SystemAudioEvent =
+  | { type: "audio"; id: string; data: string }
+  | { type: "start"; id: string };
+
+export function subscribeSystemTtsAudio(
+  listener: (ev: SystemAudioEvent) => void
+): () => void;
+```
+
+- `SystemTtsPlayer` 仍保持 `TtsPlayerLike` 接口与 `audioElement = null`；
+- 每句 `start`、`done`、`error` 原有逻辑不变，只是额外向音频监听者广播 `start`；
+- `audio` 事件不参与句索引推进。
+
+### 9.3 `wavEnvelope.ts` 纯函数 API
+
+- `parseWavDataUrl(dataUrl): WavPcm | null`
+- `computeEnvelope(samples, sampleRate, fps = 30): Envelope`
+- `levelsAtTime(envelope, seconds): Float32Array | null`
+- `analyzeWavDataUrl(dataUrl, fps = 30): Envelope | null`（带 6 段缓存）
+- `decodePcm16Base64(base64): Float32Array`（系统 TTS 分片解码）
+
+---
+
+## 10. 经验与坑（按时间顺序）
+
+1. **选词工具条 vs 朗读条混淆**：最初误改了阅读选词工具条，后来还原；这一轮只改朗读控件。
+2. **完整形态文字被压没**：早期宽度 268px 时，72px 封面 + 频谱 + 三个按钮把文字区挤到约 5px。最终去掉完整形态里的频谱和大播放按钮，宽度收到 164px，文字 9px 作为注释。
+3. **胶囊边框设置图标丑**：试过透明胶囊加边框、横向拉伸标准 `SlidersHorizontal`、自绘长条滑块，最后回到原有标准 `Settings2`；不要再加边框胶囊或非等比拉伸图标。
+4. **拖拽只上下动**：完整形态按 292px 宽度钳制导致水平范围极小；改为拖动时按 72px 迷你球几何钳制，整屏自由。
+5. **松手跳位置**：早期完整形态展开位置与保存的迷你锚点不一致；现在唯一锚点是迷你球，贴左/贴右吸附，展开/缩回同一容器以锚点形变。
+6. **点封面/按钮无响应、返回手势失效**：`pointerdown` 调 `setPointerCapture`/`preventDefault` 会吞 click 和边缘手势；现在只记起点、window 监听、6px 阈值、拖后 300ms 屏蔽 click。
+7. **音量变小**：Web Audio `createMediaElementSource` 接管输出；改为离线 WAV 分析后恢复原生直放（无 GainNode）。
+8. **频谱偶发消失**：`captureStream` 在 Android WebView 间歇性断流；弃用 Web Audio 实时分析后不再存在。
+9. **频谱开始有后来没有**：全局流队列在切句/预合成时累积、上限截断；改为按 utteranceId 独立队列 + 每句 `onStart` 重置节拍 + 绝对 30fps 时钟。
+10. **系统 TTS 频谱看起来怪/延迟**：①流式帧只取 800 样本却按 1024 点 Hann 窗做 FFT，频谱泄漏严重 → 改为 1024 点窗 + 800 步长重叠；②引擎提前合成后续句、全局队列累积 → 按句隔离并在 `onStart` 对齐。两条都已修复并有单测/埋点验证。
+11. **两处频谱实例抢 barsRef**：曾同时渲染 mini 叠层和隐藏的完整行各一份，隐藏实例覆盖 ref 导致可见柱不动；现在 `spectrum()` 只在封面叠层渲染一份。
+12. **进度环被裁**：原先进度环 SVG 放在封面 `overflow-hidden` 内部且向外扩 5px，被裁掉；已移到封面容器外层，尺寸 72×72。
+13. **切页时两个朗读条并存**：`ReadingSessions` 保活时必须在可见态判断上区分 `visible`；阅读页只渲染一个 `FloatingTtsBall`，非阅读页隐藏态由同一实例呈现。
+
+---
+
+## 11. 验证与测试
+
+### 11.1 自动化
+
+```bash
+npm run build
+node --test tests/*.test.mjs
+```
+
+当前 106 项全通过。相关测试覆盖：
+
+- `tests/wav-envelope.test.mjs`：
+  - WAV 固定格式解析、坏数据返回 null；
+  - 离线包络随 PCM 幅度变化、静音落回 0.12；
+  - 300Hz / 900Hz 落在预期柱子、`levelsAtTime` 越界钳制；
+  - 16bit 小端 PCM base64 解码一致性；
+  - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
+- `tests/reader-tts-toolbar.test.mjs`：
+  - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
+  - 点击球/封面调用 `onToggleSpeak`，无 `onMiniClick/pendingExpand/onBackToReader`；
+  - 拖动按迷你球几何、松手吸附并重启/保持计时；
+  - 频谱只渲染在封面叠层，加载/暂停不显示频谱；`header` 内无占位；
+  - 设置图标 `Settings2`、退出红色、完整形态宽度 164；
+  - 频谱源码无 `AudioContext/createMediaElementSource/captureStream/createGain/createAnalyser/destination`；
+  - 系统 TTS 原生桥 `onAudioAvailable` + `subscribeSystemTtsAudio` + 按句队列/启动重置/1024 窗断言。
+
+### 11.2 真机验证方法（Android，Wi-Fi ADB + WebView CDP）
+
+- 安装调试包前临时在 `MainActivity.onWebViewCreate` 加 `WebView.setWebContentsDebuggingEnabled(true)`（验证结束必须还原，不要提交）；
+- `adb forward tcp:9223 localabstract:webview_devtools_remote_<pid>` 后通过 CDP `Runtime.evaluate` 查 DOM 状态/柱高/宽度/裁切；`Input.dispatchTouchEvent` 模拟真实触摸点击/拖动；
+- 用 `adb exec-out screencap -p` 截图核对视觉布局；
+- 系统 TTS 的 PCM 回调可在原生临时记录 `onAudioAvailable` 到 `window.__bbTtsProbe`，验证回调实时性、分片大小、每句队列深度；完成后删除埋点；
+- 临时测试过的引擎/设置（例如把 Hojo 换成系统朗读）要恢复原设置并停止播放，避免影响用户。
+
+### 11.3 已实测记录（2026-12-26 ~ 2026-12-27）
+
+- 悬浮球默认贴右/左吸附、展开方向、180ms 形变、拖动松手位置记忆、切页恢复；完整形态宽度 345→316→220→188→**164** 的裁切/可见性逐代截图确认；
+- 完整形态三图标一行、设置/退出在注释上方、文字贴封面侧左对齐（右锚定镜像右对齐）已截图确认；
+- 系统 TTS（本机默认引擎）通过 `onAudioAvailable` 拿到实时 PCM：45 次采样中 28 次有效、28 种不同柱形；修复按句对齐后每句队列 20–28 帧稳定并在句尾排空；
+- 本地/MiMo：真机 PCM/离线包络柱高 0.35–0.89 变化，播放期间无 AudioContext，音量与原生直放一致；
+- 系统朗读期间切页/非阅读页原地暂停、暂停 3.8 秒仍常驻完整面板、点封面恢复直接回 mini 均已 CDP 实测。
+
+---
+
+## 12. 已知边界与后续改进
+
+1. **系统 TTS 引擎依赖**：`onAudioAvailable` 是公共 API，但需要系统 TTS 引擎实现；不回调的引擎只显示进度环/封面，不显示频谱；Android < 8.0 无此回调。
+2. **采样率假设**：当前按本机引擎实测 24kHz 处理流式 PCM；其它引擎若为 16k/44.1k/48k，频段/节奏可能有偏差。后续可在原生检测引擎 AudioTrack 采样率或由 JS 根据回调样本速率自适应，并随事件下发 `sampleRate`。
+3. **引擎预合成提前量**：当前在 `onStart` 从第一帧按墙钟 30fps 释放，延迟由 `onStart` 到 React 渲染的一帧左右 + 首次 chunk 到达决定；如果某些引擎 `onStart` 与首帧输出偏差较大，可按 `onRangeStart` 做进一步校准。
+4. **系统 TTS 长句内存**：单句队列上限 1800 帧（约 60s）；极端超长句可能截断旧帧；可按需调大或改环形缓冲。
+5. **本地/MiMo 换引擎**：只识别 `data:audio/wav`（当前后端全部输出此格式）；若后端改为 mp3/ogg/非 16bit，需要扩展解析器或退回隐藏频谱（不影响播放）。
+6. **无障碍**：完整形态封面/设置/退出的 aria-label、role 已按语义设置；可继续补充语音播报状态（当前状态主要靠视觉图标/封面叠层）。
+7. **旧代码清理**：`ReaderTools.tsx` 是阅读选词工具条，与朗读无关；不要把它和朗读控件混在一起改。`FloatingTtsBall.tsx` 中旧 `statusTitle`/大播放按钮已移除，勿重新引入状态文案。
+
+---
+
+## 13. 相关提交
+
+| 提交 | 内容 |
+|---|---|
+| `1219189` | 初版：移除阅读页朗读悬浮条，单一悬浮球，mini/full、位置记忆、真实频谱 |
+| `7576d43` / `89cae4f` | 环形声波曲线尝试（后因不直观被横向柱状取代）+ 忙碌圈 |
+| `c8c2054` | Web Audio 稳定链路尝试（后续被离线 WAV 方案替代） |
+| `cab0b9e` | 频谱改为离线解析原生 WAV PCM，朗读恢复原生直放 |
+| `f3b12f3` | 修复完整形态文字被裁（临时加宽） |
+| `4a0fb34` | 频谱只保留 mini，完整形态 3 秒自动收起 |
+| `68d8807` | 展开态封面内也显示频谱并收窄完整形态 |
+| `9303064` | 点球切换暂停；暂停常驻完整面板；起播 3 秒→mini；恢复直接回 mini |
+| `5009416` / `b81df47` | 设置/退出图标排布迭代；最终标准 `Settings2` + 红色退出 + 注释贴封面左对齐，宽度 164 |
+| `17ad2fc` | 系统 TTS 通过 `onAudioAvailable` 实时 PCM 驱动频谱 |
+| `191f525` | 系统 TTS 流式频谱改用与本地一致的 1024 点重叠窗（修频谱怪） |
+| `effc0de` | 系统 TTS 按句隔离队列 + `onStart` 重置节拍（修频谱延迟） |
