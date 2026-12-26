@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
 import { BookCover } from "./BookCover";
-import { buildWavePath, useAudioSpectrum } from "@/lib/useAudioSpectrum";
+import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
   BALL_MARGIN, BALL_SIZE,
@@ -62,8 +62,8 @@ export function FloatingTtsBall({
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
-  const waveRef = useRef<SVGPathElement>(null);
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, waveRef);
+  const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
 
   const viewport = (): ToolbarViewport => {
     let bottomInset = 26;
@@ -227,6 +227,13 @@ export function FloatingTtsBall({
   const headX = 36 + miniR * Math.cos(headAngle);
   const headY = 36 + miniR * Math.sin(headAngle);
 
+  // 只挂在当前可见形态中：同一 barsRef 不能同时被迷你层和完整控件行占用
+  const spectrum = () => spectrumEnabled ? <div className="tts-spectrum" aria-hidden="true">
+    {Array.from({ length: SPECTRUM_BARS }, (_, i) => (
+      <span key={i} ref={el => { barsRef.current[i] = el; }} className="tts-spectrum-bar" />
+    ))}
+  </div> : null;
+
   const vp = viewport();
   const showFull = mode === "full" && !drag;
   const side = ballSide(effectivePos, vp);
@@ -276,17 +283,17 @@ export function FloatingTtsBall({
         {!showFull && ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/40">
           <Pause className="h-4 w-4 text-white" />
         </div>}
+        {!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
+          {spectrum()}
+        </div>}
       </div>
-      {/* 内圈章节进度弧 + 外圈真实声波曲线（封面外，不被 overflow-hidden 裁切） */}
+      {/* 封面外圈章节进度弧（不被 overflow-hidden 裁切） */}
       <svg aria-hidden="true" viewBox="0 0 72 72"
         className="pointer-events-none absolute -inset-[14px] h-[72px] w-[72px] -rotate-90">
         <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2.5" />
         <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2.5"
           strokeLinecap="round" strokeDasharray={miniC} strokeDashoffset={miniC * (1 - ringPct / 100)} />
         {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="2" fill="var(--ux-accent)" />}
-        {spectrumEnabled && <path ref={waveRef} fill="none" stroke="var(--ux-accent)" strokeWidth="2"
-          strokeLinecap="round" opacity={ttsPhase === "playing" ? 0.95 : 0.25}
-          d={buildWavePath([])} />}
       </svg>
     </div>
     {/* 完整形态控件：同一容器内淡入淡出，缩回时向迷你球收拢 */}
@@ -295,6 +302,7 @@ export function FloatingTtsBall({
       isRight && "flex-row-reverse",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
+      {showFull && spectrum()}
       <div className="min-w-0 flex-1">
         <p className="truncate text-[12px] font-semibold leading-tight text-[var(--ux-ink)]">{statusTitle}</p>
         <p className="mt-0.5 truncate text-[10.5px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>

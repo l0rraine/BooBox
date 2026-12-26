@@ -355,6 +355,28 @@ button {
 }
 
 
+/* 朗读悬浮球真实音频频谱柱（幅值由 Web Audio AnalyserNode 直接写入 transform） */
+.tts-spectrum {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2.5px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.tts-spectrum-bar {
+  width: 3px;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ux-accent);
+  transform-origin: bottom;
+  transform: scaleY(0.12);
+  will-change: transform;
+}
+.tts-spectrum-dark .tts-spectrum-bar {
+  background: #fff;
+}
+
 /* ---------- 纸张、书边与书脊 ---------- */
 .reader-paper-surface {
   position: absolute;

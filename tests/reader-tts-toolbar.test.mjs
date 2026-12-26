@@ -5,7 +5,7 @@ import {
   BALL_KEY, BALL_MARGIN, BALL_SIZE,
   ballSide, clampBallPosition, defaultBallPosition, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
-import { buildWavePath, SPECTRUM_BARS } from "../src/lib/useAudioSpectrum.ts";
+import { SPECTRUM_BARS } from "../src/lib/useAudioSpectrum.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -56,16 +56,8 @@ test("拖动时以迷你球钳制，水平全屏自由", () => {
   });
 });
 
-test("声波曲线随幅值变化且闭合平滑", () => {
-  const flat = buildWavePath(new Array(SPECTRUM_BARS).fill(0));
-  const loud = buildWavePath(new Array(SPECTRUM_BARS).fill(1));
-  assert.match(flat, /^M [\d.-]+ [\d.-]+ Q /);
-  assert.ok(flat.endsWith(" Z"));
-  assert.notEqual(flat, loud);
-  assert.equal((loud.match(/ Q /g) ?? []).length, 12);
-});
-
-test("内圈进度弧 + 外圈声波曲线、边缘吸附、2 秒收起与恢复开关", () => {
+test("恢复横向柱状频谱：单实例、旁路取样、镜像按钮与进度环", () => {
+  assert.equal(SPECTRUM_BARS, 6);
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
@@ -77,21 +69,28 @@ test("内圈进度弧 + 外圈声波曲线、边缘吸附、2 秒收起与恢复
   assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, 2000\)/);
   assert.doesNotMatch(ball, /\.setPointerCapture\(/);
   assert.doesNotMatch(ball, /BOTTOM_SNAP_ZONE|dockPositionFromDrag|isBottomZone/);
-  // 进度弧与声波曲线在同一个 SVG 内、置于封面裁切容器之外
+  // 进度弧保留，声波曲线已移除
   assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
-  assert.match(ball, /viewBox="0 0 72 72"/);
-  assert.match(ball, /<path ref=\{waveRef\}[\s\S]*d=\{buildWavePath\(\[\]\)\}/);
+  assert.doesNotMatch(ball, /buildWavePath|waveRef/);
+  // 横向柱状频谱：同一 barsRef 只挂在当前可见形态
+  assert.match(ball, /<span key=\{i\} ref=\{el => \{ barsRef\.current\[i\] = el; \}\} className="tts-spectrum-bar" \/>/);
+  assert.match(ball, /\{!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark/);
+  assert.match(ball, /\{showFull && spectrum\(\)\}/);
   // 加载时大忙碌圈 + 圈内时间
   assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);
   assert.match(ball, /<span className="text-\[10px\] font-semibold tabular-nums text-white">\{busySec\}s<\/span>/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
-  assert.match(spectrum, /captureStream\?: \(\) => MediaStream/);
-  assert.match(spectrum, /createMediaStreamSource/);
-  assert.doesNotMatch(spectrum, /\.createMediaElementSource\(/);
-  assert.doesNotMatch(spectrum, /analyser\.connect\(ctx\.destination\)/);
+  assert.match(spectrum, /ctx\.createMediaElementSource\(audio\)/);
+  assert.match(spectrum, /ctx\.createGain\(\)/);
+  assert.match(spectrum, /analyser\.connect\(gain\)/);
   assert.match(spectrum, /getByteFrequencyData/);
-  assert.match(spectrum, /setEnabled\(true\);/); // 重试成功后恢复开关
+  assert.match(spectrum, /barsRef\.current/i);
+  assert.match(spectrum, /setEnabled\(true\);/);
+
+  const css = read("src/index.css");
+  assert.match(css, /\.tts-spectrum-bar \{[\s\S]*transform-origin: bottom;/);
+  assert.match(css, /\.tts-spectrum-dark \.tts-spectrum-bar/);
 
   const reader = read("src/pages/Reader.tsx");
   assert.equal((reader.match(/<FloatingTtsBall/g) ?? []).length, 1);
