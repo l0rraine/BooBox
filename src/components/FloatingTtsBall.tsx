@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, Pause, Play, X } from "lucide-react";
+import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
 import { BookCover } from "./BookCover";
 import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
@@ -22,21 +22,10 @@ type DragSession = {
 };
 
 /** 完整形态：封面/开始、设置、退出三个图标一行，设置与退出在注释文字上方 */
-const FULL_WIDTH = 188;
+const FULL_WIDTH = 164;
 const FULL_HEIGHT = 72;
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
-
-/** 原生 2:1 横向滑块图标，保持圆形滑钮不变形 */
-function LongSettingsIcon() {
-  return <svg aria-hidden="true" viewBox="0 0 48 24" className="h-[22px] w-[44px]"
-    fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-    <path d="M2 5h9M19 5h27M2 12h26M36 12h10M2 19h15M25 19h21" />
-    <circle cx="15" cy="5" r="3.2" />
-    <circle cx="32" cy="12" r="3.2" />
-    <circle cx="21" cy="19" r="3.2" />
-  </svg>;
-}
 
 export type FloatingTtsBallProps = {
   visible: boolean;
@@ -324,17 +313,17 @@ export function FloatingTtsBall({
       "flex h-[72px] min-w-0 flex-1 flex-col items-center justify-start pt-[18px] transition-opacity duration-150",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      <div className={cn("flex items-center justify-center gap-2", isRight && "flex-row-reverse")}>
+      <div className={cn("flex w-full items-center gap-1.5", isRight ? "flex-row-reverse pr-0.5" : "pl-0.5")}>
         <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
-          className="flex h-7 w-[46px] shrink-0 items-center justify-center text-[var(--ux-ink-2)] transition-colors hover:text-[var(--ux-ink)] active:scale-95">
-          <LongSettingsIcon />
+          className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
+          <Settings2 className="h-[18px] w-[18px]" />
         </button>
         <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
           className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-danger)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.12)] active:scale-95">
           <X className="h-[18px] w-[18px]" />
         </button>
       </div>
-      <p className="mt-1 w-full truncate text-center text-[9px] leading-[11px] text-[var(--ux-ink-3)]">{engineLabel} · {speedLabel}</p>
+      <p className={cn("mt-1 w-full truncate text-[9px] leading-[11px] text-[var(--ux-ink-3)]", isRight ? "pr-0.5 text-right" : "pl-0.5 text-left")}>{engineLabel} · {speedLabel}</p>
     </div>
   </div>, document.body);
 }
