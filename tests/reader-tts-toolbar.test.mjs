@@ -61,16 +61,24 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态不再为频谱预留宽度：宽度收窄到 316，仍保证状态两行可读
-  assert.match(ball, /const FULL_WIDTH = 316;/);
+  // 完整形态只剩设置胶囊、引擎行与停止按钮：宽度收窄到 220
+  assert.match(ball, /const FULL_WIDTH = 220;/);
   assert.match(ball, /flex min-w-0 flex-1 items-center gap-1\.5 pr-1 transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   assert.match(ball, /const fullLeft = isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left/);
   assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
-  assert.match(ball, /if \(mode === "full"\) expand\(\); else collapse\(\);/);
+  assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
   assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
+  // 起播完整形态 3 秒；暂停时常驻展开；从暂停恢复直接回 mini；切页暂停仍保留完整面板
+  assert.match(ball, /useEffect\(\(\) => \{\s*openFull\(true\);/);
+  assert.match(ball, /if \(ttsPhase === "paused"\) \{\s*openFull\(false\);\s*return;\s*\}\s*if \(prev === "paused"\) collapse\(\);/);
+  assert.match(ball, /if \(ttsPhase === "paused"\) openFull\(false\);\s*else collapse\(\);/);
+  // 点击球/封面切换暂停与继续；去掉旧的展开/跳回阅读回调
+  assert.match(ball, /onClick=\{showFull \? undefined : guardClick\(onToggleSpeak\)\}/);
+  assert.match(ball, /onClick=\{showFull \? guardClick\(onToggleSpeak\) : undefined\}/);
+  assert.doesNotMatch(ball, /onMiniClick|pendingExpand|onBackToReader/);
   assert.doesNotMatch(ball, /\.setPointerCapture\(/);
   assert.doesNotMatch(ball, /BOTTOM_SNAP_ZONE|dockPositionFromDrag|isBottomZone/);
   // 进度弧保留，声波曲线已移除
@@ -83,9 +91,20 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.equal((ball.match(/\{spectrum\(\)\}/g) ?? []).length, 1);
   // 完整形态控件行不渲染频谱，也不为频谱留占位
   assert.doesNotMatch(ball, /\{showFull && spectrum\(\)\}/);
-  // 加载时大忙碌圈 + 圈内时间
+  // 加载时封面内大忙碌圈 + 圈内时间（mini/完整形态都显示）
   assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);
   assert.match(ball, /<span className="text-\[10px\] font-semibold tabular-nums text-white">\{busySec\}s<\/span>/);
+  assert.doesNotMatch(ball, /!showFull && ttsPhase === "buffering"/);
+  // 暂停时封面内显示开始按钮；完整形态不再有状态文案，也没有大播放按钮
+  assert.match(ball, /\{ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black\/50">/);
+  assert.doesNotMatch(ball, /!showFull && ttsPhase === "paused"/);
+  assert.doesNotMatch(ball, /statusTitle|正在朗读|已暂停|正在准备语音/);
+  assert.doesNotMatch(ball, /viewBox="0 0 46 46"|ringR|ringOffset/);
+  // 设置按钮横向拉长成胶囊放在引擎行上方，引擎与倍速 10px 靠下居中
+  assert.match(ball, /flex h-7 w-full items-center justify-center rounded-full border border-\[var\(--ux-line\)\] bg-\[rgb\(var\(--ux-ink-rgb\)\/0\.08\)\]/);
+  assert.match(ball, /<Settings2 className="h-\[15px\] w-\[15px\]" \/>/);
+  assert.match(ball, /flex h-\[60px\] min-w-0 flex-1 flex-col items-center justify-between/);
+  assert.match(ball, /text-center text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-2\)\]">\{engineLabel\} · \{speedLabel\}<\/p>/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   // 不创建任何 Web Audio 输出节点，朗读始终由原生 <audio> 直接播放
@@ -102,6 +121,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const reader = read("src/pages/Reader.tsx");
   assert.equal((reader.match(/<FloatingTtsBall/g) ?? []).length, 1);
   assert.match(reader, /audioElement=\{playerRef\.current\?\.audioElement \?\? null\}/);
+  assert.doesNotMatch(reader, /onBackToReader/);
   assert.match(reader, /setTtsOn\(true\);[\s\S]{0,120}setBarsVisible\(false\);\s*setMoreOpen\(false\);/);
   assert.match(read("src/lib/tts.ts"), /readonly audioElement: HTMLAudioElement \| null/);
   assert.match(read("src/lib/systemTts.ts"), /readonly audioElement: HTMLAudioElement \| null = null/);

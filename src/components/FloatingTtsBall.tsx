@@ -21,11 +21,8 @@ type DragSession = {
   moved: boolean;
 };
 
-/** 非阅读页点击 mini 后，待回到阅读页再展开完整形态 */
-let pendingExpand = false;
-
-/** 完整形态只容纳封面、状态文案与三个按钮；频谱在封面圆内显示，不占控件行宽度 */
-const FULL_WIDTH = 316;
+/** 完整形态只保留设置胶囊、引擎倍速与停止按钮；频谱在封面圆内显示 */
+const FULL_WIDTH = 220;
 const FULL_HEIGHT = 72;
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
@@ -45,7 +42,6 @@ export type FloatingTtsBallProps = {
   onToggleSpeak: () => void;
   onStopSpeak: () => void;
   onOpenTtsSetup: () => void;
-  onBackToReader: () => void;
 };
 
 /**
@@ -55,7 +51,7 @@ export type FloatingTtsBallProps = {
 export function FloatingTtsBall({
   visible, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
   ttsPhase, audioElement, engineLabel, speedLabel,
-  onToggleSpeak, onStopSpeak, onOpenTtsSetup, onBackToReader,
+  onToggleSpeak, onStopSpeak, onOpenTtsSetup,
 }: FloatingTtsBallProps) {
   const [mode, setMode] = useState<"mini" | "full">("full");
   const [pos, setPos] = useState<BallPosition | null>(null);
@@ -65,6 +61,7 @@ export function FloatingTtsBall({
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
+  const prevPhase = useRef(ttsPhase);
   const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
   const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
 
@@ -89,37 +86,50 @@ export function FloatingTtsBall({
 
   const effectivePos = pos ?? loadBallPosition(viewport(), BALL_SIZE, BALL_SIZE);
 
-  function collapse() {
+  function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = null;
+  }
+  function collapse() {
+    clearTimer();
     setMode("mini");
   }
-  function expand() {
+  /** autoCollapse=true 时 3 秒后自动缩回 mini；false 时常驻完整形态（暂停态） */
+  function openFull(autoCollapse: boolean) {
+    clearTimer();
     setMode("full");
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      setMode("mini");
-    }, AUTO_COLLAPSE_MS);
+    if (autoCollapse) {
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setMode("mini");
+      }, AUTO_COLLAPSE_MS);
+    }
   }
 
-  // 首次挂载（点击朗读）即展开完整形态并启动 2s 倒计时
+  // 首次挂载（点击朗读）即展开完整形态，3 秒后自动缩回 mini
   useEffect(() => {
-    expand();
-    return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    };
+    openFull(true);
+    return clearTimer;
   }, []);
 
-  // 切页：离开阅读页强制 mini；回到阅读页若带展开标记则展开，否则 mini
+  // 暂停时常驻完整形态；从暂停恢复播放后直接回到 mini 频谱
+  useEffect(() => {
+    const prev = prevPhase.current;
+    prevPhase.current = ttsPhase;
+    if (ttsPhase === "paused") {
+      openFull(false);
+      return;
+    }
+    if (prev === "paused") collapse();
+  }, [ttsPhase]);
+
+  // 切页：暂停中的完整面板继续保留；其余状态回到 mini
   useEffect(() => {
     if (prevVisible.current === visible) return;
     prevVisible.current = visible;
-    if (!visible) { collapse(); return; }
-    if (pendingExpand) { pendingExpand = false; expand(); }
+    if (ttsPhase === "paused") openFull(false);
     else collapse();
-  }, [visible]);
+  }, [visible, ttsPhase]);
 
   // 加载等待秒数（组件内自计，非阅读页也能显示）
   useEffect(() => {
@@ -186,8 +196,9 @@ export function FloatingTtsBall({
       const next = snapBallToEdge(dragPoint(e, session), viewport(), BALL_SIZE, BALL_SIZE);
       saveBallPosition(next);
       setPos(next);
-      // 拖动前是完整形态，则在新边缘重新展开并重启 2s 计时；否则停在迷你
-      if (mode === "full") expand(); else collapse();
+      // 拖动前是完整形态：暂停态保持常驻，播放态重启 3s 计时；否则停在迷你
+      if (mode === "full") openFull(ttsPhase !== "paused");
+      else collapse();
     };
     const onCancel = (e: PointerEvent) => {
       if (dragRef.current?.pointerId !== e.pointerId) return;
@@ -202,28 +213,14 @@ export function FloatingTtsBall({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
     };
-  }, [mode, visible, hostPathname]);
+  }, [mode, ttsPhase, visible, hostPathname]);
 
   function guardClick(fn: () => void) {
     return () => { if (performance.now() >= suppressClickUntil.current) fn(); };
   }
 
-  function onMiniClick() {
-    if (performance.now() < suppressClickUntil.current) return;
-    if (visible) expand();
-    else { pendingExpand = true; onBackToReader(); }
-  }
-
-  const statusTitle = ttsPhase === "paused"
-    ? "已暂停"
-    : ttsPhase === "buffering"
-      ? busySec > 0 ? `正在准备语音 ${busySec}s` : "正在准备语音"
-      : "正在朗读";
   const toggleLabel = ttsPhase === "paused" || ttsPhase === "idle" ? "继续朗读" : "暂停朗读";
-  const ringR = 20;
-  const ringC = 2 * Math.PI * ringR;
   const ringPct = Math.max(0, Math.min(100, chapterPct));
-  const ringOffset = ringC * (1 - ringPct / 100);
   const miniR = 26;
   const miniC = 2 * Math.PI * miniR;
   const headAngle = (ringPct / 100) * 2 * Math.PI;
@@ -258,11 +255,11 @@ export function FloatingTtsBall({
   return createPortal(<div
     role={showFull ? "region" : "button"}
     tabIndex={showFull ? -1 : 0}
-    aria-label={showFull ? `正在朗读 ${bookName}` : `朗读工具条 · ${bookName}`}
-    title={showFull ? "拖动移动位置" : visible ? "点击展开完整形态 · 拖动移动" : "点击回到阅读并展开 · 拖动移动"}
+    aria-label={showFull ? `朗读控制 · ${bookName}` : `${toggleLabel} · ${bookName}`}
+    title={showFull ? "拖动移动位置" : `点击${toggleLabel} · 拖动移动`}
     onPointerDown={beginDrag}
-    onClick={showFull ? undefined : guardClick(onMiniClick)}
-    onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); onMiniClick(); } }}
+    onClick={showFull ? undefined : guardClick(onToggleSpeak)}
+    onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); guardClick(onToggleSpeak)(); } }}
     style={{
       ...box,
       transition: drag ? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease",
@@ -274,17 +271,29 @@ export function FloatingTtsBall({
     )}
   >
     {/* 封面始终位于锚点那一端：展开/缩回时位置不变 */}
-    <div className="relative m-[14px] h-11 w-11 shrink-0">
+    <div
+      className="relative m-[14px] h-11 w-11 shrink-0"
+      onClick={showFull ? guardClick(onToggleSpeak) : undefined}
+      role={showFull ? "button" : undefined}
+      tabIndex={showFull ? 0 : undefined}
+      aria-label={showFull ? toggleLabel : undefined}
+      title={showFull ? toggleLabel : undefined}
+      onKeyDown={showFull ? e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); guardClick(onToggleSpeak)(); }
+      } : undefined}
+    >
       <div className="h-full w-full overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)]">
         <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
-        {!showFull && ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
+        {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
           <div className="relative grid h-8 w-8 place-items-center">
             <Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white/90" strokeWidth={1.5} />
             <span className="text-[10px] font-semibold tabular-nums text-white">{busySec}s</span>
           </div>
         </div>}
-        {!showFull && ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/40">
-          <Pause className="h-4 w-4 text-white" />
+        {ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/50">
+          <span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--ux-accent)] text-white shadow-sm">
+            <Play className="h-4 w-4 translate-x-[1px]" />
+          </span>
         </div>}
         {ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
           {spectrum()}
@@ -305,29 +314,13 @@ export function FloatingTtsBall({
       isRight && "flex-row-reverse",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-[12px] font-semibold leading-tight text-[var(--ux-ink)]">{statusTitle}</p>
-        <p className="mt-0.5 truncate text-[10.5px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>
+      <div className="flex h-[60px] min-w-0 flex-1 flex-col items-center justify-between">
+        <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
+          className="flex h-7 w-full items-center justify-center rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-ink-rgb)/0.08)] text-[var(--ux-ink-2)] transition-colors hover:bg-[rgb(var(--ux-ink-rgb)/0.14)] hover:text-[var(--ux-ink)] active:scale-95">
+          <Settings2 className="h-[15px] w-[15px]" />
+        </button>
+        <p className="w-full truncate text-center text-[9px] leading-[11px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>
       </div>
-      <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
-        className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
-        <Settings2 className="h-[17px] w-[17px]" />
-      </button>
-      <button type="button" onClick={guardClick(onToggleSpeak)} aria-label={toggleLabel} title={toggleLabel}
-        className="relative grid h-11 w-11 shrink-0 place-items-center rounded-full transition-colors hover:bg-[var(--ux-surface-2)] active:scale-95">
-        <svg aria-hidden="true" viewBox="0 0 46 46"
-          className={cn("pointer-events-none absolute inset-0 h-full w-full -rotate-90", ttsPhase === "buffering" && "animate-spin")}>
-          <circle cx="23" cy="23" r={ringR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2.5" />
-          <circle cx="23" cy="23" r={ringR} fill="none" stroke="var(--ux-accent)" strokeWidth="2.5"
-            strokeLinecap="round" strokeDasharray={ringC}
-            strokeDashoffset={ttsPhase === "buffering" ? ringC * 0.72 : ringOffset} />
-        </svg>
-        {ttsPhase === "paused" || ttsPhase === "idle" ? (
-          <Play className="relative h-[18px] w-[18px] translate-x-[1px] text-[var(--ux-accent)]" />
-        ) : (
-          <Pause className="relative h-[18px] w-[18px] text-[var(--ux-accent)]" />
-        )}
-      </button>
       <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
         className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
         <X className="h-[18px] w-[18px]" />

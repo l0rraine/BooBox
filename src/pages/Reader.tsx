@@ -2004,7 +2004,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           onToggleSpeak={toggleSpeak}
           onStopSpeak={stopSpeak}
           onOpenTtsSetup={() => setTtsSetupOpen(true)}
-          onBackToReader={() => navigate(`/read/${bookId}`)}
         />
       )}
     </div>
