@@ -5,7 +5,7 @@ import {
   BALL_KEY, BALL_MARGIN, BALL_SIZE,
   ballSide, clampBallPosition, defaultBallPosition, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
-import { SPECTRUM_BARS } from "../src/lib/useAudioSpectrum.ts";
+import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -56,7 +56,7 @@ test("拖动时以迷你球钳制，水平全屏自由", () => {
   });
 });
 
-test("恢复横向柱状频谱：单实例、旁路取样、镜像按钮与进度环", () => {
+test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与进度环", () => {
   assert.equal(SPECTRUM_BARS, 6);
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
@@ -81,12 +81,12 @@ test("恢复横向柱状频谱：单实例、旁路取样、镜像按钮与进�
   assert.match(ball, /<span className="text-\[10px\] font-semibold tabular-nums text-white">\{busySec\}s<\/span>/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
-  assert.match(spectrum, /ctx\.createMediaElementSource\(audio\)/);
-  assert.match(spectrum, /ctx\.createGain\(\)/);
-  assert.match(spectrum, /analyser\.connect\(gain\)/);
-  assert.match(spectrum, /getByteFrequencyData/);
+  // 不创建任何 Web Audio 输出节点，朗读始终由原生 <audio> 直接播放
+  assert.doesNotMatch(spectrum, /new (window\.)?AudioContext|webkitAudioContext|createMediaElementSource|captureStream|createAnalyser|createGain|destination/);
+  assert.doesNotMatch(spectrum, /__bbRigDebug|__bbEnvelopeDebug/);
+  assert.match(spectrum, /analyzeWavDataUrl/);
+  assert.match(spectrum, /levelsAtTime\(envelope, audio\.currentTime\)/);
   assert.match(spectrum, /barsRef\.current/i);
-  assert.match(spectrum, /setEnabled\(true\);/);
 
   const css = read("src/index.css");
   assert.match(css, /\.tts-spectrum-bar \{[\s\S]*transform-origin: bottom;/);

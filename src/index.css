@@ -355,7 +355,7 @@ button {
 }
 
 
-/* 朗读悬浮球真实音频频谱柱（幅值由 Web Audio AnalyserNode 直接写入 transform） */
+/* 朗读悬浮球频谱柱（离线解析 WAV PCM 得到柱高，原生 audio.currentTime 取帧写入 transform） */
 .tts-spectrum {
   display: flex;
   align-items: flex-end;

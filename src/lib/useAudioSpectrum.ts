@@ -1,49 +1,15 @@
 import { useEffect, useState, type RefObject } from "react";
 import type { PlayerState } from "./tts";
+import { analyzeWavDataUrl, levelsAtTime, SPECTRUM_BARS, type Envelope } from "./wavEnvelope";
 
-/** 频谱柱数量与频段（fftSize=256 → 128 个频点） */
-export const SPECTRUM_BARS = 6;
-const BANDS: [number, number][] = [
-  [2, 6], [6, 12], [12, 22], [22, 36], [36, 56], [56, 84],
-];
-const LEVEL_GAIN = 1.2;
-
-type Rig = { ctx: AudioContext; analyser: AnalyserNode; data: Uint8Array<ArrayBuffer> };
-/** 每个 HTMLAudioElement 的旁路取样链复用一次 */
-const rigs = new WeakMap<HTMLAudioElement, Rig>();
-
-function ensureRig(audio: HTMLAudioElement): Rig | null {
-  try {
-    const hit = rigs.get(audio);
-    if (hit) return hit;
-    const Ctor = window.AudioContext ?? (window as unknown as {
-      webkitAudioContext?: typeof AudioContext;
-    }).webkitAudioContext;
-    if (!Ctor) return null;
-    const ctx = new Ctor();
-    const source = ctx.createMediaElementSource(audio);
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.72;
-    // Android WebView 上 captureStream 会间歇性静音；改用稳定的 MediaElementSource，
-    // 并以 GainNode 补偿 Web Audio 输出相对直接播放偏轻的音量。
-    const gain = ctx.createGain();
-    gain.gain.value = 1.35;
-    source.connect(analyser);
-    analyser.connect(gain);
-    gain.connect(ctx.destination);
-    const rig: Rig = { ctx, analyser, data: new Uint8Array(analyser.frequencyBinCount) };
-    (window as unknown as { __bbRigDebug?: Rig }).__bbRigDebug = rig;
-    rigs.set(audio, rig);
-    return rig;
-  } catch {
-    return null;
-  }
-}
+export { SPECTRUM_BARS } from "./wavEnvelope";
+const FLOOR = 0.12;
 
 /**
- * 真实音频频谱驱动：直接改柱子 DOM 的 transform，不进 React state。
- * 系统 TTS（audio === null）或旁路取样失败时不渲染频谱柱。
+ * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。
+ * 直接离线解析当前片段 WAV 的 PCM 得到每帧频段强度，播放时按原生 audio.currentTime
+ * 取帧写入柱子 transform。音量路径与加入频谱前完全一致。
+ * 系统 TTS（audio === null）或解析失败时不渲染频谱柱。
  */
 export function useAudioSpectrum(
   audio: HTMLAudioElement | null,
@@ -56,62 +22,56 @@ export function useAudioSpectrum(
     if (!audio) { setEnabled(false); return; }
     let raf = 0;
     let last = 0;
-    let retry = 0;
+    let token = 0;
+    let cancelled = false;
+    let analyzedSrc = "";
+    let envelope: Envelope | null = null;
     const paint = (v: number) => {
       for (const el of barsRef.current ?? []) {
         if (el) el.style.transform = `scaleY(${v})`;
       }
     };
-    let rig = ensureRig(audio);
-    const resume = () => {
-      if (rig?.ctx.state === "suspended") void rig.ctx.resume().catch(() => {});
+    const analyze = (src: string) => {
+      if (src === analyzedSrc) return;
+      analyzedSrc = src;
+      const mine = ++token;
+      if (!src.startsWith("data:audio/wav")) {
+        envelope = null;
+        if (!cancelled && mine === token) setEnabled(false);
+        return;
+      }
+      // 解析放到下一个宏任务，避免阻塞切换片段的播放启动
+      window.setTimeout(() => {
+        if (cancelled || mine !== token) return;
+        const result = analyzeWavDataUrl(src);
+        if (cancelled || mine !== token) return;
+        envelope = result;
+        setEnabled(result !== null);
+        if (!result) paint(FLOOR);
+      }, 0);
     };
-    const start = (active: Rig) => {
-      const tick = (now: number) => {
-        raf = requestAnimationFrame(tick);
-        if (now - last < 33) return; // ~30fps
-        last = now;
-        if (phase !== "playing" || document.hidden || active.ctx.state !== "running") {
-          paint(0.12);
-          return;
-        }
-        active.analyser.getByteFrequencyData(active.data);
-        for (let i = 0; i < SPECTRUM_BARS; i++) {
-          const [from, to] = BANDS[i];
-          let sum = 0;
-          for (let j = from; j < to; j++) sum += active.data[j];
-          const level = Math.max(0.12, Math.min(1, (sum / (to - from) / 255) * LEVEL_GAIN));
-          const el = barsRef.current?.[i];
-          if (el) el.style.transform = `scaleY(${level})`;
-        }
-      };
-      resume();
-      document.addEventListener("visibilitychange", resume);
-      window.addEventListener("focus", resume);
+    const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
+      if (now - last < 33) return; // ~30fps
+      last = now;
+      const src = audio.src;
+      if (src !== analyzedSrc) analyze(src);
+      if (phase !== "playing" || document.hidden || !envelope || src !== analyzedSrc) {
+        paint(FLOOR);
+        return;
+      }
+      const levels = levelsAtTime(envelope, audio.currentTime);
+      if (!levels) { paint(FLOOR); return; }
+      for (let i = 0; i < SPECTRUM_BARS; i++) {
+        const el = barsRef.current?.[i];
+        if (el) el.style.transform = `scaleY(${levels[i] ?? FLOOR})`;
+      }
     };
-    if (!rig) {
-      setEnabled(false);
-      // captureStream 在音频元素尚未就绪时可能抛错，短间隔重试直到成功
-      retry = window.setInterval(() => {
-        const next = ensureRig(audio);
-        if (!next) return;
-        window.clearInterval(retry);
-        retry = 0;
-        rig = next;
-        setEnabled(true);
-        start(next);
-      }, 500);
-    } else {
-      setEnabled(true);
-      start(rig);
-    }
+    raf = requestAnimationFrame(tick);
     return () => {
+      cancelled = true;
       cancelAnimationFrame(raf);
-      if (retry) window.clearInterval(retry);
-      document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("focus", resume);
-      paint(0.12);
+      paint(FLOOR);
     };
   }, [audio, phase, barsRef]);
 
