@@ -1,6 +1,6 @@
 # 番茄小说（fanqienovel）专项说明
 
-更新日期：2026-12-23
+更新日期：2026-12-26
 
 本文记录三件事：栖页目前如何处理番茄网页书源；[fanqie-api-collection](https://github.com/Maicy0609/fanqie-api-collection) 这个第三方项目的定位和可用性；以及接入番茄时已经踩过、容易再踩的坑。本文是工程记录，不是番茄官方协议说明，也不表示栖页已经接入该第三方服务。
 
@@ -16,6 +16,8 @@
 - 许可证为 **GPL-3.0**，属于衍生作品；使用、分发或搬运代码时需要遵守对应许可和 NOTICE。
 - README 自述有约 78 条文档路径，其中 `/api/v1/articles/{id}` 一条在上游尚未实现。
 - 它需要长期运行的独立进程和 `--data-dir`，还要保存设备池、池密钥、可选的运行时令牌和加密的 Cookie 文件。
+
+2026-12-26 再核：`master` 已到 `401f78c355`，发布版本 v0.7.0。与 v0.6.0 相比，和正文有关的关键变化在 `endpoints/content.rs`：单章 `content == "Invalid"` 的哨兵（出版书实测返回 `content="Invalid"`、`crypt_status=2`）不再送解密；`crypt_status=2` 的正文按明文直通；空 body、非 JSON、非零 code 或解密失败会回退 `full/mget`（CM DH）或 `novel` DH。栖页的 `fanqie-lite` 只保留了 `reader/full/v` 主接口，没有搬这些备用链（见第六节）。
 
 ### 2. 它的路线和栖页不同
 
@@ -228,3 +230,28 @@ Android 登录页底部同时有缩放控件（`− / 百分比 / ＋ / 适宽`�
 - 实测：Android x86_64 模拟器上的既有「番茄小说」书源打开《十日终焉》第 11、1000、1358 章，均显示全文，非试读；三条缓存去空白后的字数分别为 2321、1990、3992，与目录声明一致。移走 `fanqie_app/` 目录后重新打开已缓存的第 1358 章仍可读，确认缓存路径不依赖注册服务。
 - 同一最小内核在 Windows 宿主机上的单独测试中，全新临时目录预热 5 个设备约 12 秒；通过 `fanqie_app` 的回退还拿到了《我不是戏神》第 11、1000、1922 章，去空白字数分别为 2057、2083、6630。Android 首次打开第 11 章在 22 秒观察窗口内已显示全文；未单独量到首次预热前后的内存差，稳定后整应用（含 WebView）的 Total PSS 约 173 MiB，仅作记录。
 - 本机 x86_64 APK 已编译并跑通；aarch64 调试构建也编译成功，但没有在 ARM 真机或模拟器实跑。稳定性、上游风控和 GPL 发布义务均未解决，不能把该原型当作正式版对外分发。
+
+## 六、2026-12-26：旧设备池被 `Invalid` 哨兵软拒绝
+
+### 1. 现象与定位
+
+真机（Honor，Android 17）上打开《冷却时代，我的工厂联接绝对零度》第 752 章（itemId `7723191349746352664`）或上一章，停在“网页版仅提供试读 … App 正文回退失败：番茄 App 正文请求失败”，连续点 5 次“重新加载”仍是同一错误。网页没有改版：`__INITIAL_STATE__.reader.chapterData` 仍在，`isChapterLock=true`、`chapterWordNumber=2189`，正文只有约 200 字试读；目录也正常（756 章）。
+
+临时把 `fanqie_app.rs` 丢弃的底层错误带出来后，真实错误是 `base64: Invalid padding`。这是上游返回 `data.content = "Invalid"`（7 个 base64 字符，按标准 base64 解码会报 padding 错）后被我们直接送进 `decrypt_upstream` 的结果。同一章、同一 `itemId` 用全新设备池在 Windows 连续请求 7 次都成功（声明 2189 字）；把 Windows 新设备签好的同一请求拿到手机用 curl 重放，也返回 `code=0` 和 24KB 正文。**网络、TLS、签名都没问题，是手机持久化的旧设备被上游在业务层软拒绝了。**
+
+这与 v0.7.0 `content.rs` 新增的 `content == "Invalid"` 哨兵判别完全对上：0.7.0 收到它时不再解密，而是走 `full/mget`（CM DH）或 `novel` DH 备链。POf-L/Fanqie-novel-Downloader 的 issue 也记录过“HTTP 200 + 空 body/异常正文”是装机时注册的那台 device 被拒，重新注册设备后恢复。
+
+### 2. 本次修复
+
+- `fanqie-lite` 的 `parse_chapter_payload` 把响应分成两类：`Retryable`（响应为空/非 JSON、缺 `data`、正文为空或 `"Invalid"`、`code=110`、解密/UTF-8 失败）与 `Fatal`（其它非零 code、书不存在等）。`Fatal` 不换设备。
+- `Retryable` 时 `fetch_chapter` 调 `pool.replace_failed(device_id)` 注册新设备再试，最多换满当前池大小（5 个）后停；一轮换完仍失败，则进程内 10 分钟内不再自动换设备（冷却），避免真正的书级哨兵把每次点击都变成 5 次设备注册。
+- `crypt_status == 2` 的响应不再送 base64；对应的纯文本正文没有 `<p>`，`chapter_from_app` 的段落提取会按行拆开。
+- 不再吞掉失败原因：`fanqie_app.rs` 把安全分类的原因带进错误文案；reqwest 错误在 `fanqie-lite/src/upstream/http.rs` 里先 `without_url()`，不把设备 id/install id 等查询串带到界面或日志。
+
+对照参考仓库后没有移植 `full/mget` 的 CM DH 与 `novel` DH 回退：当前真机故障换新设备后走同一个 `reader/full/v` 就能拿全文，先把最小自愈做对。若以后出现“换了全新设备仍 Invalid”（真正的书级哨兵），再单独移植那条重链路。
+
+### 3. 验证
+
+- `fanqie-lite` 新增单测：`Invalid` 哨兵归为可重试且不进入解密、空/缺正文可重试、`crypt_status=2` 明文直通、`code=110` 可重试而 `code=101004` 为致命、坏密文可重试、正常加密响应仍解密并保留声明字数/付费标记。
+- 主仓新增纯文本段落拆分测试；`cargo test --lib` 152 passed、`fanqie-lite` 25 passed、Node 96 passed、`npm run build` 通过。
+- 修复后的 Android ARM64 包（`0.1.23-local.7`）覆盖安装并保留原设备池：第 752 章约 21 秒自动换设备后显示完整正文（声明 2189 字），第 751 章约 3 秒；force-stop 重启后第 750 章约 3 秒，另一本《大明，冒牌皇子挽天倾》第 1011 章（声明 2670 字）约 3 秒，均正常。

@@ -9,6 +9,9 @@ BooBox Android 原型使用的**裁剪版**番茄设备注册和单章正文客�
 
 - 上游：`Maicy0609/fanqie-api-collection`，版本 v0.6.0，提交
   `692fea56f1b687b2cefee2abedf572f41cae7c0b`。
+- 2026-12-26 又对照了 v0.7.0（`401f78c355`）的 `endpoints/content.rs`，补上
+  `content == "Invalid"` 哨兵、`crypt_status == 2` 明文直通和设备被业务层软拒绝时的
+  换设备自愈；没有引入 `full/mget` 或 `novel` DH 备份链。
 - 只取 `crates/fqapi-core` 中以下链路需要的代码：设备注册/设备池（`device/`）、
   请求签名（`sign/`）、基础加解密（`crypto.rs`）、时间和 JSON 小工具，以及最小
   HTTPS 传输与单章请求。
@@ -37,6 +40,13 @@ let chapter = client.fetch_chapter(book_id, item_id).await?;
 
 `fetch_chapter` 返回解密后的正文 HTML 和声明字数/付费标记。纯文本段落提取、PUA/缺失
 检查以及缓存写入由 BooBox 的 `fanqie_app` 模块负责。第一版只面向 Android 独立原型。
+
+上游有时对一台已注册设备返回 HTTP 200 + `code=0`、但 `content` 为 `"Invalid"` 或空：
+这不是密文，旧设备被拒绝时就会出现。`fetch_chapter` 把这类响应归为可重试，调用
+`DevicePool::replace_failed` 换一台新设备再试（最多换满当前池大小）；一整轮都失败后
+进入进程内 10 分钟冷却，避免真正的书级哨兵反复触发注册。`code=110` 同样可重试，
+其它非零 code（如 `101004`）是致命错误，不换设备。`crypt_status == 2` 的正文按明文使用。
+`fetch_chapter` 的错误文案保持简短分类，不带请求 URL、device id 或 install id。
 
 ## 测试
 

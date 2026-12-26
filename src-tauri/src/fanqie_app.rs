@@ -71,7 +71,7 @@ impl Manager {
         let raw = client
             .fetch_chapter(&book_id, &item_id)
             .await
-            .map_err(|_| "番茄 App 正文请求失败".to_string())?;
+            .map_err(|error| format!("番茄 App 正文请求失败：{error}"))?;
         chapter_from_app(raw, &chapter.title)
     }
 
@@ -342,7 +342,23 @@ fn extract_paragraphs(html: &str) -> Result<Vec<String>, String> {
         .filter(|paragraph| !paragraph.is_empty())
         .collect();
     if paragraphs.is_empty() {
-        return Err("App 正文里没有可读段落".to_string());
+        // crypt_status=2 responses carry plaintext without <p> wrappers.
+        // Fall back to the parsed text's own lines so those chapters remain
+        // readable instead of being rejected as empty.
+        let text = document.root_element().text().collect::<String>();
+        let lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                line.replace(['\u{200b}', '\u{feff}'], "")
+                    .trim()
+                    .to_string()
+            })
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Err("App 正文里没有可读段落".to_string());
+        }
+        return Ok(lines);
     }
     Ok(paragraphs)
 }
@@ -460,6 +476,14 @@ mod tests {
         let fetched = chapter_from_app(raw(html, Some(8)), "t").unwrap();
         assert_eq!(visible_chars(&fetched.paragraphs), 8);
         assert_eq!(fetched.paragraphs[1], "第二段！");
+    }
+
+    #[test]
+    fn plaintext_without_paragraph_tags_splits_by_line() {
+        let text = "第一段。\n第二段。\n\n第三段。";
+        let fetched = chapter_from_app(raw(text, Some(12)), "t").unwrap();
+        assert_eq!(fetched.paragraphs, vec!["第一段。", "第二段。", "第三段。"]);
+        assert_eq!(fetched.content, "第一段。\n第二段。\n第三段。");
     }
 
     #[test]

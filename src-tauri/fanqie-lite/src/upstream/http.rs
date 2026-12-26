@@ -100,7 +100,10 @@ impl HttpTransport {
         let response = builder
             .send()
             .await
-            .map_err(|e| TransportError::Network(e.to_string()))?;
+            // The request URL carries the device id / install id. Never let
+            // reqwest's default error text (which embeds it) reach a message
+            // that may be shown or logged.
+            .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -116,7 +119,7 @@ impl HttpTransport {
         let mut raw = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| TransportError::Network(e.to_string()))?;
+            let chunk = chunk.map_err(|e| TransportError::Network(e.without_url().to_string()))?;
             if let Some(limit) = body_limit {
                 if chunk.len() > limit.saturating_sub(raw.len()) {
                     return Err(TransportError::TooLarge(format!(
