@@ -20,6 +20,7 @@ import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { UnverifiedCoverMark } from "@/components/SourceStatus";
+import { Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
@@ -125,6 +126,7 @@ export function BookshelfPage() {
   const [sourcePickFor, setSourcePickFor] = useState<Book | null>(null);
   const [removeTarget, setRemoveTarget] = useState<Book | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<string | null>(null);
   const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
   const refreshMenuRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<number | null>(null);
@@ -134,6 +136,25 @@ export function BookshelfPage() {
     longPress.current = null;
   }, []);
   useEffect(() => cancelPress, [cancelPress]);
+  const longPressHandlers = useCallback((b: Book) => ({
+    onContextMenu: (e: React.MouseEvent) => {
+      e.preventDefault();
+      setActionBook(b);
+    },
+    onPointerDown: (e: React.PointerEvent) => {
+      cancelPress();
+      pressOrigin.current = { x: e.clientX, y: e.clientY };
+      longPress.current = window.setTimeout(() => setActionBook(b), 480);
+    },
+    onPointerMove: (e: React.PointerEvent) => {
+      if (longPress.current === null) return;
+      const { x, y } = pressOrigin.current;
+      if (Math.hypot(e.clientX - x, e.clientY - y) > 8) cancelPress();
+    },
+    onPointerUp: cancelPress,
+    onPointerLeave: cancelPress,
+    onPointerCancel: cancelPress,
+  }), [cancelPress]);
 
   useEffect(() => {
     if (!refreshMenuOpen) return;
@@ -356,7 +377,7 @@ export function BookshelfPage() {
     [books, visible, group, refreshBookshelf, sourcePassedById],
   );
 
-  const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget);
+  const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget || deleteGroupTarget);
 
   const rememberShelfPosition = useCallback(() => {
     const main = shelfRef.current?.closest("main");
@@ -552,7 +573,7 @@ export function BookshelfPage() {
                 }}
                 className={cn(
                   "inline-flex h-10 items-center gap-1.5 pl-3 transition-colors",
-                  refreshing ? "pr-3" : "pr-2.5",
+                  refreshing || group === ALL ? "pr-3" : "pr-2.5",
                   !refreshing && "hover:text-[var(--ux-ink)]",
                 )}
               >
@@ -563,25 +584,27 @@ export function BookshelfPage() {
                   </span>
                 )}
               </button>
-              <button
-                type="button"
-                aria-label="选择更新范围"
-                title="选择更新范围"
-                aria-haspopup="menu"
-                aria-expanded={refreshMenuOpen}
-                disabled={refreshing}
-                onClick={() => setRefreshMenuOpen((open) => !open)}
-                className={cn(
-                  "grid h-10 w-7 shrink-0 place-items-center border-l transition-colors",
-                  refreshing
-                    ? "cursor-default border-[rgb(var(--ux-accent-rgb)/0.25)]"
-                    : "border-[var(--ux-line)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
-                )}
-              >
-                <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", refreshMenuOpen && "rotate-180")} />
-              </button>
+              {group !== ALL && (
+                <button
+                  type="button"
+                  aria-label="选择更新范围"
+                  title="选择更新范围"
+                  aria-haspopup="menu"
+                  aria-expanded={refreshMenuOpen}
+                  disabled={refreshing}
+                  onClick={() => setRefreshMenuOpen((open) => !open)}
+                  className={cn(
+                    "grid h-10 w-7 shrink-0 place-items-center border-l transition-colors",
+                    refreshing
+                      ? "cursor-default border-[rgb(var(--ux-accent-rgb)/0.25)]"
+                      : "border-[var(--ux-line)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
+                  )}
+                >
+                  <ChevronDown className={cn("h-3.5 w-3.5 transition-transform", refreshMenuOpen && "rotate-180")} />
+                </button>
+              )}
             </div>
-            {refreshMenuOpen && !refreshing && (
+            {refreshMenuOpen && !refreshing && group !== ALL && (
               <div
                 role="menu"
                 aria-label="选择更新范围"
@@ -722,7 +745,7 @@ export function BookshelfPage() {
       )}
 
       {/* 自定义分组：单行横向滚动 + 右侧管理按钮 */}
-      <div ref={groupBarRef} className="sticky top-0 z-30 mb-4 flex items-center gap-2 bg-[var(--ux-page)] py-2 md:mb-5">
+      <div ref={groupBarRef} className="sticky top-0 z-30 mb-4 flex items-center gap-2 border-b border-[var(--ux-line)] bg-[var(--ux-page)] py-2 md:mb-5">
         <div
           className={cn(
             "no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5 pl-0.5",
@@ -830,23 +853,7 @@ export function BookshelfPage() {
                 type="button"
                 data-book-id={b.id}
                 onClick={() => openBookDetail(b)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setActionBook(b);
-                }}
-                onPointerDown={(e) => {
-                  cancelPress();
-                  pressOrigin.current = { x: e.clientX, y: e.clientY };
-                  longPress.current = window.setTimeout(() => setActionBook(b), 480);
-                }}
-                onPointerMove={(e) => {
-                  if (longPress.current === null) return;
-                  const { x, y } = pressOrigin.current;
-                  if (Math.hypot(e.clientX - x, e.clientY - y) > 8) cancelPress();
-                }}
-                onPointerUp={cancelPress}
-                onPointerLeave={cancelPress}
-                onPointerCancel={cancelPress}
+                {...longPressHandlers(b)}
                 className="group relative flex w-full flex-col items-stretch self-start text-left transition-transform active:scale-[0.98]"
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
@@ -886,10 +893,7 @@ export function BookshelfPage() {
                 type="button"
                 data-book-id={b.id}
                 onClick={() => openBookDetail(b)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setActionBook(b);
-                }}
+                {...longPressHandlers(b)}
                 className="flex w-full items-center gap-3.5 rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-transform active:scale-[0.985]"
               >
                 <div className="relative h-[70px] w-[52px] shrink-0">
@@ -975,7 +979,7 @@ export function BookshelfPage() {
       </Sheet>
       <Sheet
         open={manageOpen}
-        onClose={() => setManageOpen(false)}
+        onClose={() => { setManageOpen(false); setNewGroup(""); }}
         title="管理分组"
         className="h-[min(62dvh,480px)]"
         description="点击分组即可切换；删除分组不会删除书籍，书会回到「未分组」。"
@@ -1001,13 +1005,16 @@ export function BookshelfPage() {
             新建
           </button>
         </div>
-        <label className="mb-2 flex items-center justify-between gap-2 rounded-2xl bg-[var(--ux-surface-2)] px-4 py-3 text-sm">
+        <div className="mb-2 flex items-center justify-between gap-2 rounded-2xl bg-[var(--ux-surface-2)] px-4 py-3 text-sm">
           <span>全部 · {books.length} 本</span>
-          <span className="flex items-center gap-2 text-xs">在书架显示
-            <input type="checkbox" checked={!settings.hideAllGroup}
-              onChange={e => void persistSettings({hideAllGroup: !e.target.checked}).catch(e => toast.error("保存失败", cleanError(e)))}/>
+          <span className="flex items-center gap-2 text-xs text-[var(--ux-ink-2)]">
+            在书架显示
+            <Switch
+              checked={!settings.hideAllGroup}
+              onCheckedChange={checked => void persistSettings({ hideAllGroup: !checked }).catch(e => toast.error("保存失败", cleanError(e)))}
+            />
           </span>
-        </label>
+        </div>
         {customGroups.length === 0 ? (
           <p className="py-6 text-center text-sm text-[var(--ux-ink-2)]">还没有自定义分组</p>
         ) : (
@@ -1036,7 +1043,7 @@ export function BookshelfPage() {
                 <button
                   type="button"
                   aria-label={`删除分组 ${g}`}
-                  onClick={() => void deleteGroup(g)}
+                  onClick={() => setDeleteGroupTarget(g)}
                   className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[rgb(var(--ux-danger-rgb)/0.1)] hover:text-[var(--ux-danger)]"
                 >
                   <Trash2 className="h-4 w-4" />
@@ -1083,7 +1090,7 @@ export function BookshelfPage() {
 
       <Sheet
         open={groupPickFor !== null}
-        onClose={() => setGroupPickFor(null)}
+        onClose={() => { setGroupPickFor(null); setNewGroup(""); }}
         title="加入分组"
         description={groupPickFor ? `为《${groupPickFor.name}》选择分组` : undefined}
       >
@@ -1195,6 +1202,21 @@ export function BookshelfPage() {
         danger
         loading={removing}
         onConfirm={confirmRemove}
+      />
+
+      <ConfirmDialog
+        open={deleteGroupTarget !== null}
+        onOpenChange={(v) => !v && setDeleteGroupTarget(null)}
+        title="删除分组？"
+        description={`将删除分组「${deleteGroupTarget ?? ""}」，其中的 ${deleteGroupTarget ? books.filter((b) => b.group === deleteGroupTarget).length : 0} 本书会移至「未分组」，不会删除书籍本身。`}
+        confirmLabel="删除分组"
+        danger
+        onConfirm={async () => {
+          if (!deleteGroupTarget) return;
+          const target = deleteGroupTarget;
+          setDeleteGroupTarget(null);
+          await deleteGroup(target);
+        }}
       />
     </>
   );

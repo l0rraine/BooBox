@@ -38,6 +38,7 @@ import {
   type Bookmark as BookmarkRecord,
 } from "@/lib/sourceSwitch";
 import { toast } from "@/store/toast";
+import { goBack } from "@/lib/backNavigation";
 import type { Book, CacheJob, Chapter, SearchItem, SourcePreview } from "@/lib/types";
 
 const UNGROUPED = "未分组";
@@ -79,7 +80,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [newGroup, setNewGroup] = useState("");
   const [adding, setAdding] = useState(false);
 
-  const [bookmark, setBookmark] = useState<BookmarkRecord | null>(null);
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>(() =>
     readBookmarks().filter((b) => b.bookId === id),
   );
@@ -138,35 +138,12 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     return () => un?.();
   }, [id]);
 
-  const currentBookmark = useMemo(
-    () => (book && book.currentChapterIdx >= 0 ? bookmarks.find((b) => !b.origin && b.chapterIdx === book.currentChapterIdx) ?? null : null),
-    [book, bookmarks],
-  );
-  useEffect(() => setBookmark(currentBookmark), [currentBookmark]);
-
-  const toggleBookmark = () => {
-    if (!book || book.currentChapterIdx < 0) {
-      toast.info("还没有开始阅读", "读到某一章后再加书签");
-      return;
-    }
+  const removeBookmark = (bm: BookmarkRecord) => {
     const all = readBookmarks();
-    const cur = all.find((b) => b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx);
-    let next: BookmarkRecord[];
-    if (cur) {
-      next = all.filter((b) => !(b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx));
-      toast.success("已移除书签");
-    } else {
-      const bm: BookmarkRecord = {
-        bookId: book.id,
-        chapterIdx: book.currentChapterIdx,
-        chapterTitle: book.currentChapterTitle || chapters[book.currentChapterIdx]?.title || "",
-        at: Date.now(),
-      };
-      next = [bm, ...all.filter((b) => !(b.bookId === book.id && !b.origin && b.chapterIdx === book.currentChapterIdx))];
-      toast.success("已加入书签", bm.chapterTitle || `第 ${bm.chapterIdx + 1} 章`);
-    }
+    const next = all.filter((b) => !(b.bookId === bm.bookId && b.at === bm.at));
     writeBookmarks(next);
-    setBookmarks(next.filter((b) => b.bookId === book.id));
+    setBookmarks(next.filter((b) => b.bookId === id));
+    toast.success("已移除书签");
   };
 
   const copyTitle = async () => {
@@ -604,7 +581,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   return (
     <div className="mx-auto max-w-3xl pb-24">
       <div className="mb-3 flex items-center justify-between gap-2">
-        <BackBar onBack={() => (window.history.length > 1 ? navigate(-1) : navigate("/"))} label="返回" bare />
+        <BackBar onBack={() => goBack(navigate, "/")} label="返回" bare />
         <button
           type="button"
           aria-label="移出书架"
@@ -631,7 +608,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </div>
         <div className="mt-4 w-full min-w-0 flex-1 md:mt-0">
           <div className="flex items-center justify-center gap-1.5 md:justify-start">
-            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink-2)] md:text-[26px]">
+            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">
               {book.name}
             </h1>
             <button
@@ -660,7 +637,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               />
             </button>
           </p>
-          <div className="mt-3 flex items-center justify-center gap-1 md:justify-start">
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1.5 md:justify-start">
             {book.kind && (
               <span className="min-w-0 truncate rounded-[6px] bg-[var(--ux-surface-2)] px-1.5 py-[5.5px] text-[11px] font-medium leading-none text-[var(--ux-ink-2)]">
                 {book.kind}
@@ -819,18 +796,31 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           </p>
           <div className="flex flex-col gap-1.5">
             {bookmarks.map((bm) => (
-              <button
+              <div
                 key={bm.at}
-                disabled={!!bm.origin}
-                type="button"
-                onClick={() => navigate(`/read/${book.id}?chapter=${bm.chapterIdx}`)}
-                className="flex items-center justify-between rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-left"
+                className="flex items-center gap-1 rounded-[14px] bg-[var(--ux-surface-2)] pl-3.5 pr-1.5 py-1.5"
               >
-                <span className="min-w-0 truncate text-[13px] text-[var(--ux-ink)]">
-                  {bm.origin ? "原书源书签 · " : ""}{bm.chapterTitle}
-                </span>
-                <span className="ml-3 shrink-0 text-[11px] text-[var(--ux-ink-3)]">{formatRelativeTime(bm.at)}</span>
-              </button>
+                <button
+                  disabled={!!bm.origin}
+                  type="button"
+                  onClick={() => navigate(`/read/${book.id}?chapter=${bm.chapterIdx}`)}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-2 py-1 text-left disabled:opacity-65"
+                >
+                  <span className="min-w-0 truncate text-[13px] text-[var(--ux-ink)]">
+                    {bm.origin ? "原书源书签 · " : ""}{bm.chapterTitle}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-[var(--ux-ink-3)]">{formatRelativeTime(bm.at)}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`移除书签 ${bm.chapterTitle}`}
+                  title="移除书签"
+                  onClick={() => removeBookmark(bm)}
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.1)] hover:text-[var(--ux-danger)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
             ))}
           </div>
         </section>
@@ -863,7 +853,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           </div>
         ) : (
           <>
-            <div className="max-h-[520px] overflow-y-auto px-4 pb-2 md:px-5">
+            <div className="px-4 pb-2 md:px-5">
               {shownChapters.map((ch) => {
                 const active = ch.idx === book.currentChapterIdx;
                 const read = hasStarted && ch.idx <= book.currentChapterIdx;

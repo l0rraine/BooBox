@@ -3,7 +3,10 @@ import { Loader2, Search as SearchIcon, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { SourcePreviewSheet } from "@/components/SourcePreviewSheet";
 import { Sheet } from "@/components/ui/sheet";
-import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
+import { createSearchSession } from "@/store/search";
+
+// 换源搜索使用独立会话，避免覆盖「搜索」页当前的关键词与结果。
+const switchSearch = createSearchSession("switch-search");
 import { useAppStore } from "@/store/app";
 import { cachedSwitchCandidates } from "@/lib/sourceSwitch";
 import { cn } from "@/lib/utils";
@@ -31,7 +34,7 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
     keyword: sourceKeyword, lastQuery: searchedQuery, loading: searchingSources,
     items: sourceItems, timings: sourceTimings, completed: searchCompleted,
     total: searchTotal, retrying: retryingSource, error: sourceSearchError,
-  } = useSearchSession();
+  } = switchSearch.useSession();
 
   const enabledSources = sources.filter((s) => s.enabled);
   const otherSources = enabledSources.filter((s) => s.id !== book.sourceId);
@@ -51,12 +54,12 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
     setSearchMode(true);
     // 同一个关键字可能上一次从搜索页发起、仍在进行中：直接进入实时结果视图，不重复发起。
     if (searchingSources && searchedQuery === q) return;
-    editSearch(q);
-    void searchAll(q, enabledSources.length);
+    switchSearch.editSearch(q);
+    void switchSearch.searchAll(q, enabledSources.length);
   };
 
   const handleConfirmed = async (item: SearchItem, result: SourcePreview, idx: number) => {
-    editSearch("");
+    switchSearch.editSearch("");
     await onSwitched(item, result, idx);
   };
 
@@ -100,7 +103,7 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
               <input
                 aria-label="换源搜索书名"
                 value={sourceKeyword}
-                onChange={(e) => editSearch(e.target.value)}
+                onChange={(e) => switchSearch.setDraftKeyword(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) startSwitchSearch();
                 }}
@@ -108,7 +111,7 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
                 className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ux-ink-3)]"
               />
               {sourceKeyword && (
-                <button type="button" aria-label="清空换源搜索" onClick={() => editSearch("")} className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)]">
+                <button type="button" aria-label="清空换源搜索" onClick={() => switchSearch.setDraftKeyword("")} className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)]">
                   <X className="h-4 w-4" />
                 </button>
               )}
@@ -128,7 +131,7 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
                 <p role="status" className="text-[13px] text-[var(--ux-ink-2)]">正在搜索书源 · 已完成 <span className="tabular-nums">{searchCompleted}/{searchTotal || "…"}</span></p>
                 <button
                   type="button"
-                  onClick={cancelSearch}
+                  onClick={switchSearch.cancelSearch}
                   className="ml-auto shrink-0 rounded-full px-2.5 py-1 text-xs font-medium text-[var(--ux-danger)]"
                 >
                   停止
@@ -145,7 +148,7 @@ export function SourceSwitchSheet({ book, bookmarks, onClose, onSwitched, themeC
                       <div key={t.sourceId} className="flex items-center justify-between gap-3 py-2">
                         <span className="min-w-0 break-all">{t.sourceName}</span>
                         <button type="button" className="shrink-0 rounded-xl bg-[var(--ux-surface)] px-3 py-2 disabled:opacity-60"
-                          disabled={!!retryingSource} onClick={() => void retrySource(t.sourceId)}>
+                          disabled={!!retryingSource} onClick={() => void switchSearch.retrySource(t.sourceId)}>
                           {retryingSource === t.sourceId ? "正在重试…" : "验证并重试"}
                         </button>
                       </div>

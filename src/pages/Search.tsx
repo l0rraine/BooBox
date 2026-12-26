@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { BookmarkPlus, BookOpen, ChevronRight, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
+import { BookmarkCheck, BookmarkPlus, BookOpen, ChevronRight, Clock, Loader2, Plus, Search as SearchIcon, Trash2, X } from "lucide-react";
 import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
-import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
+import { cancelSearch, editSearch, retrySource, searchAll, setDraftSearchKeyword, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
 import { useRecentAdds } from "@/store/recentAdds";
 import { toast } from "@/store/toast";
@@ -182,7 +182,7 @@ export function SearchPage() {
       void useAppStore.getState().refreshSources();
       // 记录这次加入的书：回书架时把它排到当前分组第一位。
       if (book.id) useRecentAdds.getState().record([book.id]);
-      toast.success("已加入书架", book.name || item.name);
+      // 弹层本身已明确提示「已加入书架」，不再重复叠加顶部成功 toast。
       setNewGroup("");
       setAddTarget(item);
     } catch (e) {
@@ -257,7 +257,8 @@ export function SearchPage() {
 
   const clearInput = () => {
     setDismissedQuery(null);
-    editSearch("");
+    if (forced) setDraftSearchKeyword("");
+    else editSearch("");
     inputRef.current?.focus();
   };
 
@@ -292,7 +293,8 @@ export function SearchPage() {
               }}
               onChange={(e) => {
                 setDismissedQuery(null);
-                editSearch(e.target.value);
+                if (forced) setDraftSearchKeyword(e.target.value);
+                else editSearch(e.target.value);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Escape" && lookupOpen) {
@@ -423,7 +425,7 @@ export function SearchPage() {
       </div>
 
       {/* 输入为空：搜索历史默认展开 */}
-      {!q && (
+      {!q && !forced && (
         <div>
           {history.length === 0 ? (
             <div className="paper-card flex flex-col items-center px-6 py-12 text-center">
@@ -463,40 +465,34 @@ export function SearchPage() {
                 </div>
               </div>
               <div className="flex flex-wrap gap-2">
-                {shownHistory.map((h) => (
-                  <button
-                    key={h}
-                    type="button"
-                    onClick={() => {
-                      if (historyManaging) {
-                        removeHistory(h);
-                        return;
-                      }
-                      void forceSearch(h);
-                    }}
-                    className={
-                      historyManaging
-                        ? "inline-flex h-9 max-w-[220px] items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-3.5 pr-2 text-[13px] text-[var(--ux-ink)]"
-                        : "inline-flex h-9 max-w-[220px] items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-[13px] text-[var(--ux-ink)]"
-                    }
-                  >
-                    {!historyManaging && <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--ux-ink-3)]" />}
-                    <span className="truncate">{h}</span>
-                    {historyManaging && (
-                      <span
-                        role="button"
+                {shownHistory.map((h) =>
+                  historyManaging ? (
+                    <div
+                      key={h}
+                      className="inline-flex h-9 max-w-[220px] items-center gap-1 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-3.5 pr-1.5 text-[13px] text-[var(--ux-ink)]"
+                    >
+                      <span className="truncate">{h}</span>
+                      <button
+                        type="button"
                         aria-label={`删除历史 ${h}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removeHistory(h);
-                        }}
-                        className="grid h-5 w-5 shrink-0 place-items-center rounded-full text-[var(--ux-danger)]"
+                        onClick={() => removeHistory(h)}
+                        className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-[var(--ux-danger)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.1)]"
                       >
                         <X className="h-3.5 w-3.5" />
-                      </span>
-                    )}
-                  </button>
-                ))}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => void forceSearch(h)}
+                      className="inline-flex h-9 max-w-[220px] items-center gap-1.5 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 text-[13px] text-[var(--ux-ink)]"
+                    >
+                      <Clock className="h-3.5 w-3.5 shrink-0 text-[var(--ux-ink-3)]" />
+                      <span className="truncate">{h}</span>
+                    </button>
+                  ),
+                )}
               </div>
               {history.length > HISTORY_FOLD && (
                 <button
@@ -580,7 +576,7 @@ export function SearchPage() {
       )}
 
       {/* 强制书源检索 */}
-      {q && forced && (
+      {forced && (
         <div>
           {loading && (
             <div className="mb-4 flex items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 py-3.5">
@@ -693,7 +689,7 @@ export function SearchPage() {
                         <button
                           type="button"
                           disabled={adding === key}
-                          aria-label={existing ? "移出书架" : "加入书架"}
+                          aria-label={existing ? "已在书架，点击移出" : "加入书架"}
                           title={existing ? "已在书架 · 点击移出" : "加入书架"}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -702,12 +698,12 @@ export function SearchPage() {
                           }}
                           className={`absolute right-2 top-2 grid h-10 w-10 place-items-center rounded-full border transition-transform active:scale-95 disabled:opacity-50 ${
                             existing
-                              ? "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-danger)] hover:border-[var(--ux-danger)]"
+                              ? "border-[rgb(var(--ux-mint-rgb)/0.45)] bg-[rgb(var(--ux-mint-rgb)/0.1)] text-[var(--ux-mint)] hover:border-[var(--ux-danger)] hover:text-[var(--ux-danger)]"
                               : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]"
                           }`}
                         >
                           {adding === key ? <Loader2 size={18} className="animate-spin" /> :
-                            existing ? <Trash2 size={18} /> : <BookmarkPlus size={18} />}
+                            existing ? <BookmarkCheck size={18} /> : <BookmarkPlus size={18} />}
                         </button>
                       </div>
                     );
