@@ -27,6 +27,8 @@ let pendingExpand = false;
 /** 完整形态要容纳封面、状态文案、频谱与三个按钮；窄屏用满可用宽度 */
 const FULL_WIDTH = 360;
 const FULL_HEIGHT = 72;
+/** 完整形态自动缩回 mini 球的时长 */
+const AUTO_COLLAPSE_MS = 3000;
 
 export type FloatingTtsBallProps = {
   visible: boolean;
@@ -98,7 +100,7 @@ export function FloatingTtsBall({
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       setMode("mini");
-    }, 2000);
+    }, AUTO_COLLAPSE_MS);
   }
 
   // 首次挂载（点击朗读）即展开完整形态并启动 2s 倒计时
@@ -303,7 +305,6 @@ export function FloatingTtsBall({
       isRight && "flex-row-reverse",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      {showFull && spectrum()}
       <div className="min-w-0 flex-1">
         <p className="truncate text-[12px] font-semibold leading-tight text-[var(--ux-ink)]">{statusTitle}</p>
         <p className="mt-0.5 truncate text-[10.5px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>

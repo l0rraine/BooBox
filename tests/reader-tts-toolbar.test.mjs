@@ -69,7 +69,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
   assert.match(ball, /if \(mode === "full"\) expand\(\); else collapse\(\);/);
-  assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, 2000\)/);
+  assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
+  assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
   assert.doesNotMatch(ball, /\.setPointerCapture\(/);
   assert.doesNotMatch(ball, /BOTTOM_SNAP_ZONE|dockPositionFromDrag|isBottomZone/);
   // 进度弧保留，声波曲线已移除
@@ -78,7 +79,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // 横向柱状频谱：同一 barsRef 只挂在当前可见形态
   assert.match(ball, /<span key=\{i\} ref=\{el => \{ barsRef\.current\[i\] = el; \}\} className="tts-spectrum-bar" \/>/);
   assert.match(ball, /\{!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark/);
-  assert.match(ball, /\{showFull && spectrum\(\)\}/);
+  // 完整形态不再渲染频谱，只在 mini 球内显示
+  assert.doesNotMatch(ball, /\{showFull && spectrum\(\)\}/);
   // 加载时大忙碌圈 + 圈内时间
   assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);
   assert.match(ball, /<span className="text-\[10px\] font-semibold tabular-nums text-white">\{busySec\}s<\/span>/);
