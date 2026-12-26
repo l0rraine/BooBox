@@ -3287,11 +3287,9 @@ fn backup_state(state: State<'_, AppState>) -> Result<db::BackupState, String> {
     state.db.backup_state()
 }
 
-#[tauri::command]
-fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<AutoFilesResult, String> {
-    let dir = auto_dir(&app, &state.settings())?;
+fn read_auto_backup_files(dir: &std::path::Path) -> Result<Vec<BackupFileInfo>, String> {
     if !dir.exists() {
-        return Ok(AutoFilesResult { dir: dir.to_string_lossy().into_owned(), files: vec![] });
+        return Ok(Vec::new());
     }
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
@@ -3323,7 +3321,92 @@ fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<AutoFilesRes
         })
         .collect();
     files.sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.name.cmp(&a.name)));
+    Ok(files)
+}
+
+#[tauri::command]
+fn auto_files(app: AppHandle, state: State<'_, AppState>) -> Result<AutoFilesResult, String> {
+    let dir = auto_dir(&app, &state.settings())?;
+    let files = read_auto_backup_files(&dir)?;
     Ok(AutoFilesResult { dir: dir.to_string_lossy().into_owned(), files })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalBackupCleanupResult {
+    keep_days: i64,
+    kept_count: usize,
+    removed_count: usize,
+    freed_bytes: i64,
+    removed_names: Vec<String>,
+}
+
+/// Names older than the local-day retention window, using the same
+/// `updated_at` the 从本地读取 list shows. `keep_days == 2` keeps today and
+/// yesterday. Unknown non-backup files never reach this helper: the caller
+/// only builds its input from [read_auto_backup_files].
+fn cleanup_local_backup_targets(
+    files: &[BackupFileInfo],
+    keep_days: i64,
+    tz_offset_minutes: i32,
+    now_ms: i64,
+) -> Vec<String> {
+    if keep_days <= 0 {
+        return Vec::new();
+    }
+    let today = local_day(now_ms, tz_offset_minutes);
+    files
+        .iter()
+        .filter(|file| today - local_day(file.updated_at, tz_offset_minutes) >= keep_days)
+        .map(|file| file.name.clone())
+        .collect()
+}
+
+#[tauri::command]
+fn cleanup_local_backups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    keep_days: i64,
+    tz_offset_minutes: i32,
+    dry_run: bool,
+) -> Result<LocalBackupCleanupResult, String> {
+    if keep_days <= 0 {
+        return Err("当前为永久保留，没有可清理的旧备份".into());
+    }
+    let dir = auto_dir(&app, &state.settings())?;
+    let files = read_auto_backup_files(&dir)?;
+    let targets = cleanup_local_backup_targets(&files, keep_days, tz_offset_minutes, db::now_ms());
+    let target_count = targets.len();
+    let kept_count = files.len().saturating_sub(target_count);
+    let mut freed_bytes = 0i64;
+    let mut removed_names = Vec::new();
+    if dry_run {
+        for name in &targets {
+            if let Some(file) = files.iter().find(|file| &file.name == name) {
+                freed_bytes += file.size;
+            }
+        }
+        removed_names = targets;
+    } else {
+        for name in &targets {
+            let size = files
+                .iter()
+                .find(|file| &file.name == name)
+                .map(|file| file.size)
+                .unwrap_or(0);
+            std::fs::remove_file(dir.join(name))
+                .map_err(|error| format!("删除本地备份 {name} 失败：{error}"))?;
+            freed_bytes += size;
+            removed_names.push(name.clone());
+        }
+    }
+    Ok(LocalBackupCleanupResult {
+        keep_days,
+        kept_count,
+        removed_count: if dry_run { target_count } else { removed_names.len() },
+        freed_bytes,
+        removed_names,
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -3649,6 +3732,53 @@ fn daily_backup_names_follow_local_date_and_prune_by_age() {
         .collect();
     left.sort();
     assert_eq!(left, vec!["boobox-backup-2026-12-23.db.gz", "boobox-backup-2026-12-24.db.gz"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cleanup_local_backups_only_targets_expired_backup_files() {
+    let at = |day: i64, hour: i64| {
+        days_from_ymd(2026, 12, day) * 86_400_000 + hour * 3_600_000
+    };
+    let info = |name: &str, updated_at: i64| BackupFileInfo {
+        name: name.to_string(),
+        size: 10,
+        updated_at,
+        path: None,
+    };
+    let old_stamp_name = format!("boobox-backup-{}.db.gz", at(23, 12));
+    let files = vec![
+        info("boobox-backup-2026-12-26.db.gz", at(26, 12)),
+        info("boobox-backup-2026-12-25.db.gz", at(25, 12)),
+        info("boobox-backup-2026-12-24.db.gz", at(24, 12)),
+        info(&old_stamp_name, at(23, 12)),
+    ];
+    let targets = cleanup_local_backup_targets(&files, 2, -480, at(26, 15));
+    assert_eq!(
+        targets,
+        vec![
+            "boobox-backup-2026-12-24.db.gz".to_string(),
+            old_stamp_name
+        ]
+    );
+    assert!(cleanup_local_backup_targets(&files, 0, -480, at(26, 15)).is_empty());
+
+    // read_auto_backup_files is the whitelist: safety snapshots and unrelated
+    // files in the same directory must never enter the cleanup candidate list.
+    let dir = std::env::temp_dir().join(format!("boobox-backup-cleanup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "boobox-backup-2026-12-26.db.gz",
+        "before-restore-1798214125005.db.gz",
+        "migration.log",
+        "other.db",
+    ] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let listed = read_auto_backup_files(&dir).unwrap();
+    let names: Vec<&str> = listed.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, vec!["boobox-backup-2026-12-26.db.gz"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4686,6 +4816,7 @@ pub fn run() {
             webdav_test,
             webdav_files,
             auto_files,
+            cleanup_local_backups,
             backup_tick,
             backup_on_wifi,
             backup_state,

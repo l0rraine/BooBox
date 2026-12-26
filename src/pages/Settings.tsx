@@ -45,7 +45,7 @@ import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type TtsModelParams } from "@/lib/types";
+import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -1637,6 +1637,8 @@ function BackupSection() {
   const [davOpen,setDavOpen] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<null | { kind: "local"; path: string; name: string } | { kind: "remote"; name:string }>(null);
   const [files,setFiles] = useState<{remote:boolean; dir?:string; items:BackupFileInfo[]} | null>(null);
+  const [cleanupPlan, setCleanupPlan] = useState<LocalBackupCleanupResult | null>(null);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
 
   const original = settings.webdavUrl ?? "";
   const legacy = !settings.webdavFolder && original.match(/\/(boobox)\/?$/i);
@@ -1738,6 +1740,38 @@ function BackupSection() {
     await pickRestoreLocal();
   };
 
+  const previewLocalCleanup = async () => {
+    if (keepDays <= 0) {
+      toast.info("当前为永久保留", "先把保留天数改成具体天数，再清理旧备份");
+      return;
+    }
+    try {
+      const plan = await api.cleanupLocalBackups(keepDays, new Date().getTimezoneOffset(), true);
+      if (plan.removedCount === 0) {
+        toast.info("没有可清理的旧备份", `最近 ${keepDays} 天的 ${plan.keptCount} 个备份都会保留`);
+        return;
+      }
+      setCleanupPlan(plan);
+    } catch (e) {
+      toast.error("读取可清理的备份失败", cleanError(e));
+    }
+  };
+
+  const runLocalCleanup = async () => {
+    if (!cleanupPlan) return;
+    setCleanupBusy(true);
+    try {
+      const result = await api.cleanupLocalBackups(cleanupPlan.keepDays, new Date().getTimezoneOffset(), false);
+      toast.success("已清理旧本地备份", `删除 ${result.removedCount} 个 · 释放 ${formatBytes(result.freedBytes)}`);
+      setCleanupPlan(null);
+      setFiles(null);
+    } catch (e) {
+      toast.error("清理旧本地备份失败", cleanError(e));
+    } finally {
+      setCleanupBusy(false);
+    }
+  };
+
   const runWebdav = async (kind: "backup" | "restore") => {
     if (!url.trim()) { setDavOpen(true); return; }
     setRemoteBusy(kind);
@@ -1786,7 +1820,18 @@ function BackupSection() {
 
       <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
       {/* 本地备份 */}
-      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
+      <div className="mb-2.5 flex items-center justify-between gap-3 px-1">
+        <p className="text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
+        <button
+          type="button"
+          onClick={() => void previewLocalCleanup()}
+          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--ux-accent)] disabled:opacity-50"
+          disabled={cleanupBusy}
+        >
+          <Trash2 className="h-3 w-3" />
+          清理旧备份
+        </button>
+      </div>
       <section className="paper-card mb-5 p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -1800,7 +1845,7 @@ function BackupSection() {
           </div>
         </div>
         <div className="mt-3 flex items-center justify-between gap-2">
-          <span className="min-w-0 text-xs text-[var(--ux-ink-2)]">保留天数</span>
+          <span className="shrink-0 text-sm font-medium text-[var(--ux-ink)]">保留天数</span>
           <div role="group" aria-label="保留天数" className="flex shrink-0 items-center rounded-full bg-[var(--ux-surface-2)]">
             <button
               type="button"
@@ -1950,6 +1995,21 @@ function BackupSection() {
       <div className="mt-5">
         <MigrationLogs />
       </div>
+
+      <ConfirmDialog
+        open={cleanupPlan !== null}
+        onOpenChange={(v) => !v && !cleanupBusy && setCleanupPlan(null)}
+        title="清理旧本地备份？"
+        description={
+          cleanupPlan
+            ? `将删除 ${cleanupPlan.removedCount} 个超过 ${cleanupPlan.keepDays} 天的本地备份，释放 ${formatBytes(cleanupPlan.freedBytes)}；只保留最近 ${cleanupPlan.keepDays} 天的 ${cleanupPlan.keptCount} 个。云端备份、目录与正文缓存不受影响，此操作不可撤销。`
+            : ""
+        }
+        confirmLabel="清理"
+        danger
+        loading={cleanupBusy}
+        onConfirm={() => void runLocalCleanup()}
+      />
 
       <ConfirmDialog
         open={confirmRestore !== null}

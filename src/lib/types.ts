@@ -124,6 +124,14 @@ export interface AutoFilesResult {
   files: BackupFileInfo[];
 }
 
+export interface LocalBackupCleanupResult {
+  keepDays: number;
+  keptCount: number;
+  removedCount: number;
+  freedBytes: number;
+  removedNames: string[];
+}
+
 /** 一次云端同步的结果 */
 export interface MergeReport {
   booksAdded: number;

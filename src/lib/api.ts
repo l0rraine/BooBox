@@ -88,6 +88,13 @@ export const api = {
   restoreBackup: (path: string) =>
     call<AppSettings>("restore_backup", { path }),
   autoFiles: () => call<import("./types").AutoFilesResult>("auto_files"),
+  /** 清理超过保留天数的旧本地备份；dryRun 只返回将删数量/字节数 */
+  cleanupLocalBackups: (keepDays: number, tzOffsetMinutes: number, dryRun: boolean) =>
+    call<import("./types").LocalBackupCleanupResult>("cleanup_local_backups", {
+      keepDays,
+      tzOffsetMinutes,
+      dryRun,
+    }),
   /** 本地自动备份轮询：数据没变就什么都不做 */
   backupTick: (tzOffsetMinutes: number, allowCloud: boolean) =>
     call<{
