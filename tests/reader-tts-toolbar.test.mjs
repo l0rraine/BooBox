@@ -78,7 +78,8 @@ test("内圈进度弧 + 外圈声波曲线、边缘吸附、2 秒收起与恢复
   assert.doesNotMatch(ball, /\.setPointerCapture\(/);
   assert.doesNotMatch(ball, /BOTTOM_SNAP_ZONE|dockPositionFromDrag|isBottomZone/);
   // 进度弧与声波曲线在同一个 SVG 内、置于封面裁切容器之外
-  assert.match(ball, /<circle cx="28" cy="28" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
+  assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
+  assert.match(ball, /viewBox="0 0 72 72"/);
   assert.match(ball, /<path ref=\{waveRef\}[\s\S]*d=\{buildWavePath\(\[\]\)\}/);
   // 加载时大忙碌圈 + 圈内时间
   assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);

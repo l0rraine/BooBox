@@ -24,8 +24,8 @@ type DragSession = {
 /** 非阅读页点击 mini 后，待回到阅读页再展开完整形态 */
 let pendingExpand = false;
 
-const FULL_WIDTH = 260;
-const FULL_HEIGHT = 58;
+const FULL_WIDTH = 268;
+const FULL_HEIGHT = 72;
 
 export type FloatingTtsBallProps = {
   visible: boolean;
@@ -221,11 +221,11 @@ export function FloatingTtsBall({
   const ringC = 2 * Math.PI * ringR;
   const ringPct = Math.max(0, Math.min(100, chapterPct));
   const ringOffset = ringC * (1 - ringPct / 100);
-  const miniR = 23.5;
+  const miniR = 26;
   const miniC = 2 * Math.PI * miniR;
   const headAngle = (ringPct / 100) * 2 * Math.PI;
-  const headX = 28 + miniR * Math.cos(headAngle);
-  const headY = 28 + miniR * Math.sin(headAngle);
+  const headX = 36 + miniR * Math.cos(headAngle);
+  const headY = 36 + miniR * Math.sin(headAngle);
 
   const vp = viewport();
   const showFull = mode === "full" && !drag;
@@ -264,7 +264,7 @@ export function FloatingTtsBall({
     )}
   >
     {/* 封面始终位于锚点那一端：展开/缩回时位置不变 */}
-    <div className="relative m-[5px] h-11 w-11 shrink-0">
+    <div className="relative m-[14px] h-11 w-11 shrink-0">
       <div className="h-full w-full overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)]">
         <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
         {!showFull && ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
@@ -278,14 +278,14 @@ export function FloatingTtsBall({
         </div>}
       </div>
       {/* 内圈章节进度弧 + 外圈真实声波曲线（封面外，不被 overflow-hidden 裁切） */}
-      <svg aria-hidden="true" viewBox="0 0 56 56"
-        className="pointer-events-none absolute -inset-[6px] h-[56px] w-[56px] -rotate-90">
-        <circle cx="28" cy="28" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2" />
-        <circle cx="28" cy="28" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2"
+      <svg aria-hidden="true" viewBox="0 0 72 72"
+        className="pointer-events-none absolute -inset-[14px] h-[72px] w-[72px] -rotate-90">
+        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2.5" />
+        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2.5"
           strokeLinecap="round" strokeDasharray={miniC} strokeDashoffset={miniC * (1 - ringPct / 100)} />
-        {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="1.8" fill="var(--ux-accent)" />}
-        {spectrumEnabled && <path ref={waveRef} fill="none" stroke="var(--ux-accent)" strokeWidth="1.2"
-          strokeLinecap="round" opacity={ttsPhase === "playing" ? 0.8 : 0.22}
+        {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="2" fill="var(--ux-accent)" />}
+        {spectrumEnabled && <path ref={waveRef} fill="none" stroke="var(--ux-accent)" strokeWidth="2"
+          strokeLinecap="round" opacity={ttsPhase === "playing" ? 0.95 : 0.25}
           d={buildWavePath([])} />}
       </svg>
     </div>

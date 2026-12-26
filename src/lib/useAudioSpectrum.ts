@@ -7,11 +7,12 @@ const BANDS: [number, number][] = [
   [2, 6], [6, 12], [12, 22], [22, 36], [36, 56], [56, 84],
 ];
 
-const CX = 28;
-const CY = 28;
-/** 声波曲线基准半径与最大外扩（外圈 ≤ 27.6，适配 56×56 悬浮球） */
-const WAVE_BASE_R = 25.2;
-const WAVE_AMPLITUDE = 1.6;
+const CX = 36;
+const CY = 36;
+/** 声波曲线基准半径与径向起伏（适配 72×72 悬浮球，振幅足够肉眼可见） */
+const WAVE_BASE_R = 30;
+const WAVE_AMPLITUDE = 6;
+const WAVE_LEVEL_GAIN = 2.2;
 
 type Rig = { ctx: AudioContext; analyser: AnalyserNode; data: Uint8Array<ArrayBuffer> };
 /** 每个 HTMLAudioElement 的旁路取样链复用一次 */
@@ -52,10 +53,12 @@ function ensureRig(audio: HTMLAudioElement): Rig | null {
  */
 export function buildWavePath(levels: number[], baseR = WAVE_BASE_R, amplitude = WAVE_AMPLITUDE): string {
   const values = Array.from({ length: SPECTRUM_BARS }, (_, i) => Math.max(0, Math.min(1, levels[i] ?? 0)));
-  const ring = [...values, ...values.slice().reverse()];
+  // 交错排布并左右镜像，让相邻采样点幅值有明显落差，曲线呈可见波浪而非近圆
+  const spread = [values[0], values[2], values[4], values[1], values[3], values[5]];
+  const ring = [...spread, ...spread.slice().reverse()];
   const points = ring.map((level, i) => {
     const angle = -Math.PI / 2 + (i * 2 * Math.PI) / ring.length;
-    const r = baseR + level * amplitude;
+    const r = baseR + (level - 0.2) * amplitude;
     return [CX + r * Math.cos(angle), CY + r * Math.sin(angle)] as const;
   });
   const midpoint = (a: readonly [number, number], b: readonly [number, number]) =>
@@ -106,7 +109,7 @@ export function useAudioSpectrum(
           const [from, to] = BANDS[i];
           let sum = 0;
           for (let j = from; j < to; j++) sum += active.data[j];
-          levels[i] = Math.max(0, Math.min(1, (sum / (to - from) / 255) * 1.6));
+        levels[i] = Math.max(0, Math.min(1, (sum / (to - from) / 255) * WAVE_LEVEL_GAIN));
         }
         paint(buildWavePath(levels));
       };

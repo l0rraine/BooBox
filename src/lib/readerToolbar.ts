@@ -7,7 +7,7 @@
 export type BallPosition = { left: number; top: number };
 export type BallSide = "left" | "right";
 
-export const BALL_SIZE = 56;
+export const BALL_SIZE = 72;
 export const BALL_MARGIN = 10;
 export const BALL_KEY = "reader.tts.ball.v1";
 
