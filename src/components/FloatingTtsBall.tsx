@@ -24,8 +24,8 @@ type DragSession = {
 /** 非阅读页点击 mini 后，待回到阅读页再展开完整形态 */
 let pendingExpand = false;
 
-/** 完整形态要容纳封面、状态文案、频谱与三个按钮；窄屏用满可用宽度 */
-const FULL_WIDTH = 360;
+/** 完整形态只容纳封面、状态文案与三个按钮；频谱在封面圆内显示，不占控件行宽度 */
+const FULL_WIDTH = 316;
 const FULL_HEIGHT = 72;
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
@@ -286,7 +286,7 @@ export function FloatingTtsBall({
         {!showFull && ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/40">
           <Pause className="h-4 w-4 text-white" />
         </div>}
-        {!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
+        {ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
           {spectrum()}
         </div>}
       </div>

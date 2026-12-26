@@ -61,8 +61,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态必须够宽，保证状态文案有可用宽度（72px 封面 + 频谱 + 三个按钮）
-  assert.match(ball, /const FULL_WIDTH = 360;/);
+  // 完整形态不再为频谱预留宽度：宽度收窄到 316，仍保证状态两行可读
+  assert.match(ball, /const FULL_WIDTH = 316;/);
   assert.match(ball, /flex min-w-0 flex-1 items-center gap-1\.5 pr-1 transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   assert.match(ball, /const fullLeft = isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left/);
@@ -76,10 +76,12 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // 进度弧保留，声波曲线已移除
   assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
   assert.doesNotMatch(ball, /buildWavePath|waveRef/);
-  // 横向柱状频谱：同一 barsRef 只挂在当前可见形态
+  // 横向柱状频谱只挂在封面圆内：mini 与完整形态播放时都显示，暂停/加载时不显示
   assert.match(ball, /<span key=\{i\} ref=\{el => \{ barsRef\.current\[i\] = el; \}\} className="tts-spectrum-bar" \/>/);
-  assert.match(ball, /\{!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark/);
-  // 完整形态不再渲染频谱，只在 mini 球内显示
+  assert.match(ball, /\{ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark/);
+  assert.doesNotMatch(ball, /!showFull && ttsPhase === "playing"/);
+  assert.equal((ball.match(/\{spectrum\(\)\}/g) ?? []).length, 1);
+  // 完整形态控件行不渲染频谱，也不为频谱留占位
   assert.doesNotMatch(ball, /\{showFull && spectrum\(\)\}/);
   // 加载时大忙碌圈 + 圈内时间
   assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);
