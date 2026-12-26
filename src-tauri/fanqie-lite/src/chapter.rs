@@ -112,7 +112,7 @@ impl FanqieLite {
         };
         let max_swaps = self.pool.count().await;
         let mut swaps = 0usize;
-        let mut last_rejection: Option<String> = None;
+        let mut last_rejection: Option<String>;
         loop {
             let (raw, dev) = self
                 .upstream
