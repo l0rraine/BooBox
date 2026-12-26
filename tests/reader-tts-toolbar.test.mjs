@@ -148,8 +148,10 @@ test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改�
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   assert.match(spectrum, /import \{ subscribeSystemTtsAudio \} from "\.\/systemTts"/);
   assert.match(spectrum, /const SYSTEM_TTS_SAMPLE_RATE = 24000;/);
+  assert.match(spectrum, /const SYSTEM_TTS_FFT_SIZE = 1024;/);
   assert.match(spectrum, /decodePcm16Base64\(base64\)/);
   assert.match(spectrum, /computeEnvelope\(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS\)\.levels\[0\]/);
+  assert.match(spectrum, /while \(merged\.length - offset >= SYSTEM_TTS_FFT_SIZE\)/);
   assert.match(spectrum, /if \(current === "paused" \|\| current === "idle"\) \{ reset\(\); paintFloor\(\); return; \}/);
   assert.match(spectrum, /if \(current !== "playing"\) \{ paintFloor\(\); return; \}/);
 

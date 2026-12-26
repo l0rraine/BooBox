@@ -11,6 +11,8 @@ const FLOOR = 0.12;
 const SYSTEM_TTS_SAMPLE_RATE = 24000;
 const SYSTEM_TTS_FPS = 30;
 const SYSTEM_TTS_HOP = Math.round(SYSTEM_TTS_SAMPLE_RATE / SYSTEM_TTS_FPS);
+/** 与离线整段分析保持一致：每帧 1024 样本做 Hann 窗 FFT，步长 800 样本（约 224 样本重叠） */
+const SYSTEM_TTS_FFT_SIZE = 1024;
 /** 系统 TTS 分片分析后的帧队列上限（约 3 秒），防止回调突发导致延迟累积 */
 const MAX_SYSTEM_FRAMES = 90;
 
@@ -120,13 +122,13 @@ export function useAudioSpectrum(
       if (current === "paused" || current === "idle" || document.hidden) return;
       const chunk = decodePcm16Base64(base64);
       if (!chunk.length) return;
-      // 保留跨分片的剩余样本，按固定 hop 切帧，避免每片都补零把帧数算多
+      // 保留跨分片的剩余样本，按 1024 点窗 + 800 步长取重叠帧，与离线分析完全一致
       const merged = new Float32Array(pending.length + chunk.length);
       merged.set(pending);
       merged.set(chunk, pending.length);
       let offset = 0;
-      while (merged.length - offset >= SYSTEM_TTS_HOP) {
-        const frame = merged.subarray(offset, offset + SYSTEM_TTS_HOP);
+      while (merged.length - offset >= SYSTEM_TTS_FFT_SIZE) {
+        const frame = merged.subarray(offset, offset + SYSTEM_TTS_FFT_SIZE);
         queue.push(computeEnvelope(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS).levels[0]);
         offset += SYSTEM_TTS_HOP;
       }

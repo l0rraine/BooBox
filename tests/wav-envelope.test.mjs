@@ -118,3 +118,12 @@ test("系统 TTS 推送的 16bit 小端 PCM base64 能解码为相同波形", ()
   assert.equal(decoded.length, values.length);
   values.forEach((v, i) => assert.ok(Math.abs(decoded[i] - v / 32768) < 1e-6));
 });
+
+test("实时分片按 1024 点窗切片时与整段离线分析第一帧一致", () => {
+  const pcm = parseWavDataUrl(makeWav(tone(1, 440, 0.6)));
+  assert.ok(pcm);
+  const full = computeEnvelope(pcm.samples, RATE);
+  // 流式路径拿到 1024 个样本后调用 computeEnvelope(...).levels[0]
+  const streamed = computeEnvelope(pcm.samples.subarray(0, 1024), RATE).levels[0];
+  full.levels[0].forEach((v, i) => assert.ok(Math.abs(v - streamed[i]) < 1e-6));
+});
