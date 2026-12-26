@@ -610,9 +610,9 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           aria-label="移出书架"
           title="已在书架 · 点击移出"
           onClick={() => setRemoveOpen(true)}
-          className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-accent)] transition-transform active:scale-95"
+          className="grid h-10 w-10 place-items-center rounded-full border border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-danger)] transition-all hover:border-[var(--ux-danger)] active:scale-95"
         >
-          <BookmarkCheck className="h-[18px] w-[18px]" />
+          <Trash2 className="h-[18px] w-[18px]" />
         </button>
       </div>
 

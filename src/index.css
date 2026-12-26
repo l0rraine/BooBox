@@ -106,6 +106,13 @@ body {
   padding-top: var(--android-status-bar, 0px);
 }
 
+/* Radix 弹窗锁滚动时会注入 body[data-scroll-locked] { padding-top: 0 }，
+   把上面给 Android 状态栏留出的安全区也清掉，页面整体上移后顶部返回栏会被
+   白色的状态栏留白盖住。这里把安全区补回去；桌面端变量回退为 0，不受影响。 */
+body[data-scroll-locked] {
+  padding-top: var(--android-status-bar, 0px) !important;
+}
+
 body::before {
   content: "";
   position: fixed;
