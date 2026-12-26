@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
 import { BookCover } from "./BookCover";
-import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
+import { buildWavePath, useAudioSpectrum } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
   BALL_MARGIN, BALL_SIZE,
@@ -24,7 +24,7 @@ type DragSession = {
 /** 非阅读页点击 mini 后，待回到阅读页再展开完整形态 */
 let pendingExpand = false;
 
-const FULL_WIDTH = 292;
+const FULL_WIDTH = 260;
 const FULL_HEIGHT = 58;
 
 export type FloatingTtsBallProps = {
@@ -62,8 +62,8 @@ export function FloatingTtsBall({
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
-  const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
+  const waveRef = useRef<SVGPathElement>(null);
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, waveRef);
 
   const viewport = (): ToolbarViewport => {
     let bottomInset = 26;
@@ -221,6 +221,11 @@ export function FloatingTtsBall({
   const ringC = 2 * Math.PI * ringR;
   const ringPct = Math.max(0, Math.min(100, chapterPct));
   const ringOffset = ringC * (1 - ringPct / 100);
+  const miniR = 23.5;
+  const miniC = 2 * Math.PI * miniR;
+  const headAngle = (ringPct / 100) * 2 * Math.PI;
+  const headX = 28 + miniR * Math.cos(headAngle);
+  const headY = 28 + miniR * Math.sin(headAngle);
 
   const vp = viewport();
   const showFull = mode === "full" && !drag;
@@ -237,13 +242,6 @@ export function FloatingTtsBall({
     : showFull
       ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
-
-  // 只挂在当前可见形态中：同一 barsRef 不能同时被迷你层和完整控件行占用
-  const spectrum = () => spectrumEnabled ? <div className="tts-spectrum" aria-hidden="true">
-    {Array.from({ length: SPECTRUM_BARS }, (_, i) => (
-      <span key={i} ref={el => { barsRef.current[i] = el; }} className="tts-spectrum-bar" />
-    ))}
-  </div> : null;
 
   if (hidden) return createPortal(null, document.body);
 
@@ -266,34 +264,37 @@ export function FloatingTtsBall({
     )}
   >
     {/* 封面始终位于锚点那一端：展开/缩回时位置不变 */}
-    <div className="relative m-[5px] h-11 w-11 shrink-0 overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)]">
-      <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
-      {!showFull && ttsPhase === "buffering" && <div className="absolute inset-0 flex flex-col items-center justify-center gap-0.5 bg-black/55 text-white">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        <span className="text-[10px] font-semibold tabular-nums">{busySec}s</span>
-      </div>}
-      {!showFull && ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
-        {spectrum()}
-      </div>}
-      {!showFull && ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/40">
-        <Pause className="h-4 w-4 text-white" />
-      </div>}
+    <div className="relative m-[5px] h-11 w-11 shrink-0">
+      <div className="h-full w-full overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)]">
+        <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
+        {!showFull && ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
+          <div className="relative grid h-8 w-8 place-items-center">
+            <Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white/90" strokeWidth={1.5} />
+            <span className="text-[10px] font-semibold tabular-nums text-white">{busySec}s</span>
+          </div>
+        </div>}
+        {!showFull && ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/40">
+          <Pause className="h-4 w-4 text-white" />
+        </div>}
+      </div>
+      {/* 内圈章节进度弧 + 外圈真实声波曲线（封面外，不被 overflow-hidden 裁切） */}
+      <svg aria-hidden="true" viewBox="0 0 56 56"
+        className="pointer-events-none absolute -inset-[6px] h-[56px] w-[56px] -rotate-90">
+        <circle cx="28" cy="28" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2" />
+        <circle cx="28" cy="28" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2"
+          strokeLinecap="round" strokeDasharray={miniC} strokeDashoffset={miniC * (1 - ringPct / 100)} />
+        {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="1.8" fill="var(--ux-accent)" />}
+        {spectrumEnabled && <path ref={waveRef} fill="none" stroke="var(--ux-accent)" strokeWidth="1.2"
+          strokeLinecap="round" opacity={ttsPhase === "playing" ? 0.8 : 0.22}
+          d={buildWavePath([])} />}
+      </svg>
     </div>
-    {/* 迷你球外圈章节进度：不能放进封面 div，否则会被 overflow-hidden 裁掉 */}
-    {!showFull && <svg aria-hidden="true" viewBox="0 0 56 56"
-      className="pointer-events-none absolute inset-0 h-full w-full -rotate-90">
-      <circle cx="28" cy="28" r="26" fill="none" stroke="var(--ux-line-2)" strokeWidth="2" />
-      <circle cx="28" cy="28" r="26" fill="none" stroke="var(--ux-accent)" strokeWidth="2"
-        strokeLinecap="round" strokeDasharray={2 * Math.PI * 26}
-        strokeDashoffset={2 * Math.PI * 26 * (1 - ringPct / 100)} />
-    </svg>}
     {/* 完整形态控件：同一容器内淡入淡出，缩回时向迷你球收拢 */}
     <div className={cn(
       "flex min-w-0 flex-1 items-center gap-2 pr-1.5 transition-opacity duration-150",
       isRight && "flex-row-reverse",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      {showFull && spectrum()}
       <div className="min-w-0 flex-1">
         <p className="truncate text-[12px] font-semibold leading-tight text-[var(--ux-ink)]">{statusTitle}</p>
         <p className="mt-0.5 truncate text-[10.5px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>
