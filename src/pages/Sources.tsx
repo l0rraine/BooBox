@@ -15,6 +15,8 @@ import {
   Loader2,
   Plus,
   QrCode,
+  Search as SearchIcon,
+  X,
 } from "lucide-react";
 import { SourceStatusIcon } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
@@ -96,6 +98,12 @@ export function SourcesPage() {
   const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
   const [pending,setPending] = useState<{body:string;message:string}|null>(null);
   const [status,setStatus] = useState(restore?.status ?? 1);
+  const fallbackAllRef = useRef(false);
+  useEffect(() => {
+    if (fallbackAllRef.current || restore || !sourcesLoaded || !sources.length) return;
+    fallbackAllRef.current = true;
+    if (status === 1 && !sources.some((s) => s.testOk === true)) setStatus(0);
+  }, [restore, sourcesLoaded, sources, status]);
   const tests = useTests();
   const sourceTestTask = useBackgroundTasks((s) =>
     [...s.tasks].reverse().find((task) => task.key === SOURCE_TEST_ALL_KEY && isActiveBackgroundTask(task)));
@@ -382,14 +390,28 @@ export function SourcesPage() {
       {/* 筛选 */}
       {sources.length > 0 && (
         <div ref={filterBarRef} className="sticky top-0 z-30 -mx-1 mb-3.5 bg-[var(--ux-page)] px-1 py-2">
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="筛选书源名称或域名"
-            className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-4 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)] md:max-w-sm"
-          />
+          <div className="relative md:max-w-sm">
+            <SearchIcon className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--ux-ink-3)]" />
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="筛选书源名称或域名"
+              className="h-10 w-full rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] pl-10 pr-9 text-[13px] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+            {filter && (
+              <button
+                type="button"
+                aria-label="清空筛选"
+                onClick={() => setFilter("")}
+                className="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
           <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
             {([
+              { value: 0, label: "全部", count: sources.length },
               { value: 1, label: "校验通过", count: sources.filter((s) => s.testOk === true).length },
               { value: 2, label: "校验未通过", count: sources.filter((s) => s.testOk !== true).length },
             ] as const).map(({ value, label, count }) => (
@@ -397,14 +419,13 @@ export function SourcesPage() {
                 key={value}
                 type="button"
                 aria-pressed={status === value}
-                title={status === value ? "再次点击取消筛选" : undefined}
                 className={cn(
                   "inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 text-[13px] transition-colors",
                   status === value
                     ? "bg-[var(--ux-ink)] font-semibold text-[var(--ux-page)]"
                     : "bg-transparent font-medium text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]",
                 )}
-                onClick={() => selectStatus(status === value ? 0 : value)}
+                onClick={() => selectStatus(value)}
               >
                 {label}
                 <span className={cn("text-[11px] tabular-nums", status === value ? "opacity-65" : "opacity-55")}>
@@ -477,15 +498,12 @@ export function SourcesPage() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && e.target === e.currentTarget) openSource(index, e.currentTarget);
                 }}
-                className={cn(
-                  "flex cursor-pointer items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3.5 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]",
-                  !s.enabled && "opacity-60",
-                )}
+                className="flex cursor-pointer items-center gap-3 rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3.5 text-left transition-colors hover:border-[rgb(var(--ux-accent-rgb)/0.4)]"
               >
-                <span style={{ fontFamily: 'system-ui, "Segoe UI Emoji", "Noto Color Emoji"' }} className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[15px] font-semibold text-[var(--ux-accent)]">
+                <span style={{ fontFamily: 'system-ui, "Segoe UI Emoji", "Noto Color Emoji"' }} className={cn("grid h-11 w-11 shrink-0 place-items-center rounded-[14px] bg-[var(--ux-accent-soft)] text-[15px] font-semibold text-[var(--ux-accent)]", !s.enabled && "opacity-55")}>
                   {initial(s.name) || <Globe className="h-[19px] w-[19px]" />}
                 </span>
-                <div className="min-w-0 flex-1">
+                <div className={cn("min-w-0 flex-1", !s.enabled && "opacity-60")}>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate text-[14px] font-semibold text-[var(--ux-ink)]">{s.name}</span>
                     {s.enabled &&

@@ -121,6 +121,7 @@ function StorageStepper({label,hint,values,value,display,onChange}:{
 
 function SubHeader({ title, desc }: { title: string; desc?: string }) {
   const navigate = useNavigate();
+
   return (
     <div className="mb-5">
       <button
@@ -156,6 +157,8 @@ function SettingsHome() {
   useEffect(() => { void getVersion().then(setVersion).catch(() => {}); }, []);
   const navigate = useNavigate();
   const settings = useAppStore((s) => s.settings);
+  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
+  const autoNight = resolvedTheme === "dark";
   const overview = useAppStore((s) => s.overview);
   const sources = useAppStore((s) => s.sources);
   const persistSettings = useAppStore((s) => s.persistSettings);
@@ -176,6 +179,7 @@ function SettingsHome() {
   const cacheBytes = (overview.cacheTextBytes ?? 0) + (overview.coverBytes ?? 0);
   const guardLabel = GUARD_OPTIONS.find((o) => o.value === (settings.globalGuardMode ?? "auto"))?.label ?? "自动处理";
   const overrideCount = sources.filter((s) => s.rule.guardMode && s.rule.guardMode !== "inherit").length;
+
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere]">
@@ -207,7 +211,8 @@ function SettingsHome() {
                 ] as const
               ).map(([v, label, Icon]) => {
                 const active = (settings.theme ?? "light") === v;
-                return (
+              
+  return (
                   <button
                     key={v}
                     type="button"
@@ -240,11 +245,13 @@ function SettingsHome() {
           </div>
           <div className="mt-3 grid grid-cols-3 gap-2">
             {PAPER_THEMES.map((t) => {
-              const active = (settings.readerTheme ?? "paper") === t.value;
-              return (
+              const active = !autoNight && (settings.readerTheme ?? "paper") === t.value;
+            
+  return (
                 <button
                   key={t.value}
                   type="button"
+                  disabled={autoNight}
                   onClick={async () => {
                     try {
                       await persistSettings({ readerTheme: t.value });
@@ -255,7 +262,9 @@ function SettingsHome() {
                   style={{ background: t.bg, color: t.fg }}
                   className={cn(
                     "flex h-10 items-center justify-center gap-1 rounded-[12px] border text-xs font-medium transition-all",
-                    active ? "border-[var(--ux-accent)] ring-2 ring-[rgb(var(--ux-accent-rgb)/0.35)]" : "border-[var(--ux-line)]",
+                    autoNight
+                      ? "cursor-not-allowed border-[var(--ux-line)] opacity-45"
+                      : active ? "border-[var(--ux-accent)] ring-2 ring-[rgb(var(--ux-accent-rgb)/0.35)]" : "border-[var(--ux-line)]",
                   )}
                 >
                   {active && <Check className="h-3.5 w-3.5" />}
@@ -264,6 +273,11 @@ function SettingsHome() {
               );
             })}
           </div>
+          {autoNight && (
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+              当前为深色外观，阅读配色自动使用夜间；切回浅色外观后恢复这里选择的纸色。
+            </p>
+          )}
         </div>
 
       </section>
@@ -285,8 +299,9 @@ function SettingsHome() {
               Hojo 本地模型、MiMo 在线与系统语音
             </span>
           </span>
-          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">
-            {providerLabel(settings.ttsProvider || "system")} ›
+          <span className="flex shrink-0 items-center gap-1 text-[13px] text-[var(--ux-ink-2)]">
+            {providerLabel(settings.ttsProvider || "system")}
+            <ChevronRight className="h-4 w-4 text-[var(--ux-ink-3)]" />
           </span>
         </button>
       </section>
@@ -298,21 +313,19 @@ function SettingsHome() {
           icon={<Database className="h-[18px] w-[18px]" />}
           title="正文与缓存"
           sub={`已缓存 ${overview.cachedChapters} 章 · 共占用 ${formatBytes(cacheBytes)}`}
-          value={`${formatBytes(cacheBytes)} ›`}
+          value={formatBytes(cacheBytes)}
           onClick={() => navigate("/settings/storage")}
         />
         <SettingsLinkRow
           icon={<ShieldCheck className="h-[18px] w-[18px]" />}
           title="站点守卫与 Cookie"
           sub={`全局策略：${guardLabel}${overrideCount > 0 ? ` · ${overrideCount} 个书源单独配置` : ""}`}
-          value="›"
           onClick={() => navigate("/settings/guard")}
         />
         <SettingsLinkRow
           icon={<Cloud className="h-[18px] w-[18px]" />}
           title="备份与恢复"
           sub={settings.webdavUrl ? `本地目录 + WebDAV（${settings.webdavUrl.replace(/^https?:\/\//, "").slice(0, 28)}）` : "本地目录备份 · 可配置 WebDAV 云端同步"}
-          value="›"
           onClick={() => navigate("/settings/backup")}
         />
       </section>
@@ -335,6 +348,7 @@ function SettingsLinkRow({
   value?: string;
   onClick: () => void;
 }) {
+
   return (
     <button
       type="button"
@@ -347,7 +361,7 @@ function SettingsLinkRow({
         <span className="mt-0.5 block truncate text-xs text-[var(--ux-ink-3)]">{sub}</span>
       </span>
       {value && <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{value}</span>}
-      {!value && <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ux-ink-3)]" />}
+      <ChevronRight className="h-4 w-4 shrink-0 text-[var(--ux-ink-3)]" />
     </button>
   );
 }
@@ -375,6 +389,7 @@ function TtsSection() {
   const [info, setInfo] = useState<TtsInfo | null>(null);
   const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(() => systemTtsInfo());
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [deleteModelId, setDeleteModelId] = useState<string | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
   const [mimoOpen, setMimoOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -406,7 +421,8 @@ function TtsSection() {
         if (r) setSysInfo(r);
       });
     }
-    return () => {
+  
+  return () => {
       playerRef.current?.stop();
       playerRef.current = null;
     };
@@ -420,7 +436,8 @@ function TtsSection() {
   const voices: { value: string; label: string; sub?: string; tag: "女声" | "男声" | "旁白" }[] = useMemo(() => {
     if (provider === SYSTEM_TTS_ID) return [];
     if (provider === "mimo") {
-      return (currentModel?.voices.length ? currentModel.voices : ["mimo_default"]).map((v) => ({
+    
+  return (currentModel?.voices.length ? currentModel.voices : ["mimo_default"]).map((v) => ({
         value: v,
         label: v === "mimo_default" ? "MiMo 默认音色" : v,
         sub: "在线合成 · 音质自然",
@@ -580,6 +597,7 @@ function TtsSection() {
     void persistSettings(next).catch(e => toast.error("保存失败", cleanError(e)));
   };
 
+
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="朗读" desc="选择引擎后，点右侧齿轮调整声音和试听。" />
@@ -591,7 +609,8 @@ function TtsSection() {
           const unavailable = p.id === SYSTEM_TTS_ID && !sysAvail;
           const locked = p.id === "mimo" && !settings.ttsMimoKey?.trim();
           const active = !unavailable && provider === p.id;
-          return (
+        
+  return (
             <div key={p.id} className={cn("flex items-center rounded-[22px] border transition-colors",
               active ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]" : "border-[var(--ux-line)] bg-[var(--ux-surface)]")}>
               <button type="button" disabled={unavailable} aria-pressed={active}
@@ -659,7 +678,7 @@ function TtsSection() {
           <span>{currentModel ? (currentModel.installed ? "已下载" : "离线模型")+" · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
           {currentModel?.installed ?
             <button type="button" className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-danger)]"
-              onClick={()=>{stopAudition();void removeModel(currentModel.id);}}>
+              onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
               <Trash2 size={15}/>删除模型文件
             </button> :
             <button type="button" disabled={!!downloading} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
@@ -751,6 +770,21 @@ function TtsSection() {
 
       <MimoSetupSheet open={mimoOpen} onClose={() => setMimoOpen(false)} />
 
+      <ConfirmDialog
+        open={deleteModelId !== null}
+        onOpenChange={(v) => !v && setDeleteModelId(null)}
+        title="删除本地语音模型？"
+        description={`将删除 ${deleteModelId ? providerLabel(deleteModelId) : "模型"} 离线文件，删除后需重新下载才能离线朗读。`}
+        confirmLabel="删除"
+        danger
+        onConfirm={async () => {
+          if (!deleteModelId) return;
+          const target = deleteModelId;
+          setDeleteModelId(null);
+          await removeModel(target);
+        }}
+      />
+
       {/* 音色选择底部弹层 */}
       <Sheet
         open={voiceOpen}
@@ -805,7 +839,8 @@ function TtsSection() {
               {filteredVoices.length === 0 && <p className="py-8 text-center text-xs text-[var(--ux-ink-3)]">未找到匹配音色</p>}
               {filteredVoices.map((v) => {
                 const active = (settings.ttsVoice ?? "") === v.value;
-                return (
+              
+  return (
                   <div
                     key={v.value}
                     role="button"
@@ -903,6 +938,7 @@ function StorageSection() {
   const textBytes = overview.cacheTextBytes ?? 0;
   const coverBytes = overview.coverBytes ?? 0;
 
+
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader title="正文与缓存" desc="已缓存的正文可离线阅读；封面缩略图会随浏览自动缓存。清理不会影响书架、书源与阅读进度。" />
@@ -914,7 +950,7 @@ function StorageSection() {
             <button key={mode} type="button" aria-pressed={engineMode === mode}
               className={"flex-1 rounded-xl py-2 text-sm " + (engineMode === mode
                 ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
-                : "bg-[var(--ux-bg)] text-[var(--ux-ink-2)]")}
+                : "bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]")}
               onClick={() => save({ engineMode: mode, prefetchChapters: prefetch ? engineLimits[mode][2] : 0 })}>{label}</button>)}
         </div>
         <p className="mt-3 text-xs leading-relaxed text-[var(--ux-ink-2)]">
@@ -1064,6 +1100,10 @@ function GuardSection() {
   const [dDesc, setDDesc] = useState("");
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [siteOpen, setSiteOpen] = useState(false);
+  const [siteHost, setSiteHost] = useState("");
+  const [siteSelected, setSiteSelected] = useState<string[]>([]);
+  const [siteSaving, setSiteSaving] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -1163,6 +1203,43 @@ function GuardSection() {
       return new URL(url).hostname;
     } catch {
       return url.replace(/^https?:\/\//, "").split("/")[0] || url;
+    }
+  };
+
+  const sourceHosts = useMemo(
+    () => [...new Set(sources.map((s) => hostOf(s.url)).filter((h) => h && h.includes(".")))],
+    [sources],
+  );
+  const detectorNameById = useMemo(
+    () => new Map(detectors.map((d) => [d.id, d.name])),
+    [detectors],
+  );
+  const openSiteRule = (host = "", ids?: string[]) => {
+    setSiteHost(host);
+    setSiteSelected(ids ?? detectors.filter((d) => isEnabled(d.id)).map((d) => d.id));
+    setSiteOpen(true);
+  };
+  const saveSiteRule = async () => {
+    const raw = siteHost.trim().toLowerCase();
+    if (!raw) {
+      toast.error("请输入站点域名");
+      return;
+    }
+    const normalized = raw.includes("://") ? hostOf(raw) : raw.split("/")[0].replace(/:\d+$/, "");
+    if (!normalized) {
+      toast.error("站点域名格式无效");
+      return;
+    }
+    setSiteSaving(true);
+    try {
+      await api.setSiteGuardRule(normalized, siteSelected);
+      await useAppStore.getState().refreshAll();
+      toast.success("已保存站点规则", normalized);
+      setSiteOpen(false);
+    } catch (e) {
+      toast.error("保存失败", cleanError(e));
+    } finally {
+      setSiteSaving(false);
     }
   };
 
@@ -1318,7 +1395,8 @@ function GuardSection() {
           <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
             {GUARD_OPTIONS.map((o) => {
               const active = (settings.globalGuardMode ?? "auto") === o.value;
-              return (
+            
+  return (
                 <button
                   key={o.value}
                   type="button"
@@ -1363,7 +1441,17 @@ function GuardSection() {
       </section>
 
       {/* 按站点指定检测器 */}
-      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">按站点指定检测器</p>
+      <div className="mb-2.5 flex items-center justify-between px-1">
+        <p className="text-xs font-semibold text-[var(--ux-ink-2)]">按站点指定检测器</p>
+        <button
+          type="button"
+          onClick={() => openSiteRule()}
+          className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ux-accent)]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          添加站点规则
+        </button>
+      </div>
       <section className="paper-card p-5">
         <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">为某个站点指定只使用部分检测器；未列出的站点使用全局开关。</p>
         {sites.length === 0 ? (
@@ -1372,10 +1460,16 @@ function GuardSection() {
           <div className="mt-3 flex flex-col gap-1.5">
             {sites.map(([host, ids]) => (
               <div key={host} className="flex items-center justify-between gap-3 rounded-[16px] bg-[var(--ux-surface-2)] px-3.5 py-2.5">
-                <div className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => openSiteRule(host, ids)}
+                  className="min-w-0 flex-1 text-left"
+                >
                   <p className="truncate text-[13px] font-medium text-[var(--ux-ink)]">{host}</p>
-                  <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">{ids.join("、") || "无检测器"}</p>
-                </div>
+                  <p className="mt-0.5 truncate text-[11px] text-[var(--ux-ink-3)]">
+                    {ids.length ? ids.map((id) => detectorNameById.get(id) ?? id).join("、") : "禁用全部检测器"}
+                  </p>
+                </button>
                 <button
                   type="button"
                   onClick={async () => {
@@ -1396,6 +1490,94 @@ function GuardSection() {
           </div>
         )}
       </section>
+
+      <Sheet
+        open={siteOpen}
+        onClose={() => { if (!siteSaving) setSiteOpen(false); }}
+        title="站点检测器规则"
+        description="只对指定域名生效；未勾选任何检测器表示在该站点停用验证检测。"
+        footer={
+          <div className="flex w-full gap-2">
+            <button
+              type="button"
+              disabled={siteSaving}
+              onClick={() => setSiteOpen(false)}
+              className="h-10 flex-1 rounded-full bg-[var(--ux-surface-2)] text-sm font-medium text-[var(--ux-ink)] disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={siteSaving || !siteHost.trim()}
+              onClick={() => void saveSiteRule()}
+              className="h-10 flex-[1.4] rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-40"
+            >
+              {siteSaving ? "保存中…" : "保存规则"}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-4 pb-2">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">站点域名</label>
+            <input
+              value={siteHost}
+              onChange={(e) => setSiteHost(e.target.value)}
+              placeholder="例如：example.com"
+              autoCapitalize="off"
+              spellCheck={false}
+              className="h-11 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+            />
+            {sourceHosts.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {sourceHosts.slice(0, 8).map((host) => (
+                  <button
+                    key={host}
+                    type="button"
+                    onClick={() => setSiteHost(host)}
+                    className={cn(
+                      "max-w-full truncate rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                      siteHost.trim().toLowerCase() === host
+                        ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]"
+                        : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
+                    )}
+                  >
+                    {host}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div>
+            <p className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">启用的检测器（{siteSelected.length} / {detectors.length}）</p>
+            <div className="space-y-1.5">
+              {detectors.map((d) => {
+                const checked = siteSelected.includes(d.id);
+                return (
+                  <button
+                    key={d.id}
+                    type="button"
+                    aria-pressed={checked}
+                    onClick={() => setSiteSelected((prev) => checked ? prev.filter((x) => x !== d.id) : [...prev, d.id])}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-3 rounded-[14px] border px-3.5 py-2.5 text-left text-xs transition-colors",
+                      checked
+                        ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-ink)]"
+                        : "border-[var(--ux-line)] bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]",
+                    )}
+                  >
+                    <span className="min-w-0 truncate font-medium">{d.name}</span>
+                    <span className="shrink-0 text-[11px]">{checked ? "已启用" : "停用"}</span>
+                  </button>
+                );
+              })}
+              {detectors.length === 0 && (
+                <p className="py-3 text-center text-xs text-[var(--ux-ink-3)]">暂无可选检测器</p>
+              )}
+            </div>
+          </div>
+        </div>
+      </Sheet>
     </div>
   );
 }
@@ -1452,6 +1634,7 @@ function MigrationLogs() {
 
   if (!logs.length) return null;
 
+
   return (
     <>
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">迁移日志</p>
@@ -1504,6 +1687,7 @@ function LegadoImport({ onImport, busy, result }: { result?: Migration; onImport
       await onImport(file);
     } catch (error) { toast.error("备份导入失败", cleanError(error)); }
   };
+
   return (
     <section className="paper-card mb-5 p-5 text-sm">
       <h3 className="font-semibold">导入 Legado / 阅读 Sigma 备份</h3>
@@ -1811,6 +1995,7 @@ function BackupSection() {
 
   const lastText = lastAt > 0 ? new Date(lastAt).toLocaleString() : "尚未备份";
 
+
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
       <SubHeader
@@ -1818,20 +2003,70 @@ function BackupSection() {
         desc="备份包含书源、书架、阅读进度与设置，不含目录和正文缓存。本地每 30 分钟检查一次，有改动就备份，每天只留一个文件，随后自动同步到云端；连上 WiFi 时必然自动同步。"
       />
 
-      <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
-      {/* 本地备份 */}
-      <div className="mb-2.5 flex items-center justify-between gap-3 px-1">
-        <p className="text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
+      {/* WebDAV */}
+      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">WebDAV 云端同步</p>
+      <section className="paper-card mb-5 p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm">
+            使用流量自动同步
+            <Switch checked={settings.webdavMobileSync !== false} onCheckedChange={enabled=>{
+              void persistSettings({webdavMobileSync:enabled}).catch(e=>toast.error("保存同步设置失败",cleanError(e)));
+            }}/>
+          </div>
+          <button className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs font-medium" aria-label="WebDAV 设置"
+            disabled={!!remoteBusy} onClick={()=>setDavOpen(true)}>设置</button>
+        </div>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+          连接 WiFi 时必然自动同步，不受此开关限制。上次自动检查：{backupState?.lastCloudCheckAt ? formatDateTime(backupState.lastCloudCheckAt) : "尚未检查"}
+        </p>
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={remoteBusy !== null}
+            onClick={() => void runWebdav("backup")}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50"
+          >
+            {remoteBusy === "backup" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
+            备份到云端
+          </button>
+          <button
+            type="button"
+            disabled={remoteBusy !== null}
+            onClick={() => void runWebdav("restore")}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium text-[var(--ux-ink)] disabled:opacity-50"
+          >
+            {remoteBusy === "restore" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
+            恢复历史备份
+          </button>
+        </div>
         <button
           type="button"
-          onClick={() => void previewLocalCleanup()}
-          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--ux-accent)] disabled:opacity-50"
-          disabled={cleanupBusy}
+          disabled={remoteBusy !== null}
+          onClick={() => void (async () => {
+            if (!url) { setDavOpen(true); return; }
+            setRemoteBusy("sync");
+            try {
+              const changed = await syncWithCloud(true);
+              if (changed) {
+                await refreshAll();
+              } else {
+                toast.info("已是最新", "云端没有本地缺少的内容");
+              }
+            } catch (e) {
+              toast.error("云端同步失败", cleanError(e));
+            } finally {
+              setRemoteBusy(null);
+            }
+          })()}
+          className="mt-2 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line)] text-[13px] text-[var(--ux-ink)] disabled:opacity-50"
         >
-          <Trash2 className="h-3 w-3" />
-          清理旧备份
+          {remoteBusy === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+          立即增量同步
         </button>
-      </div>
+      </section>
+
+      {/* 本地备份 */}
+      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">本地备份</p>
       <section className="paper-card mb-5 p-5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -1844,8 +2079,20 @@ function BackupSection() {
               void persistSettings({localAutoBackup}).catch(e=>toast.error("保存本地备份设置失败",cleanError(e)))}/>
           </div>
         </div>
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <span className="shrink-0 text-sm font-medium text-[var(--ux-ink)]">保留天数</span>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="shrink-0 text-sm font-medium text-[var(--ux-ink)]">保留天数</span>
+            <button
+              type="button"
+              onClick={() => void previewLocalCleanup()}
+              disabled={cleanupBusy || keepDays <= 0}
+              title={keepDays <= 0 ? "当前为永久保留，改为具体天数后可清理旧备份" : undefined}
+              className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--ux-accent)] disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+              清理旧备份
+            </button>
+          </div>
           <div role="group" aria-label="保留天数" className="flex shrink-0 items-center rounded-full bg-[var(--ux-surface-2)]">
             <button
               type="button"
@@ -1910,6 +2157,8 @@ function BackupSection() {
         </div>
       </section>
 
+      <LegadoImport busy={localBusy !== null} result={migration} onImport={mergeZip} />
+
       <Sheet open={!!files} onClose={()=>setFiles(null)} title={files?.remote?"选择云端备份":"选择本地备份"}>
         {files && !files.remote && <button className="w-full py-3 text-left text-sm text-[var(--ux-accent)]"
           onClick={()=>{setFiles(null);void pickRestoreLocal();}}>选择其他文件…</button>}
@@ -1929,67 +2178,6 @@ function BackupSection() {
           </button>
         ))}
       </Sheet>
-      {/* WebDAV */}
-      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">WebDAV 备份</p>
-      <section className="paper-card p-5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm">
-            使用流量自动同步
-            <Switch checked={settings.webdavMobileSync !== false} onCheckedChange={enabled=>{
-              void persistSettings({webdavMobileSync:enabled}).catch(e=>toast.error("保存同步设置失败",cleanError(e)));
-            }}/>
-          </div>
-          <button className="rounded-full bg-[var(--ux-surface-2)] px-4 py-2 text-xs font-medium" aria-label="WebDAV 设置"
-            disabled={!!remoteBusy} onClick={()=>setDavOpen(true)}>设置</button>
-        </div>
-        <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-          连接 WiFi 时必然自动同步，不受此开关限制。上次自动检查：{backupState?.lastCloudCheckAt ? formatDateTime(backupState.lastCloudCheckAt) : "尚未检查"}
-        </p>
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            disabled={remoteBusy !== null}
-            onClick={() => void runWebdav("backup")}
-            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50"
-          >
-            {remoteBusy === "backup" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
-            备份到云端
-          </button>
-          <button
-            type="button"
-            disabled={remoteBusy !== null}
-            onClick={() => void runWebdav("restore")}
-            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] text-[13px] font-medium text-[var(--ux-ink)] disabled:opacity-50"
-          >
-            {remoteBusy === "restore" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudDownload className="h-4 w-4" />}
-            从云端拉取
-          </button>
-        </div>
-        <button
-          type="button"
-          disabled={remoteBusy !== null}
-          onClick={() => void (async () => {
-            if (!url) { setDavOpen(true); return; }
-            setRemoteBusy("sync");
-            try {
-              const changed = await syncWithCloud(true);
-              if (changed) {
-                await refreshAll();
-              } else {
-                toast.info("已是最新", "云端没有本地缺少的内容");
-              }
-            } catch (e) {
-              toast.error("云端同步失败", cleanError(e));
-            } finally {
-              setRemoteBusy(null);
-            }
-          })()}
-          className="mt-2 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line)] text-[13px] text-[var(--ux-ink)] disabled:opacity-50"
-        >
-          {remoteBusy === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-          立即与云端同步
-        </button>
-      </section>
       {davOpen && <WebdavSettings initial={{url,folder,user,pass}} onClose={()=>setDavOpen(false)}/>}
 
       <div className="mt-5">

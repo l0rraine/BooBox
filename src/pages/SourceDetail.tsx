@@ -32,6 +32,7 @@ import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import { revealIntro, toggleProgress } from "@/store/backgroundTips";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
+import { goBack } from "@/lib/backNavigation";
 import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
 const GUARD_MODES: { value: GuardMode; label: string }[] = [
@@ -281,7 +282,7 @@ export function SourceDetailPage() {
       return;
     }
     setSelectedBookIds(new Set(shelfBooks.map((b) => b.id)));
-    setTargetSourceId(otherSources[0]?.id ?? "");
+    setTargetSourceId(otherSources.find((s) => s.enabled)?.id ?? "");
     setBatchMode("toc");
     setBooksOpen(true);
   };
@@ -453,7 +454,7 @@ export function SourceDetailPage() {
     <div className="page-enter mx-auto max-w-2xl">
       <button
         type="button"
-        onClick={() => (window.history.length > 1 ? navigate(-1) : navigate("/sources"))}
+        onClick={() => goBack(navigate, "/sources")}
         className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]"
       >
         <ArrowLeft className="h-4 w-4" />
@@ -535,7 +536,7 @@ export function SourceDetailPage() {
             disabled={testing || !!total || manual}
             onClick={() => void runTest()}
             aria-label={keyword ? `使用 ${keyword} 校验` : "选择书名并校验"}
-            title={keyword ? `使用 ${keyword} 校验` : undefined}
+            title={total ? "全量检测进行中，请稍候" : keyword ? `使用 ${keyword} 校验` : undefined}
             className="inline-flex h-11 shrink-0 items-center justify-center rounded-full bg-[var(--ux-accent)] px-3 text-[13px] font-medium text-[var(--ux-on-accent)] disabled:opacity-50 @min-[340px]:text-sm"
           >
             <span className="inline-grid place-items-center">
@@ -665,11 +666,14 @@ export function SourceDetailPage() {
           <span className="min-w-0">
             <span className="block text-[14px] font-medium text-[var(--ux-ink)]">该书源下的书籍</span>
             <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-              当前共 {shelfBooks.length} 本 · 可批量更新目录、更换书源
+              {batchRunning && batchProgress
+                ? `正在批量更新目录 ${batchProgress.done}/${batchProgress.total} · 点击查看进度`
+                : `当前共 ${shelfBooks.length} 本 · 可批量更新目录、更换书源`}
             </span>
           </span>
-          <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">
-            {shelfBooks.length > 0 ? "批量管理 ›" : "0 本"}
+          <span className={cn("inline-flex shrink-0 items-center gap-1 text-xs", batchRunning ? "font-medium text-[var(--ux-accent)]" : "text-[var(--ux-ink-3)]")}>
+            {batchRunning && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            {batchRunning ? "更新中 ›" : shelfBooks.length > 0 ? "批量管理 ›" : "0 本"}
           </span>
         </button>
       </section>
@@ -817,7 +821,7 @@ export function SourceDetailPage() {
         </button>
       </section>
 
-      <PromptSheet open={newName !== null} title="修改书源名称" value={newName ?? ""}
+      <PromptSheet open={newName !== null} title="修改书源名称" maxLength={60} value={newName ?? ""}
         onChange={setNewName} onClose={() => setNewName(null)}
         onConfirm={async () => {
           if (!newName?.trim()) return;
@@ -945,10 +949,10 @@ export function SourceDetailPage() {
                         <button
                           key={s.id}
                           type="button"
-                          disabled={batchBusy}
+                          disabled={batchBusy || !s.enabled}
                           onClick={() => setTargetSourceId(s.id)}
                           className={cn(
-                            "h-8 max-w-full truncate rounded-full border px-3 text-xs font-medium transition-colors",
+                            "h-8 max-w-full truncate rounded-full border px-3 text-xs font-medium transition-colors disabled:opacity-45",
                             targetSourceId === s.id
                               ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]"
                               : "border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)]",
