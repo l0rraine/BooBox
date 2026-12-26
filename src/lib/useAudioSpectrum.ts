@@ -13,8 +13,8 @@ const SYSTEM_TTS_FPS = 30;
 const SYSTEM_TTS_HOP = Math.round(SYSTEM_TTS_SAMPLE_RATE / SYSTEM_TTS_FPS);
 /** 与离线整段分析保持一致：每帧 1024 样本做 Hann 窗 FFT，步长 800 样本（约 224 样本重叠） */
 const SYSTEM_TTS_FFT_SIZE = 1024;
-/** 系统 TTS 分片分析后的帧队列上限（约 3 秒），防止回调突发导致延迟累积 */
-const MAX_SYSTEM_FRAMES = 90;
+/** 单句系统 TTS 帧队列上限（约 60 秒）；每句独立排队，避免提前合成的后续句子拖慢当前句 */
+const MAX_SYSTEM_FRAMES = 1800;
 
 /**
  * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。
@@ -94,11 +94,13 @@ export function useAudioSpectrum(
     if (audio) return;
     setEnabled(false);
     let raf = 0;
-    let last = 0;
     let nextFrameAt = 0;
     let hasAudio = false;
-    let queue: Float32Array[] = [];
-    let pending = new Float32Array(0);
+    /** 按 utteranceId 分开缓存：引擎会提前合成后面的句子，不能混进当前句的播放队列 */
+    const queues = new Map<string, Float32Array[]>();
+    const residuals = new Map<string, Float32Array>();
+    let activeId = "";
+    let activeQueue: Float32Array[] | null = null;
     const paintFloor = () => {
       for (const el of barsRef.current ?? []) {
         if (el) el.style.transform = `scaleY(${FLOOR})`;
@@ -111,50 +113,66 @@ export function useAudioSpectrum(
       }
     };
     const reset = () => {
-      queue = [];
-      pending = new Float32Array(0);
+      queues.clear();
+      residuals.clear();
+      activeId = "";
+      activeQueue = null;
       nextFrameAt = 0;
-      last = 0;
       if (hasAudio) { hasAudio = false; setEnabled(false); }
     };
-    const unsubscribe = subscribeSystemTtsAudio((base64) => {
+    const unsubscribe = subscribeSystemTtsAudio((ev) => {
       const current = phaseRef.current;
       if (current === "paused" || current === "idle" || document.hidden) return;
-      const chunk = decodePcm16Base64(base64);
+      if (ev.type === "start") {
+        // 每句真正开播时切到该句自己的队列，并从第一帧重新计时
+        if (activeId && activeId !== ev.id) queues.delete(activeId);
+        activeId = ev.id;
+        activeQueue = queues.get(ev.id) ?? [];
+        queues.set(ev.id, activeQueue);
+        nextFrameAt = performance.now();
+        return;
+      }
+      const chunk = decodePcm16Base64(ev.data);
       if (!chunk.length) return;
       // 保留跨分片的剩余样本，按 1024 点窗 + 800 步长取重叠帧，与离线分析完全一致
+      const pending = residuals.get(ev.id) ?? new Float32Array(0);
       const merged = new Float32Array(pending.length + chunk.length);
       merged.set(pending);
       merged.set(chunk, pending.length);
+      const target = queues.get(ev.id) ?? [];
+      queues.set(ev.id, target);
       let offset = 0;
       while (merged.length - offset >= SYSTEM_TTS_FFT_SIZE) {
         const frame = merged.subarray(offset, offset + SYSTEM_TTS_FFT_SIZE);
-        queue.push(computeEnvelope(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS).levels[0]);
+        target.push(computeEnvelope(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS).levels[0]);
         offset += SYSTEM_TTS_HOP;
       }
-      pending = merged.slice(offset);
-      if (queue.length > MAX_SYSTEM_FRAMES) queue.splice(0, queue.length - MAX_SYSTEM_FRAMES);
+      residuals.set(ev.id, merged.slice(offset));
+      if (target.length > MAX_SYSTEM_FRAMES) target.splice(0, target.length - MAX_SYSTEM_FRAMES);
       if (!hasAudio) { hasAudio = true; setEnabled(true); }
     });
+    const onVisibility = () => { if (document.hidden) { reset(); paintFloor(); } };
+    document.addEventListener("visibilitychange", onVisibility);
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
       if (document.hidden) { reset(); paintFloor(); return; }
       const current = phaseRef.current;
       if (current === "paused" || current === "idle") { reset(); paintFloor(); return; }
-      if (now - last < 1000 / SYSTEM_TTS_FPS) return;
-      last = now;
-      // 缓冲阶段只收集分片；真正开播后按 30fps 逐帧释放
+      // 缓冲阶段只收集分片；真正开播后按 30fps 的绝对节奏释放，不因 rAF 抖动掉帧
       if (current !== "playing") { paintFloor(); return; }
-      if (queue.length === 0) { paintFloor(); return; }
+      if (!activeQueue || activeQueue.length === 0) { nextFrameAt = 0; paintFloor(); return; }
       if (!nextFrameAt) nextFrameAt = now;
-      if (now < nextFrameAt) return;
-      paintLevels(queue.shift()!);
-      nextFrameAt += 1000 / SYSTEM_TTS_FPS;
-      if (nextFrameAt < now - 100) nextFrameAt = now + 1000 / SYSTEM_TTS_FPS;
+      let painted = 0;
+      while (activeQueue.length > 0 && now >= nextFrameAt && painted < 3) {
+        paintLevels(activeQueue.shift()!);
+        nextFrameAt += 1000 / SYSTEM_TTS_FPS;
+        painted++;
+      }
     };
     raf = requestAnimationFrame(tick);
     return () => {
       unsubscribe();
+      document.removeEventListener("visibilitychange", onVisibility);
       cancelAnimationFrame(raf);
     };
   }, [audio, barsRef]);

@@ -113,7 +113,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   // 不创建任何 Web Audio 输出节点，朗读始终由原生 <audio> 直接播放
   assert.doesNotMatch(spectrum, /new (window\.)?AudioContext|webkitAudioContext|createMediaElementSource|captureStream|createAnalyser|createGain|destination/);
-  assert.doesNotMatch(spectrum, /__bbRigDebug|__bbEnvelopeDebug/);
+  assert.doesNotMatch(spectrum, /__bbRigDebug|__bbEnvelopeDebug|__bbSysDebug/);
   assert.match(spectrum, /analyzeWavDataUrl/);
   assert.match(spectrum, /levelsAtTime\(envelope, audio\.currentTime\)/);
   assert.match(spectrum, /barsRef\.current/i);
@@ -137,21 +137,28 @@ test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改�
   assert.match(bridge, /override fun onAudioAvailable\(utteranceId: String\?, audio: ByteArray\?\)/);
   assert.match(bridge, /android\.util\.Base64\.encodeToString\(audio, android\.util\.Base64\.NO_WRAP\)/);
   assert.match(bridge, /obj\.put\("type", "audio"\)/);
-  assert.doesNotMatch(bridge, /__bbAudioProbe|audioCallbacks/);
+  assert.doesNotMatch(bridge, /__bbAudioProbe|__bbTtsProbe|audioCallbacks/);
 
   const system = read("src/lib/systemTts.ts");
   assert.match(system, /export function subscribeSystemTtsAudio/);
   assert.match(system, /if \(ev\.type === "audio"\)/);
   assert.match(system, /for \(const listener of audioListeners\)/);
+  assert.match(system, /listener\(\{ type: "audio", id: ev\.id, data: ev\.data \}\)/);
+  assert.match(system, /listener\(\{ type: "start", id: ev\.id \}\)/);
   assert.match(system, /this\.phase !== "paused" && this\.phase !== "idle"/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   assert.match(spectrum, /import \{ subscribeSystemTtsAudio \} from "\.\/systemTts"/);
   assert.match(spectrum, /const SYSTEM_TTS_SAMPLE_RATE = 24000;/);
   assert.match(spectrum, /const SYSTEM_TTS_FFT_SIZE = 1024;/);
-  assert.match(spectrum, /decodePcm16Base64\(base64\)/);
+  assert.match(spectrum, /decodePcm16Base64\(ev\.data\)/);
   assert.match(spectrum, /computeEnvelope\(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS\)\.levels\[0\]/);
   assert.match(spectrum, /while \(merged\.length - offset >= SYSTEM_TTS_FFT_SIZE\)/);
+  // 按 utteranceId 分开缓存，每句 onStart 时切到自己的队列并从第一帧重新计时
+  assert.match(spectrum, /const queues = new Map<string, Float32Array\[\]>\(\);/);
+  assert.match(spectrum, /if \(ev\.type === "start"\) \{[\s\S]*activeId = ev\.id;[\s\S]*nextFrameAt = performance\.now\(\);/);
+  assert.match(spectrum, /const target = queues\.get\(ev\.id\) \?\? \[\];/);
+  assert.match(spectrum, /while \(activeQueue\.length > 0 && now >= nextFrameAt && painted < 3\)/);
   assert.match(spectrum, /if \(current === "paused" \|\| current === "idle"\) \{ reset\(\); paintFloor\(\); return; \}/);
   assert.match(spectrum, /if \(current !== "playing"\) \{ paintFloor\(\); return; \}/);
 

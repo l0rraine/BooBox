@@ -48,13 +48,16 @@ interface NativeTtsBridge {
 
 type TtsEvent = { id: string; type: "start" | "done" | "error" | "audio"; message?: string; data?: string };
 type Listener = (ev: TtsEvent) => void;
+export type SystemAudioEvent =
+  | { type: "audio"; id: string; data: string }
+  | { type: "start"; id: string };
 
 const listeners = new Map<string, Listener>();
-const audioListeners = new Set<(base64: string) => void>();
+const audioListeners = new Set<(ev: SystemAudioEvent) => void>();
 let eventHooked = false;
 
-/** 订阅原生系统 TTS 的实时 PCM 分片（base64 16bit 小端单声道），用于显示频谱 */
-export function subscribeSystemTtsAudio(listener: (base64: string) => void): () => void {
+/** 订阅原生系统 TTS 的实时 PCM 分片（base64 16bit 小端单声道）与每句开始事件，用于按句对齐频谱 */
+export function subscribeSystemTtsAudio(listener: (ev: SystemAudioEvent) => void): () => void {
   audioListeners.add(listener);
   return () => { audioListeners.delete(listener); };
 }
@@ -306,7 +309,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     if (ev.type === "audio") {
       if (ev.data && this.phase !== "paused" && this.phase !== "idle") {
         for (const listener of audioListeners) {
-          try { listener(ev.data); } catch { /* 频谱异常不影响朗读 */ }
+          try { listener({ type: "audio", id: ev.id, data: ev.data }); } catch { /* 频谱异常不影响朗读 */ }
         }
       }
       return;
@@ -322,6 +325,9 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     if (ev.type === "start") {
       this.clearWatchdog();
       if (this.phase !== "playing") this.setPhase("playing");
+      for (const listener of audioListeners) {
+        try { listener({ type: "start", id: ev.id }); } catch { /* 频谱异常不影响朗读 */ }
+      }
       if (this.items.length - this.idx <= 2) this.onNearEnd?.();
       return;
     }
