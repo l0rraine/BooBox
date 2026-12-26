@@ -28,6 +28,22 @@ export function registerBackInterceptor(handler: BackInterceptor): () => void {
   };
 }
 
+/**
+ * 统一的站内返回逻辑：优先检查 React Router 写入的 `history.state.idx`；
+ * 无站内历史时退回到指定兜底路径，避免 `history.length > 1` 导致的误跳。
+ */
+export function goBack(
+  navigate: {
+    (delta: number): void;
+    (to: string, options?: { replace?: boolean }): void;
+  },
+  fallback: string,
+): void {
+  const idx = Number(window.history.state?.idx ?? 0);
+  if (idx > 0) navigate(-1);
+  else navigate(fallback, { replace: true });
+}
+
 /** @returns 是否有弹层消费了这次返回 */
 export function runBackInterceptors(): boolean {
   for (let index = backInterceptors.length - 1; index >= 0; index -= 1) {

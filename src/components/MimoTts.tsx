@@ -20,6 +20,7 @@ import { openExternalUrl } from "@/lib/openExternal";
 import { cleanError } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 
 /** Xiaomi MiMo 开放平台的 API Key 管理页面 */
 export const MIMO_KEYS_URL = "https://mimo.mi.com/platform/console/api-keys";
@@ -96,6 +97,14 @@ export function MimoGuideDialog({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, [open, onOpenChange]);
+
+  useEffect(() => {
+    if (!open) return;
+    return registerBackInterceptor(() => {
+      onOpenChange(false);
+      return true;
+    });
   }, [open, onOpenChange]);
 
   const openKeysPage = async (url = MIMO_KEYS_URL) => {

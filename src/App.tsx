@@ -81,7 +81,7 @@ function NotFound() {
       <button
         type="button"
         onClick={() => navigate("/", { replace: true })}
-        className="mt-5 rounded-xl bg-[var(--ux-accent)] px-4 py-2 text-sm font-medium text-white"
+        className="mt-5 rounded-xl bg-[var(--ux-accent)] px-4 py-2 text-sm font-medium text-[var(--ux-on-accent)]"
       >
         返回书架
       </button>
@@ -123,7 +123,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ux-accent)] px-4 py-2 text-sm font-medium text-white"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ux-accent)] px-4 py-2 text-sm font-medium text-[var(--ux-on-accent)]"
               >
                 <RotateCw className="h-3.5 w-3.5" />
                 重新加载
@@ -148,7 +148,7 @@ function ReadingSessions() {
     const visible = session.pathname === location.pathname;
     return <div key={session.pathname} className={visible ? "h-full" : "invisible opacity-0 pointer-events-none fixed inset-0"} aria-hidden={!visible}>
       <Routes location={session}>
-        <Route path="/read/:bookId" element={<ReaderPage visible={visible} entry={visible ? location : session}
+        <Route path="/read/:bookId" element={<ReaderPage visible={visible} entry={visible ? location : session} hostPathname={location.pathname}
           onPlayback={active => setOwner(current => active ? session : current?.pathname === session.pathname ? null : current)} />} />
       </Routes>
     </div>;

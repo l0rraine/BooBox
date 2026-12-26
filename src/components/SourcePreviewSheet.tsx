@@ -26,7 +26,7 @@ const rowHeight=50;
 const active="text-[var(--ux-accent)]";
 const muted="text-[var(--ux-ink-3)]";
 const pill="inline-flex items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium disabled:opacity-40";
-const primary="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-white disabled:opacity-40";
+const primary="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-[var(--ux-on-accent)] disabled:opacity-40";
 
 export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,onClose,themeClass}:Props) {
   const navigate=useNavigate();

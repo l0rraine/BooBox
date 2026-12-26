@@ -33,7 +33,7 @@ const ROW = 52;
 const muted = "text-[var(--ux-ink-3)]";
 const accent = "text-[var(--ux-accent)]";
 const pill = "inline-flex shrink-0 items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium disabled:opacity-40";
-const primary = "inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-white disabled:opacity-40";
+const primary = "inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-full bg-[var(--ux-accent)] px-5 text-sm font-semibold text-[var(--ux-on-accent)] disabled:opacity-40";
 
 /**
  * Catalog browser shared by search preview and bookshelf details. Rows are

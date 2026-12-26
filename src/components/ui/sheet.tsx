@@ -109,6 +109,7 @@ export function PromptSheet({
   value,
   onChange,
   confirmLabel = "确定",
+  maxLength = 20,
   onConfirm,
 }: {
   open: boolean;
@@ -119,6 +120,7 @@ export function PromptSheet({
   value: string;
   onChange: (v: string) => void;
   confirmLabel?: string;
+  maxLength?: number;
   onConfirm: () => void;
 }) {
   const can = value.trim().length > 0;
@@ -155,7 +157,7 @@ export function PromptSheet({
         onKeyDown={(e) => {
           if (e.key === "Enter" && can) onConfirm();
         }}
-        maxLength={20}
+        maxLength={maxLength}
         placeholder={placeholder}
         className="h-12 w-full rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-4 text-[15px] text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
       />

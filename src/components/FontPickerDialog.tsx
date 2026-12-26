@@ -11,6 +11,7 @@ import {
   loadCustomFont, rememberTitle, readTitle, fontTitle,
 } from "@/lib/customFonts";
 import { toast } from "@/store/toast";
+import { registerBackInterceptor } from "@/lib/backNavigation";
 
 /** 每次经 IPC 传给 Rust 的字体分片大小（原始字节）。512KB → base64 约 683KB，真机 WebView 稳定。 */
 const FONT_CHUNK_BYTES = 512 * 1024;
@@ -87,6 +88,14 @@ export function FontPickerDialog({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    return registerBackInterceptor(() => {
+      onClose();
+      return true;
+    });
   }, [open, onClose]);
 
   if (!open) return null;
@@ -299,7 +308,7 @@ export function FontPickerDialog({
             type="button"
             disabled={busy}
             onClick={() => inputRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--rd-accent)] py-3 text-sm font-semibold text-[var(--rd-bg)] transition-opacity disabled:opacity-60"
+            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--rd-accent)] py-3 text-sm font-semibold text-[var(--ux-on-accent)] transition-opacity disabled:opacity-60"
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
             {busy ? (progress > 0 ? `正在导入 ${progress}%` : "正在导入…") : "选择字体文件"}

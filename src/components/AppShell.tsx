@@ -50,7 +50,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     const restoreSettings = p === "/settings" && previous.startsWith("/settings/");
     const top = restoreSearch ? searchScroll.top : restoreSettings ? settingsScroll.top : 0;
     scrollRef.current?.scrollTo({ top, behavior: "auto" });
-  }, [location.pathname]);
+  }, [location.pathname, location.search]);
 
   // 详情类页面在移动端隐藏底部胶囊导航，避免遮挡操作区
   const p = location.pathname;
