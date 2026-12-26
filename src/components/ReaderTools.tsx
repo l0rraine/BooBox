@@ -9,9 +9,10 @@ import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import { ttsInfo, ttsSpeedFor, type TtsModelInfo } from "@/lib/tts";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
+import { statusBarHeightCss } from "@/lib/android";
 
 const actions = ["下一页","上一页","菜单","上一章","下一章","目录","朗读","朗读设置","排版","无操作"];
-const defaults = Array.from({length:9}, (_,i) => i === 4 ? "菜单" : "下一页");
+const defaults = Array.from({length:9}, (_,i) => i === 4 ? "菜单" : i % 3 === 0 ? "上一页" : "下一页");
 const key = "reader.tapGrid.v1";
 export function useTapGrid() {
   const [grid, setGrid] = useState<string[]>(() => {
@@ -24,7 +25,7 @@ export function useTapGrid() {
   return [grid, (next: string[]) => { localStorage.setItem(key, JSON.stringify(next)); setGrid(next); }] as const;
 }
 
-const primary = "rounded-xl px-4 py-2.5 text-sm bg-[var(--ux-accent)] text-white disabled:opacity-40";
+const primary = "rounded-xl px-4 py-2.5 text-sm bg-[var(--ux-accent)] text-[var(--ux-on-accent)] disabled:opacity-40";
 const field = "block w-full min-w-0 truncate rounded-xl border border-current/15 bg-[var(--ux-surface)] px-2 py-3 text-sm";
 type Close = { close: () => void };
 export function TapSettings({grid, save, close}: Close & {grid:string[]; save:(g:string[])=>void}) {
@@ -195,11 +196,12 @@ export function ReaderTools({article}:{article: RefObject<HTMLDivElement | null>
     const bar = barRef.current;
     if (!text || !anchor || !bar) { setPlace(null); return; }
     const margin = 10, gap = 14;
+    const topMargin = Math.max(margin, statusBarHeightCss() + 8);
     const w = bar.offsetWidth, h = bar.offsetHeight;
     const left = Math.max(margin, Math.min(anchor.centerX - w / 2, window.innerWidth - w - margin));
     let top = anchor.top - h - gap;
-    if (top < margin) top = anchor.bottom + gap;
-    top = Math.max(margin, Math.min(top, window.innerHeight - h - margin));
+    if (top < topMargin) top = anchor.bottom + gap;
+    top = Math.max(topMargin, Math.min(top, window.innerHeight - h - margin));
     setPlace({left, top});
   }, [text, anchor]);
   function clear() { window.getSelection()?.removeAllRanges(); select(""); setAnchor(null); setPlace(null); }

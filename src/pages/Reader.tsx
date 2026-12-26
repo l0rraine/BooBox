@@ -3,17 +3,18 @@ import { type Location, useNavigate, useParams, useSearchParams } from "react-ro
 import { AnimatePresence, motion } from "motion/react";
 import {
   AlertCircle,
+  ArrowDownToLine,
   ArrowLeft,
   ArrowUpDown,
-  BookOpen,
+  ArrowUpToLine,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crosshair,
   Ellipsis,
   Headphones,
   Download,
   List,
-  ListTree,
   Loader2,
   LogIn,
   Minus,
@@ -29,6 +30,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
+import { BookCover } from "@/components/BookCover";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
@@ -42,7 +44,7 @@ import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
 import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from "@/lib/sourceSwitch";
 import { isActiveCacheJob, observeCacheJob, useCacheTasks } from "@/store/cacheTasks";
 import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
-import { toast } from "@/store/toast";
+import { toast, defaultSettings } from "@/store/toast";
 import { registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
@@ -193,9 +195,11 @@ function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
 let currentPlayer: TtsPlayerLike | null = null;
 let keepAliveUsers = 0;
 
-export function ReaderPage({visible, entry, onPlayback}: {
+export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   entry: Location;
-  visible: boolean;  onPlayback: (active: boolean) => void;
+  visible: boolean;
+  hostPathname?: string;
+  onPlayback: (active: boolean) => void;
 }) {
   const [gridOpen, setGridOpen] = useState(false);
   const [grid, changeGrid] = useTapGrid();
@@ -323,6 +327,13 @@ export function ReaderPage({visible, entry, onPlayback}: {
       return true;
     });
   }, [moreOpen]);
+  useEffect(() => {
+    if (!visible || !barsVisible) return;
+    return registerBackInterceptor(() => {
+      setBarsVisible(false);
+      return true;
+    });
+  }, [visible, barsVisible]);
   const [ttsPhase, setTtsPhase] = useState<"idle" | "buffering" | "playing" | "paused">("idle");
   // 当前正在读的段落下标，用来画高亮 + 对齐翻页
   const bufferingTimer = useRef<number | undefined>(undefined);
@@ -689,32 +700,6 @@ export function ReaderPage({visible, entry, onPlayback}: {
     },
     [loadChapter],
   );
-
-  // ---------- 键盘快捷键 ----------
-  useEffect(() => {
-    if (!visible || gridOpen || ttsSetupOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.key === "Escape") {
-        if (moreOpen) setMoreOpen(false);
-        if (tocOpen) setTocOpen(false);
-        if (settingsOpen) setSettingsOpen(false);
-        return;
-      }
-      if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [moreOpen, tocOpen, settingsOpen, sourceSwitchOpen, visible, gridOpen, ttsSetupOpen]);
 
   const paragraphs = useMemo(() => content ? readingParagraphs(content) : [], [content]);
 
@@ -1531,6 +1516,12 @@ export function ReaderPage({visible, entry, onPlayback}: {
       ) {
         return;
       }
+      if (e.key === "Escape") {
+        if (moreOpen) setMoreOpen(false);
+        if (tocOpen) setTocOpen(false);
+        if (settingsOpen) setSettingsOpen(false);
+        return;
+      }
       if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
@@ -1563,7 +1554,7 @@ export function ReaderPage({visible, entry, onPlayback}: {
                   <button
                     type="button"
                     onClick={() => navigate(bookId ? `/book/${bookId}` : "/")}
-                    className="rounded-xl bg-[var(--rd-accent)] px-4 py-2 text-sm font-medium text-white"
+                    className="rounded-xl bg-[var(--rd-accent)] px-4 py-2 text-sm font-medium text-[var(--ux-on-accent)]"
                   >
                     返回书籍详情
                   </button>
@@ -1895,14 +1886,14 @@ export function ReaderPage({visible, entry, onPlayback}: {
                       type="button"
                       disabled={!hasNext}
                       onClick={() => goRelative(1)}
-                      className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-[var(--rd-accent)] px-4 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-35"
+                      className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-2xl bg-[var(--rd-accent)] px-4 text-sm font-medium text-[var(--ux-on-accent)] transition-opacity hover:opacity-90 disabled:pointer-events-none disabled:opacity-35"
                     >
                       下一章
                       <ChevronRight className="h-4 w-4" />
                     </button>
                   </div>
                   <p className="mt-4 text-center text-[0.7em] text-[var(--rd-muted)]">
-                    {hasNext ? "点屏幕正中显示工具栏 · 点其他位置或左滑翻下一页" : "已是最后一章"}
+                    {hasNext ? "向上 / 向下滚动阅读 · 点击菜单热区呼出工具栏" : "已是最后一章"}
                   </p>
                 </footer>
               )}
@@ -2064,12 +2055,100 @@ export function ReaderPage({visible, entry, onPlayback}: {
         {ttsSetupOpen && <VoicePicker themeClass={readerThemeClass} close={() => setTtsSetupOpen(false)} start={startSpeak} />}
       </>}
       {!visible && ttsOn && createPortal(
-        <div className="fixed left-0 top-1/2 z-50 flex -translate-y-1/2 flex-col rounded-r-2xl border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-lg">
-          <button className="p-3" aria-label={ttsPhase === "paused" ? "继续朗读" : "暂停朗读"} onClick={toggleSpeak}>
-            {ttsPhase === "paused" ? <Play size={19}/> : <Pause size={19}/>}
-          </button>
-          <button className="p-3" aria-label="停止朗读" onClick={stopSpeak}><Square size={18}/></button>
-        </div>, document.body)}
+        (() => {
+          const hideMobileNav =
+            hostPathname.startsWith("/book/") ||
+            hostPathname.startsWith("/preview") ||
+            /^\/sources\/.+/.test(hostPathname) ||
+            (hostPathname.startsWith("/settings") && hostPathname !== "/settings");
+          const onBookDetail = hostPathname.startsWith("/book/");
+          const ringR = 20;
+          const ringC = 2 * Math.PI * ringR;
+          const ringPct = Math.max(0, Math.min(100, chapterPct));
+          const ringOffset = ringC * (1 - ringPct / 100);
+          return (
+            <div
+              role="region"
+              aria-label={`正在朗读 ${book?.name ?? ""}`}
+              className={cn(
+                "fixed z-50 flex items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 pr-2 text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)]",
+                "left-1/2 -translate-x-1/2 md:left-auto md:right-6 md:bottom-6 md:translate-x-0",
+                onBookDetail
+                  ? "bottom-[calc(86px+env(safe-area-inset-bottom))]"
+                  : hideMobileNav
+                    ? "bottom-[max(18px,env(safe-area-inset-bottom))]"
+                    : "bottom-[calc(82px+env(safe-area-inset-bottom))]",
+              )}
+            >
+              <button
+                type="button"
+                aria-label={`回到《${book?.name ?? "阅读"}》`}
+                title={`回到《${book?.name ?? "阅读"}》`}
+                onClick={() => navigate(`/read/${bookId}`)}
+                className="relative h-11 w-11 shrink-0 overflow-hidden rounded-full border border-[var(--ux-line)] transition-transform active:scale-95"
+              >
+                <BookCover
+                  cover={book?.cover}
+                  name={book?.name ?? "阅读"}
+                  showTitleInFallback={false}
+                  className="h-full w-full rounded-full"
+                />
+              </button>
+              <button
+                type="button"
+                aria-label={ttsPhase === "paused" ? "继续朗读" : "暂停朗读"}
+                title={ttsPhase === "paused" ? "继续朗读" : "暂停朗读"}
+                onClick={toggleSpeak}
+                className="relative grid h-11 w-11 shrink-0 place-items-center rounded-full transition-colors hover:bg-[var(--ux-surface-2)] active:scale-95"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 46 46"
+                  className={cn(
+                    "pointer-events-none absolute inset-0 h-full w-full -rotate-90",
+                    ttsPhase === "buffering" && "animate-spin",
+                  )}
+                >
+                  <circle
+                    cx="23"
+                    cy="23"
+                    r={ringR}
+                    fill="none"
+                    stroke="var(--ux-line-2)"
+                    strokeWidth="2.5"
+                  />
+                  <circle
+                    cx="23"
+                    cy="23"
+                    r={ringR}
+                    fill="none"
+                    stroke="var(--ux-accent)"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    strokeDasharray={ringC}
+                    strokeDashoffset={ttsPhase === "buffering" ? ringC * 0.72 : ringOffset}
+                  />
+                </svg>
+                {ttsPhase === "paused" || ttsPhase === "idle" ? (
+                  <Play className="relative h-[18px] w-[18px] translate-x-[1px] text-[var(--ux-accent)]" />
+                ) : (
+                  <Pause className="relative h-[18px] w-[18px] text-[var(--ux-accent)]" />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="停止朗读"
+                title="停止朗读"
+                onClick={stopSpeak}
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95"
+              >
+                <X className="h-[18px] w-[18px]" />
+              </button>
+            </div>
+          );
+        })(),
+        document.body,
+      )}
     </div>
   );
 }
@@ -2128,7 +2207,7 @@ function ChapterErrorPanel({
                   type="button"
                   onClick={onLogin}
                   disabled={loginBusy}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-[var(--ux-on-accent)] transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
                   {loginBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
                   {loginBusy ? "等待登录…" : "登录并继续"}
@@ -2139,7 +2218,7 @@ function ChapterErrorPanel({
                 onClick={onReload}
                 className={loginRequired && onLogin
                   ? "inline-flex items-center gap-1.5 rounded-xl border border-[var(--rd-line)] px-3.5 py-2 text-xs font-medium transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.06)]"
-                  : "inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-white transition-opacity hover:opacity-90"}
+                  : "inline-flex items-center gap-1.5 rounded-xl bg-[var(--rd-accent)] px-3.5 py-2 text-xs font-medium text-[var(--ux-on-accent)] transition-opacity hover:opacity-90"}
               >
                 <RotateCw className="h-3.5 w-3.5" />
                 重新加载
@@ -2410,6 +2489,13 @@ function ReaderDrawer({
   widthClass?: string;
 }) {
   const fromLeft = side === "left";
+  useEffect(() => {
+    if (!open) return;
+    return registerBackInterceptor(() => {
+      onClose();
+      return true;
+    });
+  }, [open, onClose]);
   return (
     <AnimatePresence>
       {open && (
@@ -2461,6 +2547,8 @@ function ReaderDrawer({
   );
 }
 
+const TOC_ROW_HEIGHT = 52;
+
 function TocDrawer({
   open,
   onClose,
@@ -2478,18 +2566,8 @@ function TocDrawer({
 }) {
   const [filter, setFilter] = useState("");
   const [reverse, setReverse] = useState(false);
-  const activeRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) {
-      setFilter("");
-      return;
-    }
-    const raf = requestAnimationFrame(() => {
-      activeRef.current?.scrollIntoView({ block: "center" });
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [open, reverse]);
+  const [scrollTop, setScrollTop] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const kw = filter.trim().toLowerCase();
   const filtered = useMemo(() => {
@@ -2500,6 +2578,44 @@ function TocDrawer({
       (ch) => ch.title.toLowerCase().includes(kw) || String(ch.idx + 1) === kw,
     );
   }, [open, chapters, kw, reverse]);
+
+  const jumpToCurrent = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const pos = filtered.findIndex((ch) => ch.idx === currentIdx);
+    if (pos < 0) return;
+    const next = Math.max(0, pos * TOC_ROW_HEIGHT - (el.clientHeight - TOC_ROW_HEIGHT) / 2);
+    el.scrollTop = next;
+    setScrollTop(next);
+  }, [filtered, currentIdx]);
+
+  const jumpToEdge = (edge: "top" | "bottom") => {
+    const el = listRef.current;
+    if (!el) return;
+    const next = edge === "top" ? 0 : Math.max(0, el.scrollHeight - el.clientHeight);
+    el.scrollTop = next;
+    setScrollTop(next);
+  };
+
+  useEffect(() => {
+    if (!open) {
+      setFilter("");
+      setScrollTop(0);
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      if (kw) {
+        if (listRef.current) listRef.current.scrollTop = 0;
+        setScrollTop(0);
+      } else {
+        jumpToCurrent();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, reverse, kw, jumpToCurrent]);
+
+  const first = Math.max(0, Math.floor(scrollTop / TOC_ROW_HEIGHT) - 6);
+  const visibleRows = filtered.slice(first, first + 38);
 
   return (
     <ReaderDrawer
@@ -2540,56 +2656,99 @@ function TocDrawer({
             </button>
           )}
         </div>
-        <p className="mt-2 px-1 text-[11px] text-[var(--rd-muted)]">
-          {kw ? `匹配 ${filtered.length} 章` : `当前阅读：第 ${currentIdx + 1} 章`}
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 px-1">
+          <p className="min-w-0 truncate text-[11px] text-[var(--rd-muted)]">
+            {kw ? `匹配 ${filtered.length} 章` : `当前阅读：第 ${currentIdx + 1} 章`}
+          </p>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              aria-label="到顶"
+              title="到顶"
+              onClick={() => jumpToEdge("top")}
+              className="grid h-7 w-7 place-items-center rounded-lg text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] hover:text-[var(--rd-accent)]"
+            >
+              <ArrowUpToLine className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="到底"
+              title="到底"
+              onClick={() => jumpToEdge("bottom")}
+              className="grid h-7 w-7 place-items-center rounded-lg text-[var(--rd-muted)] transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] hover:text-[var(--rd-accent)]"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="定位当前章"
+              title="定位当前章"
+              disabled={!filtered.some((ch) => ch.idx === currentIdx)}
+              onClick={jumpToCurrent}
+              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[var(--rd-accent)] transition-colors hover:bg-[rgb(var(--rd-accent-rgb)_/_0.12)] disabled:opacity-35"
+            >
+              <Crosshair className="h-3 w-3" />
+              定位
+            </button>
+          </div>
+        </div>
       </div>
 
-      <div className="scroll-area flex-1 overflow-y-auto overscroll-contain">
+      <div
+        ref={listRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="scroll-area flex-1 overflow-y-auto overscroll-contain"
+      >
         {filtered.length === 0 ? (
           <div className="px-4 py-12 text-center text-sm text-[var(--rd-muted)]">
             没有匹配“{filter}”的章节
           </div>
         ) : (
-          filtered.map((ch) => {
-            const active = ch.idx === currentIdx;
-            return (
-              <button
-                key={ch.idx}
-                ref={active ? activeRef : undefined}
-                type="button"
-                onClick={() => onSelect(ch.idx)}
-                className={`copyable relative flex w-full items-center gap-3 border-b border-[var(--rd-line)] px-4 py-3 text-left transition-colors ${
-                  active
-                    ? "bg-[rgb(var(--rd-accent-rgb)_/_0.14)]"
-                    : "hover:bg-[rgb(var(--rd-ink-rgb)_/_0.05)]"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-r-full bg-[var(--rd-accent)]" />
-                )}
-                <span
-                  className={`w-9 shrink-0 text-right text-[11px] tabular-nums ${
-                    active ? "font-semibold text-[var(--rd-accent)]" : "text-[var(--rd-muted)]"
-                  }`}
+          <div className="relative" style={{ height: filtered.length * TOC_ROW_HEIGHT }}>
+            {visibleRows.map((ch, offset) => {
+              const active = ch.idx === currentIdx;
+              return (
+                <div
+                  key={ch.idx}
+                  style={{ top: (first + offset) * TOC_ROW_HEIGHT, height: TOC_ROW_HEIGHT }}
+                  className="absolute inset-x-0"
                 >
-                  {ch.idx + 1}
-                </span>
-                <span
-                  className={`min-w-0 flex-1 line-clamp-2 text-[13px] leading-5 ${
-                    active ? "font-medium text-[var(--rd-accent)]" : ""
-                  }`}
-                >
-                  {ch.title}
-                </span>
-                {active && (
-                  <span className="shrink-0 rounded-full bg-[var(--rd-accent)] px-2 py-0.5 text-[10px] font-medium leading-none text-white">
-                    当前
-                  </span>
-                )}
-              </button>
-            );
-          })
+                  <button
+                    type="button"
+                    onClick={() => onSelect(ch.idx)}
+                    className={`copyable relative flex w-full items-center gap-3 h-full border-b border-[var(--rd-line)] px-4 text-left transition-colors ${
+                      active
+                        ? "bg-[rgb(var(--rd-accent-rgb)_/_0.14)]"
+                        : "hover:bg-[rgb(var(--rd-ink-rgb)_/_0.05)]"
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute left-0 top-1/2 h-6 w-[3px] -translate-y-1/2 rounded-r-full bg-[var(--rd-accent)]" />
+                    )}
+                    <span
+                      className={`w-9 shrink-0 text-right text-[11px] tabular-nums ${
+                        active ? "font-semibold text-[var(--rd-accent)]" : "text-[var(--rd-muted)]"
+                      }`}
+                    >
+                      {ch.idx + 1}
+                    </span>
+                    <span
+                      className={`min-w-0 flex-1 truncate text-[13px] leading-5 ${
+                        active ? "font-medium text-[var(--rd-accent)]" : ""
+                      }`}
+                    >
+                      {ch.title}
+                    </span>
+                    {active && (
+                      <span className="shrink-0 rounded-full bg-[var(--rd-accent)] px-2 py-0.5 text-[10px] font-medium leading-none text-[var(--ux-on-accent)]">
+                        当前
+                      </span>
+                    )}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
     </ReaderDrawer>
@@ -2673,6 +2832,13 @@ function ReaderSettingsSheet({
   useEffect(() => {
     if (!open) setFontOpen(false);
   }, [open]);
+  useEffect(() => {
+    if (!open || fontOpen) return;
+    return registerBackInterceptor(() => {
+      onClose();
+      return true;
+    });
+  }, [open, fontOpen, onClose]);
   const fonts = [
     ...fontOptions,
     ...(settings.fontFamily.startsWith("system:") ? [{value:settings.fontFamily,label:systemFontLabel(customFontIdOf(settings.fontFamily))}] : []),
@@ -2740,8 +2906,20 @@ function ReaderSettingsSheet({
     <>
     <AnimatePresence>
       {open && (
+        <>
         <motion.div
-          className="absolute inset-x-0 bottom-0 z-50 mx-auto flex h-[min(50dvh,440px)] max-w-2xl flex-col overflow-hidden rounded-t-3xl border-t border-[var(--rd-line)] bg-[var(--rd-surface)] shadow-[0_-8px_30px_rgba(0,0,0,0.14)]"
+          key="reader-settings-backdrop"
+          className="absolute inset-0 z-40 bg-black/25"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+          onClick={onClose}
+          aria-hidden
+        />
+        <motion.div
+          key="reader-settings-panel"
+          className="absolute inset-x-0 bottom-0 z-50 mx-auto flex h-[min(62dvh,520px)] max-w-2xl flex-col overflow-hidden rounded-t-3xl border-t border-[var(--rd-line)] bg-[var(--rd-surface)] shadow-[0_-8px_30px_rgba(0,0,0,0.14)]"
           initial={{ y: "100%" }}
           animate={{ y: 0 }}
           exit={{ y: "100%" }}
@@ -3044,7 +3222,7 @@ function ReaderSettingsSheet({
           </section>
         )}
 
-        <section className="border-t border-[var(--rd-line)] pt-5">
+        <section className="space-y-2 border-t border-[var(--rd-line)] pt-5">
           <button
             type="button"
             onClick={() => {
@@ -3056,13 +3234,41 @@ function ReaderSettingsSheet({
             <RotateCw className="h-3.5 w-3.5" />
             重新解析当前章节（忽略缓存）
           </button>
-          <p className="mt-3 text-center text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            设置会自动保存 · 键盘 ← / → 翻章 · Esc 返回阅读
+          <button
+            type="button"
+            onClick={() => {
+              onPatch({
+                fontSize: defaultSettings.fontSize,
+                lineHeight: defaultSettings.lineHeight,
+                paragraphGap: defaultSettings.paragraphGap,
+                fontWeight: defaultSettings.fontWeight,
+                letterSpacing: defaultSettings.letterSpacing,
+                paragraphIndent: defaultSettings.paragraphIndent,
+                textAlign: defaultSettings.textAlign,
+                pageMarginTop: defaultSettings.pageMarginTop,
+                pageMarginBottom: defaultSettings.pageMarginBottom,
+                pageMarginLeft: defaultSettings.pageMarginLeft,
+                pageMarginRight: defaultSettings.pageMarginRight,
+                pageWidth: defaultSettings.pageWidth,
+                dualPage: defaultSettings.dualPage,
+                bookEdges: defaultSettings.bookEdges,
+                paperTexture: defaultSettings.paperTexture,
+                pageTurn: defaultSettings.pageTurn,
+              });
+              toast.success("已恢复默认排版");
+            }}
+            className="inline-flex w-full items-center justify-center rounded-xl px-4 py-2 text-xs font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
+          >
+            恢复默认排版
+          </button>
+          <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--rd-muted)]">
+            设置会自动保存 · 键盘 ← / → 翻页 · Esc 关闭弹层
           </p>
         </section>
             </div>
           </div>
         </motion.div>
+        </>
       )}
     </AnimatePresence>
     <FontPickerDialog
