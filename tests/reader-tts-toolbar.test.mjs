@@ -61,6 +61,9 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
+  // 完整形态必须够宽，保证状态文案有可用宽度（72px 封面 + 频谱 + 三个按钮）
+  assert.match(ball, /const FULL_WIDTH = 360;/);
+  assert.match(ball, /flex min-w-0 flex-1 items-center gap-1\.5 pr-1 transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   assert.match(ball, /const fullLeft = isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left/);
   assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);

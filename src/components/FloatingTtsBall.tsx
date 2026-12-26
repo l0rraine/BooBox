@@ -24,7 +24,8 @@ type DragSession = {
 /** 非阅读页点击 mini 后，待回到阅读页再展开完整形态 */
 let pendingExpand = false;
 
-const FULL_WIDTH = 268;
+/** 完整形态要容纳封面、状态文案、频谱与三个按钮；窄屏用满可用宽度 */
+const FULL_WIDTH = 360;
 const FULL_HEIGHT = 72;
 
 export type FloatingTtsBallProps = {
@@ -298,7 +299,7 @@ export function FloatingTtsBall({
     </div>
     {/* 完整形态控件：同一容器内淡入淡出，缩回时向迷你球收拢 */}
     <div className={cn(
-      "flex min-w-0 flex-1 items-center gap-2 pr-1.5 transition-opacity duration-150",
+      "flex min-w-0 flex-1 items-center gap-1.5 pr-1 transition-opacity duration-150",
       isRight && "flex-row-reverse",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
@@ -308,7 +309,7 @@ export function FloatingTtsBall({
         <p className="mt-0.5 truncate text-[10.5px] text-[var(--ux-ink-2)]">{engineLabel} · {speedLabel}</p>
       </div>
       <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
-        className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
+        className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
         <Settings2 className="h-[17px] w-[17px]" />
       </button>
       <button type="button" onClick={guardClick(onToggleSpeak)} aria-label={toggleLabel} title={toggleLabel}
@@ -327,7 +328,7 @@ export function FloatingTtsBall({
         )}
       </button>
       <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
-        className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
+        className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
         <X className="h-[18px] w-[18px]" />
       </button>
     </div>
