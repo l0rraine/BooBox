@@ -2497,7 +2497,10 @@ fn backup_file_name() -> String {
     format!("boobox-backup-{}.db.gz", db::now_ms())
 }
 
-fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::PathBuf, String> {
+fn write_temp_backup(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<(std::path::PathBuf, db::ChangeStamp), String> {
     let dir = app
         .path()
         .app_cache_dir()
@@ -2506,8 +2509,8 @@ fn write_temp_backup(app: &AppHandle, state: &AppState) -> Result<std::path::Pat
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let name = backup_file_name();
     let path = dir.join(name);
-    state.db.export_to(&path)?;
-    Ok(path)
+    let stamp = state.db.export_to(&path)?;
+    Ok((path, stamp))
 }
 
 /// 恢复前自动留一份**完整**快照（含目录与正文缓存），失败就取消恢复。
@@ -3085,15 +3088,15 @@ fn write_local_snapshot(
     app: &AppHandle,
     st: &AppState,
     name: &str,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<(std::path::PathBuf, db::ChangeStamp), String> {
     let dir = auto_dir(app, &st.settings())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
     let path = tmp.path().join("snapshot.db");
-    st.db.export_to(&path)?;
+    let stamp = st.db.export_to(&path)?;
     let target = dir.join(name);
     std::fs::rename(&path, &target).map_err(|e| e.to_string())?;
-    Ok(target)
+    Ok((target, stamp))
 }
 
 /// 自动备份：**只看数据有没有变**，不看时间。
@@ -3166,7 +3169,8 @@ async fn run_auto_backup(
     let offset = st.tz_offset_minutes();
     let day = local_day(now, offset);
     let name = format!("boobox-backup-{}.db.gz", local_date_string(now, offset));
-    let mut snapshot: Option<std::path::PathBuf> = None;
+    let mut snapshot: Option<(std::path::PathBuf, db::ChangeStamp)> = None;
+    let mut local_stamp: Option<db::ChangeStamp> = None;
     let mut local_ok = false;
 
     if local_due {
@@ -3174,14 +3178,15 @@ async fn run_auto_backup(
         let state = st.clone();
         let file_name = name.clone();
         match tauri::async_runtime::spawn_blocking(move || {
-            let path = write_local_snapshot(&handle, &state, &file_name)?;
+            let exported = write_local_snapshot(&handle, &state, &file_name)?;
             prune_dated_backups(&auto_dir(&handle, &state.settings())?, s.local_backup_keep_days, day);
-            Ok::<std::path::PathBuf, String>(path)
+            Ok::<(std::path::PathBuf, db::ChangeStamp), String>(exported)
         })
         .await
         {
-            Ok(Ok(path)) => {
-                snapshot = Some(path);
+            Ok(Ok((path, exported))) => {
+                snapshot = Some((path, exported));
+                local_stamp = Some(exported);
                 local_ok = true;
             }
             Ok(Err(e)) => eprintln!("自动本地备份失败: {e}"),
@@ -3190,14 +3195,18 @@ async fn run_auto_backup(
     }
 
     let mut cloud_ok = false;
+    let mut remote_stamp: Option<db::ChangeStamp> = None;
     if remote_due {
-        let bytes = match &snapshot {
-            Some(path) => std::fs::read(path).map_err(|e| format!("读取本地备份失败: {e}"))?,
+        let (bytes, exported) = match &snapshot {
+            Some((path, exported)) => (
+                std::fs::read(path).map_err(|e| format!("读取本地备份失败: {e}"))?,
+                *exported,
+            ),
             None => {
-                let temp = write_temp_backup(app, st)?;
+                let (temp, exported) = write_temp_backup(app, st)?;
                 let result = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {e}"));
                 let _ = std::fs::remove_file(&temp);
-                result?
+                (result?, exported)
             }
         };
         // 云端和本地用同一个日期名：当天重复上传覆盖同一个文件，云端也是每天一个。
@@ -3212,11 +3221,15 @@ async fn run_auto_backup(
         )
             .await
         {
-            Ok(_) => cloud_ok = true,
+            Ok(_) => {
+                cloud_ok = true;
+                remote_stamp = Some(exported);
+            }
             Err(e) => eprintln!("自动 WebDAV 备份失败: {e}"),
         }
-        if cloud_ok {
-            apply_cloud_stamp(st, &creds, stamp.updated_at).await;
+        if let Some(exported) = remote_stamp {
+            // 探针记录的就是这份上传快照的 change_log.updated_at，故障时下次仍可回退下载比对。
+            apply_cloud_stamp(st, &creds, exported.updated_at).await;
         }
     }
 
@@ -3227,11 +3240,10 @@ async fn run_auto_backup(
             b.last_auto_backup_at = now;
             if local_ok {
                 b.last_backup_at = now;
-                b.last_backup_rev = stamp.rev;
+                b.last_backup_rev = local_stamp.map(|s| s.rev).unwrap_or(stamp.rev);
             }
-            if cloud_ok {
-                b.last_cloud_backup_at = now;
-                b.last_cloud_rev = stamp.rev;
+            if let Some(exported) = remote_stamp {
+                acknowledge_cloud_upload(b, exported, now);
             }
         })?;
     }
@@ -3893,7 +3905,7 @@ async fn upload_backup_to_webdav(
         folder,
     };
     let pull = pull_from_cloud(app, state, &creds).await?;
-    let temp = write_temp_backup(app, state)?;
+    let (temp, uploaded) = write_temp_backup(app, state)?;
     let bytes = std::fs::read(&temp).map_err(|e| format!("读取备份失败: {}", e))?;
     let _ = std::fs::remove_file(&temp);
     let name = format!(
@@ -3902,7 +3914,11 @@ async fn upload_backup_to_webdav(
     );
     let info = put_webdav_backup(state, url, user, pass, folder, &name, &bytes).await?;
     let creds = DavCreds { url, user, pass, folder };
-    apply_cloud_stamp(state, &creds, state.db.change_stamp()?.updated_at).await;
+    apply_cloud_stamp(state, &creds, uploaded.updated_at).await;
+    if is_saved_cloud_destination(state, &creds) {
+        let now = db::now_ms();
+        state.db.update_backup_state(|b| acknowledge_cloud_upload(b, uploaded, now))?;
+    }
     Ok(CloudBackupResult {
         info,
         report: pull.and_then(|p| p.report),
@@ -4020,6 +4036,31 @@ struct DavCreds<'a> {
     user: &'a str,
     pass: &'a str,
     folder: &'a str,
+}
+
+/// 成功上传后的本机记账。戳必须来自实际上传的那份快照；只前进，不倒退。
+fn acknowledge_cloud_upload(b: &mut db::BackupState, uploaded: db::ChangeStamp, now: i64) {
+    b.last_cloud_backup_at = now;
+    b.last_cloud_rev = uploaded.rev;
+    // 自己上传的版本已经是本机处理过的最大戳，避免再把旧快照当成「云端较新」。
+    b.last_cloud_seen_at = b.last_cloud_seen_at.max(uploaded.updated_at);
+}
+
+fn normalized_cloud_destination(url: &str, user: &str, folder: &str) -> (String, String, String) {
+    (
+        url.trim().trim_end_matches('/').to_string(),
+        user.trim().to_string(),
+        folder.trim().trim_matches('/').to_string(),
+    )
+}
+
+/// 手动上传是否写到了自动同步正在使用的同一个 WebDAV 目标。
+/// 只有同一目标才能把这次上传记为本机云端水位；别的目录不能影响自动同步判断。
+fn is_saved_cloud_destination(state: &AppState, creds: &DavCreds<'_>) -> bool {
+    let saved = state.settings();
+    !saved.webdav_url.trim().is_empty()
+        && normalized_cloud_destination(&saved.webdav_url, &saved.webdav_user, &saved.webdav_folder)
+            == normalized_cloud_destination(creds.url, creds.user, creds.folder)
 }
 
 fn report_changed(report: &db::MergeReport) -> bool {
@@ -4981,5 +5022,35 @@ mod integration_tests {
         let result = run_source_test(&ctx, &source, "斗罗").await;
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
         assert!(result.ok, "试跑失败: {}", result.summary);
+    }
+
+    #[test]
+    fn successful_upload_acknowledges_exact_snapshot_and_never_lowers_seen() {
+        let mut state = db::BackupState::default();
+        let uploaded = db::ChangeStamp { rev: 7, updated_at: 5_000 };
+        acknowledge_cloud_upload(&mut state, uploaded, 9_000);
+        assert_eq!(state.last_cloud_backup_at, 9_000);
+        assert_eq!(state.last_cloud_rev, 7);
+        assert_eq!(state.last_cloud_seen_at, 5_000);
+        assert!(uploaded.updated_at <= state.last_cloud_seen_at, "自己的探针戳必须立刻短路");
+
+        acknowledge_cloud_upload(&mut state, db::ChangeStamp { rev: 8, updated_at: 4_500 }, 10_000);
+        assert_eq!(state.last_cloud_seen_at, 5_000, "已处理的更大戳不能被旧上传倒退");
+    }
+
+    #[test]
+    fn manual_upload_destination_matching_ignores_slashes_and_whitespace_only() {
+        assert_eq!(
+            normalized_cloud_destination(" https://dav.example.com/dav/ ", " alice ", " /boobox/ "),
+            normalized_cloud_destination("https://dav.example.com/dav", "alice", "boobox"),
+        );
+        assert_ne!(
+            normalized_cloud_destination("https://dav.example.com/dav", "alice", "boobox"),
+            normalized_cloud_destination("https://dav.example.com/dav", "bob", "boobox"),
+        );
+        assert_ne!(
+            normalized_cloud_destination("https://dav.example.com/dav", "alice", "boobox"),
+            normalized_cloud_destination("https://dav.example.com/dav", "alice", "other"),
+        );
     }
 }

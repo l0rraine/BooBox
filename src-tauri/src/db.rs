@@ -68,9 +68,10 @@ fn load_chapter_list(conn: &Connection, book_id: &str) -> Result<Vec<Chapter>, S
 /// 库结构版本。0 = 未标记的历史库（章节目录平铺在 `chapters`）；
 /// 1 = 补齐 `books` 历史缺失列；2 = 章节目录压缩存放在 `chapter_lists`；
 /// 3 = 新增变更追踪（`change_log` + 触发器）与本机备份状态（`backup_state`）；
-/// 4 = `backup_state` 记录已处理过的云端版本；5 = 删除迁移后残留的 `chapters` 旧表。
+/// 4 = `backup_state` 记录已处理过的云端版本；5 = 删除迁移后残留的 `chapters` 旧表；
+/// 6 = `sync_tombstones` 记录本机删除，防止旧云备份把已删条目带回来。
 /// 库版本高于本程序时**不拒绝启动**：只打开不改动，禁用备份导入，界面提示用户更新。
-pub const DB_SCHEMA_VERSION: i64 = 5;
+pub const DB_SCHEMA_VERSION: i64 = 6;
 
 /// 迁移进度，供前端轮询。
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -144,12 +145,28 @@ const MIGRATIONS: &[MigrationStep] = &[
         name: "清理迁移后残留的旧目录表",
         run: migrate_v4_to_v5,
     },
+    MigrationStep {
+        from: 5,
+        name: "记录本机删除供云端合并识别",
+        run: migrate_v5_to_v6,
+    },
 ];
 
 /// 触发器只挂**备份真正包含**的四张表。
 /// `chapter_lists` / `chapter_cache` / `cache_jobs` 不进备份（`export_to` 会把它们从快照里删掉），
 /// 挂上去会把「缓存下载」误判成「数据有变更」，结果每 5 分钟都白备份一次。
 const CHANGE_TRACKED_TABLES: &[&str] = &["sources", "books", "source_positions", "settings"];
+
+/// 本机删除标记。不是目录/缓存，随精简备份一起导出，云端合并才能识别本地删除。
+/// `updated_at` 是记录最后修改时间，删除与更新的冲突按较晚的操作胜出。
+const SYNC_TOMBSTONES_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS sync_tombstones (
+        entity TEXT NOT NULL CHECK (entity IN ('book', 'source')),
+        id TEXT NOT NULL,
+        deleted_at INTEGER NOT NULL,
+        PRIMARY KEY (entity, id)
+    ) WITHOUT ROWID;
+"#;
 
 /// SQL 里取当前毫秒时间戳。`julianday('now')` 在所有 SQLite 版本上都可用，
 /// 不用 `unixepoch('subsec')`（需要 3.38+）。
@@ -438,6 +455,15 @@ fn migrate_v4_to_v5(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), 
         .map_err(|e| format!("删除旧目录表失败: {e}"))?;
     Ok(())
 }
+
+/// v5 → v6：记录本机删除过的书/书源，供云端合并区分「本地删除」与「本地从未有过」。
+/// 纯加法；删除记录只在本机产生或云端合并时写入，不挂 change_log 触发器。
+fn migrate_v5_to_v6(conn: &Connection, report: &dyn Fn(i64, i64)) -> Result<(), String> {
+    conn.execute_batch(SYNC_TOMBSTONES_SQL)
+        .map_err(|e| format!("建立同步删除记录表失败: {e}"))?;
+    report(1, 1);
+    Ok(())
+}
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeStamp {
@@ -570,6 +596,12 @@ impl Db {
                 updated_at INTEGER NOT NULL,
                 UNIQUE(source_id, url)
             );
+            CREATE TABLE IF NOT EXISTS sync_tombstones (
+                entity TEXT NOT NULL CHECK (entity IN ('book', 'source')),
+                id TEXT NOT NULL,
+                deleted_at INTEGER NOT NULL,
+                PRIMARY KEY (entity, id)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS source_positions (
                 book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
                 source_id TEXT NOT NULL, book_url TEXT NOT NULL, chapter_url TEXT NOT NULL,
@@ -856,6 +888,12 @@ impl Db {
             ],
         )
         .map_err(|e| format!("保存书源失败: {}", e))?;
+        // 用户重新保存了这个书源：它已经回来，旧删除标记不能继续压着云端记录。
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE entity = 'source' AND id = ?1",
+            params![source.id],
+        )
+        .map_err(|e| format!("清除书源删除记录失败: {}", e))?;
         drop(conn);
         self.get_source(&source.id)?
             .ok_or_else(|| "保存后读取书源失败".to_string())
@@ -952,9 +990,25 @@ impl Db {
     }
 
     pub fn delete_source(&self, id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        conn.execute("DELETE FROM sources WHERE id = ?1", params![id])
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old_updated: Option<i64> = tx
+            .query_row("SELECT updated_at FROM sources WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
             .map_err(|e| e.to_string())?;
+        let removed = tx
+            .execute("DELETE FROM sources WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if removed > 0 {
+            let old_updated = old_updated.unwrap_or(0);
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity, id, deleted_at) VALUES ('source', ?1, ?2)
+                 ON CONFLICT(entity, id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![id, now_ms().max(old_updated.saturating_add(1))],
+            )
+            .map_err(|e| format!("记录书源删除失败: {e}"))?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1072,6 +1126,12 @@ impl Db {
                 ],
             )
             .map_err(|e| format!("加入书架失败: {}", e))?;
+            // 重新加入同一本书是明确的本地恢复，清掉此前删除留下的墓碑。
+            conn.execute(
+                "DELETE FROM sync_tombstones WHERE entity = 'book' AND id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("清除书籍删除记录失败: {}", e))?;
 
         }
         self.get_book(&id)?
@@ -1370,15 +1430,31 @@ impl Db {
     }
 
     pub fn delete_book(&self, book_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
-        conn.execute("DELETE FROM chapter_lists WHERE book_id = ?1", params![book_id])
+        let mut conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let old_updated: Option<i64> = tx
+            .query_row("SELECT updated_at FROM books WHERE id = ?1", params![book_id], |r| r.get(0))
+            .optional()
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
+        tx.execute("DELETE FROM chapter_lists WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM cache_jobs WHERE book_id = ?1", params![book_id])
+        tx.execute("DELETE FROM chapter_cache WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM books WHERE id = ?1", params![book_id])
+        tx.execute("DELETE FROM cache_jobs WHERE book_id = ?1", params![book_id])
             .map_err(|e| e.to_string())?;
+        let removed = tx
+            .execute("DELETE FROM books WHERE id = ?1", params![book_id])
+            .map_err(|e| e.to_string())?;
+        if removed > 0 {
+            let old_updated = old_updated.unwrap_or(0);
+            tx.execute(
+                "INSERT INTO sync_tombstones (entity, id, deleted_at) VALUES ('book', ?1, ?2)
+                 ON CONFLICT(entity, id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)",
+                params![book_id, now_ms().max(old_updated.saturating_add(1))],
+            )
+            .map_err(|e| format!("记录书籍删除失败: {e}"))?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1686,7 +1762,9 @@ impl Db {
     // ---------- 备份 / 恢复 ----------
     /// 导出精简备份：用 `VACUUM INTO` 生成一致快照，剔除目录、正文缓存和缓存任务，
     /// 再以 gzip 压缩写入 `path`。书源（含 raw_json）、书籍、进度与设置全部保留。
-    pub fn export_to(&self, path: &Path) -> Result<(), String> {
+    /// 返回快照内的 `ChangeStamp`：上传记账和云端时间戳探针都必须使用这份快照自己的戳，
+    /// 而不是上传结束后才重新读取的当前库戳（上传期间阅读进度可能继续变化）。
+    pub fn export_to(&self, path: &Path) -> Result<ChangeStamp, String> {
         if path.exists() {
             std::fs::remove_file(path).map_err(|e| format!("覆盖旧备份失败: {}", e))?;
         }
@@ -1699,12 +1777,16 @@ impl Db {
             .tempdir_in(parent)
             .map_err(|e| format!("创建临时目录失败: {e}"))?;
         let snapshot = tmp.path().join("snapshot.db");
-        {
+        let exported_stamp = {
             let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
             let p = snapshot.to_string_lossy().replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{}'", p))
                 .map_err(|e| format!("导出备份失败: {}", e))?;
-        }
+            conn.query_row("SELECT rev, updated_at FROM change_log WHERE id = 1", [], |r| {
+                Ok(ChangeStamp { rev: r.get(0)?, updated_at: r.get(1)? })
+            })
+            .map_err(|e| format!("读取快照变更戳失败: {e}"))?
+        };
         {
             let snap = Connection::open(&snapshot).map_err(|e| format!("整理备份失败: {e}"))?;
             snap.execute_batch(
@@ -1721,7 +1803,7 @@ impl Db {
         let mut encoder = GzEncoder::new(target, Compression::default());
         std::io::copy(&mut src, &mut encoder).map_err(|e| format!("压缩备份失败: {e}"))?;
         encoder.finish().map_err(|e| format!("写入备份失败: {e}"))?;
-        Ok(())
+        Ok(exported_stamp)
     }
 
     /// 导出**完整**快照（含目录、正文缓存与缓存任务），只用于恢复前的安全兜底，
@@ -1862,6 +1944,7 @@ impl Db {
                 DELETE FROM chapter_cache;
                 DELETE FROM cache_jobs;
                 DELETE FROM source_positions;
+                DELETE FROM sync_tombstones;
                 DELETE FROM books;
                 DELETE FROM sources;
                 INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)
@@ -1916,6 +1999,23 @@ impl Db {
             }
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='source_positions')",[],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {
                 tx.execute("INSERT INTO source_positions SELECT book_id,source_id,book_url,chapter_url,chapter_title,page,scroll FROM bak.source_positions",[]).map_err(|e|e.to_string())?;
+            }
+            // v6 起删除标记也属于存档事实；旧备份没有这张表，按空集合处理。
+            let has_tombstones = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bak.sqlite_master WHERE type='table' AND name='sync_tombstones')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if has_tombstones {
+                tx.execute(
+                    "INSERT INTO sync_tombstones (entity, id, deleted_at)
+                     SELECT entity, id, deleted_at FROM bak.sync_tombstones
+                     WHERE entity IN ('book', 'source') AND deleted_at > 0",
+                    [],
+                )
+                .map_err(|e| format!("恢复同步删除记录失败: {e}"))?;
             }
             tx.commit().map_err(|e| e.to_string())?;
             Ok(())
@@ -2137,6 +2237,8 @@ fn apply_merge(tx: &Connection, diff: &BackupDiff) -> Result<MergeReport, String
         }
     }
 
+    // 删除/upsert 都落地后再定墓碑：有效删除留下，被较新记录击败的删除丢弃。
+    reconcile_tombstones(tx)?;
     Ok(report)
 }
 
@@ -2640,6 +2742,83 @@ fn source_item(local: Option<&SourceRow>, remote: Option<&SourceRow>) -> DiffIte
     }
 }
 
+type TombstoneMap = HashMap<(String, String), i64>;
+
+fn tombstone_key(entity: &str, id: &str) -> (String, String) {
+    (entity.to_string(), id.to_string())
+}
+
+/// 读取某个 schema 的同步删除记录。旧备份没有这张表时视为没有墓碑。
+fn load_tombstones(conn: &Connection, schema: &str) -> Result<TombstoneMap, String> {
+    let exists: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master WHERE type='table' AND name='sync_tombstones')"),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查同步删除记录失败: {e}"))?;
+    if !exists {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!("SELECT entity, id, deleted_at FROM {schema}.sync_tombstones WHERE entity IN ('book', 'source') AND deleted_at > 0"))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (entity, id, deleted_at) = row.map_err(|e| e.to_string())?;
+        out.insert((entity, id), deleted_at);
+    }
+    Ok(out)
+}
+
+/// 合并双方墓碑并丢掉被较新本地记录击败的删除：有效墓碑继续保留，过时的不能上传再去删别人。
+/// 调用时 bak 仍 attached，且书籍/书源的 upsert 与删除已应用完毕。
+fn reconcile_tombstones(conn: &Connection) -> Result<(), String> {
+    let mut merged = load_tombstones(conn, "main")?;
+    for (key, deleted_at) in load_tombstones(conn, "bak")? {
+        merged
+            .entry(key)
+            .and_modify(|at| *at = (*at).max(deleted_at))
+            .or_insert(deleted_at);
+    }
+    let mut effective = TombstoneMap::new();
+    for ((entity, id), deleted_at) in merged {
+        let table = match entity.as_str() {
+            "book" => "books",
+            "source" => "sources",
+            _ => continue,
+        };
+        let updated_at: Option<i64> = conn
+            .query_row(
+                &format!("SELECT updated_at FROM {table} WHERE id = ?1"),
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取记录时间失败: {e}"))?;
+        // 记录还在且比删除更新：更新胜出，本地重新加入/他人并发更新都不再被旧墓碑压住。
+        if updated_at.is_some_and(|at| at > deleted_at) {
+            continue;
+        }
+        if updated_at.is_none() {
+            effective.insert((entity, id), deleted_at);
+        }
+    }
+    conn.execute("DELETE FROM sync_tombstones", [])
+        .map_err(|e| format!("更新同步删除记录失败: {e}"))?;
+    for ((entity, id), deleted_at) in effective {
+        conn.execute(
+            "INSERT INTO sync_tombstones (entity, id, deleted_at) VALUES (?1, ?2, ?3)",
+            params![entity, id, deleted_at],
+        )
+        .map_err(|e| format!("保存同步删除记录失败: {e}"))?;
+    }
+    Ok(())
+}
+
 fn build_diff(
     conn: &Connection,
     cloud_stamp: Option<ChangeStamp>,
@@ -2649,12 +2828,20 @@ fn build_diff(
         cloud_stamp,
         ..Default::default()
     };
+    let local_tombstones = load_tombstones(conn, "main")?;
+    let remote_tombstones = load_tombstones(conn, "bak")?;
 
     let bak_books = load_book_rows(conn, "bak", &table_columns(conn, "bak", "books")?)?;
     let main_books = load_book_rows(conn, "main", &table_columns(conn, "main", "books")?)?;
     for (id, remote) in &bak_books {
         match main_books.get(id) {
-            None => diff.books_added.push(book_item(None, Some(remote))),
+            None => {
+                // 本机显式删除过，并且删除晚于这份云端记录：旧快照不能把书带回来。
+                let deleted_at = local_tombstones.get(&tombstone_key("book", id)).copied();
+                if !deleted_at.is_some_and(|at| at >= remote.updated_at) {
+                    diff.books_added.push(book_item(None, Some(remote)));
+                }
+            }
             Some(local) if local == remote => {}
             Some(local) if remote.updated_at > local.updated_at => {
                 diff.books_updated.push(book_item(Some(local), Some(remote)))
@@ -2667,7 +2854,14 @@ fn build_diff(
         if bak_books.contains_key(id) {
             continue;
         }
-        if local.updated_at > threshold {
+        // 新客户端的快照会直接带云端墓碑；旧快照没有墓碑时才退回缺失 + 时间阈值。
+        if let Some(&deleted_at) = remote_tombstones.get(&tombstone_key("book", id)) {
+            if deleted_at >= local.updated_at {
+                diff.books_deleted.push(book_item(Some(local), None));
+            } else {
+                diff.books_kept.push(book_item(Some(local), None));
+            }
+        } else if local.updated_at > threshold {
             diff.books_kept.push(book_item(Some(local), None));
         } else {
             diff.books_deleted.push(book_item(Some(local), None));
@@ -2678,7 +2872,12 @@ fn build_diff(
     let main_sources = load_source_rows(conn, "main", &table_columns(conn, "main", "sources")?)?;
     for (id, remote) in &bak_sources {
         match main_sources.get(id) {
-            None => diff.sources_added.push(source_item(None, Some(remote))),
+            None => {
+                let deleted_at = local_tombstones.get(&tombstone_key("source", id)).copied();
+                if !deleted_at.is_some_and(|at| at >= remote.updated_at) {
+                    diff.sources_added.push(source_item(None, Some(remote)));
+                }
+            }
             Some(local) if local == remote => {}
             Some(local) if remote.updated_at > local.updated_at => {
                 diff
@@ -2692,7 +2891,13 @@ fn build_diff(
         if bak_sources.contains_key(id) {
             continue;
         }
-        if local.updated_at > threshold {
+        if let Some(&deleted_at) = remote_tombstones.get(&tombstone_key("source", id)) {
+            if deleted_at >= local.updated_at {
+                diff.sources_deleted.push(source_item(Some(local), None));
+            } else {
+                diff.sources_kept.push(source_item(Some(local), None));
+            }
+        } else if local.updated_at > threshold {
             diff.sources_kept.push(source_item(Some(local), None));
         } else {
             diff.sources_deleted.push(source_item(Some(local), None));
@@ -2897,11 +3102,11 @@ mod tests {
         assert!(status.migration_pending);
         assert!(!status.newer_than_app);
         assert_eq!(status.db_version, 0);
-        assert_eq!(status.pending_steps.len(), 5, "跳版本要能看到全部待执行步骤");
+        assert_eq!(status.pending_steps.len(), DB_SCHEMA_VERSION as usize, "跳版本要能看到全部待执行步骤");
         assert_eq!(db.overview().unwrap().chapters, 0, "迁移前新表应为空");
 
         let report = db.migrate_schema().unwrap();
-        assert_eq!(report.steps.len(), 5, "v0 → v1 → … → v5 必须逐步执行");
+        assert_eq!(report.steps.len(), DB_SCHEMA_VERSION as usize, "必须从 v0 逐步执行到最新结构");
         assert_eq!(report.from_version, 0);
         assert_eq!(report.to_version, DB_SCHEMA_VERSION);
         assert_eq!(db.overview().unwrap().chapters, 3);
@@ -3903,7 +4108,7 @@ mod tests {
             ));
             std::fs::write(&raw, &decoded).unwrap();
             let conn = Connection::open(&raw).unwrap();
-            conn.execute_batch("DROP TABLE change_log;").unwrap();
+            conn.execute_batch("DROP TABLE change_log; DROP TABLE sync_tombstones;").unwrap();
             drop(conn);
             let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
             encoder.write_all(&std::fs::read(&raw).unwrap()).unwrap();
@@ -3973,10 +4178,10 @@ mod tests {
         let status = db.schema_status().unwrap();
         assert!(status.migration_pending);
         assert_eq!(status.db_version, 4);
-        assert_eq!(status.pending_steps.len(), 1, "只剩 v4 → v5 一步");
+        assert_eq!(status.pending_steps.len(), (DB_SCHEMA_VERSION - 4) as usize, "v4 之后每一步都要执行");
 
         let report = db.migrate_schema().unwrap();
-        assert_eq!(report.steps.len(), 1);
+        assert_eq!(report.steps.len(), (DB_SCHEMA_VERSION - 4) as usize);
         assert_eq!(report.from_version, 4);
         assert_eq!(report.to_version, DB_SCHEMA_VERSION);
 
@@ -4014,4 +4219,168 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stale_cloud_snapshot_cannot_resurrect_local_deleted_book() {
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b1", "s1", "昨晚删掉的书", 4, 2_000);
+        let stale = export_to_temp(&cloud, "tombstone-stale", 2_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_book(&local, "b1", "s1", "昨晚删掉的书", 4, 2_000);
+        local.delete_book("b1").unwrap();
+        assert!(local.get_book("b1").unwrap().is_none());
+
+        let diff = local.diff_backup(&stale).unwrap();
+        assert!(diff.books_added.is_empty(), "本机删除晚于旧快照，不能算云端新增");
+        assert!(!diff.has_changes(), "纯旧快照回声不应提示云端较新");
+        let report = local.merge_backup(&stale).unwrap();
+        assert_eq!(report.books_added + report.books_updated + report.books_deleted, 0);
+        assert_eq!(report.sources_added + report.sources_updated + report.sources_deleted, 0);
+        assert!(local.get_book("b1").unwrap().is_none(), "旧快照不能把书带回来");
+
+        // 新快照带着墓碑。传到另一库后，它也不会被同一份旧快照复活。
+        let exported = export_to_temp(&local, "tombstone-own", 3_000);
+        let peer = Db::open_memory().unwrap();
+        seed_source(&peer, "s1", "书源一", 1_000);
+        let report = peer.merge_backup(&exported).unwrap();
+        assert_eq!(report.books_added + report.books_updated + report.books_deleted, 0);
+        assert_eq!(report.sources_added + report.sources_updated + report.sources_deleted, 0);
+        assert!(peer.get_book("b1").unwrap().is_none());
+        assert!(load_tombstones(&peer.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", "b1")));
+        let again = peer.merge_backup(&exported).unwrap();
+        assert_eq!(again.books_deleted, 0, "重复合并带墓碑的快照必须幂等");
+        let old = peer.merge_backup(&stale).unwrap();
+        assert_eq!(old.books_added, 0, "另一设备收到墓碑后，旧快照同样不能复活书");
+        assert!(peer.get_book("b1").unwrap().is_none());
+
+        // 整库恢复保留新快照的墓碑；显式恢复到删除前的旧备份则清掉墓碑并找回书。
+        let restored = Db::open_memory().unwrap();
+        restored.import_from(&exported).unwrap();
+        assert!(restored.get_book("b1").unwrap().is_none());
+        assert!(load_tombstones(&restored.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", "b1")));
+        restored.import_from(&stale).unwrap();
+        assert!(restored.get_book("b1").unwrap().is_some());
+        assert!(load_tombstones(&restored.conn.lock().unwrap(), "main").unwrap().is_empty());
+
+        std::fs::remove_file(&stale).ok();
+        std::fs::remove_file(&exported).ok();
+    }
+
+    #[test]
+    fn remote_tombstone_deletes_once_and_newer_local_update_beats_it() {
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        seed_book(&cloud, "b1", "s1", "会被云端删掉的书", 4, 2_000);
+        let before_delete = export_to_temp(&cloud, "tombstone-before-delete", 2_000);
+        cloud.delete_book("b1").unwrap();
+        let with_tombstone = export_to_temp(&cloud, "tombstone-remote-delete", 3_000);
+
+        let local = Db::open_memory().unwrap();
+        seed_source(&local, "s1", "书源一", 1_000);
+        seed_book(&local, "b1", "s1", "会被云端删掉的书", 2, 2_000);
+        let report = local.merge_backup(&with_tombstone).unwrap();
+        assert_eq!(report.books_deleted, 1);
+        assert_eq!(report.books_deleted_names, vec!["会被云端删掉的书"]);
+        assert!(local.get_book("b1").unwrap().is_none());
+        let again = local.merge_backup(&with_tombstone).unwrap();
+        assert_eq!(again.books_deleted, 0, "同一墓碑合并第二次不能再报告删除");
+        let stale = local.merge_backup(&before_delete).unwrap();
+        assert_eq!(stale.books_added, 0);
+        assert!(local.get_book("b1").unwrap().is_none());
+
+        // 删除先发生、云端后来却有更新的记录：较新的更新胜出，旧墓碑被清除。
+        let winner = Db::open_memory().unwrap();
+        seed_source(&winner, "s1", "书源一", 1_000);
+        seed_book(&winner, "b1", "s1", "会被云端删掉的书", 4, 2_000);
+        winner.delete_book("b1").unwrap();
+        {
+            let conn = winner.conn.lock().unwrap();
+            conn.execute("UPDATE sync_tombstones SET deleted_at = 1500 WHERE entity = 'book' AND id = 'b1'", []).unwrap();
+        }
+        let diff = winner.diff_backup(&before_delete).unwrap();
+        assert_eq!(diff.books_added.len(), 1, "云端记录更新时间晚于本机删除，应允许恢复");
+        let report = winner.merge_backup(&before_delete).unwrap();
+        assert_eq!(report.books_added, 1);
+        assert!(winner.get_book("b1").unwrap().is_some());
+        assert!(!load_tombstones(&winner.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", "b1")));
+
+        // 反向冲突：远端墓碑较旧，本机记录在删除之后又更新过，更新胜出且过时墓碑不再保留。
+        let tomb_cloud = Db::open_memory().unwrap();
+        seed_source(&tomb_cloud, "s1", "书源一", 1_000);
+        seed_book(&tomb_cloud, "b1", "s1", "已被较新更新保住的书", 4, 2_000);
+        tomb_cloud.delete_book("b1").unwrap();
+        {
+            let conn = tomb_cloud.conn.lock().unwrap();
+            conn.execute("UPDATE sync_tombstones SET deleted_at = 1500 WHERE entity = 'book' AND id = 'b1'", []).unwrap();
+        }
+        let old_tombstone = export_to_temp(&tomb_cloud, "tombstone-old-loses", 2_500);
+        let survivor = Db::open_memory().unwrap();
+        seed_source(&survivor, "s1", "书源一", 1_000);
+        seed_book(&survivor, "b1", "s1", "已被较新更新保住的书", 5, 3_000);
+        let report = survivor.merge_backup(&old_tombstone).unwrap();
+        assert_eq!(report.books_deleted, 0, "较旧远端墓碑不能删除本机较新的更新");
+        assert!(survivor.get_book("b1").unwrap().is_some());
+        assert!(!load_tombstones(&survivor.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", "b1")));
+        std::fs::remove_file(&old_tombstone).ok();
+
+        std::fs::remove_file(&before_delete).ok();
+        std::fs::remove_file(&with_tombstone).ok();
+    }
+
+    #[test]
+    fn explicit_readd_clears_tombstone_and_source_deletion_is_protected() {
+        let db = Db::open_memory().unwrap();
+        seed_source(&db, "s1", "书源一", 1_000);
+        let input = AddBookInput {
+            source_id: "s1".into(),
+            book_url: "https://example.com/book/readd".into(),
+            name: "重新加入的书".into(),
+            author: String::new(),
+            cover: String::new(),
+            intro: String::new(),
+            kind: String::new(),
+            word_count: String::new(),
+            last_chapter: String::new(),
+        };
+        let book = db.add_book(&input).unwrap();
+        db.delete_book(&book.id).unwrap();
+        assert!(load_tombstones(&db.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", &book.id)));
+        let book = db.add_book(&input).unwrap();
+        assert!(db.get_book(&book.id).unwrap().is_some());
+        assert!(!load_tombstones(&db.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("book", &book.id)));
+
+        let cloud = Db::open_memory().unwrap();
+        seed_source(&cloud, "s1", "书源一", 1_000);
+        let stale = export_to_temp(&cloud, "tombstone-source-only", 1_000);
+        let source_db = Db::open_memory().unwrap();
+        seed_source(&source_db, "s1", "书源一", 1_000);
+        source_db.delete_source("s1").unwrap();
+        assert!(load_tombstones(&source_db.conn.lock().unwrap(), "main").unwrap().contains_key(&tombstone_key("source", "s1")));
+        let report = source_db.merge_backup(&stale).unwrap();
+        assert_eq!(report.sources_added, 0, "本机删除的书源也不能被旧快照带回来");
+        assert!(source_db.get_source("s1").unwrap().is_none());
+        std::fs::remove_file(&stale).ok();
+    }
+
+    #[test]
+    fn export_returns_stamp_from_the_snapshot_before_later_local_writes() {
+        let db = Db::open_memory().unwrap();
+        seed_source(&db, "s1", "书源一", 1_000);
+        pin_stamp(&db, 123_456);
+        let before = db.change_stamp().unwrap();
+        let path = std::env::temp_dir().join(format!("boobox-export-stamp-{}.db.gz", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let returned = db.export_to(&path).unwrap();
+        assert_eq!(returned.rev, before.rev);
+        assert_eq!(returned.updated_at, before.updated_at);
+        assert_eq!(read_backup_stamp(&path).unwrap().unwrap().updated_at, returned.updated_at);
+
+        // 上传期间又发生写入：不能把后来的库戳记成已上传快照的戳。
+        seed_source(&db, "s2", "后来保存的书源", 99_000);
+        assert_ne!(db.change_stamp().unwrap().updated_at, returned.updated_at);
+        assert_eq!(read_backup_stamp(&path).unwrap().unwrap().updated_at, returned.updated_at);
+        let _ = std::fs::remove_file(&path);
+    }
 }
