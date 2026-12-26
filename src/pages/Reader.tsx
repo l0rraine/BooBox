@@ -30,7 +30,7 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { BookCover } from "@/components/BookCover";
+import { FloatingTtsBall } from "@/components/FloatingTtsBall";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
@@ -1281,6 +1281,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         toast.info("开始朗读", "本地模型首次加载要十几秒，之后这句接一句就快了");
       }
       setTtsOn(true);
+      // 起播时上下工具条自动回位，只显示悬浮球完整形态
+      setBarsVisible(false);
+      setMoreOpen(false);
       const next = ensurePlayer();
       if (currentPlayer && currentPlayer !== next) currentPlayer.stop();
       currentPlayer = next;
@@ -1906,83 +1909,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         </div>
       </div>
 
-      {/* 独立悬浮朗读控制条（菜单隐藏时常驻） */}
-      <AnimatePresence>
-        {ttsOn && !barsVisible && !settingsOpen && (
-          <motion.div
-            key="floating-tts-bar"
-            initial={{ y: 20, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: 20, opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="absolute inset-x-4 bottom-[max(26px,env(safe-area-inset-bottom))] z-30 mx-auto flex max-w-md items-center gap-2.5 rounded-[18px] border border-[var(--rd-line)] bg-[var(--rd-surface)] px-3.5 py-2.5 shadow-[0_8px_26px_rgba(0,0,0,0.18)]"
-          >
-            <div className={`tts-wave shrink-0 ${ttsPhase === "playing" ? "" : "paused"}`}>
-              <span />
-              <span />
-              <span />
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[12.5px] font-semibold leading-tight text-[var(--rd-ink)]">
-                {ttsPhase === "paused"
-                  ? "已暂停"
-                  : ttsPhase === "buffering"
-                    ? ttsBusySec > 0
-                      ? `正在准备语音 ${ttsBusySec}s`
-                      : "正在准备语音"
-                    : "正在朗读"}
-                {speakPara >= 0 ? ` · 第 ${speakPara + 1} 段` : ""}
-              </p>
-              <p className="mt-0.5 truncate text-[11px] text-[var(--rd-muted)]">
-                {settings.ttsProvider === "hojo40"
-                  ? "Hojo 40M 本地"
-                  : settings.ttsProvider === "hojo80"
-                    ? "Hojo 80M 本地"
-                    : settings.ttsProvider === "mimo"
-                      ? "MiMo 在线"
-                      : settings.ttsProvider === "system"
-                        ? "系统 TTS"
-                        : "本地朗读"}
-                {" · "}
-                {speedLabel(settings.ttsProvider, ttsSpeedFor(settings, settings.ttsProvider))}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setTtsSetupOpen(true)}
-              aria-label="朗读设置"
-              title="朗读设置"
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
-            >
-              <Settings2 className="h-[17px] w-[17px]" />
-            </button>
-            <button
-              type="button"
-              onClick={toggleSpeak}
-              aria-label={ttsPhase === "playing" ? "暂停朗读" : "继续朗读"}
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
-            >
-              {ttsPhase === "buffering" ? (
-                <Loader2 className="h-[17px] w-[17px] animate-spin text-[var(--rd-accent)]" />
-              ) : ttsPhase === "playing" ? (
-                <Pause className="h-[18px] w-[18px]" />
-              ) : (
-                <Play className="h-[18px] w-[18px]" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={stopSpeak}
-              aria-label="关闭朗读"
-              title="关闭朗读"
-              className="grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--rd-ink)] hover:bg-[rgb(var(--rd-ink-rgb)/0.08)]"
-            >
-              <X className="h-[17px] w-[17px]" />
-            </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
       <motion.div
         className={`absolute inset-x-0 bottom-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
         inert={!barsVisible}
@@ -2054,100 +1980,32 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         {gridOpen && <TapSettings grid={grid} save={changeGrid} close={() => setGridOpen(false)} />}
         {ttsSetupOpen && <VoicePicker themeClass={readerThemeClass} close={() => setTtsSetupOpen(false)} start={startSpeak} />}
       </>}
-      {!visible && ttsOn && createPortal(
-        (() => {
-          const hideMobileNav =
-            hostPathname.startsWith("/book/") ||
-            hostPathname.startsWith("/preview") ||
-            /^\/sources\/.+/.test(hostPathname) ||
-            (hostPathname.startsWith("/settings") && hostPathname !== "/settings");
-          const onBookDetail = hostPathname.startsWith("/book/");
-          const ringR = 20;
-          const ringC = 2 * Math.PI * ringR;
-          const ringPct = Math.max(0, Math.min(100, chapterPct));
-          const ringOffset = ringC * (1 - ringPct / 100);
-          return (
-            <div
-              role="region"
-              aria-label={`正在朗读 ${book?.name ?? ""}`}
-              className={cn(
-                "fixed z-50 flex items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 pr-2 text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)]",
-                "left-1/2 -translate-x-1/2 md:left-auto md:right-6 md:bottom-6 md:translate-x-0",
-                onBookDetail
-                  ? "bottom-[calc(86px+env(safe-area-inset-bottom))]"
-                  : hideMobileNav
-                    ? "bottom-[max(18px,env(safe-area-inset-bottom))]"
-                    : "bottom-[calc(82px+env(safe-area-inset-bottom))]",
-              )}
-            >
-              <button
-                type="button"
-                aria-label={`回到《${book?.name ?? "阅读"}》`}
-                title={`回到《${book?.name ?? "阅读"}》`}
-                onClick={() => navigate(`/read/${bookId}`)}
-                className="relative h-11 w-11 shrink-0 overflow-hidden rounded-full border border-[var(--ux-line)] transition-transform active:scale-95"
-              >
-                <BookCover
-                  cover={book?.cover}
-                  name={book?.name ?? "阅读"}
-                  showTitleInFallback={false}
-                  className="h-full w-full rounded-full"
-                />
-              </button>
-              <button
-                type="button"
-                aria-label={ttsPhase === "paused" ? "继续朗读" : "暂停朗读"}
-                title={ttsPhase === "paused" ? "继续朗读" : "暂停朗读"}
-                onClick={toggleSpeak}
-                className="relative grid h-11 w-11 shrink-0 place-items-center rounded-full transition-colors hover:bg-[var(--ux-surface-2)] active:scale-95"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 46 46"
-                  className={cn(
-                    "pointer-events-none absolute inset-0 h-full w-full -rotate-90",
-                    ttsPhase === "buffering" && "animate-spin",
-                  )}
-                >
-                  <circle
-                    cx="23"
-                    cy="23"
-                    r={ringR}
-                    fill="none"
-                    stroke="var(--ux-line-2)"
-                    strokeWidth="2.5"
-                  />
-                  <circle
-                    cx="23"
-                    cy="23"
-                    r={ringR}
-                    fill="none"
-                    stroke="var(--ux-accent)"
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
-                    strokeDasharray={ringC}
-                    strokeDashoffset={ttsPhase === "buffering" ? ringC * 0.72 : ringOffset}
-                  />
-                </svg>
-                {ttsPhase === "paused" || ttsPhase === "idle" ? (
-                  <Play className="relative h-[18px] w-[18px] translate-x-[1px] text-[var(--ux-accent)]" />
-                ) : (
-                  <Pause className="relative h-[18px] w-[18px] text-[var(--ux-accent)]" />
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label="停止朗读"
-                title="停止朗读"
-                onClick={stopSpeak}
-                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95"
-              >
-                <X className="h-[18px] w-[18px]" />
-              </button>
-            </div>
-          );
-        })(),
-        document.body,
+      {ttsOn && (
+        <FloatingTtsBall
+          visible={visible}
+          hidden={visible && (barsVisible || settingsOpen)}
+          hostPathname={hostPathname}
+          themeClass={readerThemeClass}
+          bookName={book?.name ?? "阅读"}
+          cover={book?.cover}
+          chapterPct={chapterPct}
+          ttsPhase={ttsPhase}
+          audioElement={playerRef.current?.audioElement ?? null}
+          engineLabel={settings.ttsProvider === "hojo40"
+            ? "Hojo 40M 本地"
+            : settings.ttsProvider === "hojo80"
+              ? "Hojo 80M 本地"
+              : settings.ttsProvider === "mimo"
+                ? "MiMo 在线"
+                : settings.ttsProvider === "system"
+                  ? "系统 TTS"
+                  : "本地朗读"}
+          speedLabel={speedLabel(settings.ttsProvider, ttsSpeedFor(settings, settings.ttsProvider))}
+          onToggleSpeak={toggleSpeak}
+          onStopSpeak={stopSpeak}
+          onOpenTtsSetup={() => setTtsSetupOpen(true)}
+          onBackToReader={() => navigate(`/read/${bookId}`)}
+        />
       )}
     </div>
   );

@@ -267,6 +267,8 @@ export interface TtsPlayerLike {
   readonly state: PlayerState;
   /** 是否为 Android 系统 TTS 播放器（换朗读方式时据此重建播放器） */
   readonly isSystem: boolean;
+  /** 合成音频元素（系统 TTS 没有 WebView 音频流，返回 null） */
+  readonly audioElement: HTMLAudioElement | null;
   setConfig(cfg: TtsConfig): void;
   start(items: SpeakItem[], from?: number): void;
   pause(): void;
@@ -286,6 +288,9 @@ export function createTtsPlayer(cfg: TtsConfig): TtsPlayerLike {
 /** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
   readonly isSystem = false;
+  get audioElement(): HTMLAudioElement | null {
+    return this.audio;
+  }
   state: PlayerState = "idle";
   onIndex?: (item: SpeakItem) => void;
   onState?: (state: PlayerState) => void;

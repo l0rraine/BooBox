@@ -188,6 +188,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   }
 
   readonly isSystem = true;
+  readonly audioElement: HTMLAudioElement | null = null;
 
   private readings = loadReadings();
   private refreshRules = () => {

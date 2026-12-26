@@ -354,35 +354,26 @@ button {
   border-radius: 4px;
 }
 
-/* 悬浮朗读条波形动画 */
-.tts-wave {
+/* 朗读悬浮球真实音频频谱柱（幅值由 Web Audio AnalyserNode 直接写入 transform） */
+.tts-spectrum {
   display: flex;
-  align-items: center;
-  gap: 2.5px;
-  height: 16px;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  height: 18px;
+  flex-shrink: 0;
 }
-.tts-wave span {
-  width: 3px;
-  height: 15px;
+.tts-spectrum-bar {
+  width: 2.5px;
+  height: 100%;
   border-radius: 999px;
-  background: var(--rd-accent);
-  animation: ttsWave 0.9s ease-in-out infinite;
+  background: var(--ux-accent);
+  transform-origin: bottom;
+  transform: scaleY(0.12);
+  will-change: transform;
 }
-.tts-wave span:nth-child(2) { animation-delay: -0.15s; }
-.tts-wave span:nth-child(3) { animation-delay: -0.3s; }
-@keyframes ttsWave {
-  0%, 100% { transform: scaleY(0.33); }
-  50% { transform: scaleY(1); }
-}
-/* 触屏阅读时避免装饰性动画让 GPU 持续绘制。 */
-@media (pointer: coarse), (prefers-reduced-motion: reduce) {
-  .tts-wave span { animation: none; height: 8px; }
-  .tts-wave span:nth-child(2) { height: 15px; }
-}
-.tts-wave.paused span:nth-child(n) {
-  animation: none;
-  height: 4px;
-  opacity: 0.45;
+.tts-spectrum-dark .tts-spectrum-bar {
+  background: #fff;
 }
 
 /* ---------- 纸张、书边与书脊 ---------- */
