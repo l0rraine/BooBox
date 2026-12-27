@@ -2,6 +2,8 @@ import { correctReading, loadReadings, type ReadingRule } from "./pronunciation"
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
+import { planBatch, splitRejectedBatch, SpeechPace, START_BUDGET, type Batch, type SpeakItem } from "./ttsChunks";
+export { buildSpeakItems, type SpeakItem } from "./ttsChunks";
 
 /**
  * 取某个朗读引擎自己的语速倍率（0.5–2.0，缺省 1）。
@@ -133,123 +135,6 @@ export async function ttsSynth(text: string, cfg: TtsConfig): Promise<SynthOut> 
   };
 }
 
-/** 朗读片段：一段原文按句读切开后的一条 */
-export interface SpeakItem {
-  text: string;
-  /** 这一段在 paragraphs 里的下标，用于翻页对齐 */
-  para: number;
-  offset?: number;
-}
-
-/** 按句末标点分段，记录原文位置，便于跨页时从可见字符续读。 */
-export function buildSpeakItems(
-  paragraphs: string[],
-  opts?: { maxChars?: number; limit?: number; fromPara?: number; offset?: number },
-): SpeakItem[] {
-  // 不再使用 42 字硬切：整句优先，超长才在标点处切；仅在没有标点的超长串上按 110 字兜底硬切。
-  const max = Math.max(16, opts?.maxChars ?? 110);
-  const hardMax = Math.max(max, 260);
-  const out: SpeakItem[] = [];
-  const start = Math.max(0, opts?.fromPara ?? 0);
-  // 省略号不当句末硬切点：切碎了会把「他……说」变成孤立的「他」单字，诱发模型乱编音。
-  const terminal = new Set(Array.from("。！？；!?;"));
-  const closers = new Set(Array.from("”’」』）)】》〉\"'"));
-  const softBreak = /[，,、：:—…]/;
-  const speakable = /[\p{Script=Han}A-Za-z0-9]/u;
-
-  // 1) 一个段落按句末标点切成句子（连续标点与收尾引号跟在前句后面）
-  const splitSentences = (raw: string): string[] => {
-    const chars = Array.from(raw);
-    const pieces: string[] = [];
-    let buf = "";
-    for (let i = 0; i < chars.length; i += 1) {
-      const ch = chars[i];
-      if (ch === "\n" || ch === "\r") {
-        const t = buf.trim();
-        if (t) pieces.push(t);
-        buf = "";
-        continue;
-      }
-      buf += ch;
-      if (terminal.has(ch)) {
-        while (i + 1 < chars.length && (terminal.has(chars[i + 1]) || closers.has(chars[i + 1]))) {
-          i += 1;
-          buf += chars[i];
-        }
-        const t = buf.trim();
-        if (t) pieces.push(t);
-        buf = "";
-      }
-    }
-    const tail = buf.trim();
-    if (tail) pieces.push(tail);
-    return pieces;
-  };
-
-  // 2) 单句超过 max 时，优先在靠近 max 的逗号/顿号处补切，没有标点再硬切
-  const splitLong = (piece: string): string[] => {
-    const chunks: string[] = [];
-    let rest = piece.trim();
-    while (rest.length > max) {
-      let cut = -1;
-      const from = Math.floor(max * 0.35);
-      for (let i = Math.min(max, rest.length) - 1; i >= from; i -= 1) {
-        if (softBreak.test(rest[i])) {
-          cut = i + 1;
-          break;
-        }
-      }
-      // 短分句紧跟上文时尽量保留上下文，避免新一段从四五个字的短语起声。
-      if (cut > 0 && /^[^，,、：:—…]{1,5}(?:[，,、：:—…]|$)/.test(rest.slice(cut))) {
-        for (let i = cut - 2; i >= from; i--) {
-          if (!softBreak.test(rest[i])) continue;
-          if (cut - i - 1 <= max - 6) cut = i + 1;
-          break;
-        }
-      }
-      if (cut <= 0) {
-        // 预算点前没有自然标点：向后找下一个标点再切（不超 hardMax）；
-        // 彻底没有标点的超长串才在 max 处硬切兜底。
-        const limit = Math.min(rest.length, hardMax);
-        for (let i = max; i < limit; i += 1) {
-          if (softBreak.test(rest[i]) || terminal.has(rest[i])) {
-            cut = i + 1;
-            break;
-          }
-        }
-        if (cut <= 0) cut = Math.min(max, rest.length);
-      }
-      if ((/\d/.test(rest[cut-1]) && rest[cut] === ".") || rest[cut-1] === ".") {
-        const numberStart = rest.slice(0,cut).search(/\d+\.?$/);
-        if (numberStart > 0) cut = numberStart;
-      }
-      if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
-      const head = rest.slice(0, cut).trim();
-      if (head) chunks.push(head);
-      rest = rest.slice(cut).trim();
-    }
-    if (rest) chunks.push(rest);
-    return chunks;
-  };
-
-  for (let para = start; para < paragraphs.length; para++) {
-    const raw = paragraphs[para];
-    let cursor = para === start ? opts?.offset ?? 0 : 0;
-    for (const sentence of splitSentences(raw.slice(cursor))) {
-      for (const text of splitLong(sentence)) {
-        const offset = raw.indexOf(text, cursor);
-        if (offset < 0) continue;
-        cursor = offset + text.length;
-        // 纯标点段落（如单独的「……」）不进 TTS，避免模型生成咕哝声。
-        if (!speakable.test(text)) continue;
-        out.push({ text, para, offset });
-        if (opts?.limit && out.length >= opts.limit) return out;
-      }
-    }
-  }
-  return out;
-}
-
 export type PlayerState = "idle" | "buffering" | "playing" | "paused";
 
 /**
@@ -285,6 +170,8 @@ export function createTtsPlayer(cfg: TtsConfig): TtsPlayerLike {
   return new TtsPlayer(cfg);
 }
 
+type QueuedBatch = Batch & { request?: Promise<SynthOut> };
+
 /** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
   readonly isSystem = false;
@@ -305,7 +192,10 @@ export class TtsPlayer implements TtsPlayerLike {
   private idx = 0;
   private token = 0;
   private cfg: TtsConfig;
-  private synthMs = 3000;
+  private pace = new SpeechPace();
+  private queue: QueuedBatch[] = [];
+  private durationMs = 0;
+  private starting = false;
   private audioToken = -1;
 
   constructor(cfg: TtsConfig) {
@@ -317,6 +207,8 @@ export class TtsPlayer implements TtsPlayerLike {
     const readings = loadReadings(supportsPronunciationAnnotation(cfg.provider));
     if (JSON.stringify([cfg, readings]) !== JSON.stringify([this.cfg, this.readings])) {
       this.cache.clear();
+      this.pace = new SpeechPace();
+      for (const batch of this.queue) batch.request = undefined;
       this.readings = readings;
     }
     this.cfg = cfg;
@@ -343,7 +235,7 @@ export class TtsPlayer implements TtsPlayerLike {
       if (this.cache.get(text) !== request) throw error;
       return ttsSynth(text, cfg);
     }).then(out => {
-      this.synthMs = 0.7 * this.synthMs + 0.3 * out.synthMs;
+      if (this.cache.get(text) === request) this.pace.observe(text.length, out.synthMs, out.audioMs);
       return out;
     }).catch(error => {
       if (this.cache.get(text) === request) this.cache.delete(text);
@@ -358,23 +250,62 @@ export class TtsPlayer implements TtsPlayerLike {
     if (texts[0]) await this.synth(texts[0]).catch(() => {});
   }
 
+  // 预取和播放共享已经确定的边界与请求。切换音频时只移除队首，不重排在途批次。
+  private render(batch: QueuedBatch): Promise<SynthOut> {
+    if (batch.request) return batch.request;
+    const request = this.synth(batch.text).catch(error => {
+      const index = this.queue.indexOf(batch);
+      if (index < 0 || batch.request !== request) throw error;
+      batch.request = undefined;
+      if (!supportsPronunciationAnnotation(this.cfg.provider) || !String(error).includes("生成达到上限")) throw error;
+      const parts = splitRejectedBatch(this.items, batch);
+      if (!parts) throw error;
+      Object.assign(batch, parts[0]);
+      this.queue.splice(index + 1, 0, parts[1]);
+      return this.render(batch);
+    });
+    batch.request = request;
+    return request;
+  }
+
   private async prefetch(token: number) {
     const online = this.cfg.provider === "mimo";
-    const target = online ? 120000 : Math.min(24000, Math.max(8000, this.synthMs * 3));
-    let buffered = 0;
-    for (const item of this.items.slice(this.idx + 1, this.idx + (online ? 121 : 9))) {
-      if (token !== this.token || buffered >= target || this.state === "paused") return;
+    const target = online ? 120000 : 24000;
+    let ready = 0;
+    for (let i = 1; i <= (online ? 120 : 8); i++) {
+      if (token !== this.token || this.state === "paused") return;
+      const start = this.queue[i - 1].end;
+      if (!this.queue[i] && start >= this.items.length) {
+        if (i <= 2) this.onNearEnd?.();
+        return;
+      }
+      const remaining = Math.max(0, this.durationMs - (this.audio?.currentTime || 0) * 1000);
+      const buffered = remaining + ready;
+      if (ready >= target) return;
+      const batch = this.queue[i] ??= planBatch(this.items, start, this.pace.budget(buffered));
       try {
-        const out = await this.synth(item.text);
-        buffered += out.audioMs || item.text.length * 200;
+        const out = await this.render(batch);
+        ready += out.audioMs || batch.text.length * 200;
       } catch {
-        return; // 播到该句时再试
+        return; // 播到这一批时再试
       }
     }
-    if (token === this.token && this.items.length - this.idx <= 2) this.onNearEnd?.();
   }
+
+  private async prime(current: Batch) {
+    if (!this.queue[1] && current.end >= this.items.length) return;
+    const next = this.queue[1] ??= planBatch(this.items, current.end, this.pace.budget(this.durationMs));
+    const pending = this.render(next).catch(() => {});
+    const delay = this.pace.leadMs(next.text.length, this.durationMs);
+    if (delay > 0) {
+      let timer: number | undefined;
+      await Promise.race([pending, new Promise(resolve => { timer = window.setTimeout(resolve, delay); })]);
+      window.clearTimeout(timer);
+    }
+  }
+
   private refreshRules = () => {
-    const text = this.items[this.idx]?.text;
+    const text = this.queue[0]?.text;
     const hojo = supportsPronunciationAnnotation(this.cfg.provider);
     const before = text && correctReading(text,this.readings,hojo);
     this.setConfig(this.cfg);
@@ -394,6 +325,7 @@ export class TtsPlayer implements TtsPlayerLike {
     window.addEventListener("boobox-readings", this.refreshRules);
     this.items = items;
     this.idx = Math.max(0, from);
+    this.starting = true;
     document.addEventListener("visibilitychange", this.recover);
     window.addEventListener("pageshow", this.recover);
     window.addEventListener("focus", this.recover);
@@ -428,9 +360,11 @@ export class TtsPlayer implements TtsPlayerLike {
     window.removeEventListener("focus", this.recover);
     if (this.audio) {
       this.audio.onended = null;
+      this.audio.ontimeupdate = null;
       this.audio.pause();
       this.audio.removeAttribute("src");
     }
+    this.queue = [];
     this.items = [];
     this.idx = 0;
     this.phase("idle");
@@ -438,7 +372,9 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private next(token: number) {
     if (token !== this.token || this.state === "paused") return;
-    this.idx++;
+    const finished = this.queue.shift()!;
+    // 超限重试可能把一个定位单元分成两次播放，后半段仍属于同一索引。
+    this.idx = this.queue[0]?.start ?? finished.end;
     void this.playCurrent();
   }
 
@@ -452,11 +388,31 @@ export class TtsPlayer implements TtsPlayerLike {
     }
     this.phase("buffering");
     try {
-      const out = await this.synth(item.text);
+      const batch = this.queue[0] ??= planBatch(this.items, this.idx, START_BUDGET);
+      const out = await this.render(batch);
       if (token !== this.token || this.state === "paused") return;
+      this.durationMs = out.audioMs || batch.text.length * 200;
+      if (this.starting) {
+        this.starting = false;
+        await this.prime(batch);
+        if (token !== this.token || (this.state as PlayerState) === "paused") return;
+      }
       const audio = this.audio ?? (this.audio = new Audio());
       this.audioToken = token;
       audio.src = out.dataUrl;
+      // 两个合成引擎都没有句级时间戳，按原文占比跟随，跳转仍从准确的原文位置起播。
+      let cue = batch.start;
+      let boundary = item.text.length;
+      audio.ontimeupdate = () => {
+        if (token !== this.token || this.state !== "playing") return;
+        const duration = audio.duration || this.durationMs / 1000;
+        const pos = audio.currentTime / duration * batch.text.length;
+        while (cue + 1 < batch.end && pos >= boundary) {
+          cue++;
+          boundary += this.items[cue].text.length;
+          this.onIndex?.(this.items[cue]);
+        }
+      };
       audio.onended = () => { if (audio.ended) this.next(token); };
       this.onIndex?.(item);
       await this.playAudio(audio, token);

@@ -398,6 +398,10 @@ impl Hojo80 {
             cur_len += 1;
         }
 
+        // 与 40M 一致，不能把超限被截断的半句当成成功，前端会缩小批次后重试。
+        if !generated.contains(&self.id_speech_end) {
+            bail!("Hojo 80M 生成达到上限 {max_new} 仍未收尾，请调高「长句上限」或缩短分段");
+        }
         // 音频 token 在全序列中的位置
         let mut positions: Vec<usize> = Vec::new();
         let mut coarse_ids: Vec<u32> = Vec::new();

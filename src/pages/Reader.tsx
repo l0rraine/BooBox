@@ -55,6 +55,7 @@ import { PageStrip } from "@/lib/pageStrip";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
+import { openingText } from "@/lib/ttsChunks";
 import { buildSpeakItems, createTtsPlayer, ttsSpeedFor, type TtsPlayerLike } from "@/lib/tts";
 
 import {
@@ -1394,9 +1395,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           return;
         }
         chapterWindow.current.set(nextIdx, res);
-        const texts = buildSpeakItems(paras, { limit: 1 })
-          .map((it) => it.text);
-        if (texts.length > 0) await p.warm(texts);
+        const opening = openingText(paras);
+        if (opening) await p.warm([opening]);
       } catch {
         // 预取失败就允许下次再试，不影响当前朗读
         warmChapterRef.current = null;

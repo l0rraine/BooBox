@@ -717,6 +717,26 @@ fn hojo_synth_text(raw: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires ORT_DYLIB and a local HOJO40_DIR"]
+fn hojo40_reading_batches() {
+    ensure_ort().unwrap();
+    let dir = std::env::var("HOJO40_DIR").unwrap();
+    let mut model = hojo40::Hojo::new(&dir).unwrap();
+    let voice = model.voices()[0].clone();
+    for raw in [
+        "“走。”\n“嗯。”\n“好！”\n三小只挤在门口，等着他回来。",
+        "他推开门，看见三小只正趴在窗台上晒太阳。听见脚步声，它们一齐转过头来，抢着往他怀里钻。",
+        "小猫在院子里追着落叶跑了好几圈才发现三小只里面最小的那只已经躲到树下睡着了。",
+    ] {
+        let text = hojo_synth_text(raw);
+        let (samples, stats) = model.synthesize(&text, &voice, 0.9, 0.96, 1.1, 2048, 42).unwrap();
+        eprintln!("{} chars, {} ms synthesis, {:.2} s audio, {} tokens",
+            text.chars().count(), stats.synth_ms, stats.audio_secs, stats.tokens);
+        assert!(stats.audio_secs > 1.0 && samples.iter().all(|s| s.is_finite()));
+    }
+}
+
+#[test]
 fn hojo_synth_text_cases() {
     assert_eq!(hojo_synth_text("但…"), "但。");
     assert_eq!(hojo_synth_text("……"), "");
