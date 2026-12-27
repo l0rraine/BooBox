@@ -145,7 +145,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /originTop: box\.top,/);
   assert.doesNotMatch(ball, /originLeft: effectivePos\.left|originTop: effectivePos\.top/);
   // 固定宽后无需测量/宽度门控；mini↔full 仍连续形变，拖动时直接跟手。
-  assert.match(ball, /const boxTransition = drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease";/);
+  assert.match(ball, /const boxTransition = drag \? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";/);
+  assert.match(ball, /translateBox\(box\.left, box\.top\)/);
   assert.match(ball, /transition: boxTransition,/);
   assert.doesNotMatch(ball, /labelNaturalWidth|widthTransitionReady|labelMeasureRef|useLayoutEffect|ResizeObserver|getBoundingClientRect|requestAnimationFrame/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
@@ -213,6 +214,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(spectrum, /new (window\.)?AudioContext|webkitAudioContext|createMediaElementSource|captureStream|createAnalyser|createGain|destination/);
   assert.doesNotMatch(spectrum, /__bbRigDebug|__bbEnvelopeDebug|__bbSysDebug/);
   assert.match(spectrum, /analyzeWavDataUrl/);
+  assert.match(spectrum, /isPageTurning: \(\) => boolean/);
+  assert.match(spectrum, /new Worker\(new URL\("\.\/wavSpectrum\.worker\.ts", import\.meta\.url\), \{ type: "module" \}\)/);
   assert.match(spectrum, /levelsAtTime\(envelope, audio\.currentTime\)/);
   assert.match(spectrum, /painter\.current\?\.\(levels\)/);
   const picker = read("src/components/WaveStylePicker.tsx");
@@ -270,7 +273,8 @@ test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改�
   assert.match(spectrum, /const queues = new Map<string, Float32Array\[\]>\(\);/);
   assert.match(spectrum, /if \(ev\.type === "start"\) \{[\s\S]*activeId = ev\.id;[\s\S]*nextFrameAt = performance\.now\(\);/);
   assert.match(spectrum, /const target = queues\.get\(ev\.id\) \?\? \[\];/);
-  assert.match(spectrum, /while \(activeQueue\.length > 0 && now >= nextFrameAt && painted < 3\)/);
+  assert.match(spectrum, /const frame = activeQueue\[count - 1\]/);
+  assert.match(spectrum, /const MAX_SYSTEM_TOTAL_FRAMES = 3600;/);
   assert.match(spectrum, /if \(current === "paused" \|\| current === "idle"\) \{ reset\(\); paintFloor\(\); return; \}/);
   assert.match(spectrum, /if \(current !== "playing"\) \{ paintFloor\(\); return; \}/);
 

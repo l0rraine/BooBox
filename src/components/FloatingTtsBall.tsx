@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
@@ -30,8 +30,14 @@ const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-[10px] 
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
 
+// 首次手动翻页时悬浮球要给底部操作让位，平移动画不触发逐帧布局。
+function translateBox(left: number, top: number) {
+  return { left: 0, top: 0, transform: `translate3d(${left}px, ${top}px, 0)` };
+}
+
 export type FloatingTtsBallProps = {
   visible: boolean;
+  isPageTurning: () => boolean;
   hidden: boolean;
   hostPathname: string;
   themeClass: string;
@@ -54,7 +60,7 @@ export type FloatingTtsBallProps = {
  * 拖动时先收成迷你球跟手，松手吸附到最近边缘，展开/缩回为同一容器的连续形变。
  */
 export function FloatingTtsBall({
-  visible, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
+  visible, isPageTurning, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
   ttsPhase, loadingModel, reserveBottom, audioElement, engineLabel, speedLabel,
   onToggleSpeak, onStopSpeak, onOpenTtsSetup,
 }: FloatingTtsBallProps) {
@@ -71,9 +77,11 @@ export function FloatingTtsBall({
   const [randomStyle] = useState(() => styles[Math.floor(Math.random() * styles.length)]);
   const style = choice === "random" ? randomStyle : choice;
   const painter = useRef<((levels: Float32Array) => void) | null>(null);
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, style !== "off");
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, style !== "off", isPageTurning);
 
-  const viewport = (): ToolbarViewport => {
+  // Android 的状态栏高度要同步跨桥读取，只在挂载和视口变化时查询。
+  const [statusHeight, setStatusHeight] = useState(statusBarHeightCss);
+  const viewport = (inset = statusHeight): ToolbarViewport => {
     let bottomInset = 26;
     if (!visible) {
       const hideMobileNav =
@@ -87,19 +95,20 @@ export function FloatingTtsBall({
     return {
       width: window.innerWidth,
       height: window.innerHeight,
-      topMargin: Math.max(10, statusBarHeightCss() + 8),
+      topMargin: Math.max(10, inset + 8),
       bottomInset,
     };
   };
 
-  const savedPos = pos ?? loadBallPosition(viewport(), BALL_SIZE, BALL_SIZE);
+  const vp = viewport();
+  const savedPos = useMemo(() => pos ?? loadBallPosition(vp, BALL_SIZE, BALL_SIZE),
+    [pos, vp.width, vp.height, vp.topMargin, vp.bottomInset]);
   // 临时让出底部的回到朗读操作，收起后恢复用户的悬浮位置。
   const effectivePos = reserveBottom
-    ? clampBallPosition(savedPos, { ...viewport(), height:window.innerHeight - 84 })
+    ? clampBallPosition(savedPos, { ...vp, height:vp.height - 84 })
     : savedPos;
 
   // 停在自由区时完整形态也要留在视口内：优先从空间更足的一侧展开，窄屏放不下才水平平移。
-  const vp = viewport();
   const showFull = mode === "full" && !drag;
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
@@ -117,7 +126,7 @@ export function FloatingTtsBall({
     : showFull
       ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
-  const boxTransition = drag ? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease";
+  const boxTransition = drag ? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";
 
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -166,7 +175,9 @@ export function FloatingTtsBall({
 
   useEffect(() => {
     const onResize = () => {
-      const vp = viewport();
+      const height = statusBarHeightCss();
+      setStatusHeight(height);
+      const vp = viewport(height);
       // 初始还没有 state 时也要把实际位置读入，否则自由区位置不会随视口变化重算。
       setPos(current => snapBallToEdge(
         current ?? loadBallPosition(vp, BALL_SIZE, BALL_SIZE),
@@ -242,7 +253,7 @@ export function FloatingTtsBall({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
     };
-  }, [mode, ttsPhase, visible, hostPathname]);
+  }, [mode, ttsPhase, visible, hostPathname, statusHeight]);
 
   function guardClick(fn: () => void) {
     return () => { if (performance.now() >= suppressClickUntil.current) fn(); };
@@ -263,7 +274,7 @@ export function FloatingTtsBall({
   const tipLeft = clamp(anchor - 74, 8, vp.width - 156);
   return createPortal(<>
     {loadingModel && ttsPhase === "buffering" && <div role="status"
-      style={{ left: tipLeft, top: above ? box.top - 48 : box.top + box.height + 10, transition: boxTransition }}
+      style={{ ...translateBox(tipLeft, above ? box.top - 48 : box.top + box.height + 10), transition: boxTransition }}
       className={cn("pointer-events-none fixed z-50 flex h-[38px] w-[148px] items-center justify-center gap-2 rounded-2xl bg-[var(--ux-ink)] text-[13px] font-medium text-[var(--ux-surface)] shadow-lg", visible && themeClass)}>
       <span aria-hidden="true" className="absolute size-2.5 rotate-45 rounded-sm bg-[var(--ux-ink)]"
         style={{left: clamp(anchor - tipLeft - 5, 16, 122), top: above ? 33 : -5}}/>
@@ -278,7 +289,9 @@ export function FloatingTtsBall({
     onClick={showFull ? undefined : guardClick(() => openFull(true))}
     onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); guardClick(() => openFull(true))(); } }}
     style={{
-      ...box,
+      ...translateBox(box.left, box.top),
+      width: box.width,
+      height: box.height,
       paddingInline: BALL_PADDING,
       transition: boxTransition,
     }}

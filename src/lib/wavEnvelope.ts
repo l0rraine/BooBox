@@ -201,7 +201,8 @@ export function computeEnvelope(samples: Float32Array, sampleRate: number, fps =
       for (let k = from; k < to; k++) power += re[k] * re[k] + im[k] * im[k];
       // 频段内 RMS 能量，比逐 bin 平均更能保留单音/谐波的起伏
       const amp = Math.sqrt(power / Math.max(1, to - from)) * (4 / FFT_SIZE);
-      bar[b] = Math.max(FLOOR, Math.min(1, amp * BAND_GAIN));
+      // 压缩动态范围，让轻声和较弱的高频也能带动动画。
+      bar[b] = FLOOR + (1 - FLOOR) * Math.min(1, Math.sqrt(amp * BAND_GAIN));
     }
     levels.push(bar);
   }

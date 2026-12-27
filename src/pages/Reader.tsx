@@ -316,6 +316,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const pagerRef = useRef<HTMLDivElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const pageStrip = useRef<PageStrip | null>(null);
+  // 分页用实际句首所在栏，滚动等手势结束再检查，防止拖动途中抢回页面。
+  const scrollSettled = useRef<number | undefined>(undefined);
+  // 翻页/滚动动画期间暂停频谱绘制，避免抢占手势主线程；动画结束后自然续上。
+  const isPageTurning = useCallback(() => !!pageStrip.current?.animation ||
+    (pagedRef.current && !!touchStartRef.current && touchMovedRef.current) ||
+    (!pagedRef.current && scrollSettled.current !== undefined), []);
+  const measuredCue = useRef<{ para: number; offset: number; page: number } | null>(null);
 
   // ---------- 朗读 ----------
   const [track, setTrack] = useState<SpeechTrack | null>(null);
@@ -828,6 +835,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // 在浏览器首次绘制正文前完成页数测量与进度恢复。
   useLayoutEffect(() => {
+    // 翻页只平移整层，同一句的页码可复用到下次排版。
+    measuredCue.current = null;
     if (!paged) {
       setPageCount(1);
       return;
@@ -1196,6 +1205,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, [paged, pageIdx, stride, paragraphs]);
 
   const locateCue = useCallback((i: number, offset: number, reveal: boolean) => {
+    const cached = measuredCue.current;
+    if (paged && cached?.para === i && cached.offset === offset) {
+      return alignCuePage(cached.page);
+    }
     const node = articleRef.current?.children.item(i)?.firstChild;
     const pager = pagerRef.current;
     const sc = scrollRef.current;
@@ -1206,16 +1219,21 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const r = range.getBoundingClientRect();
     if (paged) {
       const target = cuePage(r.left - pager.getBoundingClientRect().left, stride, colsPerView);
+      measuredCue.current = { para: i, offset, page: target };
+      return alignCuePage(target);
+    }
+    const view = sc.getBoundingClientRect();
+    const inView = r.top >= view.top - 2 && r.bottom <= view.bottom + 2;
+    if (reveal && !inView) sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
+    return inView;
+
+    function alignCuePage(target: number) {
       if (reveal && target !== pageIdxRef.current) {
         pageIdxRef.current = target;
         setPageIdx(target);
       }
       return target === pageIdxRef.current;
     }
-    const view = sc.getBoundingClientRect();
-    const inView = r.top >= view.top - 2 && r.bottom <= view.bottom + 2;
-    if (reveal && !inView) sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
-    return inView;
   }, [paged, stride, colsPerView]);
 
   const ensurePlayer = useCallback((cfg: TtsConfig) => {
@@ -1478,8 +1496,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     saveListening(book, chapter, item);
   };
 
-  // 分页用实际句首所在栏，滚动等手势结束再检查，防止拖动途中抢回页面。
-  const scrollSettled = useRef<number | undefined>(undefined);
   const rejoin = useRef<() => void>(() => {});
   rejoin.current = () => {
     if (followingRef.current || !visible || picking || !cue || contentLoading || waitingForPosition) return;
@@ -1487,7 +1503,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   };
   const checkAfterScroll = useCallback(() => {
     window.clearTimeout(scrollSettled.current);
-    scrollSettled.current = window.setTimeout(() => rejoin.current(), 180);
+    scrollSettled.current = window.setTimeout(() => {
+      scrollSettled.current = undefined;
+      rejoin.current();
+    }, 180);
   }, []);
   useLayoutEffect(() => {
     if (!visible || picking || !cue || contentLoading || waitingForPosition) return;
@@ -2139,6 +2158,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       {ttsOn && (
         <FloatingTtsBall
           visible={visible}
+          isPageTurning={isPageTurning}
           loadingModel={loadingModel === provider}
           reserveBottom={visible && !following}
           hidden={hostPathname.startsWith("/settings/tts") || controls || picking || tocOpen || ttsSetupOpen || (visible && (barsVisible || settingsOpen))}

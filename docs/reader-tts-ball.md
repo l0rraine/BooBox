@@ -227,6 +227,7 @@ rAF 按 audio.currentTime 取 levelsAtTime(envelope, currentTime)
 - 解析在 `setTimeout(0)` 中做，避免卡切换片段的播放启动；
 - 暂停/缓冲/隐藏时柱子落回 `scaleY(0.12)`；
 - `audioElement` 的来源是 `Reader` 的 `playerRef.current?.audioElement ?? null`。
+- **整段包络在 Worker 计算**（`src/lib/wavSpectrum.worker.ts`）：`useAudioSpectrum` 只在 `loadstart` / 换段时通过 `audio.getAttribute("src")` 读取一次 data URL，带 `generation` 派发给模块 Worker，主线程不再逐帧读 `audio.src` 或做全段 FFT；`loadstart` 晚到时只有 src 真的变了才作废在途结果。Worker 构造或运行失败时回落到主线程同步分析一次，保证旧 WebView 下频谱仍可用。
 
 ### 7.3 为什么不用 Web Audio 实时分析？
 
@@ -319,6 +320,7 @@ rAF tick（仅 phase === "playing" 时消费）：
 - 开头 `phase === "buffering"` 时只收集不消费，等真正的 `start` 事件与 `phase = "playing"` 后从第一帧开始；
 - `onStart` 事件到 React `ttsPhase` 更新有一帧以内延迟；`nextFrameAt` 已在事件回调里按 `performance.now()` 记下，因此最多晚一帧，不会累计错位；
 - 分片开头或句首有静音时，频谱会自然落低；这是真实 PCM 的静音，不是卡死；
+- **采样窗延迟 FFT**：`onAudioAvailable` 只解码 PCM 并按 1024 点窗 + 800 步长缓存 `Float32Array`，只对实际显示的一帧做 FFT；引擎提前推送整句时不会抢占翻页手势。所有句子的采样窗合计上限 `MAX_SYSTEM_TOTAL_FRAMES = 3600`（约 120 秒 / 14MB），优先裁掉非当前句队列末尾尚未播放的帧，防止预合成整章时内存膨胀；
 - 系统引擎若不是回调式实时流，而是整句先合成完再播，JS 会在该句 `queues[id]` 里缓存整句帧，`onStart` 后按 30fps 逐帧播放，仍保持同步（只要不超 1800 帧上限）。
 
 实测数据（埋点临时加入，已移除）：
@@ -389,6 +391,8 @@ export function subscribeSystemTtsAudio(
 12. **进度环被裁**：原先进度环 SVG 放在封面 `overflow-hidden` 内部且向外扩 5px，被裁掉；已移到封面容器外层，尺寸 72×72。
 13. **切页时两个朗读条并存**：`ReadingSessions` 保活时必须在可见态判断上区分 `visible`；阅读页只渲染一个 `FloatingTtsBall`，非阅读页隐藏态由同一实例呈现。
 14. **切书/暂停后球形封面变方形**：50px 封面内层漏了 `relative`，`absolute inset-0` 的暂停黑罩与频谱暗层改为相对外层 72px 容器铺满，圆角裁不到，实际图片没坏但看起来像封面图片溢出。补上 `relative` 并改用显式 `rounded-[25px]` 后叠层被 50px 圆裁切；注释行同时加 `overflow-hidden`，引擎名/倍速只能在自己的行内省略，不再探出。
+15. **朗读时前后滑动卡顿（2026-12-28）**：根因是频谱在手势主线程做全段 WAV 解码 + 1024 点 FFT（本地/MiMo 每 33ms 读整段 base64 `audio.src`；系统 TTS 每个 `onAudioAvailable` 分片立即 FFT），叠加悬浮球每次渲染同步跨桥读 `statusBarHeightCss()`、`left/top` 逐帧布局形变、`locateCue` 的 `Range.getBoundingClientRect()` 强制布局。修复为 Worker 离线分析 + 系统 TTS 延迟 FFT + 翻页/滚动动画期间 `isPageTurning()` 暂停绘制、状态栏高度 state 缓存、`translate3d` 形变、同句 `measuredCue` 页码缓存。`loadstart` 可能晚于 rAF 派发到达，必须用 `requestedSrc` 判断，否则会把有效 Worker 结果误丢导致频谱永久消失。
+16. **翻页动画与频谱**：`PageStrip` slide 220ms / curl 440–520ms 以及滚动模式的 `scrollSettled` 窗口内，`isPageTurning()` 为真，频谱跳过本帧绘制且不补画已经过去的波形；动画结束后直接从 `audio.currentTime` / 播放时钟对应帧续上，音频播放和跟随语义完全不变。
 
 ---
 
@@ -401,7 +405,7 @@ npm run build
 node --test tests/*.test.mjs
 ```
 
-当前 106 项全通过。相关测试覆盖：
+当前 148 项全通过。相关测试覆盖：
 
 - `tests/wav-envelope.test.mjs`：
   - WAV 固定格式解析、坏数据返回 null；
@@ -409,6 +413,7 @@ node --test tests/*.test.mjs
   - 300Hz / 900Hz 落在预期柱子、`levelsAtTime` 越界钳制；
   - 16bit 小端 PCM base64 解码一致性；
   - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
+- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交。
 - `tests/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
   - 点击迷你球调用 `openFull(true)`，点击展开后的封面调用 `onToggleSpeak`；
@@ -435,6 +440,7 @@ node --test tests/*.test.mjs
 - 本地/MiMo：真机 PCM/离线包络柱高 0.35–0.89 变化，播放期间无 AudioContext，音量与原生直放一致；
 - 系统朗读期间切页/非阅读页原地暂停、暂停 3.8 秒仍常驻完整面板、点封面恢复直接回 mini 均已 CDP 实测。
 - 最终双块胶囊（local.70）：Edge headless 以项目真实字体测得总宽 188×72、左区 122.75px；右锚定两小按钮中心距外框 41.375/83.375px（间距 42），x/设置/橙色播放圆底中心均在 y=36；左锚定精确镜像（设置中心距右框 83.375、宽度仍 122.75）。系统 TTS、MiMo 在线·自然、Hojo 40M·1.25× 三种注释都完整不省略，实测宽 64.77 / 75.59 / 80.78px，字形中心与左区中轴偏差小于 0.01px。Android 真机重装后暂停展开实际显示 Hojo 40M · 1×，X 与设置间距、注释居中和右侧封面分离正常；点 X 停止后悬浮球消失。
+- 朗读前后滑动基准（`.tmp-reader-swipe/check.mjs`，6 次连续正反滑，Hojo 40M / MiMo / 系统 TTS 三引擎）：HEAD 基线每次滑动期间状态栏跨桥 20 次、`Range.getBoundingClientRect` 7 次、`HTMLMediaElement.src` 读取 26 次、canvas 绘制 17–101 次，同步耗时 1.6–4.0ms；优化后跨桥 0、Range 0、`src` 读取 0、滑动期间绘制 0（动画结束后恢复 8 次），同步耗时 1.3–2.7ms，音频 start/stop 无额外变化。
 
 ---
 
