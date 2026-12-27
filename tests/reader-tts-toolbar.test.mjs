@@ -85,6 +85,13 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /BOTTOM_SNAP_ZONE|dockPositionFromDrag|isBottomZone/);
   // 进度弧保留，声波曲线已移除
   assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
+  // 封面放大到 50px 填满进度环内圈（72 - 2×11），去掉多余内描边，由 overflow-hidden 圆形裁切
+  assert.match(ball, /className="relative m-\[11px\] h-\[50px\] w-\[50px\] shrink-0"/);
+  assert.match(ball, /className="h-full w-full overflow-hidden rounded-full bg-\[var\(--ux-surface\)\]">\s*<BookCover/);
+  assert.match(ball, /<BookCover cover=\{cover\} name=\{bookName \|\| "阅读"\} showTitleInFallback=\{false\} className="h-full w-full rounded-full" \/>/);
+  assert.doesNotMatch(ball, /overflow-hidden rounded-full border border-\[var\(--ux-line\)\] bg-\[var\(--ux-surface\)\]">/);
+  assert.match(ball, /className="pointer-events-none absolute -inset-\[11px\] h-\[72px\] w-\[72px\] -rotate-90"/);
+  assert.match(read("src/components/BookCover.tsx"), /"h-full w-full object-cover transition-opacity duration-300"/);
   assert.doesNotMatch(ball, /buildWavePath|waveRef/);
   // 横向柱状频谱只挂在封面圆内：mini 与完整形态播放时都显示，暂停/加载时不显示
   assert.match(ball, /<span key=\{i\} ref=\{el => \{ barsRef\.current\[i\] = el; \}\} className="tts-spectrum-bar" \/>/);

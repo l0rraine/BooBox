@@ -272,7 +272,7 @@ export function FloatingTtsBall({
   >
     {/* 封面始终位于锚点那一端：展开/缩回时位置不变 */}
     <div
-      className="relative m-[14px] h-11 w-11 shrink-0"
+      className="relative m-[11px] h-[50px] w-[50px] shrink-0"
       onClick={showFull ? guardClick(onToggleSpeak) : undefined}
       role={showFull ? "button" : undefined}
       tabIndex={showFull ? 0 : undefined}
@@ -282,7 +282,7 @@ export function FloatingTtsBall({
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); guardClick(onToggleSpeak)(); }
       } : undefined}
     >
-      <div className="h-full w-full overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)]">
+      <div className="h-full w-full overflow-hidden rounded-full bg-[var(--ux-surface)]">
         <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
         {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
           <div className="relative grid h-8 w-8 place-items-center">
@@ -301,7 +301,7 @@ export function FloatingTtsBall({
       </div>
       {/* 封面外圈章节进度弧（不被 overflow-hidden 裁切） */}
       <svg aria-hidden="true" viewBox="0 0 72 72"
-        className="pointer-events-none absolute -inset-[14px] h-[72px] w-[72px] -rotate-90">
+        className="pointer-events-none absolute -inset-[11px] h-[72px] w-[72px] -rotate-90">
         <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2.5" />
         <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2.5"
           strokeLinecap="round" strokeDasharray={miniC} strokeDashoffset={miniC * (1 - ringPct / 100)} />
