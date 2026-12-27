@@ -95,12 +95,12 @@ test("展开宽度由按钮组与注释文字中较宽者决定，窄屏再钳�
   assert.equal(expandedBallWidth(-10, vp.width), 168);
   assert.equal(expandedBallWidth(Number.NaN, vp.width), 168);
   assert.equal(expandedBallWidth(40, vp.width), 168);
-  // 文字需求量 = ceil(自然宽度 + 段间距/行内边距 24)，超过按钮组才由文字撑宽。
-  assert.equal(expandedBallWidth(70, vp.width), 168); // ceil(94) 仍不高于按钮下限
-  assert.equal(expandedBallWidth(70.2, vp.width), 169); // ceil(94.2) = 95
-  assert.equal(expandedBallWidth(75.6, vp.width), 174); // MiMo 在线 · 自然：100 + 72 + 2
-  assert.equal(expandedBallWidth(100.8, vp.width), 199); // Hojo 40M 本地 · 1.25×：125 + 72 + 2
-  assert.equal(expandedBallWidth(100.8, 220), 199); // 上限 200，不额外撑宽
+  // 文字需求量 = ceil(自然宽度 + 左右各 22px 对称留白 44)，超过按钮组才由文字撑宽。
+  assert.equal(expandedBallWidth(70, vp.width), 188); // ceil(114) = 114，加封面 72 与边框 2
+  assert.equal(expandedBallWidth(70.2, vp.width), 189); // ceil(114.2) = 115
+  assert.equal(expandedBallWidth(75.6, vp.width), 194); // MiMo 在线 · 自然：120 + 72 + 2
+  assert.equal(expandedBallWidth(100.8, vp.width), 219); // Hojo 40M 本地 · 1.25×：145 + 72 + 2
+  assert.equal(expandedBallWidth(100.8, 220), 200); // 期望 219，但视口上限 200，需钳制
   assert.equal(expandedBallWidth(100.8, 180), 160); // 上限 160，窄屏钳制
   assert.equal(expandedBallWidth(999, 365), 345); // 超长文案也不越出左右安全边距
   assert.equal(Number.isInteger(expandedBallWidth(75.6, vp.width)), true);
@@ -189,7 +189,9 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // Hojo 的「本地」加 1.25× 较长，整行共用 truncate 会把倍速一起裁掉。
   // 引擎名可省略，倍速始终完整；宽度按实测自然宽度撑开 + 外侧 22px 圆角留白，完整文案正常都能放下。
   assert.match(ball, /"mt-1 w-full min-w-0 overflow-hidden text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
-  assert.match(ball, /isRight \? "justify-end pl-\[22px\] pr-0\.5" : "justify-start pl-0\.5 pr-\[22px\]"/);
+  // 注释与按钮组共用同一条中轴：左右各留 22px 后居中，不再按左右锚定分开对齐。
+  assert.match(ball, /"justify-center px-\[22px\]"/);
+  assert.doesNotMatch(ball, /justify-end pl-\[22px\]|justify-start pl-0\.5 pr-\[22px\]/);
   assert.match(ball, /<span className="min-w-0 truncate">\{engineLabel\}<\/span>/);
   assert.match(ball, /<span className="shrink-0 tabular-nums">· \{speedLabel\}<\/span>/);
   assert.match(ball, /title=\{`\$\{engineLabel\} · \$\{speedLabel\}`\}/);

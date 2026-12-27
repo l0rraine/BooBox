@@ -366,9 +366,9 @@ export function FloatingTtsBall({
         className={cn(
           "mt-1 w-full min-w-0 overflow-hidden text-[var(--ux-ink-3)]",
           LABEL_TEXT_CLASS,
-          // 注释位于胶囊底部，两端已收进半圆。给外侧留 22px，空间不够时只省略引擎名，
-          // 不让倍速滑到圆角外被裁掉（正常宽度下注释自然靠封面，padding 不改变位置）。
-          isRight ? "justify-end pl-[22px] pr-0.5" : "justify-start pl-0.5 pr-[22px]",
+          // 注释位于胶囊底部，两端已收进半圆：左右各留 22px，既避开外侧圆角，也让文字
+          // 与上方居中的按钮组共用同一条中轴；空间不够时只省略引擎名，倍速不收缩。
+          "justify-center px-[22px]",
         )}
       >
         <span className="min-w-0 truncate">{engineLabel}</span>

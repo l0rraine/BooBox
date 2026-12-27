@@ -16,8 +16,8 @@ export const BALL_KEY = "reader.tts.ball.v1";
 
 /** 展开态图标行最小宽度：两个 36px 按钮 + 6px 间距 + 两侧各 8px 呼吸空间。 */
 const EXPANDED_ACTIONS_MIN_WIDTH = 36 * 2 + 6 + 8 * 2;
-/** 注释行水平内边距：外侧 22px 圆角安全区 + 靠封面一侧 2px。 */
-const EXPANDED_LABEL_INSET = 22 + 2;
+/** 注释行左右对称留白：每侧 22px，外侧避开底部圆角，两侧相等才能和按钮组共用中轴。 */
+const EXPANDED_LABEL_INSET = 22 + 22;
 const EXPANDED_BORDER_WIDTH = 2;
 
 export type ToolbarViewport = {
