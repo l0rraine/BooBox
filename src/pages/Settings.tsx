@@ -1,6 +1,8 @@
+import { readingModeFor } from "@/lib/readingPolicy";
 import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
+import { ReadingAssist } from "@/components/ReadingAssist";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
@@ -467,6 +469,7 @@ function TtsSection() {
 
   const cfgOf = (voiceOverride?: string) => ({
     provider,
+    readingMode: readingModeFor(provider),
     voice: provider === SYSTEM_TTS_ID ? "" : voiceOverride ?? settings.ttsVoice ?? "",
     speed: ttsSpeedFor(settings, provider),
     pitch: settings.ttsPitch ?? 1,
@@ -669,6 +672,8 @@ function TtsSection() {
             />
           </div>
         </div>}
+        <ReadingAssist key={provider} cfg={cfgOf()} label={providerLabel(provider)}
+          previewHint={previewHint} stopAudition={stopAudition} />
         <ReadingRules />
       </section>
 

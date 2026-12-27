@@ -1,3 +1,4 @@
+import { readingModeFor } from "@/lib/readingPolicy";
 import { memo, useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Location, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "motion/react";
@@ -1198,6 +1199,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const provider = s.ttsProvider || "system";
     const cfg = {
       provider,
+      readingMode: readingModeFor(provider),
       voice: provider === "system" ? "" : s.ttsVoice,
       speed: ttsSpeedFor(s, provider),
       pitch: s.ttsPitch ?? 1,

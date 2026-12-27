@@ -24,7 +24,8 @@ const readings: Record<string,string[]> = {
   藏:["葬 zàng"], 弹:["谈 tán","但 dàn"], 便:["变 biàn","骈 pián"], 数:["鼠 shǔ","树 shù"],
   薄:["博 bó","簸 bò"], 朝:["招 zhāo","潮 cháo"], 角:["脚 jiǎo","决 jué"], 强:["墙 qiáng","抢 qiǎng","匠 jiàng"],
   了:["钌 liǎo"], 为:["围 wéi","位 wèi"], 转:["撰 zhuàn"],
-  一:["衣 yī","宜 yí","意 yì"], 挤:["己 jǐ"], 觉:["决 jué","叫 jiào"], 着:["招 zhāo","桌 zhuó"],
+  一:["衣 yī","宜 yí","意 yì"], 挤:["己 jǐ"], 觉:["决 jué","叫 jiào"], 着:["着 zhe","招 zhāo","着 zháo","桌 zhuó"],
+  只:["枝 zhī","指 zhǐ"],
   调:["条 tiáo","掉 diào"], 传:["船 chuán","撰 zhuàn"], 曾:["层 céng","增 zēng"], 单:["丹 dān","善 shàn"],
   露:["路 lù","漏 lòu"], 似:["四 sì","式 shì"], 教:["交 jiāo","叫 jiào"], 少:["绍 shào"],
   中:["忠 zhōng","众 zhòng"], 应:["英 yīng","映 yìng"], 处:["楚 chǔ","触 chù"],
@@ -150,7 +151,7 @@ function RuleEditor({
       word: word.trim(),
       replacement: replacement.trim(),
       ...(regex ? { regex: true } : {}),
-      ...(hojoOnly ? { hojoOnly: true } : {}),
+      ...(hojoOnly || /<zh_[a-z]+[1-5]>/.test(replacement) ? { hojoOnly: true } : {}),
     }, editor);
   }
 
@@ -221,6 +222,8 @@ function RuleEditor({
           placeholder="要纠正的词，或正则表达式"
           readOnly={isBuiltin}
         />
+        {!regex && Array.from(word.trim()).length === 1 &&
+          <p className="mt-1 text-xs text-[var(--ux-ink-2)]">单字规则会影响所有匹配，建议补全包含它的词组。</p>}
       </div>
       <div className="mt-3">
         <div className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">替换为</div>
@@ -327,17 +330,18 @@ function RuleEditor({
   );
 }
 
-export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClose?:()=>void} = {}) {
+export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialWord?:string;onClose?:()=>void;preferHojo?:boolean} = {}) {
   const [open,show] = useState(!!initialWord);
   const [tab,setTab] = useState<"custom"|"builtin">("custom");
   const [custom,setCustom] = useState(loadCustomReadings);
   const [builtins,setBuiltins] = useState(loadBuiltinReadings);
   const [query,search] = useState("");
-  const [editor,setEditor] = useState<EditorState | null>(() =>
-    initialWord
-      ? { source: "add", word: initialWord, replacement: "", regex: false, hojoOnly: false, fromSelection: true }
-      : null,
-  );
+  const [editor,setEditor] = useState<EditorState | null>(() => {
+    if (!initialWord) return null;
+    const existing = custom.find(r=>r.word===initialWord) ?? builtins.find(b=>b.rule.word===initialWord)?.rule;
+    return { source:"add", word:initialWord, replacement:existing?.replacement ?? "",
+      regex:!!existing?.regex, hojoOnly:existing ? !!existing.hojoOnly : preferHojo, fromSelection:true };
+  });
 
   function refresh() {
     setCustom(loadCustomReadings());

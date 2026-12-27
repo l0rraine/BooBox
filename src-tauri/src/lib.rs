@@ -4769,6 +4769,7 @@ pub fn run() {
             });
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
+            app.manage(tts::wetts::State::default());
             Ok(())
         })
         .plugin(
@@ -4868,6 +4869,10 @@ pub fn run() {
             get_scheduler_status,
             reset_scheduler_cooldown,
             tts::tts_info,
+            tts::wetts::wetts_installed,
+            tts::wetts::wetts_install,
+            tts::wetts::wetts_remove,
+            tts::wetts::wetts_analyze,
             tts::tts_model_download,
             tts::tts_model_delete,
             tts::tts_synth

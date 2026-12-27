@@ -76,6 +76,10 @@ function sameRule(a: ReadingRule, b: ReadingRule) {
     && Boolean(a.hojoOnly) === Boolean(b.hojoOnly);
 }
 
+function requiresHojo(rule: ReadingRule) {
+  return rule.hojoOnly || /<zh_[a-z]+[1-5]>/.test(rule.replacement);
+}
+
 /**
  * 当前生效的纠错规则。
  *
@@ -89,7 +93,7 @@ export function loadReadings(hojo = false): ReadingRule[] {
   const stored = readStored(storage);
   const sig = `${storedSig}\u0001${hojo ? "1" : "0"}`;
   if (storage === cacheStorage && sig === cacheSig && cacheHojo === hojo) return cacheRules;
-  const selected = hojo ? stored.rules : stored.rules.filter(r => !r.hojoOnly);
+  const selected = hojo ? stored.rules : stored.rules.filter(r => !requiresHojo(r));
   const seen = new Set(selected.map(r => r.word));
   const result = [
     ...selected,
@@ -107,6 +111,20 @@ export function loadCustomReadings(): ReadingRule[] {
   const storage = globalThis.localStorage;
   if (!storage) return [];
   return readStored(storage).rules.filter(r => !defaultWords.has(r.word));
+}
+
+// 旧版曾保存过整份出厂词典。只将用户实际改动的条目视为手动指定。
+export function manualReadings(hojo = false) {
+  const storage = globalThis.localStorage;
+  if (!storage) return { rules: [], disabled: new Set<string>() };
+  const { rules, disabled } = readStored(storage);
+  return {
+    rules: rules.filter(r => {
+      const builtin = defaultByWord.get(r.word);
+      return (hojo || !requiresHojo(r)) && (!builtin || !sameRule(r, builtin));
+    }),
+    disabled,
+  };
 }
 
 /** 系统内置规则及其当前状态（默认 / 已修改 / 已删除）。 */
@@ -258,14 +276,22 @@ function cachedRegex(rule: ReadingRule): RegExp | null {
 
 // 正则规则先按列表顺序执行（可级联），字面规则随后长词优先、单趟扫描，替换结果不再参与匹配。
 // hojoOnly 的规则只在注音模型（目前是本地 HOJO）下参与替换。
-export function correctReading(text: string, rules: ReadingRule[], hojo = false) {
+export function correctReading(text: string, rules: ReadingRule[], hojo = false,
+  trace?: (rule: ReadingRule, offset: number) => void) {
   if (!rules.length) return text;
   const active = !hojo && rules.some(r => r.hojoOnly) ? rules.filter(r => !r.hojoOnly) : rules;
   if (!active.length) return text;
   for (const rule of active) {
     if (!rule.regex) continue;
     const re = cachedRegex(rule);
-    if (re) text = text.replace(re, rule.replacement);
+    if (re) {
+      if (trace) {
+        const first = re.exec(text);
+        if (first) trace(rule, first.index);
+        re.lastIndex = 0;
+      }
+      text = text.replace(re, rule.replacement);
+    }
   }
   let byFirst = index.get(active);
   if (!byFirst) {
@@ -281,6 +307,7 @@ export function correctReading(text: string, rules: ReadingRule[], hojo = false)
   let result = "";
   for (let i = 0; i < text.length;) {
     const match = byFirst.get(text[i])?.find(r => text.startsWith(r.word, i));
+    if (match) trace?.(match, i);
     result += match?.replacement ?? text[i];
     i += match?.word.length ?? 1;
   }

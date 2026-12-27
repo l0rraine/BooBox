@@ -10,7 +10,8 @@
  * 系统引擎没有「暂停」接口：暂停 = stop()，记住当前句的字位（onRangeStart），
  * 继续时从该字位用 speak(offset) 续念。
  */
-import { correctReading, loadReadings } from "./pronunciation";
+import { correctReading } from "./pronunciation";
+import { profile, prepareSystemLines, readingModeFor } from "./readingPolicy";
 import type { PlayerState, SpeakItem, TtsConfig, TtsPlayerLike } from "./tts";
 
 export interface SystemVoiceInfo {
@@ -190,6 +191,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
+    this.policy = profile(cfg);
     bridge();
   }
 
@@ -200,14 +202,18 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   readonly isSystem = true;
   readonly audioElement: HTMLAudioElement | null = null;
 
-  private readings = loadReadings();
+  private policy: ReturnType<typeof profile>;
   private refreshRules = () => {
     const text = this.items[this.idx]?.text;
-    const next = loadReadings();
-    const changed = text && correctReading(text,this.readings) !== correctReading(text,next);
-    const upcoming = this.items.slice(this.idx+1).some(({text})=>
-      correctReading(text,this.readings)!==correctReading(text,next));
-    this.readings = next;
+    if (this.cfg.readingMode === "raw") return;
+    if (this.cfg.readingMode) this.cfg = { ...this.cfg, readingMode:readingModeFor("system") };
+    const next = profile(this.cfg);
+    if (next.signature === this.policy.signature) return;
+    const changed = this.policy.mode !== next.mode || next.mode === "smart"
+      || (text && correctReading(text,this.policy.rules) !== correctReading(text,next.rules));
+    const upcoming = !changed && this.items.slice(this.idx+1).some(({text})=>
+      correctReading(text,this.policy.rules)!==correctReading(text,next.rules));
+    this.policy = next;
     if (changed) this.offset = 0;
     if ((!changed && !upcoming) || this.phase === "paused" || !this.curId) return;
     if (!changed) this.offset = bridge()?.offsetOf(this.curId) ?? 0;
@@ -227,7 +233,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   start(items: SpeakItem[], from = 0) {
     this.stop();
-    this.readings = loadReadings();
+    this.policy = profile(this.cfg);
     window.addEventListener("boobox-readings", this.refreshRules);
     this.items = items;
     this.idx = Math.max(0, from);
@@ -372,7 +378,17 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     this.onError?.(msg);
   }
 
-  private speakCurrent() {
+  private windowAt(start: number) {
+    const lines: string[] = [];
+    let length = 0;
+    for (let i = start; i < this.items.length && length < 160; i++) {
+      lines.push(this.items[i].text);
+      length += this.items[i].text.length + 1;
+    }
+    return lines;
+  }
+
+  private async speakCurrent() {
     const b = bridge();
     const my = ++this.token;
     if (!b) {
@@ -387,7 +403,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     }
     let item = this.items[this.idx];
     // 暂停前刚好念完这一句（游标停在末尾）→ 直接进入下一句
-    if (this.offset >= correctReading(item.text, loadReadings()).length) {
+    if (this.offset >= correctReading(item.text, this.policy.rules).length) {
       this.idx += 1;
       this.offset = 0;
       if (this.idx >= this.items.length) {
@@ -404,14 +420,24 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     listeners.set(id, (ev) => this.handleEvent(my, id, ev));
     this.setPhase("buffering");
     this.onIndex?.(item);
-    this.armWatchdog(my);
     try {
       const {voice, speed, pitch} = this.cfg;
+      let texts: string[];
+      if (this.policy.mode === "smart") {
+        const lines = b.speakChapter ? this.windowAt(this.idx) : [item.text];
+        texts = await prepareSystemLines(lines, this.cfg);
+        if (my !== this.token) return;
+        const next = this.windowAt(this.idx + lines.length);
+        if (next.length && b.speakChapter) void prepareSystemLines(next, this.cfg).catch(() => {});
+      } else {
+        texts = (b.speakChapter ? this.items.slice(this.idx) : [item])
+          .map(it => correctReading(it.text, this.policy.rules));
+      }
+      this.armWatchdog(my);
       if (b.speakChapter) {
-        const texts = this.items.slice(this.idx).map(it=>correctReading(it.text,this.readings));
         b.speakChapter(id,JSON.stringify(texts),voice || "",speed || 1,this.offset,pitch ?? 1);
       } else {
-        b.speak(id,correctReading(item.text,this.readings),voice || "",speed || 1,this.offset,pitch ?? 1);
+        b.speak(id,texts[0],voice || "",speed || 1,this.offset,pitch ?? 1);
       }
     } catch (e) {
       this.fail(my, `调用系统 TTS 失败：${e instanceof Error ? e.message : String(e)}`);

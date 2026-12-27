@@ -102,7 +102,7 @@ export function openingText(paragraphs: string[]) {
 }
 
 /** 已经收到模型超限错误才允许在无标点时退到词界。不要把分词结果当成日常停顿。 */
-export function splitRejectedBatch(items: SpeakItem[], batch: Batch): Batch[] | undefined {
+export function splitRejectedBatch(items: SpeakItem[], batch: Batch, hints: {offset:number; boundary:number}[] = []): Batch[] | undefined {
   const { start, end, text } = batch;
   if (text.length < 24) return;
   const middle = text.length / 2;
@@ -124,6 +124,11 @@ export function splitRejectedBatch(items: SpeakItem[], batch: Batch): Batch[] | 
     if (Math.abs(i - middle) < Math.abs(cut - middle)) cut = i;
   };
   for (const i of pauses(text)) consider(i);
+  if (!cut) {
+    for (const h of hints) {
+      if (h.boundary >= 2 && /[\p{Script=Han}]/u.test(text[h.offset])) consider(h.offset + 1);
+    }
+  }
   if (!cut && typeof Intl.Segmenter === "function") {
     for (const { index } of new Intl.Segmenter("zh", { granularity: "word" }).segment(text)) {
       // 数量短语和序号常被分词器拆开，避开数词附近的候选点。

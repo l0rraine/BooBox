@@ -16,6 +16,7 @@ pub mod npz;
 pub mod onnx_promote;
 pub mod sampler;
 pub mod text_normalize;
+pub mod wetts;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

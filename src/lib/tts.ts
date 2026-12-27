@@ -1,4 +1,5 @@
-import { correctReading, loadReadings, type ReadingRule } from "./pronunciation";
+import { correctReading } from "./pronunciation";
+import { prepareReading, profile, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
@@ -19,6 +20,7 @@ export function ttsSpeedFor(settings: Pick<AppSettings, "ttsSpeeds">, provider: 
 /** 朗读引擎配置（来自 AppSettings） */
 export interface TtsConfig {
   provider: string;
+  readingMode?: ReadingMode;
   voice: string;
   speed: number;
   /** 系统 TTS 音调（0.5–2.0），其他引擎忽略 */
@@ -112,11 +114,14 @@ export async function ttsDelete(model: string): Promise<void> {
   await invoke("tts_model_delete", { model });
 }
 
-export async function ttsSynth(text: string, cfg: TtsConfig): Promise<SynthOut> {
-  const hojo = supportsPronunciationAnnotation(cfg.provider);
+export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean): Promise<SynthOut> {
+  const start = Date.now();
+  const prepared = await prepareReading(text, cfg);
+  const analysisMs = cfg.readingMode === "smart" ? Math.max(0, Date.now() - start) : 0;
+  if (valid && !valid()) throw new Error("已取消朗读");
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
-      text: correctReading(text, loadReadings(hojo), hojo),
+      text: prepared.text,
       provider: cfg.provider,
       voice: cfg.voice || null,
       speed: cfg.speed,
@@ -129,7 +134,7 @@ export async function ttsSynth(text: string, cfg: TtsConfig): Promise<SynthOut> 
     dataUrl: raw.data_url,
     provider: raw.provider,
     chars: raw.chars,
-    synthMs: raw.synth_ms,
+    synthMs: raw.synth_ms + analysisMs,
     audioMs: raw.audio_ms,
     firstMs: raw.first_ms,
   };
@@ -187,7 +192,8 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private audio: HTMLAudioElement | null = null;
   private cache = new Map<string, Promise<SynthOut>>();
-  private readings: ReadingRule[];
+  private preparing = new Set<string>();
+  private policy: ReturnType<typeof profile>;
   private items: SpeakItem[] = [];
   private idx = 0;
   private token = 0;
@@ -200,16 +206,17 @@ export class TtsPlayer implements TtsPlayerLike {
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
-    this.readings = loadReadings(supportsPronunciationAnnotation(cfg.provider));
+    this.policy = profile(cfg);
   }
 
   setConfig(cfg: TtsConfig) {
-    const readings = loadReadings(supportsPronunciationAnnotation(cfg.provider));
-    if (JSON.stringify([cfg, readings]) !== JSON.stringify([this.cfg, this.readings])) {
+    const policy = profile(cfg);
+    if (policy.signature !== this.policy.signature || JSON.stringify(cfg) !== JSON.stringify(this.cfg)) {
       this.cache.clear();
+      this.preparing.clear();
       this.pace = new SpeechPace();
       for (const batch of this.queue) batch.request = undefined;
-      this.readings = readings;
+      this.policy = policy;
     }
     this.cfg = cfg;
   }
@@ -229,16 +236,27 @@ export class TtsPlayer implements TtsPlayerLike {
     }
     const online = this.cfg.provider === "mimo";
     const cfg = this.cfg;
-    const request: Promise<SynthOut> = ttsSynth(text, cfg).catch(async error => {
+    const valid = (): boolean => {
+      if (this.cache.get(text) !== request) return false;
+      this.preparing.delete(text);
+      return true;
+    };
+    this.preparing.add(text);
+    const request: Promise<SynthOut> = ttsSynth(text, cfg, valid).catch(async error => {
       if (!online || !/请求 MiMo 失败|读取响应失败|MiMo 接口 5\d\d/.test(String(error))) throw error;
+      if (this.cache.get(text) !== request) throw error;
+      this.preparing.add(text);
       await new Promise(resolve=>setTimeout(resolve, 1200));
       if (this.cache.get(text) !== request) throw error;
-      return ttsSynth(text, cfg);
+      return ttsSynth(text, cfg, valid);
     }).then(out => {
       if (this.cache.get(text) === request) this.pace.observe(text.length, out.synthMs, out.audioMs);
       return out;
     }).catch(error => {
-      if (this.cache.get(text) === request) this.cache.delete(text);
+      if (this.cache.get(text) === request) {
+        this.cache.delete(text);
+        this.preparing.delete(text);
+      }
       throw error;
     });
     this.cache.set(text, request);
@@ -253,15 +271,20 @@ export class TtsPlayer implements TtsPlayerLike {
   // 预取和播放共享已经确定的边界与请求。切换音频时只移除队首，不重排在途批次。
   private render(batch: QueuedBatch): Promise<SynthOut> {
     if (batch.request) return batch.request;
-    const request = this.synth(batch.text).catch(error => {
+    const request = this.synth(batch.text).catch(async error => {
       const index = this.queue.indexOf(batch);
       if (index < 0 || batch.request !== request) throw error;
+      if (!supportsPronunciationAnnotation(this.cfg.provider) || !String(error).includes("生成达到上限")) {
+        batch.request = undefined;
+        throw error;
+      }
+      const hints = this.policy.mode === "smart" ? (await prepareReading(batch.text, this.cfg)).hints : [];
+      if (this.queue.indexOf(batch) < 0 || batch.request !== request) throw error;
       batch.request = undefined;
-      if (!supportsPronunciationAnnotation(this.cfg.provider) || !String(error).includes("生成达到上限")) throw error;
-      const parts = splitRejectedBatch(this.items, batch);
+      const parts = splitRejectedBatch(this.items, batch, hints);
       if (!parts) throw error;
       Object.assign(batch, parts[0]);
-      this.queue.splice(index + 1, 0, parts[1]);
+      this.queue.splice(this.queue.indexOf(batch) + 1, 0, parts[1]);
       return this.render(batch);
     });
     batch.request = request;
@@ -307,9 +330,13 @@ export class TtsPlayer implements TtsPlayerLike {
   private refreshRules = () => {
     const text = this.queue[0]?.text;
     const hojo = supportsPronunciationAnnotation(this.cfg.provider);
-    const before = text && correctReading(text,this.readings,hojo);
-    this.setConfig(this.cfg);
-    if (text && before !== correctReading(text,this.readings,hojo)) {
+    if (this.cfg.readingMode === "raw") return;
+    const previous = this.policy;
+    const before = text && correctReading(text, previous.rules, hojo);
+    this.setConfig(this.cfg.readingMode ? { ...this.cfg, readingMode: readingModeFor(this.cfg.provider) } : this.cfg);
+    if (previous.signature === this.policy.signature) return;
+    if (text && (previous.mode !== this.policy.mode || this.policy.mode === "smart"
+      || before !== correctReading(text, this.policy.rules, hojo))) {
       this.audioToken = -1;
       if (this.audio) {
         this.audio.onended = null;
@@ -354,6 +381,8 @@ export class TtsPlayer implements TtsPlayerLike {
 
   stop() {
     this.token++;
+    for (const text of this.preparing) this.cache.delete(text);
+    this.preparing.clear();
     window.removeEventListener("boobox-readings", this.refreshRules);
     document.removeEventListener("visibilitychange", this.recover);
     window.removeEventListener("pageshow", this.recover);
