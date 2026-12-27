@@ -1,16 +1,18 @@
 import { readingModeFor } from "@/lib/readingPolicy";
 import { voiceLabel } from "@/lib/listening";
+import { waveNames } from "@/lib/wavePainter";
 import { WaveStylePicker } from "@/components/WaveStylePicker";
 import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
-import { ReadingAssist } from "@/components/ReadingAssist";
+import { ReadingAssist, SemanticEngine, sampleText } from "@/components/ReadingAssist";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
 import { open, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { isAndroid } from "@/lib/android";
 import { MimoKeyField, MimoSetupSheet } from "@/components/MimoTts";
 import {
+  AudioLines,
   Settings as SettingsIcon,
   ArrowLeft,
   BookText,
@@ -394,7 +396,8 @@ function TtsSection() {
   const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(() => systemTtsInfo());
   const [downloading, setDownloading] = useState<string | null>(null);
   const [deleteModelId, setDeleteModelId] = useState<string | null>(null);
-  const [configOpen, setConfigOpen] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [waveOpen, setWaveOpen] = useState(false);
   const [mimoOpen, setMimoOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceQuery, setVoiceQuery] = useState("");
@@ -432,7 +435,8 @@ function TtsSection() {
     };
   }, [refreshInfo, sysAvail]);
 
-  const provider = settings.ttsProvider || "system";
+  const selectedProvider = settings.ttsProvider || "system";
+  const provider = editing ?? selectedProvider;
   const currentSpeed = ttsSpeedFor(settings, provider);
   const models = info?.models ?? [];
   const currentModel = models.find((m) => m.id === provider);
@@ -464,7 +468,10 @@ function TtsSection() {
     });
   }, [voices, voiceQuery, voiceTag]);
 
-  const activeVoice = voices.find((v) => v.value === (settings.ttsVoice ?? ""))?.label ?? (settings.ttsVoice ? voiceLabel(provider, settings.ttsVoice) : "未选择");
+  const voice = provider === SYSTEM_TTS_ID ? "" :
+    (provider === selectedProvider && settings.ttsVoice) || settings.ttsVoices?.[provider] || defaultVoiceFor(provider, models);
+  const activeVoice = voices.find(v => v.value === voice)?.label ?? (voice ? voiceLabel(provider, voice) : "未选择");
+  const wave = settings.ttsWaveStyle ?? "bars";
 
   const stopAudition = () => {
     playerRef.current?.stop();
@@ -475,7 +482,7 @@ function TtsSection() {
   const cfgOf = (voiceOverride?: string) => ({
     provider,
     readingMode: readingModeFor(provider),
-    voice: provider === SYSTEM_TTS_ID ? "" : voiceOverride ?? settings.ttsVoice ?? "",
+    voice: provider === SYSTEM_TTS_ID ? "" : voiceOverride ?? voice,
     speed: ttsSpeedFor(settings, provider),
     pitch: settings.ttsPitch ?? 1,
     apiKey: mimoKey.trim(),
@@ -490,12 +497,15 @@ function TtsSection() {
       setMimoOpen(true);
       return;
     }
-    if (provider === id) return;
+    if (selectedProvider === id) { setEditing(id); return; }
     stopAudition();
     const remembered = settings.ttsVoices?.[id];
     const voice = id === SYSTEM_TTS_ID ? "" : remembered || defaultVoiceFor(id, models);
     try {
-      await persistSettings({ ttsProvider: id, ttsVoice: voice });
+      await persistSettings({
+        ttsProvider: id, ttsVoice: voice,
+        ttsVoices: { ...settings.ttsVoices, [selectedProvider]: settings.ttsVoice, [id]: voice },
+      });
     } catch (e) {
       toast.error("保存失败", cleanError(e));
     }
@@ -514,7 +524,7 @@ function TtsSection() {
   const pickVoice = async (voice: string) => {
     try {
       await persistSettings({
-        ttsVoice: voice,
+        ...(provider === selectedProvider ? { ttsVoice: voice } : {}),
         ttsVoices: { ...(settings.ttsVoices ?? {}), [provider]: voice },
       });
     } catch (e) {
@@ -522,10 +532,9 @@ function TtsSection() {
     }
   };
 
-  const sampleText = "读 100 本书，行 1000 里路……愿你带着 Dream，去遇见更大的世界。";
   const audit = async (voiceOverride?: string) => {
     stopAudition();
-    setAuditioning(voiceOverride ?? settings.ttsVoice ?? "");
+    setAuditioning(voiceOverride ?? voice);
     try {
       const player = createTtsPlayer(cfgOf(voiceOverride));
       playerRef.current = player;
@@ -582,13 +591,13 @@ function TtsSection() {
   };
 
   const KNOWN: Record<string, { name: string; desc: string }> = {
-    hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读。" },
-    mimo: { name: "MiMo 2.5 在线", desc: "使用预置音色，填入 API Key 后可试听" },
-    system: { name: "系统 TTS", desc: "使用手机自带的语音服务，可以单独调整音调。" },
+    hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读" },
+    mimo: { name: "MiMo 2.5 在线", desc: "在线合成，使用 API 额度" },
+    system: { name: "系统 TTS", desc: "跟随手机的语音服务，可调音调" },
   };
 
-  const providerCards = ["hojo40", "mimo", SYSTEM_TTS_ID]
-    .map(id => ({ id, ...KNOWN[id] }));
+  const providerCards = [...new Set(["hojo40", ...models.map(model => model.id), "mimo", SYSTEM_TTS_ID])]
+    .map(id => ({ id, ...(KNOWN[id] ?? { name:providerLabel(id), desc:"本地语音模型" }) }));
 
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
   const previewHint = isLocal && !currentModel?.installed ? "请先下载所选模型。"
@@ -608,15 +617,15 @@ function TtsSection() {
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="朗读" desc="音色与语速按引擎保存，点齿轮调整或试听。" />
+      <SubHeader title="朗读" desc="点齿轮调整声音和纠错，正在播放的书沿用原引擎。" />
 
       {/* 引擎 */}
-      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">选择引擎</p>
+      <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">默认引擎</p>
       <section className="mb-6 flex flex-col gap-2.5">
         {providerCards.map((p) => {
           const unavailable = p.id === SYSTEM_TTS_ID && !sysAvail;
           const locked = p.id === "mimo" && !settings.ttsMimoKey?.trim();
-          const active = !unavailable && provider === p.id;
+          const active = !unavailable && selectedProvider === p.id;
         
   return (
             <div key={p.id} className={cn("flex items-center rounded-[22px] border transition-colors",
@@ -640,13 +649,13 @@ function TtsSection() {
                     )}
                   </span>
                   <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                    {unavailable ? "仅 Android 设备可用" : locked ? "点击填写 API Key 后即可启用" : p.desc}
+                    {unavailable ? "仅 Android 可用" : locked ? "点击填写 API Key 后即可启用" : p.id === "hojo40" && models.find(m => m.id === p.id)?.installed ? "已下载，可离线朗读" : p.desc}
                   </span>
                 </span>
               </button>
-              {active && <button type="button" aria-label={p.name+" 设置"} aria-haspopup="dialog"
+              {!unavailable && <button type="button" aria-label={p.name+" 设置"} aria-haspopup="dialog"
                 className="mr-3 grid size-11 shrink-0 place-items-center rounded-full bg-[var(--ux-surface)] text-[var(--ux-accent)] active:scale-95"
-                onClick={()=>setConfigOpen(true)}>
+                onClick={()=>setEditing(p.id)}>
                 <SettingsIcon size={20}/>
               </button>}
             </div>
@@ -663,10 +672,10 @@ function TtsSection() {
             </span>
             <span className="min-w-0 flex-1">
               <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">后台听书保活</span>
-              <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">所有引擎共用，锁屏后继续朗读</span>
+              <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">锁屏或切到后台时继续朗读</span>
             </span>
             <Switch
-              checked={settings.ttsKeepAlive ?? true}
+              aria-label="后台听书保活" checked={settings.ttsKeepAlive ?? true}
               onCheckedChange={async (v) => {
                 try {
                   await persistSettings({ ttsKeepAlive: v });
@@ -677,30 +686,41 @@ function TtsSection() {
             />
           </div>
         </div>}
-        <div className="paper-card px-4 py-4"><WaveStylePicker /></div>
-        <ReadingAssist key={provider} cfg={cfgOf()} label={providerLabel(provider)}
-          previewHint={previewHint} stopAudition={stopAudition} />
+        <button type="button" className="paper-card flex w-full items-center gap-3 px-5 py-3.5 text-left"
+          aria-haspopup="dialog" onClick={() => setWaveOpen(true)}>
+          <span className="grid size-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)]"><AudioLines size={16}/></span>
+          <span className="flex-1 text-[14.5px] font-medium">声波样式</span>
+          <span className="text-[13px] text-[var(--ux-ink-2)]">{wave === "off" ? "关闭" : wave === "random" ? "随机" : waveNames[wave]}</span>
+          <ChevronRight size={15} className="text-[var(--ux-ink-3)]"/>
+        </button>
+        <SemanticEngine />
         <ReadingRules />
       </section>
 
-      <Sheet open={configOpen} title={providerLabel(provider)+" 设置"}
-        onClose={()=>{stopAudition();setConfigOpen(false);}}>
-        {isLocal && <section className="paper-card mb-4 flex items-center justify-between gap-2 p-4 text-sm">
-          <span>{currentModel ? (currentModel.installed ? "已下载" : "离线模型")+" · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
-          {currentModel?.installed ?
-            <button type="button" className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-danger)]"
-              onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
-              <Trash2 size={15}/>删除模型文件
-            </button> :
-            <button type="button" disabled={!!downloading} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
+      <Sheet open={waveOpen} title="声波样式" onClose={() => setWaveOpen(false)}>
+        <WaveStylePicker hideTitle />
+      </Sheet>
+
+      <Sheet open={!!editing} title={providerLabel(provider)}
+        onClose={()=>{stopAudition();setEditing(null);}}
+        footer={<button type="button" disabled={!!previewHint}
+          onClick={() => auditioning !== null ? stopAudition() : void audit()}
+          className="flex min-h-11 w-full items-center justify-center gap-2 rounded-full bg-[var(--ux-accent)] px-3 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50">
+          {auditioning === null && <Play size={15}/>}
+          {auditioning !== null ? "停止试听" : "试听当前设置"}
+        </button>}>
+        {isLocal && !currentModel?.installed && <section className="paper-card mb-4 flex items-center justify-between gap-2 px-4 py-2 text-sm">
+          <span>{currentModel ? "离线模型 · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
+          <button type="button" disabled={!!downloading} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
               onClick={()=>currentModel ? void download(currentModel.id) : void refreshInfo()}>
               {downloading ? <Loader2 className="animate-spin" size={15}/> : <Download size={15}/>}
               {downloading ? "下载中…" : currentModel ? "下载模型" : "重试"}
-            </button>}
+          </button>
         </section>}
         {provider === "mimo" && (
-            <section className="paper-card mb-4 p-5">
-              <label className="block">
+            <details className="paper-card mb-4 px-4 py-3.5" open={!settings.ttsMimoKey?.trim()}>
+              <summary className="cursor-pointer text-sm font-medium">API Key · {settings.ttsMimoKey?.trim() ? "已配置" : "待填写"}</summary>
+              <label className="mt-3 block">
                 <span className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">API Key</span>
                 <MimoKeyField
                   value={mimoKey}
@@ -714,21 +734,15 @@ function TtsSection() {
                 />
               </label>
               <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-                仅保存在本机设置里，用于在线合成语音。不知道去哪获取？点输入框右侧的「?」查看步骤。
+                密钥仅保存在本机。点问号查看获取方法。
               </p>
-              <label className="mt-4 block text-xs text-[var(--ux-ink-2)]">朗读风格
-                <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
-                  placeholder="例如，语气轻松，像在讲故事"
-                  onBlur={()=>{if(mimoStyle.trim()!==(settings.ttsStyle??"")) void persistSettings({ttsStyle:mimoStyle.trim()}).catch(e=>toast.error("保存失败",cleanError(e)));}}
-                  className="mt-2 w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3 text-sm"/>
-              </label>
-            </section>
+            </details>
         )}
         {/* 音色与语速 */}
         <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">音色与语速</p>
         <section className="paper-card mb-4 overflow-hidden">
           {provider === SYSTEM_TTS_ID ? <button className="w-full p-5 text-left text-sm" onClick={()=>{if(!openSystemTtsSettings()) toast.error("请在系统设置中搜索文字转语音")}}>
-            更多 · 系统语音设置 ›<span className="mt-1 block text-xs opacity-70">跟随默认引擎，发音人请在 MultiTTS 等引擎中选择。</span>
+            系统语音设置 ›<span className="mt-1 block text-xs opacity-70">在手机设置中选择语音服务和发音人</span>
           </button> : <button
             type="button"
             onClick={() => {
@@ -740,9 +754,9 @@ function TtsSection() {
             className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)]"
           >
             <span className="min-w-0">
-              <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">发音人</span>
+              <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">音色</span>
               <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-                {voices.length > 0 ? `${voices.length} 个音色可选 · 支持搜索与试听` : "该引擎暂无可选音色"}
+                {voices.length > 0 ? `${voices.length} 个音色可选` : "该引擎暂无可选音色"}
               </span>
             </span>
             <span className="flex min-w-0 max-w-[45%] items-center gap-1 text-xs font-medium text-[var(--ux-accent)]">
@@ -762,21 +776,29 @@ function TtsSection() {
                 {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
               </button>}
             {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
-            <div className="space-y-2 border-t border-[var(--ux-line)] pt-4">
-              <p className="text-[13px] leading-relaxed text-[var(--ux-ink-2)]">{sampleText}</p>
-              <button type="button" disabled={!!previewHint}
-                onClick={() => auditioning !== null ? stopAudition() : void audit()}
-                className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-3 text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-50">
-                {auditioning === null && <Play size={15}/>}
-                {auditioning !== null ? "停止试听" : "试听当前设置"}
-              </button>
-              <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                {previewHint || (provider === "mimo" ? "试听会调用 MiMo 在线服务。" : "调整后再试听同一句，比较声音的变化。")}
-              </p>
-            </div>
+            {provider === "mimo" && <label className="block text-sm font-medium">朗读风格
+              <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
+                placeholder="轻声讲述，人物对白更有起伏"
+                onBlur={()=>{if(mimoStyle.trim()!==(settings.ttsStyle??"")) void persistSettings({ttsStyle:mimoStyle.trim()}).catch(e=>toast.error("保存失败",cleanError(e)));}}
+                className="mt-2 w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3 text-sm font-normal"/>
+            </label>}
           </div>
         </section>
-
+        <ReadingAssist key={provider} cfg={cfgOf()} label={providerLabel(provider)}
+          previewHint={previewHint} stopAudition={stopAudition} />
+        <h4 className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">试听文本</h4>
+        <p className="rounded-2xl bg-[var(--ux-surface-2)] p-4 text-sm leading-7">{sampleText}</p>
+        {(previewHint || provider === "mimo") && <p className="mt-2 px-1 text-xs text-[var(--ux-ink-2)]">
+          {previewHint || "试听会使用 MiMo 在线额度。"}
+        </p>}
+        {isLocal && currentModel?.installed &&
+          <div className="mt-4 flex items-center justify-between px-1 text-xs text-[var(--ux-ink-2)]">
+            离线模型 · {formatBytes(currentModel.bytes)}
+            <button type="button" className="flex min-h-11 items-center gap-1 text-[var(--ux-danger)]"
+              onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
+              <Trash2 size={15}/>删除模型
+            </button>
+          </div>}
       </Sheet>
 
       <MimoSetupSheet open={mimoOpen} onClose={() => setMimoOpen(false)} />
@@ -849,7 +871,7 @@ function TtsSection() {
             <div className="max-h-[52vh] min-w-0 overflow-y-auto overflow-x-hidden">
               {filteredVoices.length === 0 && <p className="py-8 text-center text-xs text-[var(--ux-ink-3)]">未找到匹配音色</p>}
               {filteredVoices.map((v) => {
-                const active = (settings.ttsVoice ?? "") === v.value;
+                const active = voice === v.value;
               
   return (
                   <div
@@ -886,6 +908,7 @@ function TtsSection() {
                     </div>
                     <button
                       type="button"
+                      disabled={!!previewHint}
                       onClick={(e) => {
                         e.stopPropagation();
                         if (auditioning === v.value) stopAudition();

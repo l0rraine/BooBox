@@ -179,7 +179,7 @@ for (const provider of ["hojo40","hojo80"]) {
     player.start(buildSpeakItems([raw]));
     await tick();
     // 「着」是助词，内置纠音只应命中「落叶」，不能跨词命中「着落」。
-    assert.equal(calls[0], raw.replace("落叶","洛叶"));
+    assert.equal(calls[0], raw.replace("落叶","<zh_luo4>叶"));
     assert.equal(calls.length,3);
     assert.ok(calls.slice(1).some(part=>part.includes("三小只")));
     player.audioElement.finish();

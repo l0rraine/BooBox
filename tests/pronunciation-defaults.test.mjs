@@ -1,7 +1,22 @@
 import {correctReading, loadReadings, resetReadings, saveReadings} from "../src/lib/pronunciation.ts";
 import {DEFAULT_READINGS} from "../src/lib/defaultReadings.ts";
+import {adaptReadings, readingAdapter} from "../src/lib/readingAdapters.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("内置普通词条的所有替换字均可转为 Hojo 注音，保留原词中的其他字", () => {
+  const adapted = adaptReadings(DEFAULT_READINGS, readingAdapter("hojo40"));
+  for (const [i, rule] of DEFAULT_READINGS.entries()) {
+    if (rule.regex) continue;
+    const units = adapted[i].replacement.match(/<zh_[a-z]+[1-5]>|./gu);
+    const source = Array.from(rule.word);
+    assert.equal(units.length, source.length, rule.word);
+    Array.from(rule.replacement).forEach((ch, j) => {
+      if (source[j] === ch) assert.equal(units[j], ch, rule.word);
+      else assert.match(units[j], /^<zh_[a-z]+[1-5]>$/, rule.word);
+    });
+  }
+});
 
 test("default readings cover high-frequency polyphones without single-character blanket replacement", () => {
   assert.ok(DEFAULT_READINGS.length > 300);

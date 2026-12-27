@@ -15,7 +15,7 @@ const bundle = buildSync({
 }).outputFiles[0].text;
 
 for (const provider of ["system", "mimo", "hojo40"]) {
-  test(provider + " applies and refreshes HOJO-only annotations only for the annotated model", async () => {
+  test(provider + " 根据引擎分发同音字和旧版注音，MiMo 默认不改原文", async () => {
     const spoken = [];
     const window = Object.assign(new EventTarget(), {
       setTimeout,
@@ -54,12 +54,13 @@ for (const provider of ["system", "mimo", "hojo40"]) {
     const player = createTtsPlayer({ provider });
     player.start([{ text: "重庆", para: 0 }]);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken, ["崇庆"]);
+    const first = provider === "mimo" ? "重庆" : provider === "system" ? "崇庆" : "<zh_chong2>庆";
+    assert.deepEqual(spoken, [first]);
 
-    saveBuiltinReading({ word: "重庆", replacement: "<zh_chong2>庆", hojoOnly: true });
+    saveBuiltinReading({ word: "重庆", replacement: "<zh_zhong4>庆", hojoOnly: true });
     await new Promise(setImmediate);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken, provider === "hojo40" ? ["崇庆", "<zh_chong2>庆"] : ["崇庆"]);
+    assert.deepEqual(spoken, provider === "mimo" ? [first] : [first, provider === "hojo40" ? "<zh_zhong4>庆" : "众庆"]);
     player.stop();
   });
 }

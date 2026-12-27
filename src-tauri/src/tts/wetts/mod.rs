@@ -38,7 +38,7 @@ pub async fn wetts_install(
     let _guard = state
         .installing
         .try_lock()
-        .map_err(|_| "智能纠音正在安装".to_string())?;
+        .map_err(|_| "语义模型正在安装".to_string())?;
     let dest = path(&app)?;
     let dir = dest.parent().unwrap();
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

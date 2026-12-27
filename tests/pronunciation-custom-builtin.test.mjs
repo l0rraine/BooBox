@@ -87,9 +87,9 @@ test("legacy disabled built-ins can still be reset", () => withStorage(stored =>
   assert.equal(correctReading("重庆", loadReadings()), "崇庆");
 }));
 
-test("HOJO-only rules affect only the annotated model and fall back to built-ins elsewhere", () => withStorage(() => {
+test("旧版专用词条可供纯文本引擎使用，未识别的注音不外泄", () => withStorage(() => {
   saveCustomReadings([{ word: "zzz", replacement: "yyy", hojoOnly: true }]);
-  assert.equal(correctReading("zzz", loadReadings()), "zzz");
+  assert.equal(correctReading("zzz", loadReadings()), "yyy");
   assert.equal(correctReading("zzz", loadReadings(true), true), "yyy");
   assert.equal(correctReading("zzz", [{ word: "zzz", replacement: "yyy", hojoOnly: true }]), "zzz");
   assert.equal(correctReading("zzz", [{ word: "zzz", replacement: "yyy", hojoOnly: true }], true), "yyy");
@@ -100,6 +100,8 @@ test("HOJO-only rules affect only the annotated model and fall back to built-ins
   assert.equal(chongqing.rule.hojoOnly, true);
   assert.equal(correctReading("重庆", loadReadings()), "崇庆");
   assert.equal(correctReading("重庆", loadReadings(true), true), "<zh_chong2>庆");
+  saveBuiltinReading({ word: "重庆", replacement: "<zh_unknown2>庆", hojoOnly: true });
+  assert.equal(correctReading("重庆", loadReadings()), "崇庆");
 }));
 
 test("HOJO pinyin tokens use the model's syllable plus tone-number vocabulary", () => {

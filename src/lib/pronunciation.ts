@@ -1,6 +1,7 @@
+import { homophoneText } from "./readingAdapters.ts";
 import { DEFAULT_READINGS } from "./defaultReadings.ts";
 
-/** hojoOnly：只对支持注音标记的朗读引擎生效。当前仅本地 HOJO（注音模型）。 */
+/** hojoOnly：仅用于兼容旧数据，新词条统一保存同音字。 */
 export type ReadingRule = { word: string; replacement: string; regex?: boolean; hojoOnly?: boolean };
 export type BuiltinReadingState = "default" | "modified" | "deleted";
 export type BuiltinReading = { rule: ReadingRule; state: BuiltinReadingState };
@@ -84,8 +85,7 @@ function requiresHojo(rule: ReadingRule) {
  * 当前生效的纠错规则。
  *
  * 存储里的同名规则覆盖系统内置规则，缺省的内置规则仍然生效。
- * 标了 hojoOnly 的规则只在本地 HOJO（注音模型）生效；其他引擎会回落到
- * 同名的内置规则，或者完全跳过。因此要求「生效规则」按是否 HOJO 单独解析。
+ * 旧注音能转回同音字时供纯文本引擎使用，无法转换时回落到内置规则。
  */
 export function loadReadings(hojo = false): ReadingRule[] {
   const storage = globalThis.localStorage;
@@ -93,7 +93,12 @@ export function loadReadings(hojo = false): ReadingRule[] {
   const stored = readStored(storage);
   const sig = `${storedSig}\u0001${hojo ? "1" : "0"}`;
   if (storage === cacheStorage && sig === cacheSig && cacheHojo === hojo) return cacheRules;
-  const selected = hojo ? stored.rules : stored.rules.filter(r => !requiresHojo(r));
+  const selected = hojo ? stored.rules : stored.rules.flatMap(rule => {
+    if (!requiresHojo(rule)) return [rule];
+    const replacement = homophoneText(rule.replacement);
+    if (replacement.includes("<zh_")) return [];
+    return [{word:rule.word, regex:rule.regex, replacement}];
+  });
   const seen = new Set(selected.map(r => r.word));
   const result = [
     ...selected,
@@ -113,18 +118,9 @@ export function loadCustomReadings(): ReadingRule[] {
   return readStored(storage).rules.filter(r => !defaultWords.has(r.word));
 }
 
-// 旧版曾保存过整份出厂词典。只将用户实际改动的条目视为手动指定。
-export function manualReadings(hojo = false) {
+export function disabledReadings() {
   const storage = globalThis.localStorage;
-  if (!storage) return { rules: [], disabled: new Set<string>() };
-  const { rules, disabled } = readStored(storage);
-  return {
-    rules: rules.filter(r => {
-      const builtin = defaultByWord.get(r.word);
-      return (hojo || !requiresHojo(r)) && (!builtin || !sameRule(r, builtin));
-    }),
-    disabled,
-  };
+  return storage ? readStored(storage).disabled : new Set<string>();
 }
 
 /** 系统内置规则及其当前状态（默认 / 已修改 / 已删除）。 */

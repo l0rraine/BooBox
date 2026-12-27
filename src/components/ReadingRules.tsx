@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { homophoneText } from "@/lib/readingAdapters";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CircleHelp, Plus, SpellCheck } from "lucide-react";
 import {
-  hojoPinyinToken,
   isBuiltinReadingWord,
   loadBuiltinReadings,
   loadCustomReadings,
@@ -24,7 +24,7 @@ const readings: Record<string,string[]> = {
   藏:["葬 zàng"], 弹:["谈 tán","但 dàn"], 便:["变 biàn","骈 pián"], 数:["鼠 shǔ","树 shù"],
   薄:["博 bó","簸 bò"], 朝:["招 zhāo","潮 cháo"], 角:["脚 jiǎo","决 jué"], 强:["墙 qiáng","抢 qiǎng","匠 jiàng"],
   了:["钌 liǎo"], 为:["围 wéi","位 wèi"], 转:["撰 zhuàn"],
-  一:["衣 yī","宜 yí","意 yì"], 挤:["己 jǐ"], 觉:["决 jué","叫 jiào"], 着:["着 zhe","招 zhāo","着 zháo","桌 zhuó"],
+  一:["衣 yī","宜 yí","意 yì"], 挤:["己 jǐ"], 觉:["决 jué","叫 jiào"], 着:["招 zhāo","桌 zhuó"],
   只:["枝 zhī","指 zhǐ"],
   调:["条 tiáo","掉 diào"], 传:["船 chuán","撰 zhuàn"], 曾:["层 céng","增 zēng"], 单:["丹 dān","善 shàn"],
   露:["路 lù","漏 lòu"], 似:["四 sì","式 shì"], 教:["交 jiāo","叫 jiào"], 少:["绍 shào"],
@@ -39,7 +39,6 @@ type EditorState = {
   word: string;
   replacement: string;
   regex: boolean;
-  hojoOnly: boolean;
   builtinState?: BuiltinReadingState;
   fromSelection?: boolean;
 };
@@ -102,13 +101,12 @@ function RuleEditor({
   onRestore: (editor: EditorState) => void;
 }) {
   const [word, setWord] = useState(editor.word);
-  const [replacement, setReplacement] = useState(editor.replacement);
+  const [replacement, setReplacement] = useState(() => homophoneText(editor.replacement));
   const [regex, setRegex] = useState(editor.regex);
-  const [hojoOnly, setHojoOnly] = useState(editor.hojoOnly);
-  const [help, setHelp] = useState<"regex" | "hojo" | null>(null);
+  const [help, setHelp] = useState(false);
 
   const isBuiltin = editor.source === "builtin";
-  const title = editor.source === "add" ? "添加纠错" : isBuiltin ? "编辑系统内置规则" : "编辑纠错";
+  const title = editor.source === "add" ? "加入纠错列表" : isBuiltin ? "编辑内置词条" : "编辑词条";
   const canSave = Boolean(word.trim() && replacement.trim());
   const canDelete = editor.source === "custom";
   const canRestore = isBuiltin && editor.builtinState !== "default" && Boolean(editor.originalWord);
@@ -120,25 +118,15 @@ function RuleEditor({
   const collidesBuiltin = editor.source !== "builtin" && isBuiltinReadingWord(word.trim());
 
   function pick(i: number, choice: string) {
-    const [homophone, pinyin] = choice.split(" ");
-    const annotated = /<zh_[^>]+>|[\s\S]/gu;
-    const existing = hojoOnly ? replacement.match(annotated) ?? [] : Array.from(replacement);
-    const units = replacement && existing.length === wordChars.length ? existing : wordChars.slice();
-    if (hojoOnly) {
-      const token = pinyin ? hojoPinyinToken(pinyin) : null;
-      if (!token) {
-        toast.error("这个读音暂不支持生成 Hojo 注音");
-        return;
-      }
-      units[i] = token;
-    } else {
-      units[i] = homophone;
-    }
+    const existing = Array.from(replacement);
+    const units = existing.length === wordChars.length ? existing : wordChars.slice();
+    units[i] = choice.split(" ")[0];
     setReplacement(units.join(""));
   }
 
   function submit() {
     if (!canSave) return;
+    if (/<zh_/i.test(replacement)) return toast.error("请用同音字填写替换内容");
     if (regex) {
       try {
         new RegExp(word, "gu");
@@ -151,7 +139,6 @@ function RuleEditor({
       word: word.trim(),
       replacement: replacement.trim(),
       ...(regex ? { regex: true } : {}),
-      ...(hojoOnly || /<zh_[a-z]+[1-5]>/.test(replacement) ? { hojoOnly: true } : {}),
     }, editor);
   }
 
@@ -202,12 +189,12 @@ function RuleEditor({
     >
       {editor.builtinState === "deleted" && (
         <p className="mt-1 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          这条系统内置规则当前处于停用状态。保存可重新启用；点「恢复默认」可恢复出厂内容。
+          这条内置词条当前处于停用状态。保存可重新启用；点「恢复默认」可恢复出厂内容。
         </p>
       )}
       {collidesBuiltin && (
         <p className="mt-1 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          原词与系统内置规则同名，保存后会覆盖内置规则，可在「系统内置」中查看和恢复默认。
+          原词与内置词条同名，保存后会覆盖内置规则，可在「系统内置」中查看和恢复默认。
         </p>
       )}
 
@@ -231,7 +218,7 @@ function RuleEditor({
           label="替换为"
           value={replacement}
           onChange={setReplacement}
-          placeholder={hojoOnly ? "同音字或 Hojo 注音，如 <zh_chong2>庆" : "同音字、文本或正则替换"}
+          placeholder={regex ? "用 $1 引用第一个分组" : "用同音字替换，例如「崇庆」"}
         />
       </div>
 
@@ -249,77 +236,37 @@ function RuleEditor({
           <button
             type="button"
             aria-label="正则替换说明"
-            aria-expanded={help === "regex"}
-            onClick={() => setHelp(help === "regex" ? null : "regex")}
+            aria-expanded={help}
+            onClick={() => setHelp(!help)}
             className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface)] hover:text-[var(--ux-accent)]"
           >
             <CircleHelp className="h-4 w-4" />
           </button>
         </div>
-        {help === "regex" && (
+        {help && (
           <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-            完整 JS 正则，固定 gu 标志：支持捕获组、前瞻和后顾断言、Unicode 属性，不支持 i/m/s 标志。示例：
+            支持捕获组和前后断言，使用 gu 标志。例如
             <code>{String.raw`(\d+)\.(\d+)`}</code> → <code>$1点$2</code>。正则规则先于普通规则执行。
           </p>
         )}
       </div>
 
-      <div
-        className={cn(
-          "mt-3 rounded-xl border p-3 text-sm transition-colors",
-          hojoOnly
-            ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)]"
-            : "border-[var(--ux-line)] bg-[var(--ux-surface-2)]",
-        )}
-      >
-        <div className="flex items-center gap-2">
-          <label className="flex items-center gap-2 font-medium">
-            <input
-              type="checkbox"
-              className="shrink-0 accent-[var(--ux-accent)]"
-              checked={hojoOnly}
-              onChange={(e) => setHojoOnly(e.target.checked)}
-            />
-            只针对 Hojo
-          </label>
-          <button
-            type="button"
-            aria-label="只针对 Hojo 说明"
-            aria-expanded={help === "hojo"}
-            onClick={() => setHelp(help === "hojo" ? null : "hojo")}
-            className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] hover:bg-[var(--ux-surface)] hover:text-[var(--ux-accent)]"
-          >
-            <CircleHelp className="h-4 w-4" />
-          </button>
-        </div>
-        {help === "hojo" && (
-          <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-            只在用 Hojo 模型朗读时应用这条替换。Hojo 支持用 <code>&lt;zh_...&gt;</code>
-            （如 <code>&lt;zh_chong2&gt;</code>）强制注音；在线模型和系统 TTS 会读出尖括号，
-            给它们用的规则不要勾选此项。勾选后，点击下方候选会直接写入 Hojo 注音。
-          </p>
-        )}
-      </div>
-
-      {suggestions.length > 0 && (
+      {!regex && suggestions.length > 0 && (
         <div className="mt-3">
           <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-            {hojoOnly
-              ? "已选择只针对 Hojo：点击候选会直接写入 Hojo 注音，例如 <zh_chong2>。"
-              : "多音字候选（点击填入同音字）："}
+            选择读音，自动填入同音字
           </p>
           <div className="mt-1.5 flex flex-wrap gap-1.5">
             {suggestions.map(({ i, ch, choice }) => {
-              const pinyin = choice.split(" ")[1];
-              const token = pinyin ? hojoPinyinToken(pinyin) : null;
               return (
                 <button
                   key={`${i}:${choice}`}
                   type="button"
-                  className="rounded-xl bg-[var(--ux-surface-2)] px-2 py-1.5 text-left text-sm hover:bg-[var(--ux-accent-soft)]"
+                  aria-pressed={Array.from(replacement)[i] === choice[0]}
+                  className="min-h-10 rounded-xl bg-[var(--ux-surface-2)] px-3 text-sm aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
                   onClick={() => pick(i, choice)}
                 >
-                  {ch} → {hojoOnly && token ? <code>{token}</code> : choice}
+                  {ch} · {choice.split(" ")[1]} → {choice.split(" ")[0]}
                 </button>
               );
             })}
@@ -330,23 +277,29 @@ function RuleEditor({
   );
 }
 
-export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialWord?:string;onClose?:()=>void;preferHojo?:boolean} = {}) {
+export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClose?:()=>void} = {}) {
   const [open,show] = useState(!!initialWord);
   const [tab,setTab] = useState<"custom"|"builtin">("custom");
   const [custom,setCustom] = useState(loadCustomReadings);
   const [builtins,setBuiltins] = useState(loadBuiltinReadings);
   const [query,search] = useState("");
+  const [resetOpen, setResetOpen] = useState(false);
   const [editor,setEditor] = useState<EditorState | null>(() => {
     if (!initialWord) return null;
     const existing = custom.find(r=>r.word===initialWord) ?? builtins.find(b=>b.rule.word===initialWord)?.rule;
     return { source:"add", word:initialWord, replacement:existing?.replacement ?? "",
-      regex:!!existing?.regex, hojoOnly:existing ? !!existing.hojoOnly : preferHojo, fromSelection:true };
+      regex:!!existing?.regex, fromSelection:true };
   });
 
   function refresh() {
     setCustom(loadCustomReadings());
     setBuiltins(loadBuiltinReadings());
   }
+
+  useEffect(() => {
+    window.addEventListener("boobox-readings", refresh);
+    return () => window.removeEventListener("boobox-readings", refresh);
+  }, []);
 
   function closePanel() {
     setEditor(null);
@@ -355,7 +308,7 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
   }
 
   function openAdd() {
-    setEditor({ source: "add", word: "", replacement: "", regex: false, hojoOnly: false });
+    setEditor({ source: "add", word: "", replacement: "", regex: false });
   }
 
   function openCustom(rule: ReadingRule) {
@@ -365,7 +318,6 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
       word: rule.word,
       replacement: rule.replacement,
       regex: !!rule.regex,
-      hojoOnly: !!rule.hojoOnly,
     });
   }
 
@@ -376,7 +328,6 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
       word: item.rule.word,
       replacement: item.rule.replacement,
       regex: !!item.rule.regex,
-      hojoOnly: !!item.rule.hojoOnly,
       builtinState: item.state,
     });
   }
@@ -398,7 +349,7 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
       setEditor(null);
       setTab(destBuiltin ? "builtin" : "custom");
       search("");
-      toast.success("已更新多音字");
+      toast.success("已保存到纠错列表");
       if (from.fromSelection) {
         show(false);
         onClose?.();
@@ -415,7 +366,7 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
       }
       refresh();
       setEditor(null);
-      toast.success("已删除纠错");
+      toast.success("已删除词条");
     } catch {
       toast.error("删除失败，请检查设备存储空间");
     }
@@ -437,7 +388,7 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
     try {
       resetBuiltinReadings();
       refresh();
-      toast.success("已恢复系统内置规则，自定义规则保持不变");
+      toast.success("已恢复内置词条，自定义词条保持不变");
     } catch {
       toast.error("恢复默认失败，请检查设备存储空间");
     }
@@ -445,11 +396,13 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
 
   const q = query.trim().toLowerCase();
   const rowState = (rule: ReadingRule) =>
-    !q || rule.word.toLowerCase().includes(q) || rule.replacement.toLowerCase().includes(q);
+    !q || rule.word.toLowerCase().includes(q) || homophoneText(rule.replacement).toLowerCase().includes(q);
   const customRows = custom.filter(rowState);
-  const builtinRows = builtins.filter(b => rowState(b.rule));
+  const builtinRows = builtins.filter(b => rowState(b.rule))
+    .sort((a,b) => Number(!!a.rule.regex) - Number(!!b.rule.regex));
   const rowCount = tab === "custom" ? customRows.length : builtinRows.length;
-  const limit = query.trim() ? 200 : 150;
+  const [limit, setLimit] = useState(50);
+  useEffect(() => setLimit(50), [tab, query]);
   const shownRows: Array<ReadingRule | BuiltinReading> = tab === "custom"
     ? customRows.slice(0, limit)
     : builtinRows.slice(0, limit);
@@ -468,17 +421,17 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
             <SpellCheck className="h-4 w-4" />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">多音字纠错</span>
-            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">支持按朗读模型单独生效，保存后立即生效</span>
+            <span className="block text-[14.5px] font-medium text-[var(--ux-ink)]">多音字列表</span>
+            <span className="mt-0.5 block text-[11px] text-[var(--ux-ink-3)]">共用一份列表，在各引擎中开启</span>
           </span>
-          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{custom.length} 条 ›</span>
+          <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)]">{custom.length + builtins.length - builtinDeleted} 条 ›</span>
         </button>
       )}
 
-      <Sheet open={open} title="多音字纠错" onClose={closePanel}>
+      <Sheet open={open && !initialWord} title="多音字列表" onClose={closePanel}>
         <div className="mx-auto min-w-0 w-full max-w-3xl pb-2">
           <div className="mt-1 flex items-center gap-2">
-            <div role="tablist" aria-label="纠错规则分类" className="flex min-w-0 rounded-full bg-[var(--ux-surface-2)] p-1">
+            <div role="tablist" aria-label="词条分类" className="flex min-w-0 rounded-full bg-[var(--ux-surface-2)] p-1">
               <button
                 type="button"
                 role="tab"
@@ -515,8 +468,9 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
             ) : (
               <button
                 type="button"
-                onClick={restoreAllBuiltins}
-                className="ml-auto flex h-9 shrink-0 items-center rounded-full border border-[var(--ux-accent)] px-4 text-sm font-medium text-[var(--ux-accent)] active:scale-95"
+                disabled={!builtinModified && !builtinDeleted}
+                onClick={()=>setResetOpen(true)}
+                className="ml-auto flex h-9 shrink-0 items-center rounded-full border border-[var(--ux-accent)] px-4 text-sm font-medium text-[var(--ux-accent)] active:scale-95 disabled:opacity-40"
               >
                 重置
               </button>
@@ -525,12 +479,12 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
 
           {tab === "custom" ? (
             <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-3)]">
-              这里只显示你自己添加的纠错；系统内置规则在「系统内置」中查看和修改。
+              写下原词和同音字，朗读时会自动适配引擎。
             </p>
           ) : (
             <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-3)]">
               系统内置 {builtins.length} 条{builtinModified > 0 ? `，已修改 ${builtinModified} 条` : ""}
-              {builtinDeleted > 0 ? `，已停用 ${builtinDeleted} 条` : ""}。只能修改已有规则，不能新增或删除。
+              {builtinDeleted > 0 ? `，已停用 ${builtinDeleted} 条` : ""}。点词条可修改读音。
             </p>
           )}
 
@@ -538,24 +492,18 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
             type="search"
             value={query}
             onChange={(e) => search(e.target.value)}
-            aria-label="搜索纠错规则"
-            placeholder={tab === "custom" ? "搜索自定义规则" : "搜索系统内置规则"}
+            aria-label="搜索词条"
+            placeholder={tab === "custom" ? "搜索自定义词条" : "搜索内置词条"}
             className="my-3 w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 py-2 text-sm text-[var(--ux-ink)] outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
           />
-
-          {rowCount > limit && (
-            <p className="mb-2 text-xs text-[var(--ux-ink-3)]">
-              当前显示前 {limit} 条，输入关键词可检索全部 {rowCount} 条。
-            </p>
-          )}
 
           {rowCount === 0 ? (
             <p className="mt-8 text-center text-sm leading-relaxed text-[var(--ux-ink-3)]">
               {query.trim()
-                ? "没有匹配的纠错规则。"
+                ? "没有匹配的词条。"
                 : tab === "custom"
-                  ? "还没有自定义纠错。点右上角「添加」新建一条，或到「系统内置」里改内置规则。"
-                  : "没有系统内置规则。"}
+                  ? "还没有自定义词条。点「添加」，或在阅读页选词加入。"
+                  : "没有内置词条。"}
             </p>
           ) : (
             <div className="pb-2">
@@ -570,18 +518,13 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
                     type="button"
                     onClick={() => isBuiltinRow ? openBuiltin(row as BuiltinReading) : openCustom(rule)}
                     className={cn(
-                      "mt-2 block w-full rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--ux-accent)]",
+                      "block w-full border-b border-[var(--ux-line)] px-1 py-3 text-left transition-colors hover:border-[var(--ux-accent)]",
                       state === "deleted" && "opacity-55",
                     )}
                   >
                     <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ux-ink-3)]">
                       {rule.regex && (
                         <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium">正则</span>
-                      )}
-                      {rule.hojoOnly && (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--ux-accent)] px-1.5 py-0.5 font-bold text-[var(--ux-on-accent)]">
-                          Hojo 专用
-                        </span>
                       )}
                       {state === "modified" && (
                         <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium text-[var(--ux-warn)]">已修改</span>
@@ -590,22 +533,32 @@ export function ReadingRules({initialWord="",onClose,preferHojo=false}:{initialW
                         <span className="rounded-md bg-[var(--ux-surface-2)] px-1.5 py-0.5 font-medium">已停用</span>
                       )}
                     </span>
-                    <span className="mt-1 block whitespace-pre-wrap break-all text-left text-sm leading-relaxed text-[var(--ux-ink)]">
-                      {rule.word} <span className="text-[var(--ux-ink-3)]">→</span> {rule.replacement}
+                    <span className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 whitespace-pre-wrap break-all text-sm leading-relaxed">
+                      <span className="line-clamp-2">{rule.word}</span><span className="text-[var(--ux-ink-3)]">→</span>
+                      <span className="line-clamp-2 text-[var(--ux-accent)]">{homophoneText(rule.replacement)}</span>
                     </span>
                   </button>
                 );
               })}
+              {rowCount > limit && <button className="w-full py-4 text-sm text-[var(--ux-accent)]"
+                onClick={() => setLimit(limit + 100)}>显示更多 · 还有 {rowCount - limit} 条</button>}
             </div>
           )}
         </div>
       </Sheet>
 
+      <Sheet open={resetOpen} title="重置内置词条？" onClose={() => setResetOpen(false)}>
+        <p className="text-sm text-[var(--ux-ink-2)]">将撤销对内置词条的修改，保留全部自定义词条。</p>
+        <div className="mt-4 flex justify-end gap-5 text-sm">
+          <button className="min-h-11" onClick={() => setResetOpen(false)}>取消</button>
+          <button className="min-h-11 text-[var(--ux-danger)]" onClick={() => {setResetOpen(false); restoreAllBuiltins();}}>重置</button>
+        </div>
+      </Sheet>
       {editor && (
         <RuleEditor
           key={`${editor.source}:${editor.originalWord ?? ""}:${editor.word}`}
           editor={editor}
-          onClose={() => setEditor(null)}
+          onClose={() => initialWord ? closePanel() : setEditor(null)}
           onSave={saveDraft}
           onDelete={deleteRule}
           onRestore={restoreRule}

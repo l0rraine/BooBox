@@ -207,10 +207,10 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   private refreshRules = () => {
     const text = this.items[this.idx]?.text;
     if (this.cfg.readingMode === "raw") return;
-    if (this.cfg.readingMode) this.cfg = { ...this.cfg, readingMode:readingModeFor("system") };
+    this.cfg = { ...this.cfg, readingMode:readingModeFor("system") };
     const next = profile(this.cfg);
     if (next.signature === this.policy.signature) return;
-    const changed = this.policy.mode !== next.mode || next.mode === "smart"
+    const changed = this.policy.mode !== next.mode || next.semantic
       || (text && correctReading(text,this.policy.rules) !== correctReading(text,next.rules));
     const upcoming = !changed && this.items.slice(this.idx+1).some(({text})=>
       correctReading(text,this.policy.rules)!==correctReading(text,next.rules));
@@ -433,7 +433,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     try {
       const {voice, speed, pitch} = this.cfg;
       let texts: string[];
-      if (this.policy.mode === "smart") {
+      if (this.policy.semantic) {
         const lines = b.speakChapter ? this.windowAt(this.idx) : [item.text];
         texts = await prepareSystemLines(lines, this.cfg);
         if (my !== this.token) return;

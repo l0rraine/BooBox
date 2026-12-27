@@ -35,7 +35,7 @@ export function WaveCanvas({style,painter}:{style:WaveStyle;painter?:RefObject<(
  return <canvas ref={element} aria-hidden="true" width={150} height={150} className="pointer-events-none absolute inset-0 size-full"/>
 }
 
-export function WaveStylePicker(){
+export function WaveStylePicker({hideTitle=false}:{hideTitle?:boolean} = {}){
  const value=useAppStore(s=>s.settings.ttsWaveStyle)
  const [saving,setSaving]=useState(false)
  async function choose(next:WaveChoice){
@@ -47,7 +47,7 @@ export function WaveStylePicker(){
  }
  const button="flex items-center justify-center gap-1.5 rounded-xl border border-transparent py-2 text-xs aria-pressed:border-[var(--ux-accent)] aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
  return <section role="group" aria-label="声波样式">
- <h4 className="mb-3 text-sm font-medium">声波样式</h4>
+ {!hideTitle && <h4 className="mb-3 text-sm font-medium">声波样式</h4>}
  <div className="grid grid-cols-4 gap-1">
  {styles.map(style=><button type="button" key={style} className={button+" flex-col"} disabled={saving} aria-pressed={value===style} onClick={()=>choose(style)}>
  <span className="relative size-[50px] overflow-hidden rounded-full bg-gradient-to-br from-[#607976] via-[#273445] to-[#162637] ring-2 ring-[var(--ux-line)]"><WaveCanvas style={style}/></span>

@@ -216,7 +216,7 @@ export function ReaderTools({article}:{article: RefObject<HTMLDivElement | null>
     {text && <div ref={barRef} onMouseDown={e => e.preventDefault()} onPointerDown={e => e.preventDefault()} style={{left: place?.left ?? 0, top: place?.top ?? 0, visibility: place ? "visible" : "hidden"}} className="fixed z-50 flex w-max max-w-[calc(100vw-20px)] items-center gap-3 whitespace-nowrap rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)]">
       <button onClick={() => void copyText(text).then(() => {clear(); toast.success("已复制");}).catch(() => toast.error("复制失败"))}>复制</button>
       <button onClick={() => {if (text.length > 40) return toast.info("请选择较短的字词"); lookup(text); clear();}}>在线查词</button>
-      <button onClick={() => {edit(text); clear();}}>添加到多音字</button>
+      <button onClick={() => {edit(text); clear();}}>加入纠错列表</button>
       <button onClick={clear} aria-label="取消选择">×</button>
     </div>}
     {term && <Lookup term={term} close={() => lookup("")}/>}

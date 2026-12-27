@@ -1,6 +1,7 @@
 import { cueStarts } from "./ttsTiming";
 import { correctReading } from "./pronunciation";
-import { prepareReading, profile, readingModeFor, type ReadingMode } from "./readingPolicy";
+import { readingAdapter } from "./readingAdapters";
+import { prepareReading, profile, usesSemantic, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, TtsModelParams } from "./types";
 import { SystemTtsPlayer } from "./systemTts";
@@ -89,7 +90,7 @@ export interface SynthOut {
  * 别的模型即使也支持注音，标记语法通常也不同，不能直接复用。
  */
 export function supportsPronunciationAnnotation(provider: string): boolean {
-  return provider === "hojo40" || provider === "hojo80";
+  return !!readingAdapter(provider).annotate;
 }
 
 export async function ttsInfo(): Promise<TtsInfo> {
@@ -134,7 +135,7 @@ export async function ttsDelete(model: string): Promise<void> {
 export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean): Promise<SynthOut> {
   const start = Date.now();
   const prepared = await prepareReading(text, cfg);
-  const analysisMs = cfg.readingMode === "smart" ? Math.max(0, Date.now() - start) : 0;
+  const analysisMs = usesSemantic(cfg.readingMode) ? Math.max(0, Date.now() - start) : 0;
   if (valid && !valid()) throw new Error("已取消朗读");
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
@@ -296,7 +297,7 @@ export class TtsPlayer implements TtsPlayerLike {
         batch.request = undefined;
         throw error;
       }
-      const hints = this.policy.mode === "smart" ? (await prepareReading(batch.text, this.cfg)).hints : [];
+      const hints = this.policy.semantic ? (await prepareReading(batch.text, this.cfg)).hints : [];
       if (this.queue.indexOf(batch) < 0 || batch.request !== request) throw error;
       batch.request = undefined;
       const parts = splitRejectedBatch(this.items, batch, hints);
@@ -351,9 +352,9 @@ export class TtsPlayer implements TtsPlayerLike {
     if (this.cfg.readingMode === "raw") return;
     const previous = this.policy;
     const before = text && correctReading(text, previous.rules, hojo);
-    this.setConfig(this.cfg.readingMode ? { ...this.cfg, readingMode: readingModeFor(this.cfg.provider) } : this.cfg);
+    this.setConfig({ ...this.cfg, readingMode: readingModeFor(this.cfg.provider) });
     if (previous.signature === this.policy.signature) return;
-    if (text && (previous.mode !== this.policy.mode || this.policy.mode === "smart"
+    if (text && (previous.mode !== this.policy.mode || this.policy.semantic
       || before !== correctReading(text, this.policy.rules, hojo))) {
       this.audioToken = -1;
       if (this.audio) {

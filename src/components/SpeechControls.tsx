@@ -55,42 +55,42 @@ export function SpeechSpeed({provider, value, onChange}: {
       <p className={hintClass}>{active.hint}实际快慢由 MiMo 决定。</p>
     </div>;
   }
-  const hint = value === 1 ? "原速。调低读得更慢，调高读得更快。"
+  const hint = value === 1 ? "原速"
     : value < 1 ? "比原速慢，适合细听。" : "比原速快，听不清时可以调低。";
   return <StepControl label="语速" min={0.5} max={2} step={0.05} value={value}
-    hint={hint + (provider.startsWith("hojo") ? "Hojo 加速时声音也会变高，减速时会变低。" : "")}
+    hint={provider.startsWith("hojo") ? "加速时音调升高，减速时音调降低。" : hint}
     display={speedLabel(provider, value)} onChange={onChange}/>;
 }
 
 export function SpeechPitch({value, onChange}: {value: number; onChange: (n:number)=>void}) {
   return <StepControl label="音调" value={value} min={0.5} max={2} step={0.05} onChange={onChange}
     display={value === 1 ? "原声" : value.toFixed(2)}
-    hint="调低更低沉，调高更清亮。语速保持不变，部分系统音色可能不支持。"/>;
+    hint="只改变音高，部分系统音色不支持。"/>;
 }
 
 export function SpeechStyle({provider, params, save}: {
   provider: string; params: TtsModelParams; save: (patch: Partial<TtsModelParams>) => void;
 }) {
   const styles = [
-    { label: "平稳", scene: "长时间听", temperature: 0.65, topP: 0.88, hint: "语气变化小，适合长时间听。出现怪音或读音飘忽时，先试这一档。" },
-    { label: "自然", scene: "日常旁白", temperature: 0.8, topP: 0.95, hint: "语调有适度起伏。拿不准时，先用这一档。" },
-    { label: "生动", scene: "人物对白", temperature: provider === "hojo40" ? 0.86 : 0.93, topP: provider === "hojo40" ? 0.95 : 0.97,
-      hint: "语气变化更明显，适合人物对白。个别字音可能不够稳定。" },
-    { label: "感情充沛", scene: "沉浸朗读", temperature: 0.9, topP: 0.96,
-      hint: "默认档：起伏更饱满、停顿更有戏。若出现怪音可退回「自然」。" },
+    { label: "平稳", temperature: 0.65, topP: 0.88, hint: "语气平稳，适合长时间听。" },
+    { label: "自然", temperature: 0.8, topP: 0.95, hint: "语调起伏适中，适合旁白。" },
+    { label: "生动", temperature: provider === "hojo40" ? 0.86 : 0.93, topP: provider === "hojo40" ? 0.95 : 0.97,
+      hint: "加强语气变化，适合人物对白。" },
+    { label: "深情", temperature: 0.9, topP: 0.96,
+      hint: "加强情绪和停顿，适合戏剧化场景。" },
   ];
   const active = styles.find(s => Math.abs(params.temperature - s.temperature) < 0.0001 && Math.abs(params.topP - s.topP) < 0.0001);
   return <div className="min-w-0 space-y-3">
     <p className="text-sm font-medium">朗读风格</p>
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+    <div className="grid grid-cols-4 gap-1.5">
       {styles.map(s => <button type="button" className={choice} key={s.label} aria-pressed={s === active}
         onClick={() => save({temperature:s.temperature, topP:s.topP})}>
-          {s.label}<span className="mt-0.5 block text-[11px] font-normal">{s.scene}</span>
+          {s.label}
         </button>)}
     </div>
     <p className={hintClass}>{active?.hint ?? "已自定义语气。选择上方风格可重新设置语调和读法变化。"}</p>
     <details className="border-t border-[var(--ux-line)]">
-      <summary className="cursor-pointer pt-3 text-sm font-medium">更多微调</summary>
+      <summary className="cursor-pointer pt-3 text-sm font-medium">高级设置</summary>
       <div className="mt-3 space-y-4">
         <StepControl label="语调起伏" value={params.temperature} min={0.05} max={2} step={0.05}
           display={params.temperature.toFixed(2)} onChange={temperature => save({temperature})}
@@ -119,8 +119,8 @@ export function SpeechStyle({provider, params, save}: {
           <p className={hintClass}>保留音色和语速，试试不同的轻重和停顿。每点一次都会保存新读法。</p>
         </div>
       </div>
+      <button type="button" onClick={() => save(TTS_PARAMS_DEFAULT)}
+      className="min-h-9 text-xs font-medium text-[var(--ux-accent)]">恢复默认风格</button>
     </details>
-    <button type="button" onClick={() => save(TTS_PARAMS_DEFAULT)}
-      className="min-h-9 text-xs font-medium text-[var(--ux-accent)]">恢复默认风格和微调</button>
   </div>;
 }

@@ -34,11 +34,13 @@ function setup(predict = () => []) {
   const localStorage = { getItem:k => data.get(k) ?? null, setItem:(k,v)=>data.set(k,v), removeItem:k=>data.delete(k) };
   const context = vm.createContext({window,localStorage,Event,document:new EventTarget(),setTimeout,clearTimeout});
   vm.runInContext(bundle,context);
+  context.reader.noteInstalled(true);
   return { r:context.reader,window,calls,spoken,chapters };
 }
 
 test("按引擎保存模式，安装和移除共用模型不会覆盖显式选择", () => {
   const {r} = setup();
+  r.noteInstalled(false);
   assert.equal(r.readingModeFor("system"),"dictionary");
   assert.equal(r.readingModeFor("mimo"),"off");
   assert.equal(r.readingModeFor("hojo40"),"dictionary");
@@ -47,22 +49,66 @@ test("按引擎保存模式，安装和移除共用模型不会覆盖显式选�
   r.setReadingMode("hojo40","off");
   r.setReadingMode("system","smart");
   r.noteInstalled(false);
+  assert.equal(r.preferredMode("system"),"smart");
+  assert.equal(r.readingModeFor("system"),"dictionary");
+  r.noteInstalled(true);
   assert.equal(r.readingModeFor("system"),"smart");
   assert.equal(r.readingModeFor("hojo40"),"off");
 });
 
-test("用原文分析，旧版保存的整表不干预智能模式，精选规则只覆盖明确上下文", async () => {
+test("用原文分析，双开时按列表注音，步行长达不能错读成行长", async () => {
   const {r,calls} = setup(() => [hint(2), hint(15,"zhe5")]);
   r.saveReadings(r.DEFAULT_READINGS);
   const input = "三小只一起去重庆见银行行长，睡着了。步行长达两小时。";
   const plan = await r.prepareReading(input,smart);
   assert.deepEqual(calls,[input]);
-  assert.equal(plan.text,"三小<zh_zhi1>一起去<zh_chong2>庆见银<zh_hang2><zh_hang2><zh_zhang3>，睡<zh_zhao2>了。步行长达两小时。");
+  assert.equal(plan.text,"三小<zh_zhi1><zh_yi4>起去<zh_chong2>庆见银<zh_hang2><zh_hang2><zh_zhang3>，睡<zh_zhao2>了。步<zh_xing2>长达两小时。");
   assert.equal(plan.decisions[0].source,"智能预测");
-  assert.equal(plan.decisions.at(-1).source,"精选词典");
+  assert.equal(plan.decisions.at(-1).source,"多音字列表");
+  assert.ok(plan.decisions.some(d => d.source === "精选词典"));
   await r.ttsSynth(input,{...smart,readingMode:"raw"});
   assert.equal((await r.prepareReading(input,{...smart,readingMode:"off"})).text,input);
   assert.equal(calls.length,1);
+});
+
+test("四种组合互不串用，关闭总开关只暂停语义预测，保留引擎偏好", async () => {
+  const {r, calls} = setup(() => [hint(2, "hang2")]);
+  r.saveCustomReadings([{word:"小王",replacement:"小汪"}]);
+  const read = async (provider, text) => (await r.prepareReading(text, {provider})).text;
+  r.noteInstalled(true);
+  assert.equal(await read("mimo","小王行甲"), "小王行甲");
+  assert.equal(await read("system","小王行乙"), "小汪行乙");
+  assert.equal(calls.length,0);
+  r.setReadingMode("system",r.correctionMode(false,true));
+  r.setReadingMode("mimo",r.correctionMode(true,true));
+  assert.equal(await read("system","小王行丙"), "小王航丙");
+  assert.equal(await read("mimo","小王行丁"), "小汪航丁");
+  assert.equal(await read("hojo40","小王行戊"), "小<zh_wang1><zh_hang2>戊");
+  assert.equal(calls.length,3);
+  r.setSemanticEnabled(false);
+  assert.equal((await r.prepareReading("小王行",smart)).text,"小<zh_wang1>行");
+  assert.equal(await read("system","小王行己"), "小王行己");
+  assert.equal(await read("mimo","小王行庚"), "小汪行庚");
+  assert.equal(calls.length,3);
+  r.setSemanticEnabled(true);
+  assert.equal(await read("system","小王行辛"), "小王航辛");
+  assert.equal(r.preferredMode("mimo"), "smart");
+  r.setReadingMode("mimo","off");
+  assert.equal(await read("mimo","小王重庆"), "小王重庆");
+  assert.equal(calls.length,4);
+});
+
+test("同一列表只为变更的字注音，内置及自定义规则都能跨引擎使用", async () => {
+  const {r} = setup();
+  r.saveCustomReadings([{word:"重楼",replacement:"崇楼"}]);
+  const text = "重楼，校长，重庆，音乐快乐。";
+  for (const provider of ["hojo40","hojo80","system","mimo","unknown"]) {
+    const result = await r.prepareReading(text, {provider, readingMode:"dictionary"});
+    assert.equal(result.text, provider.startsWith("hojo")
+      ? "<zh_chong2>楼，校<zh_zhang3>，<zh_chong2>庆，音<zh_yue4>快<zh_le4>。"
+      : "崇楼，校掌，崇庆，音月快勒。");
+  }
+  assert.equal(r.loadCustomReadings()[0].replacement, "崇楼");
 });
 
 test("手动指定、禁用内置、正则和 HOJO 注音隔离", async () => {
@@ -75,12 +121,13 @@ test("手动指定、禁用内置、正则和 HOJO 注音隔离", async () => {
     {word:"故意",replacement:"<zh_gu4>意"},
   ]);
   const input = "名字三小只去重庆银行故意";
-  for (const readingMode of ["off","smart","dictionary"]) {
+  assert.equal((await r.prepareReading(input,{...smart,readingMode:"off"})).text,input);
+  for (const readingMode of ["smart","dictionary"]) {
     const plan = await r.prepareReading(input,{...smart,readingMode});
-    assert.equal(plan.text,"新名字三小<zh_zhi3>去重擎银行<zh_gu4>意");
+    assert.equal(plan.text,"新名字三小<zh_zhi3>去重<zh_qing2>银行<zh_gu4>意");
     const plain = await r.prepareReading(input,{provider:"system",readingMode});
     assert.doesNotMatch(plain.text,/<zh_/);
-    assert.ok(plain.text.endsWith("重擎银行故意"));
+    assert.equal(plain.text, "新名字三小指去重擎银行固意");
   }
   assert.equal((await r.prepareReading(input,{...smart,readingMode:"raw"})).text,input);
 });
@@ -110,7 +157,7 @@ test("模型失败保留手动和精选规则，恢复后不复用失败缓存",
   const input = "三小只去银行见小王";
   const fallback = await r.prepareReading(input,smart);
   assert.match(fallback.warning,/missing/);
-  assert.equal(fallback.text,"三小只去银<zh_hang2>见小汪");
+  assert.equal(fallback.text,"三小只去银<zh_hang2>见小<zh_wang1>");
   failed = false;
   assert.ok((await r.prepareReading(input,smart)).text.includes("<zh_zhi1>"));
 });
