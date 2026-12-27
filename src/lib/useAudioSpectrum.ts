@@ -17,6 +17,11 @@ const SYSTEM_TTS_FFT_SIZE = 1024;
 const MAX_SYSTEM_FRAMES = 1800;
 /** 所有句子合计的采样窗上限（约 120 秒 / 14MB）；只防引擎预合成整章时内存膨胀 */
 const MAX_SYSTEM_TOTAL_FRAMES = 3600;
+/**
+ * 翻页动画结束后再让频谱静默一小段。WebView 在动画落位后还要用百毫秒级补栅格新页，
+ * 此时第一帧频谱重绘若与其重叠，真机实测会拉出 50–140ms 长帧；等栅格余量回落后再画。
+ */
+const TURN_SETTLE_MS = 250;
 
 /**
  * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。
@@ -40,6 +45,7 @@ export function useAudioSpectrum(
     if (!active || !audio) return;
     let raf = 0;
     let last = 0;
+    let settleUntil = 0;
     let pending = true;
     let requestedSrc = "";
     let envelope: Envelope | null = null;
@@ -74,7 +80,9 @@ export function useAudioSpectrum(
     } catch { /* 旧 WebView 不支持模块 Worker，沿用本地分析。 */ }
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
-      if (now - last < 33 || phaseRef.current !== "playing" || document.hidden || isPageTurning()) return;
+      // 每帧都检查翻页态，动画最后一帧之后完整静默 TURN_SETTLE_MS 再恢复绘制。
+      if (isPageTurning()) { settleUntil = now + TURN_SETTLE_MS; return; }
+      if (now < settleUntil || now - last < 33 || phaseRef.current !== "playing" || document.hidden) return;
       last = now;
       if (pending) {
         pending = false;
@@ -103,6 +111,7 @@ export function useAudioSpectrum(
     setEnabled(false);
     let raf = 0;
     let nextFrameAt = 0;
+    let settleUntil = 0;
     let hasAudio = false;
     /** 按 utteranceId 分开缓存：引擎会提前合成后面的句子，不能混进当前句的播放队列 */
     const queues = new Map<string, Float32Array[]>();
@@ -173,12 +182,14 @@ export function useAudioSpectrum(
     let last = 0;
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
+      // 翻页动画及其落位后的补栅格窗口内不绘制，恢复后按播放时钟直接取最新帧。
+      if (isPageTurning()) { settleUntil = now + TURN_SETTLE_MS; return; }
       if (now - last < 33) return;
       last = now;
       if (document.hidden) { reset(); paintFloor(); return; }
       const current = phaseRef.current;
       if (current === "paused" || current === "idle") { reset(); paintFloor(); return; }
-      if (isPageTurning() || !painter.current) return;
+      if (now < settleUntil || !painter.current) return;
       // 缓冲阶段只收集分片；真正开播后按 30fps 的绝对节奏释放，不因 rAF 抖动掉帧
       if (current !== "playing") { paintFloor(); return; }
       if (!activeQueue || activeQueue.length === 0) { nextFrameAt = 0; paintFloor(); return; }

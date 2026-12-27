@@ -391,8 +391,19 @@ export function subscribeSystemTtsAudio(
 12. **进度环被裁**：原先进度环 SVG 放在封面 `overflow-hidden` 内部且向外扩 5px，被裁掉；已移到封面容器外层，尺寸 72×72。
 13. **切页时两个朗读条并存**：`ReadingSessions` 保活时必须在可见态判断上区分 `visible`；阅读页只渲染一个 `FloatingTtsBall`，非阅读页隐藏态由同一实例呈现。
 14. **切书/暂停后球形封面变方形**：50px 封面内层漏了 `relative`，`absolute inset-0` 的暂停黑罩与频谱暗层改为相对外层 72px 容器铺满，圆角裁不到，实际图片没坏但看起来像封面图片溢出。补上 `relative` 并改用显式 `rounded-[25px]` 后叠层被 50px 圆裁切；注释行同时加 `overflow-hidden`，引擎名/倍速只能在自己的行内省略，不再探出。
-15. **朗读时前后滑动卡顿（2026-12-28）**：根因是频谱在手势主线程做全段 WAV 解码 + 1024 点 FFT（本地/MiMo 每 33ms 读整段 base64 `audio.src`；系统 TTS 每个 `onAudioAvailable` 分片立即 FFT），叠加悬浮球每次渲染同步跨桥读 `statusBarHeightCss()`、`left/top` 逐帧布局形变、`locateCue` 的 `Range.getBoundingClientRect()` 强制布局。修复为 Worker 离线分析 + 系统 TTS 延迟 FFT + 翻页/滚动动画期间 `isPageTurning()` 暂停绘制、状态栏高度 state 缓存、`translate3d` 形变、同句 `measuredCue` 页码缓存。`loadstart` 可能晚于 rAF 派发到达，必须用 `requestedSrc` 判断，否则会把有效 Worker 结果误丢导致频谱永久消失。
-16. **翻页动画与频谱**：`PageStrip` slide 220ms / curl 440–520ms 以及滚动模式的 `scrollSettled` 窗口内，`isPageTurning()` 为真，频谱跳过本帧绘制且不补画已经过去的波形；动画结束后直接从 `audio.currentTime` / 播放时钟对应帧续上，音频播放和跟随语义完全不变。
+15. **朗读时前后滑动卡顿·第一轮（2026-12-28）**：频谱在主线程做全段 WAV 解码 + 1024 点 FFT、悬浮球每次渲染同步跨桥读状态栏、`left/top` 逐帧布局形变、`locateCue` 的 `Range.getBoundingClientRect()` 强制布局，这些开销确实存在，已改为 Worker 离线分析 + 系统 TTS 延迟 FFT + 翻页/滚动动画期间 `isPageTurning()` 暂停绘制 + 状态栏高度 state 缓存 + `translate3d` 形变 + 同句 `measuredCue` 页码缓存。`loadstart` 可能晚于 rAF 派发到达，必须用 `requestedSrc` 判断，否则会把有效 Worker 结果误丢导致频谱永久消失。**但这些不是剩余卡顿的真因，做完后真机仍卡。**
+16. **翻页动画与频谱**：`PageStrip` slide 220ms / curl 440–520ms 以及滚动模式的 `scrollSettled` 窗口内，`isPageTurning()` 为真，频谱跳过本帧绘制且不补画已经过去的波形；动画结束后再静默 `TURN_SETTLE_MS`（250ms）等 WebView 完成补栅格，随后直接从 `audio.currentTime` / 播放时钟对应帧续上，音频播放和跟随语义完全不变。
+17. **真因：频谱画布没有独立合成层（2026-12-28 真机 CDP 实测）**。WebView 151 / Android 真机系统朗读 1.6×，用 CDP `PerformanceObserver` 抓 `long-animation-frame` 与 rAF 间隔：
+   - 稳定播放不滑动 15s：0 个 LoAF，仅 1 次 rAF 间隔 25ms；
+   - 播放中连续正反滑：每次运行出现 7–13 个 LoAF，单帧 51–139ms（blocking 最高 73ms），rAF 最大间隔 109ms；
+   - 暂停后滑动：无 LoAF，rAF 间隔 25–30ms；
+   - 播放中把画布 `display:none`（JS/rAF/包络计算照常跑，仅不栅格化）：无 LoAF，最大间隔 30ms；
+   - 只给画布加 `transform:translateZ(0); will-change:transform`：单次短测曾干净，但连续多轮复测仍出现每次滑动 1–3 个 50–80ms LoAF，**提升合成层只能缓解、不能根治**；
+   - 在画布绘制外再模拟「动画结束后静默 150 / 250 / 400ms」：三个冷却值各 3–4 轮连续滑动均为 0 LoAF、rAF 最大间隔 ≤33.3ms，画布恢复绘制；冷却 0ms 的对照轮仍出现 4–5 个 LoAF（单帧 52–84ms）。
+   Chrome trace 显示 6s 内 `ThreadPoolForegroundWorker` 的 `RasterTask`（高分辨率正文图层）累计 2.3–3.1s，约每次滑动 250ms 栅格工作量；主线程多次在翻页动画结束后 20–40ms 卡 36–63ms。即使画布隐藏，翻页本身仍会在后台补栅格新露出的页面，只是不再阻塞主线程；**原实现的问题是在动画刚结束、栅格余量最紧张的 200ms 窗口立刻恢复 30fps 画布重绘，把后台栅格压力推成主线程长帧**。
+   最终修复两层：
+   1. `WaveCanvas` 播放态（传入 `painter`）给 `<canvas>` 固定 `translateZ(0)` + `will-change:transform`，让画布更新只影响自己的小图层；设置页模拟预览不提升。
+   2. `useAudioSpectrum` 两条 rAF 分支在 `isPageTurning()` 为真时每帧记录 `settleUntil = now + TURN_SETTLE_MS`（250ms）；动画/手势结束后仍在 `now < settleUntil` 的冷却窗口内跳过绘制。系统 TTS 的帧队列继续接收，冷却结束直接按播放时钟取最新帧，不补画过期帧；本地/MiMo 按 `audio.currentTime` 取帧，音频播放完全不受影响。无音频链路改动。**不要再把冷却删掉只留合成层提升或只留 Worker。**
 
 ---
 
@@ -405,7 +416,7 @@ npm run build
 node --test tests/*.test.mjs
 ```
 
-当前 148 项全通过。相关测试覆盖：
+当前 149 项全通过。相关测试覆盖：
 
 - `tests/wav-envelope.test.mjs`：
   - WAV 固定格式解析、坏数据返回 null；
@@ -413,7 +424,7 @@ node --test tests/*.test.mjs
   - 300Hz / 900Hz 落在预期柱子、`levelsAtTime` 越界钳制；
   - 16bit 小端 PCM base64 解码一致性；
   - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
-- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交。
+- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交；播放态频谱画布独立合成层（`translateZ(0)` + `will-change:transform`）且设置页预览不提升。
 - `tests/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
   - 点击迷你球调用 `openFull(true)`，点击展开后的封面调用 `onToggleSpeak`；

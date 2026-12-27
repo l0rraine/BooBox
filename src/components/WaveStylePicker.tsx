@@ -32,7 +32,12 @@ export function WaveCanvas({style,painter}:{style:WaveStyle;painter?:RefObject<(
  }
  return ()=>{img?.removeEventListener("load",sample);if(painter)painter.current=null;cancelAnimationFrame(raf)}
  },[style,painter])
- return <canvas ref={element} aria-hidden="true" width={150} height={150} className="pointer-events-none absolute inset-0 size-full"/>
+ // 播放频谱必须单独提升为合成层：直接画在页面图层里时，每次频谱重绘在翻页期间都会让
+ // WebView 重新栅格化正文大图层（真机主线程 50–140ms 长帧）；translateZ + will-change 后
+ // 每帧只更新 50px 圆形画布自己的小图层，正文滑动和频谱互不拖累。设置页的模拟预览不需要。
+ return <canvas ref={element} aria-hidden="true" width={150} height={150}
+  style={painter ? { transform: "translateZ(0)", willChange: "transform" } : undefined}
+  className="pointer-events-none absolute inset-0 size-full"/>
 }
 
 export function WaveStylePicker({hideTitle=false}:{hideTitle?:boolean} = {}){

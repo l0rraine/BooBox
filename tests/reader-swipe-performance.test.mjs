@@ -24,7 +24,10 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   // Worker 不可用时可回落到主线程同步分析，保证频谱仍可用。
   assert.match(spectrum, /worker\.onerror = \(\) => \{[\s\S]*worker = undefined;[\s\S]*pending = true;/);
   assert.match(spectrum, /else receive\(analyzeWavDataUrl\(src\)\)/);
-  assert.match(spectrum, /if \(now - last < 33 \|\| phaseRef\.current !== "playing" \|\| document\.hidden \|\| isPageTurning\(\)\) return;/);
+  // 翻页动画期间以及结束后补栅格窗口内都不绘制，避免第一帧重绘撞上 WebView 补栅格。
+  assert.match(spectrum, /const TURN_SETTLE_MS = 250;/);
+  assert.match(spectrum, /if \(isPageTurning\(\)\) \{ settleUntil = now \+ TURN_SETTLE_MS; return; \}/);
+  assert.match(spectrum, /if \(now < settleUntil \|\| now - last < 33 \|\| phaseRef\.current !== "playing" \|\| document\.hidden\) return;/);
   assert.match(worker, /import \{ analyzeWavDataUrl \} from "\.\/wavEnvelope";/);
   assert.match(worker, /self\.postMessage\(\{ generation: data\.generation, envelope: analyzeWavDataUrl\(data\.src\) \}\)/);
 
@@ -34,7 +37,8 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(spectrum, /const frame = activeQueue\[count - 1\];/);
   assert.match(spectrum, /painter\.current\(computeEnvelope\(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS\)\.levels\[0\]\)/);
   assert.match(spectrum, /for \(const q of queues\.values\(\)\) total \+= q\.length;/);
-  assert.match(spectrum, /if \(isPageTurning\(\) \|\| !painter\.current\) return;/);
+  assert.match(spectrum, /if \(now < settleUntil \|\| !painter\.current\) return;/);
+  assert.equal((spectrum.match(/settleUntil = now \+ TURN_SETTLE_MS/g) ?? []).length, 2);
 
   // 悬浮球：跨桥状态栏高度只在挂载 / resize 读取，形变走 transform。
   assert.match(ball, /const \[statusHeight, setStatusHeight\] = useState\(statusBarHeightCss\);/);
@@ -57,4 +61,15 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(sheet, /onChange=\{e => setPreview\(Number\(e\.target\.value\)\)\}/);
   assert.match(sheet, /onPointerUp=\{e => commit\(e\.currentTarget\.value\)\}/);
   assert.doesNotMatch(sheet, /onInput=\{[^}]*seek/);
+});
+
+test("播放态频谱画布提升为独立合成层，设置页模拟预览不提升", () => {
+  const picker = read("src/components/WaveStylePicker.tsx");
+  // 频谱画布若与正文共层，翻页时每次 canvas 重绘都会让 WebView 重新栅格化正文大图层。
+  assert.match(picker, /style=\{painter \? \{ transform: "translateZ\(0\)", willChange: "transform" \} : undefined\}/);
+  assert.match(picker, /<canvas ref=\{element\} aria-hidden="true" width=\{150\} height=\{150\}/);
+  // 模拟预览画布（不传 painter）保持原样，不额外占用合成层。
+  assert.match(picker, /<WaveCanvas style=\{style\}\/>/);
+  assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
+  assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
 });
