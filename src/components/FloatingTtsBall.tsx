@@ -22,7 +22,7 @@ type DragSession = {
 };
 
 /** 完整形态：封面/开始、设置、退出三个图标一行，设置与退出在注释文字上方 */
-const FULL_WIDTH = 164;
+const FULL_WIDTH = 204;
 const FULL_HEIGHT = 72;
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
@@ -323,7 +323,18 @@ export function FloatingTtsBall({
           <X className="h-[18px] w-[18px]" />
         </button>
       </div>
-      <p className={cn("mt-1 w-full truncate text-[9px] leading-[11px] text-[var(--ux-ink-3)]", isRight ? "pr-0.5 text-right" : "pl-0.5 text-left")}>{engineLabel} · {speedLabel}</p>
+      <p
+        title={`${engineLabel} · ${speedLabel}`}
+        className={cn(
+          "mt-1 flex w-full min-w-0 items-center gap-1 whitespace-nowrap text-[9px] leading-[11px] text-[var(--ux-ink-3)]",
+          // 注释位于胶囊底部，两端已收进半圆。给外侧留 22px，空间不够时只省略引擎名，
+          // 不让倍速滑到圆角外被裁掉（正常宽度下注释自然靠封面，padding 不改变位置）。
+          isRight ? "justify-end pl-[22px] pr-0.5" : "justify-start pl-0.5 pr-[22px]",
+        )}
+      >
+        <span className="min-w-0 truncate">{engineLabel}</span>
+        <span className="shrink-0 tabular-nums">· {speedLabel}</span>
+      </p>
     </div>
   </div>, document.body);
 }

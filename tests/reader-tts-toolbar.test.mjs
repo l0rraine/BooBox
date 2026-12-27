@@ -61,8 +61,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态：封面/开始、设置、退出三图标一行，下方是注释；宽 164、高 72
-  assert.match(ball, /const FULL_WIDTH = 164;/);
+  // 完整形态：封面/开始、设置、退出三图标一行，下方是注释；宽 204、高 72
+  assert.match(ball, /const FULL_WIDTH = 204;/);
   assert.match(ball, /const FULL_HEIGHT = 72;/);
   assert.match(ball, /flex h-\[72px\] min-w-0 flex-1 flex-col items-center justify-start pt-\[18px\] transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 1);
@@ -114,8 +114,15 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /<Settings2 className="h-\[18px\] w-\[18px\]" \/>/);
   assert.doesNotMatch(ball, /LongSettingsIcon|SlidersHorizontal|preserveAspectRatio="none"/);
   assert.match(ball, /flex w-full items-center gap-1\.5[\s\S]{0,120}flex-row-reverse pr-0\.5[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
-  // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3），贴近封面一侧对齐
-  assert.match(ball, /mt-1 w-full truncate text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]", isRight \? "pr-0\.5 text-right" : "pl-0\.5 text-left"/);
+  // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3），贴近封面一侧对齐；
+  // Hojo 的「本地」加 1.25× 较长，整行共用 truncate 会把倍速一起裁掉。
+  // 引擎名可省略，倍速始终完整；204px + 外侧 22px 圆角留白下 Hojo 40M/80M 的完整文案正常都能放下。
+  assert.match(ball, /"mt-1 flex w-full min-w-0 items-center gap-1 whitespace-nowrap text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]"/);
+  assert.match(ball, /isRight \? "justify-end pl-\[22px\] pr-0\.5" : "justify-start pl-0\.5 pr-\[22px\]"/);
+  assert.match(ball, /<span className="min-w-0 truncate">\{engineLabel\}<\/span>/);
+  assert.match(ball, /<span className="shrink-0 tabular-nums">· \{speedLabel\}<\/span>/);
+  assert.match(ball, /title=\{`\$\{engineLabel\} · \$\{speedLabel\}`\}/);
+  assert.doesNotMatch(ball, /\{engineLabel\} · \{speedLabel\}<\/p>/);
 
   const spectrum = read("src/lib/useAudioSpectrum.ts");
   // 不创建任何 Web Audio 输出节点，朗读始终由原生 <audio> 直接播放
