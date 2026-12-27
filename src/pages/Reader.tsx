@@ -50,7 +50,7 @@ import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from 
 import { isActiveCacheJob, observeCacheJob, useCacheTasks } from "@/store/cacheTasks";
 import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
 import { toast, defaultSettings } from "@/store/toast";
-import { registerBackInterceptor } from "@/lib/backNavigation";
+import { backFromReader, readerFrom, registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
@@ -235,6 +235,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const chapterParam = searchParams.get("chapter");
   const openTocParam = searchParams.get("toc");
   const navigate = useNavigate();
+  const returnToBook = () => backFromReader(navigate, bookId, entry.state);
   const lastEntry = useRef(entry.key);
 
   const settings = useAppStore((s) => s.settings);
@@ -1531,7 +1532,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const returnToSpeech = () => {
     setControls(false);
     setFollowing(true);
-    if (!visible) navigate("/read/" + bookId);
+    if (!visible) navigate("/read/" + bookId, readerFrom(hostPathname));
     if (track && (track.chapter !== currentIdx || !cue || fetchingChapter))
       void loadChapter(track.chapter, false, false, null, true);
     else if (cue && visible) locateCue(cue.para, cue.offset ?? 0, true);
@@ -1693,7 +1694,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         <ReaderTopBar
           bookName={book?.name ?? "阅读"}
           chapterTitle=""
-          onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
+          onBack={returnToBook}
         />
         <div className="scroll-area flex-1 overflow-y-auto p-5 md:p-8">
           <div className="mx-auto max-w-xl">
@@ -1705,7 +1706,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 <>
                   <button
                     type="button"
-                    onClick={() => navigate(bookId ? `/book/${bookId}` : "/")}
+                    onClick={returnToBook}
                     className="rounded-xl bg-[var(--rd-accent)] px-4 py-2 text-sm font-medium text-[var(--ux-on-accent)]"
                   >
                     返回书籍详情
@@ -1738,7 +1739,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         <ReaderTopBar
           bookName={book?.name ?? "阅读"}
           chapterTitle={currentChapter?.title ?? ""}
-          onBack={() => navigate(bookId ? `/book/${bookId}` : "/")}
+          onBack={returnToBook}
           onMore={() => setMoreOpen((v) => !v)}
           moreOpen={moreOpen}
         />

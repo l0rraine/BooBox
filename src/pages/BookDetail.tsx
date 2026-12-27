@@ -38,7 +38,7 @@ import {
   type Bookmark as BookmarkRecord,
 } from "@/lib/sourceSwitch";
 import { toast } from "@/store/toast";
-import { goBack } from "@/lib/backNavigation";
+import { goBack, readerFrom } from "@/lib/backNavigation";
 import type { Book, CacheJob, Chapter, SearchItem, SourcePreview } from "@/lib/types";
 
 const UNGROUPED = "未分组";
@@ -803,7 +803,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
                 <button
                   disabled={!!bm.origin}
                   type="button"
-                  onClick={() => navigate(`/read/${book.id}?chapter=${bm.chapterIdx}`)}
+                  onClick={() => navigate(`/read/${book.id}?chapter=${bm.chapterIdx}`, readerFrom(location.pathname))}
                   className="flex min-w-0 flex-1 items-center justify-between gap-2 py-1 text-left disabled:opacity-65"
                 >
                   <span className="min-w-0 truncate text-[13px] text-[var(--ux-ink)]">
@@ -902,7 +902,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.94)] p-1.5 shadow-[var(--ux-shadow-float)] backdrop-blur-md">
           <button
             type="button"
-            onClick={() => navigate(`/read/${book.id}?tts=1`)}
+            onClick={() => navigate(`/read/${book.id}?tts=1`, readerFrom(location.pathname))}
             className="inline-flex h-[46px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--ux-surface-2)] px-5 text-[14px] font-semibold text-[var(--ux-ink)] transition-transform active:scale-[0.97]"
           >
             <Headphones className="h-4 w-4" />
@@ -910,7 +910,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           </button>
           <button
             type="button"
-            onClick={() => navigate(`/read/${book.id}`)}
+            onClick={() => navigate(`/read/${book.id}`, readerFrom(location.pathname))}
             className="inline-flex h-[46px] flex-1 items-center justify-center whitespace-nowrap rounded-full bg-[var(--ux-accent)] text-[14.5px] font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
           >
             {hasStarted ? "继续阅读" : "开始阅读"}

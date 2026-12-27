@@ -32,16 +32,29 @@ export function registerBackInterceptor(handler: BackInterceptor): () => void {
  * 统一的站内返回逻辑：优先检查 React Router 写入的 `history.state.idx`；
  * 无站内历史时退回到指定兜底路径，避免 `history.length > 1` 导致的误跳。
  */
-export function goBack(
-  navigate: {
-    (delta: number): void;
-    (to: string, options?: { replace?: boolean }): void;
-  },
-  fallback: string,
-): void {
+export function goBack(navigate: Navigate, fallback: string): void {
   const idx = Number(window.history.state?.idx ?? 0);
   if (idx > 0) navigate(-1);
   else navigate(fallback, { replace: true });
+}
+
+type Navigate = {
+  (delta: number): void;
+  (to: string, options?: { replace?: boolean }): void;
+};
+
+export function readerFrom(pathname: string) {
+  return { state: { readerFrom: pathname } };
+}
+
+/** 从本书详情进来时退回原条目，其他入口则用详情替换阅读页。 */
+export function backFromReader(navigate: Navigate, bookId: string | undefined, state: unknown) {
+  const detail = bookId ? `/book/${bookId}` : "/";
+  if (state && typeof state === "object" && "readerFrom" in state && state.readerFrom === detail) {
+    goBack(navigate, detail);
+  } else {
+    navigate(detail, { replace: true });
+  }
 }
 
 /** @returns 是否有弹层消费了这次返回 */

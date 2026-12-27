@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowDownToLine, ArrowLeft, ArrowUpToLine, BookOpen, ChevronLeft, ChevronRight, Crosshair, Loader2, Search, X } from "lucide-react";
 import { motion } from "motion/react";
 import { api } from "@/lib/api";
-import { registerBackInterceptor } from "@/lib/backNavigation";
+import { readerFrom, registerBackInterceptor } from "@/lib/backNavigation";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { cleanError, cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
@@ -46,6 +46,7 @@ export function CatalogPreviewSheet({
   currentIdx, startIdx, closeLabel = "返回", defaultReverse = false,
 }: Props) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [catalog, setCatalog] = useState<SourcePreview | null>(null);
   const [issue, setIssue] = useState("");
   const [attempt, retry] = useState(0);
@@ -172,7 +173,7 @@ export function CatalogPreviewSheet({
   const openChapter = (idx: number) => {
     if (bookId) {
       onClose();
-      navigate(`/read/${bookId}?chapter=${idx}`);
+      navigate(`/read/${bookId}?chapter=${idx}`, readerFrom(location.pathname));
       return;
     }
     setActive(idx);
