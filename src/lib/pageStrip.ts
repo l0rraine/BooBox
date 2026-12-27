@@ -5,6 +5,8 @@
  * 仿真模式在位移之外再叠一张 3D 翻页纸：把当前页克隆到独立纸叶上，
  * 绕左侧书脊（双页模式为中间书脊）旋转，并配合纸面受光与底层投影。
  */
+import { SLIDE_TURN_MS, settleMs } from "./pageTurnMotion";
+
 export interface PageStripGeometry {
   /** 单栏宽度 */
   pageWidth: number;
@@ -29,12 +31,19 @@ export class PageStrip {
   private extras: Animation[] = [];
   /** 滑动翻页时手指拖动的图层偏移；仅 slide 模式使用 */
   private dragActive = false;
-  private dragOrigin = 0;
   private dragOffset = 0;
   /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
   private animFrom = 0;
   private animTo = 0;
   private animCenter = 0;
+  /** 当前正文实际对齐的页坐标（center() 写入），接缝光影据此定位 */
+  private centered = 0;
+  /** 当前平移/拖动对应的视觉方向：1 新页从右进，-1 旧页从左进，0 静止 */
+  private transitionDir: -1 | 0 | 1 = 0;
+  private shadows: { forward: HTMLElement; backward: HTMLElement } | null = null;
+  private shadowRaf = 0;
+  /** 光影层常驻提升，补间时只让合成器插值 opacity，避免每次松手临时建层造成阻塞 */
+  private shadowAnim: Animation | null = null;
   animation: Animation | null = null;
 
   constructor(
@@ -56,7 +65,140 @@ export class PageStrip {
   }
 
   private center(x: number) {
+    this.centered = x;
     this.article.style.transform = `translateX(${this.padding - x}px)`;
+  }
+
+  private stopShadowLoop() {
+    if (this.shadowRaf) {
+      cancelAnimationFrame(this.shadowRaf);
+      this.shadowRaf = 0;
+    }
+  }
+
+  private ensureShadows() {
+    if (this.mode !== "slide" || this.shadows) return;
+    const doc = this.layer.ownerDocument;
+    const make = (background: string) => {
+      const el = doc.createElement("div");
+      el.setAttribute("aria-hidden", "true");
+      el.dataset.pageTurnShadow = "true";
+      Object.assign(el.style, {
+        position: "absolute",
+        top: "0px",
+        height: "100%",
+        zIndex: "1",
+        pointerEvents: "none",
+        willChange: "opacity",
+        opacity: "0",
+        background,
+      });
+      this.layer.appendChild(el);
+      return el;
+    };
+    // 与 novel-sound _RevealedPage 一致：只在被露出的新页接缝一侧压一道
+    // 由深到透的接触阴影，宽约 30 物理像素，随纸页抬起再落下而淡入淡出。
+    this.shadows = {
+      forward: make("linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+      backward: make("linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+    };
+  }
+
+  /** 根据图层相对静止态的偏移与当前过渡方向，把阴影放到正在露出的那页接缝上。 */
+  private paintShadow(offset: number) {
+    const shadows = this.shadows;
+    if (!shadows) return;
+    const dir = this.transitionDir;
+    const progress = Math.min(1, Math.abs(offset) / this.step);
+    const strength = dir === 0 || progress <= 0 || progress >= 1 ? 0 : Math.sin(Math.PI * progress);
+    const forwardOpacity = dir > 0 ? String(strength) : "0";
+    const backwardOpacity = dir < 0 ? String(strength) : "0";
+    if (shadows.forward.style.opacity !== forwardOpacity) shadows.forward.style.opacity = forwardOpacity;
+    if (shadows.backward.style.opacity !== backwardOpacity) shadows.backward.style.opacity = backwardOpacity;
+    if (!strength) return;
+    const host = this.layer.parentElement;
+    const span = host?.clientWidth ?? this.geometry.pageWidth;
+    const shadowWidth = Math.max(6, Math.min(30 / (window.devicePixelRatio || 1), span * 0.08));
+    if (dir > 0) {
+      // 正向：若还在接近当前目标页（接手落位动画时 offset>0），新页就是 centered；
+      // 否则新页是 centered 的下一页。
+      const destination = offset > 0 ? this.centered : this.centered + this.step;
+      const incomingStart = this.padding - this.centered + destination;
+      const width = `${shadowWidth}px`;
+      const left = `${incomingStart}px`;
+      // 同一段补间里只改 opacity；宽度/位置仅在跨过零点切换露出页时写一次。
+      if (shadows.forward.style.width !== width) shadows.forward.style.width = width;
+      if (shadows.forward.style.left !== left) shadows.forward.style.left = left;
+    } else {
+      const destination = offset < 0 ? this.centered : this.centered - this.step;
+      const incomingStart = this.padding - this.centered + destination;
+      const width = `${shadowWidth}px`;
+      const left = `${incomingStart + span - shadowWidth}px`;
+      if (shadows.backward.style.width !== width) shadows.backward.style.width = width;
+      if (shadows.backward.style.left !== left) shadows.backward.style.left = left;
+    }
+  }
+
+  private currentOffset(): number {
+    if (this.animation) {
+      const progress = this.animation.effect?.getComputedTiming().progress ?? 1;
+      return this.animFrom + (this.animTo - this.animFrom) * progress;
+    }
+    return this.dragActive ? this.dragOffset : 0;
+  }
+
+  private startShadowLoop() {
+    this.stopShadowLoop();
+    const tick = () => {
+      this.paintShadow(this.currentOffset());
+      this.shadowRaf = requestAnimationFrame(tick);
+    };
+    this.shadowRaf = requestAnimationFrame(tick);
+  }
+
+  private cancelShadowAnim() {
+    const shadowAnim = this.shadowAnim;
+    this.shadowAnim = null;
+    if (shadowAnim) {
+      shadowAnim.onfinish = null;
+      shadowAnim.cancel();
+    }
+  }
+
+  /**
+   * 常规补间用 12 段 sin(πp) 采样 opacity 关键帧交给合成器；光影层已在
+   * ensureShadows() 常驻提升，不能等松手时才临时提升（真机 A/B 会卡 50–120ms）。
+   * 只有 offset 跨过 0、露出侧切到另一张纸的连续接手场景，才退回 rAF 同步位置。
+   */
+  private animateShadow(startOffset: number, endOffset: number, duration: number) {
+    this.cancelShadowAnim();
+    this.stopShadowLoop();
+    const shadows = this.shadows;
+    const dir = this.transitionDir;
+    if (!shadows || !dir || duration <= 0) return;
+    const crossesZero = (startOffset > 0 && endOffset < 0) || (startOffset < 0 && endOffset > 0);
+    if (crossesZero) {
+      this.startShadowLoop();
+      return;
+    }
+    const active = dir > 0 ? shadows.forward : shadows.backward;
+    const frames: Keyframe[] = [];
+    const parts = 12;
+    for (let i = 0; i <= parts; i++) {
+      const u = i / parts;
+      const offset = startOffset + (endOffset - startOffset) * u;
+      const progress = Math.min(1, Math.abs(offset) / this.step);
+      const strength = progress <= 0 || progress >= 1 ? 0 : Math.sin(Math.PI * progress);
+      frames.push({ opacity: String(strength), offset: u });
+    }
+    this.shadowAnim = active.animate(frames, { duration, easing: "linear", fill: "both" });
+  }
+
+  private clearShadow() {
+    this.stopShadowLoop();
+    this.cancelShadowAnim();
+    this.transitionDir = 0;
+    this.paintShadow(0);
   }
 
   private clearCurl() {
@@ -76,6 +218,7 @@ export class PageStrip {
     this.dragActive = false;
     this.dragOffset = 0;
     this.layer.style.transform = "";
+    this.clearShadow();
     this.clearCurl();
   }
 
@@ -115,11 +258,14 @@ export class PageStrip {
     this.layer.style.left = -this.padding + "px";
     this.layer.style.width = `calc(100% + ${2 * this.padding}px)`;
     this.layer.style.willChange = enabled ? "transform" : "auto";
+    if (this.mode === "slide") this.ensureShadows();
     this.center(this.target);
     this.syncWarm();
+    this.paintShadow(0);
   };
 
-  moveTo(x: number) {
+  /** `durationMs` 仅用于整段程序化翻页（键盘 100ms）；拖手/接手时按剩余比例乘 300ms。 */
+  moveTo(x: number, durationMs = SLIDE_TURN_MS) {
     if (x === this.target) return;
     const previous = this.target;
 
@@ -137,7 +283,6 @@ export class PageStrip {
       return;
     }
 
-    const interrupted = !!this.animation;
     const dragged = this.dragActive;
     let from = previous;
     if (this.animation) {
@@ -163,18 +308,25 @@ export class PageStrip {
     const startOffset = previous - this.start;
     const endOffset = previous - x;
     const distance = Math.abs(endOffset - startOffset);
-    const duration = interrupted ? 155
-      : dragged ? Math.max(110, Math.round(220 * Math.min(1, distance / this.step))) : 220;
+    const duration = settleMs(0, Math.min(1, distance / this.step), Math.max(0, durationMs));
+    if (duration === 0) {
+      this.center(x);
+      this.syncWarm();
+      return;
+    }
     const frames: Keyframe[] = [{ transform: this.slide(startOffset) }, { transform: this.slide(endOffset) }];
     const animation = this.layer.animate(frames, {
       duration,
-      easing: "cubic-bezier(.22,1,.36,1)",
+      easing: "linear",
       fill: "both",
     });
     this.animation = animation;
     this.animFrom = startOffset;
     this.animTo = endOffset;
     this.animCenter = previous;
+    this.transitionDir = x > previous ? 1 : -1;
+    this.paintShadow(startOffset);
+    this.animateShadow(startOffset, endOffset, duration);
     animation.onfinish = () => {
       if (this.animation !== animation) return;
       this.center(x);
@@ -185,10 +337,10 @@ export class PageStrip {
 
   /**
    * 手指按下：接管正在进行的平移动画，把正文对齐到目标页并用图层偏移保留当前画面。
-   * curl / none 模式不跟手，返回 false，继续使用原来的抬手翻页。
+   * 返回接手的初始有符号偏移（静止起手为 0）；curl / none 不跟手，返回 null。
    */
-  beginDrag(): boolean {
-    if (this.mode !== "slide" || !this.padding) return false;
+  beginDrag(): number | null {
+    if (this.mode !== "slide" || !this.padding) return null;
     const animation = this.animation;
     let offset = 0;
     let centered = this.target;
@@ -200,22 +352,29 @@ export class PageStrip {
       animation.onfinish = null;
       animation.cancel();
     }
+    this.stopShadowLoop();
+    this.cancelShadowAnim();
     this.center(this.target);
     const held = this.target - centered + offset;
     this.syncWarm();
     this.dragActive = true;
-    this.dragOrigin = held;
     this.dragOffset = held;
     this.layer.style.transform = this.slide(held);
-    return true;
+    this.paintShadow(held);
+    return held;
   }
 
-  /** 手指移动：图层直接跟手平移，限制在一屏以内，不触发 React 重渲染。 */
-  dragTo(delta: number) {
+  /**
+   * 手指移动：传入状态机算出的有符号图层偏移（像素），只写 transform 跟手，
+   * 不触发 React 重渲染。direction 是锁定后的翻页方向，用于接缝光影选边与定位。
+   */
+  dragTo(offset: number, direction: -1 | 0 | 1 = 0) {
     if (!this.dragActive) return;
-    const next = Math.max(-this.step, Math.min(this.step, this.dragOrigin + delta));
+    if (direction) this.transitionDir = direction;
+    const next = Math.max(-this.step, Math.min(this.step, offset));
     this.dragOffset = next;
     this.layer.style.transform = this.slide(next);
+    this.paintShadow(next);
   }
 
   /** 手势未翻页或无法翻页：从当前跟手位置回弹到原页。 */
@@ -226,20 +385,29 @@ export class PageStrip {
     this.dragOffset = 0;
     if (Math.abs(from) < 0.5) {
       this.layer.style.transform = "";
+      this.clearShadow();
       this.syncWarm();
       return;
     }
     this.center(this.target);
-    const duration = Math.max(90, Math.round(180 * Math.min(1, Math.abs(from) / this.step)));
+    const duration = settleMs(Math.min(1, Math.abs(from) / this.step), 0);
+    if (duration === 0) {
+      this.layer.style.transform = "";
+      this.clearShadow();
+      this.syncWarm();
+      return;
+    }
     this.syncWarm();
     const animation = this.layer.animate(
       [{ transform: this.slide(from) }, { transform: this.slide(0) }],
-      { duration, easing: "cubic-bezier(.22,1,.36,1)", fill: "both" },
+      { duration, easing: "linear", fill: "both" },
     );
     this.animation = animation;
     this.animFrom = from;
     this.animTo = 0;
     this.animCenter = this.target;
+    this.paintShadow(from);
+    this.animateShadow(from, 0, duration);
     animation.onfinish = () => {
       if (this.animation !== animation) return;
       this.center(this.target);
@@ -469,5 +637,8 @@ export class PageStrip {
     this.layer.style.left = "";
     this.layer.style.width = "";
     this.layer.style.willChange = "";
+    this.shadows?.forward.remove();
+    this.shadows?.backward.remove();
+    this.shadows = null;
   }
 }

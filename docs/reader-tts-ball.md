@@ -392,7 +392,7 @@ export function subscribeSystemTtsAudio(
 13. **切页时两个朗读条并存**：`ReadingSessions` 保活时必须在可见态判断上区分 `visible`；阅读页只渲染一个 `FloatingTtsBall`，非阅读页隐藏态由同一实例呈现。
 14. **切书/暂停后球形封面变方形**：50px 封面内层漏了 `relative`，`absolute inset-0` 的暂停黑罩与频谱暗层改为相对外层 72px 容器铺满，圆角裁不到，实际图片没坏但看起来像封面图片溢出。补上 `relative` 并改用显式 `rounded-[25px]` 后叠层被 50px 圆裁切；注释行同时加 `overflow-hidden`，引擎名/倍速只能在自己的行内省略，不再探出。
 15. **朗读时前后滑动卡顿·第一轮（2026-12-28）**：频谱在主线程做全段 WAV 解码 + 1024 点 FFT、悬浮球每次渲染同步跨桥读状态栏、`left/top` 逐帧布局形变、`locateCue` 的 `Range.getBoundingClientRect()` 强制布局，这些开销确实存在，已改为 Worker 离线分析 + 系统 TTS 延迟 FFT + 翻页/滚动动画期间 `isPageTurning()` 暂停绘制 + 状态栏高度 state 缓存 + `translate3d` 形变 + 同句 `measuredCue` 页码缓存。`loadstart` 可能晚于 rAF 派发到达，必须用 `requestedSrc` 判断，否则会把有效 Worker 结果误丢导致频谱永久消失。**但这些不是剩余卡顿的真因，做完后真机仍卡。**
-16. **翻页动画与频谱**：`PageStrip` slide 跟手松手后补完剩余距离 110–220ms / curl 440–520ms 以及滚动模式的 `scrollSettled` 窗口内，`isPageTurning()` 为真，频谱跳过本帧绘制且不补画已经过去的波形；手势/动画结束后再静默 `TURN_SETTLE_MS`（600ms）等 WebView 完成新页落位与补栅格，随后直接从 `audio.currentTime` / 播放时钟对应帧续上，音频播放和跟随语义完全不变。
+16. **翻页动画与频谱**：`PageStrip` slide 的拖动/回弹/程序翻页统一为线性补间，时长 `300ms × 剩余位移比例`（键盘整段翻页可传 100ms；详见第 19 条）/ curl 440–520ms 以及滚动模式的 `scrollSettled` 窗口内，`isPageTurning()` 为真，频谱跳过本帧绘制且不补画已经过去的波形；手势/动画结束后再静默 `TURN_SETTLE_MS`（600ms）等 WebView 完成新页落位与补栅格，随后直接从 `audio.currentTime` / 播放时钟对应帧续上，音频播放和跟随语义完全不变。
 17. **真因：频谱画布没有独立合成层（2026-12-28 真机 CDP 实测）**。WebView 151 / Android 真机系统朗读 1.6×，用 CDP `PerformanceObserver` 抓 `long-animation-frame` 与 rAF 间隔：
    - 稳定播放不滑动 15s：0 个 LoAF，仅 1 次 rAF 间隔 25ms；
    - 播放中连续正反滑：每次运行出现 7–13 个 LoAF，单帧 51–139ms（blocking 最高 73ms），rAF 最大间隔 109ms；
@@ -414,7 +414,15 @@ export function subscribeSystemTtsAudio(
    3. `TURN_SETTLE_MS` 250→600ms，覆盖松手动画 + 落位重定位/背景预热尾段，避免频谱在收尾阶段恢复再撞一轮。音频与跟随语义仍完全不变。
    真机逐帧（系统朗读 1.6×，从当前朗读页开始只向前翻真实新页，不再两页往返刷）：
    - 改前每次滑动能抓到 50–130ms LoAF、单轮 7–13 个；改后 1.3s 间隔单滑 6 轮中 3 轮完全 0 掉帧，其余每轮仅 1 个 25–29ms 短 gap、无 LoAF；连续向前快滑多轮常整轮 0 gap/0 LoAF，偶发单次短 gap，**不再出现滑动动画里的百毫秒长帧，也不会手指拖动时画面静止**。
-   - 对照：无预热时拖动/动画阶段反复 28–30ms gap；同层预热后拖动+松手动画阶段多为 0 gap；冷却 600ms 后落位尾段不再与频谱叠撞。仍建议在低端机观察 tile 内存占用。
+    - 对照：无预热时拖动/动画阶段反复 28–30ms gap；同层预热后拖动+松手动画阶段多为 0 gap；冷却 600ms 后落位尾段不再与频谱叠撞。仍建议在低端机观察 tile 内存占用。
+19. **对标什锦铺 `ch6vip/novel-sound` 的手势与接缝动画（第四轮，仍只改 slide）**。第三轮解决了跟手与预热，但松手补间仍是指数减速曲线、长短不一（110–220ms，打断 155ms），回弹用同一条急停曲线，越短距离观感越像“粘一下/弹一下”；且滑过中点后回退仍按最近页提交。对照什锦铺阅读器的 `_SlidePageTransition` / 横向手势后重做：
+    - **纯状态机**：新增 `src/lib/pageTurnMotion.ts`（无 DOM，可单测）。`ReaderTurnDrag` 水平累计 6px 才锁方向；推进/回退用 2px 滞回，锁后记录已推进极值，1px 抖动不改写回退状态；松手只要仍在推进就提交，只有明显回退（超过滞回）才取消，即使已过中点也不例外。距离夹在 `[0, width]`，接手落位动画时以 `initialOffset` 保留 signed offset；章界不挪纸，累计推进超过 32px 才请求跨章；`settleMs(from,to,total=300)` 按剩余进度四舍五入、限制在总时长内。
+    - **线性剩余补间**：`PageStrip.moveTo(x,durationMs=300)`、`cancelDrag()`、接手已有动画全部改为 `settleMs` 算时长、`easing:"linear"`，不再有 110/155/180/220ms 特例或 cubic-bezier。拖动时只写图层 `translate3d`；松手 commit 保留 `dragActive/dragOffset`，由紧随的 `moveTo` 从手指位置补完剩余距离；cancel 从当前偏移线性回弹。程序翻页 300ms，键盘方向键整段 100ms。
+    - **Reader 接线**：`touchstart` 的 `beginDrag()` 返回初始偏移（curl/none 返回 null），slide 交给 `ReaderTurnDrag`；`touchmove` 只在横向意图明确后喂入 `clientX`，方向锁定后查当前章边界，非边界调用 `dragTo(drag.offset,dir)`，边界保持纸页静止；`touchend` 用 `release({atEdge})` 的 commit/cancel/boundary 分支，commit 走原 `advancePage`（章内翻页或跨章），cancel 线性回弹，boundary 先回弹再交给原跨章逻辑。拖动全程不 setState，也不改正文布局；curl/scroll/none 继续原 `pageSwipe`。
+    - **接缝光影**：slide 模式在图层内追加两个 `aria-hidden`、`pointer-events:none` 的绝对定位阴影节点（不叠加在文章字流里、不触发 React 渲染、不参与命中与选区）。正向新页从右进入时压在新页左缘，反向镜像；渐变从 34% 黑到透明，宽约 30 物理像素且不超过宿主宽度 8%。透明度 `sin(π × progress)`，progress=0/1 严格为 0；拖动直接写当前强度。两个光影节点从创建起就带 `will-change:opacity` 常驻合成层（不是每轮动画时临时提升，也不改正文的 will-change）：普通 commit/cancel 用 13 个 opacity 关键帧（12 段 sin(πp) 采样）的 WAAPI 与图层位移同长线性补间，交给合成器；只有接手动画后继续向前、offset 跨过 0 使露出侧切到另一张纸的少见分支才用 rAF 兜底同步位置，位置/宽度在常见路径上只写一次。`clearShadow()/cancel()` 取消光影动画并归零，`destroy()` 移除节点。
+    - **实测踩坑**：不要删掉光影的 `will-change:opacity`，也不要退回普通 rAF 逐帧改 opacity。真机无朗读、8 次快速连滑对照里，未常驻提升的 WAAPI 光影一次出现 5 个 52–86ms 长任务（max gap 83.2ms）；逐帧 rAF 版仍有 1 个 56ms 长任务（max gap 49.9ms）；常驻提升后最终版两段各 8 次连滑均为 0 个 >24ms 帧间隔、0 长任务（见下）。WAAPI 里 13 个关键帧的透明度误差远小于一个像素的视觉阈值，真正关键的是避免每次松手临时建/拆合成层。
+    - 纯单测 `tests/reader-turn-motion.test.mjs` 覆盖方向锁与 2px 滞回、过中点回退仍取消、反向越过起点不跳向、接手动画 signed offset、章界 32px、剩余时长与零剩余；回归测试同时锁定线性补间、两片接缝光影与常驻提升、预热保留与 Reader 分支接线。
+    - **第四轮真机结果（PTP-AN10 / Android 17 / WebView 151，debug local.16，系统朗读 1.6×）**：在章 144 从第 1 页起只向前翻真实新页，130ms 间隔连续 8 次为一段：第一段 1→9 页，330 帧、max gap **16.8ms**、>24ms 间隔 **0**、LongTask **0**、LoAF **0**；第二段 9→17 页，318 帧、max gap **16.7ms**、>24ms 间隔 **0**、LongTask **0**、LoAF **0**。真实触摸断言：拖 140px 松手补 **191ms linear**（剩余 246/386 × 300）；过中点后回退（-205px）即使仍过半也回弹 **159ms linear** 到原页；回退后再推进会重新提交（-260px，98ms）；反向拖 +140px 时阴影镜像在左侧旧页右缘；5px 抖动不锁方向、无动画；20px 推进提交且补 284ms；运行中动画接手 held=143.368px、再拖 80px 松手以 300ms 补完并继续下一真实页；键盘整段 100ms。章末 20px 拖拽纸页全程静止且不换章，60px（>32px）才进入下一章首页；释放中光影 computed opacity 实测 0.966（早段）→0.257（尾段）→最终 0，动画对象随落位清理。
 
 ---
 
@@ -427,7 +435,7 @@ npm run build
 node --test tests/*.test.mjs
 ```
 
-当前 150 项全通过。相关测试覆盖：
+当前 156 项全通过。相关测试覆盖：
 
 - `tests/wav-envelope.test.mjs`：
   - WAV 固定格式解析、坏数据返回 null；
@@ -435,7 +443,8 @@ node --test tests/*.test.mjs
   - 300Hz / 900Hz 落在预期柱子、`levelsAtTime` 越界钳制；
   - 16bit 小端 PCM base64 解码一致性；
   - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
-- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交；播放态频谱画布独立合成层（`translateZ(0)` + `will-change:transform`）且设置页预览不提升；滑动翻页跟手/打断/回弹与 110–220ms 补间、相邻页预热宿主样式及销毁还原、无 touchstart 切裁剪。
+- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交；播放态频谱画布独立合成层（`translateZ(0)` + `will-change:transform`）且设置页预览不提升；滑动翻页线性剩余补间、接缝光影与进度归零、相邻页预热宿主样式及销毁还原、无 touchstart 切裁剪。
+- `tests/reader-turn-motion.test.mjs`：方向锁 6px、2px 回退滞回、推进提交/回退取消、距离夹取、反向与接手 signed offset、章界 32px 静止、300ms 线性剩余时长。
 - `tests/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
   - 点击迷你球调用 `openFull(true)`，点击展开后的封面调用 `onToggleSpeak`；

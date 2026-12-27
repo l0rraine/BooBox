@@ -56,6 +56,7 @@ import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
+import { KEY_TURN_MS, ReaderTurnDrag } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
@@ -288,6 +289,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   loadingRef.current = contentLoading;
   const persistTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
+  // slide 翻页的方向锁/回退滞回/回弹判定全部在纯状态机里，拖动期间不写 React state。
+  const turnDragRef = useRef<ReaderTurnDrag | null>(null);
+  const turnDurationRef = useRef<number | undefined>(undefined);
   const pendingSwipe = useRef<{dir:number; token:number; at:number} | null>(null);
   const touchMovedRef = useRef(false);
   // 滑动结束后浏览器若仍补发一次 click，用它把这次点击挡掉，避免「滑一页又翻一页」
@@ -1007,11 +1011,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode, singleW, columnGap, spread]);
 
   useLayoutEffect(() => {
-    pageStrip.current?.moveTo(pageIdx * stride);
+    const duration = turnDurationRef.current;
+    turnDurationRef.current = undefined;
+    pageStrip.current?.moveTo(pageIdx * stride, duration);
   }, [pageIdx, stride]);
 
   const turnPage = useCallback(
-    (dir: number) => {
+    (dir: number, durationMs?: number) => {
       if (contentLoading) return;
       if (!paged) return;
       const next = pageIdxRef.current + dir * colsPerView;
@@ -1025,6 +1031,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         return;
       }
       detach();
+      turnDurationRef.current = durationMs;
       pageIdxRef.current = next;
       setPageIdx(next);
     },
@@ -1061,8 +1068,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // 统一的「前进/后退一页」入口：分页模式翻页，滚动模式滚动一屏
   const advancePage = useCallback(
-    (dir: number) => {
-      if (paged) turnPage(dir);
+    (dir: number, durationMs?: number) => {
+      if (paged) turnPage(dir, durationMs);
       else scrollPage(dir);
     },
     [paged, turnPage, scrollPage],
@@ -1680,10 +1687,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        advancePage(-1);
+        advancePage(-1, KEY_TURN_MS);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        advancePage(1);
+        advancePage(1, KEY_TURN_MS);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1867,6 +1874,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           const t=e.touches[0];
           pendingSwipe.current=null;
           touchMovedRef.current=false;
+          turnDragRef.current=null;
           if (e.touches.length!==1 || !t) {
             touchStartRef.current=null;
             suppressTapRef.current=Date.now();
@@ -1877,7 +1885,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           suppressTapRef.current=selecting ? Date.now() : 0;
           touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
           // 滑动翻页在手指按下时就接管画面：拖动跟手，松手只补完剩余位移。
-          if (paged && !selecting) pageStrip.current?.beginDrag();
+          // curl / none 返回 null，继续走原来的 pageSwipe；slide 返回接手的初始偏移。
+          const base=paged && !selecting ? pageStrip.current?.beginDrag() : undefined;
+          if (typeof base==="number") {
+            turnDragRef.current=new ReaderTurnDrag({startX:t.clientX,width:stride*colsPerView,initialOffset:base});
+          }
         }}
         onTouchMove={(e) => {
           const start=touchStartRef.current;
@@ -1886,18 +1898,29 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           const dx=t.clientX-start.x, dy=t.clientY-start.y;
           if (Math.abs(dx)>10 || Math.abs(dy)>10) touchMovedRef.current=true;
           // 只让横向意图明确的拖动带走页面；纵向手势不动图层，松手会回弹。
-          if (paged && !start.selecting && Math.abs(dx)>6 && Math.abs(dx)>Math.abs(dy)*0.8) {
-            pageStrip.current?.dragTo(dx);
+          // 方向一旦锁定不再被小幅度回摆改写；到章界时纸页保持静止，只累计推进距离。
+          const drag=turnDragRef.current;
+          if (drag && (drag.locked || Math.abs(dx)>Math.abs(dy)*0.8)) {
+            drag.update(t.clientX);
+            if (drag.locked) {
+              const dir=drag.direction;
+              const next=pageIdxRef.current+dir*colsPerView;
+              const atEdge=dir>0 ? next>=pageCount : next<0;
+              if (!atEdge) pageStrip.current?.dragTo(drag.offset,dir);
+            }
           }
         }}
         onTouchCancel={() => {
           touchStartRef.current=null;
           touchMovedRef.current=false;
+          turnDragRef.current=null;
           pageStrip.current?.cancelDrag();
         }}
         onTouchEnd={(e) => {
           const start=touchStartRef.current;
           touchStartRef.current=null;
+          const drag=turnDragRef.current;
+          turnDragRef.current=null;
           const t=e.changedTouches[0];
           if (!start || !t || start.id!==t.identifier || start.selecting || window.getSelection()?.toString()) {
             pageStrip.current?.cancelDrag();
@@ -1911,6 +1934,36 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             return;
           }
           suppressTapRef.current=Date.now();
+          if (drag) {
+            if (!drag.locked) {
+              pageStrip.current?.cancelDrag();
+              return;
+            }
+            const dir=drag.direction;
+            const next=pageIdxRef.current+dir*colsPerView;
+            const atEdge=dir>0 ? next>=pageCount : next<0;
+            const action=drag.release({atEdge});
+            if (action==="cancel") {
+              // 包括滑过中点后明显回退：不猜「最接近哪一页」，只按方向决定回弹。
+              pageStrip.current?.cancelDrag();
+              return;
+            }
+            if (contentLoading || waitingForPosition) {
+              pageStrip.current?.cancelDrag();
+              if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now()};
+              return;
+            }
+            pendingSwipe.current=null;
+            if (action==="boundary") {
+              // 章界纸页全程未动；推进超过 32px 才接上一章/下一章。
+              pageStrip.current?.cancelDrag();
+              advancePage(dir);
+              return;
+            }
+            // commit：保留 dragActive 与当前 dragOffset，紧接着的 moveTo 从手指位置补完剩余位移。
+            advancePage(dir);
+            return;
+          }
           const dir=pageSwipe(dx,dy,e.timeStamp-start.at,paged);
           if (!dir) {
             pageStrip.current?.cancelDrag();

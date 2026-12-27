@@ -73,18 +73,34 @@ test("播放态频谱画布提升为独立合成层，设置页模拟预览不�
   assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
   assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
 });
-test("滑动翻页跟手拖动并预热相邻页避免滑入时重栅格", () => {
+test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热相邻页", () => {
   const strip = read("src/lib/pageStrip.ts");
   const reader = read("src/pages/Reader.tsx");
 
   // slide 模式：手指按下接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
   assert.match(strip, /private dragActive = false;/);
-  assert.match(strip, /beginDrag\(\): boolean \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);/);
-  assert.match(strip, /dragTo\(delta: number\) \{[\s\S]*?Math\.max\(-this\.step, Math\.min\(this\.step, this\.dragOrigin \+ delta\)\)[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);/);
-  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?this\.layer\.animate\([\s\S]*?this\.animTo = 0;/);
+  assert.match(strip, /beginDrag\(\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
+  assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);[\s\S]*?this\.paintShadow\(next\);/);
+  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
   assert.match(strip, /from = previous - this\.dragOffset;/);
-  assert.match(strip, /duration = interrupted \? 155[\s\S]*?dragged \? Math\.max\(110, Math\.round\(220 \* Math\.min\(1, distance \/ this\.step\)\)\) : 220;/);
-  assert.equal((strip.match(/this\.syncWarm\(\);/g) ?? []).length, 7);
+  assert.match(strip, /const duration = settleMs\(0, Math\.min\(1, distance \/ this\.step\), Math\.max\(0, durationMs\)\);[\s\S]*?easing: "linear"/);
+  assert.doesNotMatch(strip, /interrupted \? 155|Math\.max\(110, Math\.round\(220|cubic-bezier\(\.22,1,\.36,1\)", fill: "both" \},\s*\);\s*this\.animation = animation;\s*this\.animTo = 0/);
+  assert.equal((strip.match(/this\.syncWarm\(\);/g) ?? []).length, 9);
+
+  // 接缝光影：两个 pointer-events:none 的绝对定位层跟随图层，只压在新页露出侧；
+  // 强度用 sin(pi*p)，0/1 严格归零；rAF 只更新两个光影节点，不触发 React state。
+  assert.match(strip, /el\.dataset\.pageTurnShadow = "true";/);
+  assert.match(strip, /pointerEvents: "none"/);
+  // 光影层从创建起就常驻提升，补间只插值 opacity；动态提升或逐帧写样式都会在真机抢主线程。
+  assert.match(strip, /willChange: "opacity"/);
+  assert.match(strip, /linear-gradient\(to right, rgba\(0,0,0,0\.34\) 0%, rgba\(0,0,0,0\.12\) 42%, rgba\(0,0,0,0\) 100%\)/);
+  assert.match(strip, /linear-gradient\(to left, rgba\(0,0,0,0\.34\) 0%, rgba\(0,0,0,0\.12\) 42%, rgba\(0,0,0,0\) 100%\)/);
+  assert.match(strip, /const strength = dir === 0 \|\| progress <= 0 \|\| progress >= 1 \? 0 : Math\.sin\(Math\.PI \* progress\);/);
+  assert.match(strip, /Math\.min\(30 \/ \(window\.devicePixelRatio \|\| 1\), span \* 0\.08\)/);
+  assert.match(strip, /private paintShadow\(offset: number\) \{[\s\S]*?const destination = offset > 0 \? this\.centered : this\.centered \+ this\.step;[\s\S]*?const destination = offset < 0 \? this\.centered : this\.centered - this\.step;/);
+  assert.match(strip, /private animateShadow\(startOffset: number, endOffset: number, duration: number\) \{[\s\S]*?if \(crossesZero\) \{\s*this\.startShadowLoop\(\);\s*return;\s*\}[\s\S]*?const parts = 12;[\s\S]*?this\.shadowAnim = active\.animate\(frames, \{ duration, easing: "linear", fill: "both" \}\);/);
+  assert.match(strip, /private startShadowLoop\(\) \{[\s\S]*?this\.paintShadow\(this\.currentOffset\(\)\);[\s\S]*?requestAnimationFrame\(tick\);/);
+  assert.match(strip, /destroy\(\) \{[\s\S]*?this\.shadows\?\.forward\.remove\(\);[\s\S]*?this\.shadows\?\.backward\.remove\(\);/);
 
   // 预热：静止时宿主成为近不透明合成组并放开 overflow，让相邻页进入同一层的栅格缓存；
   // 不能在 touchstart 切回裁剪，否则 tile 失效会重新引入掉帧。
@@ -97,10 +113,19 @@ test("滑动翻页跟手拖动并预热相邻页避免滑入时重栅格", () =>
   // 离开阅读页 / 切换翻页模式 / 页面隐藏时必须撤销预热宿主样式。
   assert.match(strip, /destroy\(\) \{[\s\S]*?this\.restoreHost\(\);/);
 
-  // 阅读页手势接线：横向才跟手，取消/未识别/无效目标都回弹，成功翻页由 moveTo 接续动画。
-  assert.match(reader, /if \(paged && !selecting\) pageStrip\.current\?\.beginDrag\(\);/);
-  assert.match(reader, /if \(paged && !start\.selecting && Math\.abs\(dx\)>6 && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8\) \{\s*pageStrip\.current\?\.dragTo\(dx\);/);
+  // 阅读页手势接线：slide 走方向锁状态机，松手由 commit/cancel/boundary 决定；
+  // curl / scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
+  assert.match(reader, /const base=paged && !selecting \? pageStrip\.current\?\.beginDrag\(\) : undefined;/);
+  assert.match(reader, /turnDragRef\.current=new ReaderTurnDrag\(\{startX:t\.clientX,width:stride\*colsPerView,initialOffset:base\}\);/);
+  assert.match(reader, /if \(drag && \(drag\.locked \|\| Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8\)\) \{\s*drag\.update\(t\.clientX\);/);
+  assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
+  assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);
+  assert.match(reader, /if \(action==="cancel"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*return;/);
+  assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir\);\s*return;/);
+  assert.match(reader, /advancePage\(dir\);\s*return;\s*\}\s*const dir=pageSwipe\(dx,dy,e\.timeStamp-start\.at,paged\);/);
+  assert.match(reader, /advancePage\(-1, KEY_TURN_MS\);/);
+  assert.match(reader, /advancePage\(1, KEY_TURN_MS\);/);
+  assert.match(reader, /const duration = turnDurationRef\.current;\s*turnDurationRef\.current = undefined;\s*pageStrip\.current\?\.moveTo\(pageIdx \* stride, duration\);/);
   assert.match(reader, /onTouchCancel=\{\(\) => \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);/);
-  assert.match(reader, /const next = pageIdxRef\.current \+ dir \* colsPerView;\s*if \(next < 0 \|\| next >= pageCount\) \{\s*pageStrip\.current\?\.cancelDrag\(\);/);
   assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
 });
