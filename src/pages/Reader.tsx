@@ -1,5 +1,4 @@
 import { listen } from "@tauri-apps/api/event";
-import { readingModeFor } from "@/lib/readingPolicy";
 import { memo, useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type Location, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AnimatePresence, motion } from "motion/react";
@@ -61,7 +60,7 @@ import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
 import { openingText } from "@/lib/ttsChunks";
-import { buildSpeakItems, createTtsPlayer, ttsSpeedFor, type TtsPlayerLike } from "@/lib/tts";
+import { buildSpeakItems, createTtsPlayer, readerTtsConfig, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
 
 import {
   cssFamilyOf,
@@ -200,11 +199,12 @@ function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {
 // 切换朗读书籍时必须先释放旧系统引擎，再启动下一个会话。
 let currentPlayer: TtsPlayerLike | null = null;
 
-type SpeechTrack = {
+type SpeechSource = {
   chapter: number;
   content: ChapterContent;
   items: ReturnType<typeof buildSpeakItems>;
 };
+type SpeechTrack = SpeechSource & { config: TtsConfig };
 let keepAliveUsers = 0;
 
 export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
@@ -318,7 +318,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const pageStrip = useRef<PageStrip | null>(null);
 
   // ---------- 朗读 ----------
-  const [ttsOn, setTtsOn] = useState(false);
+  const [track, setTrack] = useState<SpeechTrack | null>(null);
+  const trackRef = useRef<SpeechTrack | null>(null);
+  const updateTrack = useCallback((next: SpeechTrack | null) => {
+    trackRef.current = next;
+    setTrack(next);
+  }, []);
+  const ttsOn = track !== null;
   useLayoutEffect(() => { onPlayback(ttsOn); }, [ttsOn]);
   useEffect(() => {
     if (visible) return;
@@ -363,8 +369,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     followingRef.current = value;
     showFollowing(value);
   }, []);
-  const [track, setTrack] = useState<SpeechTrack | null>(null);
-  const trackRef = useRef<SpeechTrack | null>(null);
   const speechRequest = useRef(0);
   const [switchingSpeech, setSwitchingSpeech] = useState(false);
   const [loadingModel, setLoadingModel] = useState("");
@@ -1214,23 +1218,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     return inView;
   }, [paged, stride, colsPerView]);
 
-  const ensurePlayer = useCallback(() => {
-    // 每次都从 store 取最新配置：刚在弹窗里选完模型时组件还没重渲染
-    const s = useAppStore.getState().settings;
-    const provider = s.ttsProvider || "system";
-    const cfg = {
-      provider,
-      readingMode: readingModeFor(provider),
-      voice: provider === "system" ? "" : s.ttsVoice,
-      speed: ttsSpeedFor(s, provider),
-      pitch: s.ttsPitch ?? 1,
-      apiKey: s.ttsMimoKey,
-      style: s.ttsStyle,
-      params: s.ttsModelParams?.[provider],
-    };
+  const ensurePlayer = useCallback((cfg: TtsConfig) => {
     let p = playerRef.current;
     // 已有播放器但朗读方式换了（比如本地 Hojo ↔ Android 系统 TTS）：接口不同，必须重建
-    if (p && (provider === "system") !== p.isSystem) {
+    if (p && (cfg.provider === "system") !== p.isSystem) {
       p.stop();
       playerRef.current = null;
       p = null;
@@ -1253,7 +1244,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       };
       p.onError = (msg) => {
         toast.error("朗读中断", msg);
-        setTtsOn(false);
+        updateTrack(null);
         setTtsPhase("idle");
       };
       p.onEnd = () => finishedChapter.current();
@@ -1264,19 +1255,18 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       p.setConfig(cfg);
     }
     return p;
-  }, []);
+  }, [updateTrack]);
 
   const startSpeak = useCallback(
-    (requested?: number, paused = false, source?: SpeechTrack) => {
-      const currentSettings = useAppStore.getState().settings;
-      const currentProvider = currentSettings.ttsProvider || "system";
+    (requested?: number, paused = false, source?: SpeechSource, applied?: TtsConfig) => {
+      const config = applied ?? readerTtsConfig(useAppStore.getState().settings, trackRef.current?.config);
       // 没有可用引擎（桌面端默认的系统 TTS 不可用）时先弹出朗读设置
-      if (!currentProvider || (currentProvider === "system" && !systemTtsAvailable())) {
+      if (config.provider === "system" && !systemTtsAvailable()) {
         setTtsSetupOpen(true);
         return;
       }
       if (!source && (!content || contentLoading || waitingForPosition)) return;
-      const selected = source ?? { chapter: currentIdx, content: content!, items: pageItems };
+      const selected = { ...(source ?? { chapter: currentIdx, content: content!, items: pageItems }), config };
       const items = selected.items;
       const page = requested == null ? firstVisible() : null;
       const index = page ? sentenceAt(items, page.fromPara, page.offset) : requested ?? 0;
@@ -1285,7 +1275,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (!source) setFollowing(true);
       if (!items[index]) {
         playerRef.current?.stop();
-        setTtsOn(false);
+        updateTrack(null);
         setSpeakPara(-1);
         toast.info("当前页之后没有可朗读的正文");
         return;
@@ -1294,14 +1284,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         warmChapterRef.current = null;
         warmContent.current = null;
       }
-      trackRef.current = selected;
-      setTrack(selected);
+      updateTrack(selected);
       pauseAfterLoad.current = false;
-      setTtsOn(true);
       // 起播时上下工具条自动回位，只显示悬浮球完整形态
       setBarsVisible(false);
       setMoreOpen(false);
-      const next = ensurePlayer();
+      const next = ensurePlayer(config);
       if (currentPlayer && currentPlayer !== next) currentPlayer.stop();
       currentPlayer = next;
       setSentence(index);
@@ -1309,7 +1297,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       next.start(items, index, paused);
       if (paused) onSentence.current(index);
     },
-    [pageItems, firstVisible, ensurePlayer, currentIdx, content, contentLoading, waitingForPosition, setFollowing],
+    [pageItems, firstVisible, ensurePlayer, currentIdx, content, contentLoading, waitingForPosition, setFollowing, updateTrack],
   );
 
   const stopSpeak = useCallback(() => {
@@ -1322,14 +1310,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     playerRef.current?.stop();
     if (currentPlayer === playerRef.current) currentPlayer = null;
     pauseAfterLoad.current = false;
-    trackRef.current = null;
-    setTrack(null);
+    updateTrack(null);
     warmContent.current = null;
     warmChapterRef.current = null;
-    setTtsOn(false);
     setTtsPhase("idle");
     setSpeakPara(-1);
-  }, []);
+  }, [updateTrack]);
 
   const switchSource = async (item: SearchItem, result: SourcePreview, idx: number) => {
     if (!bookId) return;
@@ -1476,12 +1462,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     }
   }, [bookId, loadChapter, startSpeak, stopSpeak]);
 
-  const provider = settings.ttsProvider || "system";
-  const engineLabel = settings.ttsProvider === "hojo40"
+  const provider = track?.config.provider ?? "";
+  const engineLabel = provider === "hojo40"
     ? "Hojo 40M"
-    : settings.ttsProvider === "hojo80"
+    : provider === "hojo80"
       ? "Hojo 80M" : provider === "mimo" ? "MiMo 在线" : "系统朗读";
-  const speed = ttsSpeedFor(settings, provider);
 
   onSentence.current = index => {
     const source = trackRef.current;
@@ -1544,8 +1529,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     setPicking(false);
     setFollowing(true);
     setTimer(null);
-    trackRef.current = null;
-    setTrack(null);
   }, [ttsOn]);
   useEffect(() => {
     if (!picking) return;
@@ -2132,7 +2115,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       {ttsOn && controls && <ListeningSheet
         theme={readerThemeClass} title={book?.name ?? "听书"} cover={book?.cover}
         chapter={audioChapter?.title ?? "正在加载章节…"} engine={engineLabel} provider={provider}
-        voice={voiceLabel(provider, settings.ttsVoice)} speed={speed} phase={ttsPhase} timer={timer} setTimer={setTimer}
+        voice={voiceLabel(provider, track.config.voice)} speed={track.config.speed} phase={ttsPhase} timer={timer} setTimer={setTimer}
         percent={spokenPercent} remainingChars={timeline.total - spokenChars} count={items.length} index={sentence}
         hasNext={audioHasNext} hasPrev={audioHasPrev} following={following} visible={visible} busy={switchingSpeech}
         pageReady={!!content && !contentLoading && !waitingForPosition}
@@ -2150,8 +2133,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             : <><button className="h-11 px-3" onClick={returnToSpeech}>回到朗读</button>
             <button disabled={!content} className="h-11 px-3 disabled:opacity-40" onClick={() => startSpeak()}>从本页听</button></>}
         </div>}
-      {ttsSetupOpen && <VoicePicker themeClass={readerThemeClass} active={ttsOn} close={() => setTtsSetupOpen(false)}
-        start={() => track ? startSpeak(sentence, ttsPhase === "paused", track) : startSpeak()} />}
+      {ttsSetupOpen && <VoicePicker themeClass={readerThemeClass} active={track?.config} close={() => setTtsSetupOpen(false)}
+        start={config => startSpeak(track ? sentence : undefined, ttsPhase === "paused", track ?? undefined, config)} />}
 
       {ttsOn && (
         <FloatingTtsBall
@@ -2167,7 +2150,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           ttsPhase={ttsPhase}
           audioElement={playerRef.current?.audioElement ?? null}
           engineLabel={engineLabel}
-          speedLabel={speedLabel(provider, speed)}
+          speedLabel={speedLabel(provider, track.config.speed)}
           onToggleSpeak={toggleSpeak}
           onStopSpeak={stopSpeak}
           onOpenTtsSetup={() => {setBarsVisible(false); setControls(true);}}

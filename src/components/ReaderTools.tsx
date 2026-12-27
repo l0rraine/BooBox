@@ -8,7 +8,7 @@ import { ReadingRules } from "./ReadingRules";
 import { copyText } from "@/lib/copyText";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
-import { ttsInfo, ttsSpeedFor, type TtsModelInfo } from "@/lib/tts";
+import { readerTtsConfig, ttsInfo, ttsSpeedFor, type TtsConfig, type TtsModelInfo } from "@/lib/tts";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { statusBarHeightCss } from "@/lib/android";
 
@@ -43,7 +43,7 @@ export function TapSettings({grid, save, close}: Close & {grid:string[]; save:(g
   </Sheet>;
 }
 
-export function VoicePicker({close, start, themeClass, active}:Close & {start:()=>void;themeClass:string;active?:boolean}) {
+export function VoicePicker({close, start, themeClass, active}:Close & {start:(config:TtsConfig)=>void;themeClass:string;active?:TtsConfig}) {
   const navigate = useNavigate();
   const s = useAppStore(x => x.settings);
   const [models, setModels] = useState<TtsModelInfo[]>([]);
@@ -54,9 +54,10 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:()
     !!storedProvider &&
     !(storedProvider === "system" && !systemTtsAvailable()) &&
     !(storedProvider === "mimo" && !s.ttsMimoKey?.trim());
-  const [provider, choose] = useState(storedUsable ? storedProvider : fallbackProvider);
-  const [picks, setPicks] = useState<Record<string,string>>(()=>({...s.ttsVoices,[provider]:s.ttsVoice || s.ttsVoices?.[provider] || ""}));
-  const voice = picks[provider];
+  const [provider, choose] = useState(active?.provider ?? (storedUsable ? storedProvider : fallbackProvider));
+  const [picks, setPicks] = useState<Record<string,string>>({});
+  const voice = picks[provider] ?? (provider === active?.provider ? active.voice :
+    (provider === storedProvider && s.ttsVoice) || s.ttsVoices?.[provider] || "");
   const rail = useRef<HTMLDivElement>(null);
   useEffect(()=>{
     const list=rail.current;
@@ -65,12 +66,9 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:()
     const delta=item.getBoundingClientRect().left-list.getBoundingClientRect().left;
     if(delta<0 || delta+item.offsetWidth>list.clientWidth) list.scrollLeft+=delta-(list.clientWidth-item.offsetWidth)/2;
   },[provider,models]);
-  const [pitch,setPitch] = useState(s.ttsPitch ?? 1);
-  const [speeds, setSpeeds] = useState<Record<string, number>>(() => ({
-    ...(s.ttsSpeeds ?? {}),
-    [provider]: ttsSpeedFor(s, provider),
-  }));
-  const speed = ttsSpeedFor({ttsSpeeds:speeds}, provider);
+  const [pitch,setPitch] = useState((active?.provider === "system" ? active.pitch : s.ttsPitch) ?? 1);
+  const [speeds, setSpeeds] = useState<Record<string, number>>({});
+  const speed = speeds[provider] ?? (provider === active?.provider ? active.speed : ttsSpeedFor(s, provider));
   const adjust = (value: number) => setSpeeds(old => ({ ...old, [provider]: value }));
   useEffect(() => {
     void ttsInfo().then(info => setModels(info.models)).catch(() => toast.error("无法读取朗读方式"));
@@ -83,11 +81,20 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:()
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
   async function apply() {
     try {
-      const changed = provider !== storedProvider || selected !== (s.ttsVoice ?? "")
-        || speed !== ttsSpeedFor(s, provider) || (provider === "system" && pitch !== (s.ttsPitch ?? 1));
-      await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeeds:{...speeds,[provider]:speed},ttsPitch:pitch,ttsVoices:{...picks,[provider]:selected}});
+      const changed = !active || provider !== active.provider || selected !== active.voice
+        || speed !== active.speed || (provider === "system" && pitch !== active.pitch);
+      if (!changed && !Object.keys(picks).length && !Object.keys(speeds).length) {
+        close();
+        return;
+      }
+      await useAppStore.getState().persistSettings({
+        ttsProvider:provider, ttsVoice:selected,
+        ttsSpeeds:{...s.ttsSpeeds,...speeds,[provider]:speed},
+        ttsPitch:provider === "system" ? pitch : s.ttsPitch,
+        ttsVoices:{...s.ttsVoices,...picks,[provider]:selected},
+      });
       close();
-      if (!active || changed) start();
+      if (changed) start(readerTtsConfig(useAppStore.getState().settings));
     } catch { toast.error("保存朗读设置失败"); }
   }
   const engines = models.map(m=>({id:m.id,label:m.name.split(/[（(]/)[0].trim()}));

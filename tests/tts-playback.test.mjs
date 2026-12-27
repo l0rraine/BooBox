@@ -4,9 +4,56 @@ import vm from "node:vm";
 import { buildSync } from "esbuild";
 
 const bundle = buildSync({
-  stdin: { contents: 'export { createTtsPlayer } from "./src/lib/tts"; export { saveReadings } from "./src/lib/pronunciation";', resolveDir:process.cwd() },
+  stdin: { contents: 'export { createTtsPlayer, readerTtsConfig } from "./src/lib/tts"; export { saveReadings } from "./src/lib/pronunciation";', resolveDir:process.cwd() },
   bundle:true,write:false,format:"iife",globalName:"reader"
 }).outputFiles[0].text;
+
+test("修改默认引擎不影响 Hojo 续读，显式应用或重新起播才采用新配置", async () => {
+  const spoken = [];
+  const window = Object.assign(new EventTarget(), {
+    setTimeout, clearTimeout,
+    __TAURI_INTERNALS__: { invoke: async (_, {args}) => {
+      spoken.push([args.provider, args.voice, args.speed]);
+      return {data_url:"mock", synth_ms:10, audio_ms:1000};
+    }},
+  });
+  const context = vm.createContext({
+    window, Event, document:new EventTarget(), setTimeout, clearTimeout,
+    localStorage:{getItem:()=>null},
+    Audio:class {async play(){} pause(){} removeAttribute(){}},
+  });
+  vm.runInContext(bundle, context);
+  const {createTtsPlayer, readerTtsConfig} = context.reader;
+  const settings = {ttsProvider:"hojo40", ttsVoice:"hojo_zh_f_01", ttsSpeeds:{hojo40:1.2}};
+  const active = readerTtsConfig(settings);
+  const player = createTtsPlayer(active);
+  try {
+    for (const provider of ["system", "mimo"]) {
+      settings.ttsProvider = provider;
+      settings.ttsVoice = provider === "system" ? "" : "mimo_default";
+      settings.ttsSpeeds.hojo40 = 1.5;
+      const continued = readerTtsConfig(settings, active);
+      assert.equal(continued.provider, "hojo40");
+      player.setConfig(continued);
+      player.start([{text:provider === "system" ? "第一章" : "第二章", para:0}]);
+      await new Promise(setImmediate);
+      assert.equal(player.state, "playing");
+      assert.deepEqual(spoken.at(-1), ["hojo40","hojo_zh_f_01",1.2]);
+      player.pause();
+      assert.equal(player.state, "paused");
+      const applied = readerTtsConfig(settings);
+      assert.equal(applied.provider, provider);
+      assert.equal(applied.voice, settings.ttsVoice);
+      assert.equal(createTtsPlayer(applied).isSystem, provider === "system");
+      player.resume();
+      await new Promise(setImmediate);
+      assert.equal(player.state, "playing");
+    }
+    assert.equal(spoken.length, 2);
+  } finally {
+    player.stop();
+  }
+});
 
 for (const provider of ["system","mimo","hojo40"]) {
   test(provider + " applies pronunciation edits while playing and detaches on stop", async () => {

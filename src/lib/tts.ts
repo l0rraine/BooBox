@@ -32,6 +32,22 @@ export interface TtsConfig {
   params?: TtsModelParams;
 }
 
+/** 换章、跳句沿用本次朗读的声音。纠音模式仍随规则实时更新。 */
+export function readerTtsConfig(settings: AppSettings, active?: TtsConfig): TtsConfig {
+  if (active) return { ...active, readingMode: readingModeFor(active.provider) };
+  const provider = settings.ttsProvider || "system";
+  return {
+    provider,
+    readingMode: readingModeFor(provider),
+    voice: provider === "system" ? "" : settings.ttsVoice,
+    speed: ttsSpeedFor(settings, provider),
+    pitch: settings.ttsPitch ?? 1,
+    apiKey: settings.ttsMimoKey,
+    style: settings.ttsStyle,
+    params: settings.ttsModelParams?.[provider],
+  };
+}
+
 export interface TtsModelInfo {
   id: string;
   name: string;

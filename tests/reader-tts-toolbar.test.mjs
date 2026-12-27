@@ -222,14 +222,26 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const reader = read("src/pages/Reader.tsx");
   assert.equal((reader.match(/<FloatingTtsBall/g) ?? []).length, 1);
   // 悬浮球固定左控制区较窄：Hojo 只显示模型简称，倍速仍完整；完整名称留在设置页。
-  assert.match(reader, /settings\.ttsProvider === "hojo40"\s*\? "Hojo 40M"\s*: settings\.ttsProvider === "hojo80"\s*\? "Hojo 80M"/);
+  assert.match(reader, /provider === "hojo40"\s*\? "Hojo 40M"\s*: provider === "hojo80"\s*\? "Hojo 80M"/);
   assert.doesNotMatch(reader, /"Hojo 40M 本地"|"Hojo 80M 本地"/);
   assert.match(reader, /audioElement=\{playerRef\.current\?\.audioElement \?\? null\}/);
   assert.doesNotMatch(reader, /onBackToReader/);
-  assert.match(reader, /setTtsOn\(true\);[\s\S]{0,120}setBarsVisible\(false\);\s*setMoreOpen\(false\);/);
+  assert.match(reader, /updateTrack\(selected\);[\s\S]{0,120}setBarsVisible\(false\);\s*setMoreOpen\(false\);/);
   assert.match(read("src/lib/tts.ts"), /readonly audioElement: HTMLAudioElement \| null/);
   assert.match(read("src/lib/systemTts.ts"), /readonly audioElement: HTMLAudioElement \| null = null/);
   assert.doesNotMatch(read("src/components/ReaderTools.tsx"), /ReaderSelectionTracker|setPointerCapture/);
+});
+
+test("听书控制、声音弹窗和 Android 音频焦点跟随当前会话", () => {
+  const reader = read("src/pages/Reader.tsx");
+  assert.match(reader, /const provider = track\?\.config\.provider/);
+  assert.match(reader, /publishListening\([^\n]+provider === "system"\)/);
+  assert.match(reader, /voiceLabel\(provider, track\.config\.voice\)/);
+  assert.match(reader, /speedLabel\(provider, track\.config\.speed\)/);
+  assert.match(reader, /<VoicePicker [^\n]+active=\{track\?\.config\}/);
+  const picker = read("src/components/ReaderTools.tsx");
+  assert.match(picker, /useState\(active\?\.provider \?\?/);
+  assert.match(picker, /provider !== active\.provider/);
 });
 
 test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改变播放路径", () => {
