@@ -124,6 +124,7 @@ export const defaultSettings: AppSettings = {
   ttsMimoKey: "",
   ttsStyle: "",
   ttsHighlight: true,
+  ttsWaveStyle: "wave",
 
   shelfGroups: [],
   globalGuardMode: "auto",

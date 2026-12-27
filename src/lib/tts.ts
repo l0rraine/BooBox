@@ -1,3 +1,4 @@
+import { cueStarts } from "./ttsTiming";
 import { correctReading } from "./pronunciation";
 import { prepareReading, profile, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
@@ -148,7 +149,7 @@ export type PlayerState = "idle" | "buffering" | "playing" | "paused";
  * Reader 只依赖这个接口，不关心背后是哪一种。
  */
 export interface TtsPlayerLike {
-  onIndex?: (item: SpeakItem) => void;
+  onIndex?: (item: SpeakItem, index: number) => void;
   onState?: (state: PlayerState) => void;
   onEnd?: () => void;
   onError?: (msg: string) => void;
@@ -160,7 +161,7 @@ export interface TtsPlayerLike {
   /** 合成音频元素（系统 TTS 没有 WebView 音频流，返回 null） */
   readonly audioElement: HTMLAudioElement | null;
   setConfig(cfg: TtsConfig): void;
-  start(items: SpeakItem[], from?: number): void;
+  start(items: SpeakItem[], from?: number, paused?: boolean): void;
   pause(): void;
   resume(): void;
   stop(): void;
@@ -184,7 +185,7 @@ export class TtsPlayer implements TtsPlayerLike {
     return this.audio;
   }
   state: PlayerState = "idle";
-  onIndex?: (item: SpeakItem) => void;
+  onIndex?: (item: SpeakItem, index: number) => void;
   onState?: (state: PlayerState) => void;
   onEnd?: () => void;
   onError?: (msg: string) => void;
@@ -203,6 +204,7 @@ export class TtsPlayer implements TtsPlayerLike {
   private durationMs = 0;
   private starting = false;
   private audioToken = -1;
+  private cueTimer?: number;
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
@@ -346,7 +348,7 @@ export class TtsPlayer implements TtsPlayerLike {
     } else if (this.state === "playing") void this.prefetch(this.token);
   };
 
-  start(items: SpeakItem[], from = 0) {
+  start(items: SpeakItem[], from = 0, paused = false) {
     this.stop();
     this.setConfig(this.cfg);
     window.addEventListener("boobox-readings", this.refreshRules);
@@ -356,23 +358,29 @@ export class TtsPlayer implements TtsPlayerLike {
     document.addEventListener("visibilitychange", this.recover);
     window.addEventListener("pageshow", this.recover);
     window.addEventListener("focus", this.recover);
-    void this.playCurrent();
+    if (paused) this.phase("paused");
+    else void this.playCurrent();
   }
 
   private recover = () => {
     const audio = this.audio;
     if (document.hidden || this.state === "paused" || !audio || this.audioToken !== this.token) return;
     if (audio.ended) this.next(this.token);
-    else if (audio.paused || this.state === "buffering") this.resume();
+    else if (audio.paused && this.state === "playing") this.phase("paused");
   };
 
   pause() {
+    window.clearTimeout(this.cueTimer);
     this.phase("paused");
     this.audio?.pause();
   }
 
   resume() {
-    if (this.audioToken === this.token && this.audio?.src && !this.audio.ended) {
+    if (this.state !== "paused") return;
+    if (this.audioToken === this.token && this.audio?.ended) {
+      this.phase("buffering");
+      this.next(this.token);
+    } else if (this.audioToken === this.token && this.audio?.src) {
       void this.playAudio(this.audio, this.token);
     } else {
       void this.playCurrent();
@@ -381,6 +389,7 @@ export class TtsPlayer implements TtsPlayerLike {
 
   stop() {
     this.token++;
+    window.clearTimeout(this.cueTimer);
     for (const text of this.preparing) this.cache.delete(text);
     this.preparing.clear();
     window.removeEventListener("boobox-readings", this.refreshRules);
@@ -401,7 +410,9 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private next(token: number) {
     if (token !== this.token || this.state === "paused") return;
-    const finished = this.queue.shift()!;
+    window.clearTimeout(this.cueTimer);
+    const finished = this.queue.shift();
+    if (!finished) return;
     // 超限重试可能把一个定位单元分成两次播放，后半段仍属于同一索引。
     this.idx = this.queue[0]?.start ?? finished.end;
     void this.playCurrent();
@@ -429,21 +440,34 @@ export class TtsPlayer implements TtsPlayerLike {
       const audio = this.audio ?? (this.audio = new Audio());
       this.audioToken = token;
       audio.src = out.dataUrl;
-      // 两个合成引擎都没有句级时间戳，按原文占比跟随，跳转仍从准确的原文位置起播。
-      let cue = batch.start;
-      let boundary = item.text.length;
-      audio.ontimeupdate = () => {
+      const starts = cueStarts(this.items.slice(batch.start, batch.end), out.dataUrl);
+      let cue = 0;
+      const sync = () => {
         if (token !== this.token || this.state !== "playing") return;
+        window.clearTimeout(this.cueTimer);
         const duration = audio.duration || this.durationMs / 1000;
-        const pos = audio.currentTime / duration * batch.text.length;
-        while (cue + 1 < batch.end && pos >= boundary) {
-          cue++;
-          boundary += this.items[cue].text.length;
-          this.onIndex?.(this.items[cue]);
+        const position = audio.currentTime / duration;
+        while (cue + 1 < starts.length && position >= starts[cue + 1]) {
+          const index = batch.start + ++cue;
+          this.onIndex?.(this.items[index], index);
+        }
+        // timeupdate 可能相隔数百毫秒，短促语气词另按播放时钟唤醒。
+        if (cue + 1 < starts.length && !audio.paused && duration > 0) {
+          const wait = (starts[cue + 1] * duration - audio.currentTime) * 1000;
+          this.cueTimer = window.setTimeout(sync, Math.max(32, wait));
         }
       };
+      audio.ontimeupdate = sync;
       audio.onended = () => { if (audio.ended) this.next(token); };
-      this.onIndex?.(item);
+      // WebView 可能自行恢复被来电中断的音频，只有显式 resume 才能解除暂停。
+      audio.onpause = () => {
+        if (token === this.token && audio.paused && !audio.ended && this.state === "playing")
+          this.phase("paused");
+      };
+      audio.onplaying = () => {
+        if (token === this.token && this.state === "paused") audio.pause();
+      };
+      this.onIndex?.(item, this.idx);
       await this.playAudio(audio, token);
     } catch (e) {
       if (token !== this.token) return;
@@ -457,12 +481,14 @@ export class TtsPlayer implements TtsPlayerLike {
     try {
       await audio.play();
       if (token !== this.token || this.state === "paused") return;
+      if (audio.paused && !audio.ended) { this.phase("paused"); return; }
       this.phase("playing");
+      audio.ontimeupdate?.(new Event("timeupdate"));
       void this.prefetch(token);
     } catch (e) {
       if (token !== this.token || this.state === "paused") return;
-      if (document.hidden) {
-        this.phase("buffering"); // WebView 恢复可见时重试
+      if (document.hidden || (e instanceof Error && e.name === "AbortError")) {
+        this.phase("paused");
         return;
       }
       this.stop();

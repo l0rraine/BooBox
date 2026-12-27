@@ -1,4 +1,6 @@
 import { readingModeFor } from "@/lib/readingPolicy";
+import { voiceLabel } from "@/lib/listening";
+import { WaveStylePicker } from "@/components/WaveStylePicker";
 import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
 import { ReadingRules } from "@/components/ReadingRules";
@@ -447,7 +449,10 @@ function TtsSection() {
       }));
     }
     const list = currentModel?.voices ?? [];
-    return list.map((v) => ({ value: v, label: v, tag: voiceTagOf(v, v) }));
+    return list.map(value => {
+      const label = voiceLabel(provider, value);
+      return { value, label, tag: voiceTagOf(label, value) };
+    });
   }, [provider, currentModel]);
 
   const filteredVoices = useMemo(() => {
@@ -459,7 +464,7 @@ function TtsSection() {
     });
   }, [voices, voiceQuery, voiceTag]);
 
-  const activeVoice = voices.find((v) => v.value === (settings.ttsVoice ?? ""))?.label ?? (settings.ttsVoice || "未选择");
+  const activeVoice = voices.find((v) => v.value === (settings.ttsVoice ?? ""))?.label ?? (settings.ttsVoice ? voiceLabel(provider, settings.ttsVoice) : "未选择");
 
   const stopAudition = () => {
     playerRef.current?.stop();
@@ -603,7 +608,7 @@ function TtsSection() {
 
   return (
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere] pb-4">
-      <SubHeader title="朗读" desc="选择引擎后，点右侧齿轮调整声音和试听。" />
+      <SubHeader title="朗读" desc="音色与语速按引擎保存，点齿轮调整或试听。" />
 
       {/* 引擎 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">选择引擎</p>
@@ -672,6 +677,7 @@ function TtsSection() {
             />
           </div>
         </div>}
+        <div className="paper-card px-4 py-4"><WaveStylePicker /></div>
         <ReadingAssist key={provider} cfg={cfgOf()} label={providerLabel(provider)}
           previewHint={previewHint} stopAudition={stopAudition} />
         <ReadingRules />

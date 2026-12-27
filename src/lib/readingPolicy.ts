@@ -1,3 +1,4 @@
+import { spokenSymbols } from "./ttsTiming";
 import { invoke } from "@tauri-apps/api/core";
 import { correctReading, loadReadings, manualReadings, type ReadingRule } from "./pronunciation";
 
@@ -152,7 +153,7 @@ export async function prepareReading(text: string, config: ReadingConfig, knownH
       trace(rule, offset);
       if (!manual.has(rule)) decisions[decisions.length - 1].source = "内置词典";
     });
-    return { text:output, hints:[], decisions };
+    return { text:mode === "raw" ? output : spokenSymbols(output), hints:[], decisions };
   }
 
   let hints: Hint[] = [];
@@ -199,7 +200,7 @@ export async function prepareReading(text: string, config: ReadingConfig, knownH
     output += edit?.value ?? replaced[i];
     i += edit?.word.length ?? 1;
   }
-  return { text:output, hints, warning, decisions:[...decisions, ...edits.values()].sort((a,b)=>a.offset-b.offset) };
+  return { text:spokenSymbols(output), hints, warning, decisions:[...decisions, ...edits.values()].sort((a,b)=>a.offset-b.offset) };
 }
 
 // 保留系统 TTS 的逐句回调。用相邻句作上下文，按原文偏移分发预测。

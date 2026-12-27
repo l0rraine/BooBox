@@ -3,11 +3,14 @@ import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
 import { BookCover } from "./BookCover";
-import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
+import { WaveCanvas } from "./WaveStylePicker";
+import { styles } from "@/lib/wavePainter";
+import { useAppStore } from "@/store/app";
+import { useAudioSpectrum } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
-  BALL_MARGIN, BALL_SIZE, COVER_RING_OUTSET, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
-  ballSide, clamp, clampBallPosition, expandedBallWidth, expandedControlsWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
+  BALL_MARGIN, BALL_SIZE, BALL_PADDING, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
+  ballSide, clamp, clampBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
   type BallPosition, type ToolbarViewport,
 } from "@/lib/readerToolbar";
 import { cn } from "@/lib/utils";
@@ -21,10 +24,9 @@ type DragSession = {
   moved: boolean;
 };
 
-/** 完整形态固定尺寸；右侧封面槽中的环外白边不计入右块宽度，按钮与注释共用以进度环外缘为界的左块。 */
 const FULL_HEIGHT = 72;
 /** 注释字形、字号与段间距：仍在控制区底部整块居中，保持低优先级。 */
-const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-[9px] leading-[11px]";
+const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-[10px] leading-[12px]";
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
 
@@ -37,6 +39,8 @@ export type FloatingTtsBallProps = {
   cover?: string;
   chapterPct: number;
   ttsPhase: PlayerState;
+  loadingModel: boolean;
+  reserveBottom: boolean;
   audioElement: HTMLAudioElement | null;
   engineLabel: string;
   speedLabel: string;
@@ -51,20 +55,23 @@ export type FloatingTtsBallProps = {
  */
 export function FloatingTtsBall({
   visible, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
-  ttsPhase, audioElement, engineLabel, speedLabel,
+  ttsPhase, loadingModel, reserveBottom, audioElement, engineLabel, speedLabel,
   onToggleSpeak, onStopSpeak, onOpenTtsSetup,
 }: FloatingTtsBallProps) {
   const [mode, setMode] = useState<"mini" | "full">("full");
   const [pos, setPos] = useState<BallPosition | null>(null);
   const [drag, setDrag] = useState<BallPosition | null>(null);
-  const [busySec, setBusySec] = useState(0);
   const dragRef = useRef<DragSession | null>(null);
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
   const prevPhase = useRef(ttsPhase);
-  const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
+  const choice = useAppStore(s => s.settings.ttsWaveStyle ?? "wave");
+  // 悬浮球在一次朗读中持续挂载，切章、拖动、暂停不会重新抽取。
+  const [randomStyle] = useState(() => styles[Math.floor(Math.random() * styles.length)]);
+  const style = choice === "random" ? randomStyle : choice;
+  const painter = useRef<((levels: Float32Array) => void) | null>(null);
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, style !== "off");
 
   const viewport = (): ToolbarViewport => {
     let bottomInset = 26;
@@ -85,7 +92,11 @@ export function FloatingTtsBall({
     };
   };
 
-  const effectivePos = pos ?? loadBallPosition(viewport(), BALL_SIZE, BALL_SIZE);
+  const savedPos = pos ?? loadBallPosition(viewport(), BALL_SIZE, BALL_SIZE);
+  // 临时让出底部的回到朗读操作，收起后恢复用户的悬浮位置。
+  const effectivePos = reserveBottom
+    ? clampBallPosition(savedPos, { ...viewport(), height:window.innerHeight - 84 })
+    : savedPos;
 
   // 停在自由区时完整形态也要留在视口内：优先从空间更足的一侧展开，窄屏放不下才水平平移。
   const vp = viewport();
@@ -93,7 +104,6 @@ export function FloatingTtsBall({
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
   const fullWidth = expandedBallWidth(vp.width);
-  const controlsWidth = expandedControlsWidth(fullWidth);
   const fullLeft = clamp(
     isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left,
     BALL_MARGIN, vp.width - fullWidth - BALL_MARGIN,
@@ -153,15 +163,6 @@ export function FloatingTtsBall({
     if (ttsPhase === "paused") openFull(false);
     else collapse();
   }, [visible, ttsPhase]);
-
-  // 加载等待秒数（组件内自计，非阅读页也能显示）
-  useEffect(() => {
-    if (ttsPhase !== "buffering") { setBusySec(0); return; }
-    const t0 = Date.now();
-    setBusySec(0);
-    const id = window.setInterval(() => setBusySec(Math.floor((Date.now() - t0) / 1000)), 1000);
-    return () => window.clearInterval(id);
-  }, [ttsPhase]);
 
   useEffect(() => {
     const onResize = () => {
@@ -255,25 +256,30 @@ export function FloatingTtsBall({
   const headX = 36 + miniR * Math.cos(headAngle);
   const headY = 36 + miniR * Math.sin(headAngle);
 
-  // 只挂在当前可见形态中：同一 barsRef 不能同时被迷你层和完整控件行占用
-  const spectrum = () => spectrumEnabled ? <div className="tts-spectrum" aria-hidden="true">
-    {Array.from({ length: SPECTRUM_BARS }, (_, i) => (
-      <span key={i} ref={el => { barsRef.current[i] = el; }} className="tts-spectrum-bar" />
-    ))}
-  </div> : null;
-
   if (hidden) return createPortal(null, document.body);
 
-  return createPortal(<div
+  const above = box.top >= vp.topMargin + 54;
+  const anchor = box.left + (showFull && isRight ? box.width - BALL_SIZE / 2 : BALL_SIZE / 2);
+  const tipLeft = clamp(anchor - 74, 8, vp.width - 156);
+  return createPortal(<>
+    {loadingModel && ttsPhase === "buffering" && <div role="status"
+      style={{ left: tipLeft, top: above ? box.top - 48 : box.top + box.height + 10, transition: boxTransition }}
+      className={cn("pointer-events-none fixed z-50 flex h-[38px] w-[148px] items-center justify-center gap-2 rounded-2xl bg-[var(--ux-ink)] text-[13px] font-medium text-[var(--ux-surface)] shadow-lg", visible && themeClass)}>
+      <span aria-hidden="true" className="absolute size-2.5 rotate-45 rounded-sm bg-[var(--ux-ink)]"
+        style={{left: clamp(anchor - tipLeft - 5, 16, 122), top: above ? 33 : -5}}/>
+      <Loader2 size={15} className="animate-spin"/>正在加载模型
+    </div>}
+    <div
     role={showFull ? "region" : "button"}
     tabIndex={showFull ? -1 : 0}
-    aria-label={showFull ? `朗读控制 · ${bookName}` : `${toggleLabel} · ${bookName}`}
-    title={showFull ? "拖动移动位置" : `点击${toggleLabel} · 拖动移动`}
+    aria-label={showFull ? `朗读控制 · ${bookName}` : `展开朗读控制 · ${bookName}`}
+    title={showFull ? "拖动移动位置" : "点击展开朗读控制 · 拖动移动"}
     onPointerDown={beginDrag}
-    onClick={showFull ? undefined : guardClick(onToggleSpeak)}
-    onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); guardClick(onToggleSpeak)(); } }}
+    onClick={showFull ? undefined : guardClick(() => openFull(true))}
+    onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); guardClick(() => openFull(true))(); } }}
     style={{
       ...box,
+      paddingInline: BALL_PADDING,
       transition: boxTransition,
     }}
     className={cn(
@@ -284,7 +290,7 @@ export function FloatingTtsBall({
   >
     {/* 封面始终位于锚点那一端：展开/缩回时位置不变 */}
     <div
-      className="relative m-[11px] h-[50px] w-[50px] shrink-0"
+      className="relative mx-[4px] h-[50px] w-[50px] shrink-0"
       onClick={showFull ? guardClick(onToggleSpeak) : undefined}
       role={showFull ? "button" : undefined}
       tabIndex={showFull ? 0 : undefined}
@@ -298,19 +304,19 @@ export function FloatingTtsBall({
       <div className="relative h-full w-full overflow-hidden rounded-[25px] bg-[var(--ux-surface)]">
         <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-[25px]" />
         {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
-          <div className="relative grid h-8 w-8 place-items-center">
-            <Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white/90" strokeWidth={1.5} />
-            <span className="text-[10px] font-semibold tabular-nums text-white">{busySec}s</span>
-          </div>
+          <Loader2 className="h-7 w-7 animate-spin text-white/90" strokeWidth={1.8} />
         </div>}
         {ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/50">
           <span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--ux-accent)] text-white shadow-sm">
             <Play className="h-4 w-4 translate-x-[1px]" />
           </span>
         </div>}
-        {ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark absolute inset-0 flex items-center justify-center bg-black/45">
-          {spectrum()}
+        {showFull && ttsPhase === "playing" && <div className="absolute inset-0 grid place-items-center bg-black/50">
+          <Pause aria-hidden="true" className="size-5 fill-white text-white" />
         </div>}
+        {!showFull && ttsPhase === "playing" && spectrumEnabled && style !== "off" && (
+          <WaveCanvas style={style} painter={painter} />
+        )}
       </div>
       {/* 封面外圈章节进度弧（不被 overflow-hidden 裁切） */}
       <svg aria-hidden="true" viewBox="0 0 72 72"
@@ -321,30 +327,27 @@ export function FloatingTtsBall({
         {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="2" fill="var(--ux-accent)" />}
       </svg>
     </div>
-    {/* 左控制块：上排设置/停止整体靠下与播放按钮同高；下排注释在整个左块底部居中。
-        宽 122.75px 的左块覆盖到进度环最左外缘，右边的封面槽白边不算进右侧宽度。 */}
+    {/* 功能区两列等宽，整行文字与两键共用中轴。 */}
     <div className={cn(
-      "relative flex h-[72px] shrink-0 flex-col items-center pt-[18px] transition-opacity duration-150",
+      "relative flex h-full min-w-0 flex-1 items-center transition-opacity duration-150",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )}
-      style={{ width: controlsWidth, transform: `translateX(${isRight ? COVER_RING_OUTSET : -COVER_RING_OUTSET}px)` }}
       aria-hidden={!showFull} inert={!showFull}>
-      <div className={cn("flex w-full items-center justify-center gap-1.5", isRight && "flex-row-reverse")}>
-        <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
+      <div className={cn("flex w-full items-center justify-around", isRight && "flex-row-reverse")}>
+        <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="听书控制" title="听书控制"
+          className="grid h-[44px] w-[44px] min-w-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
           <Settings2 className="h-[18px] w-[18px]" />
         </button>
         <button type="button" onClick={guardClick(onStopSpeak)} aria-label="停止朗读" title="停止朗读"
-          className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-danger)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.12)] active:scale-95">
+          className="grid h-[44px] w-[44px] min-w-0 place-items-center rounded-full text-[var(--ux-danger)] transition-colors hover:bg-[rgb(var(--ux-danger-rgb)/0.12)] active:scale-95">
           <X className="h-[18px] w-[18px]" />
         </button>
       </div>
       <p
         title={`${engineLabel} · ${speedLabel}`}
         className={cn(
-          "absolute inset-x-0 bottom-2 min-w-0 overflow-hidden px-3 text-[var(--ux-ink-3)]",
+          "absolute inset-x-0 bottom-[6px] min-w-0 overflow-hidden px-1 text-[var(--ux-ink-3)]",
           LABEL_TEXT_CLASS,
-          // 注释以整块左区为轴居中（不是以设置按钮为轴）；极窄时只省略引擎名，倍速不收缩。
           "justify-center",
         )}
       >
@@ -352,5 +355,5 @@ export function FloatingTtsBall({
         <span className="shrink-0 tabular-nums">· {speedLabel}</span>
       </p>
     </div>
-  </div>, document.body);
+  </div></>, document.body);
 }

@@ -15,6 +15,7 @@
  * 否则深色图标压在深色留白上会彻底看不见。
  */
 interface AndroidUi {
+  publishListening?: (title: string, chapter: string, playing: boolean, previous: boolean, next: boolean, systemTts: boolean) => void;
   installUpdate?: () => void;
   setStatusBarHidden: (hidden: boolean) => void;
   setStatusBarLightBackground?: (light: boolean) => void;
@@ -147,6 +148,10 @@ export function openUrlOnAndroid(url: string): boolean {
 }
 
 /** 朗读开始/停止时通知原生：期间切后台或熄屏也保持 WebView 与 CPU 运行。 */
+export function publishListening(title: string, chapter: string, playing: boolean, previous: boolean, next: boolean, systemTts: boolean) {
+  bridge()?.publishListening?.(title, chapter, playing, previous, next, systemTts);
+}
+
 export function setTtsKeepAlive(active: boolean): void {
   const b = bridge();
   if (!b || typeof b.setTtsKeepAlive !== "function") return;

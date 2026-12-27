@@ -2,6 +2,15 @@
 
 状态：已实施（2026-12-27）。
 
+## 当前听书行为
+
+- 阅读页和播放器分别保存章节及位置。手动翻页、切章、点目录只影响正文。向前跨章落到末屏，向后跨章落到首页。朗读追上可见页后恢复跟随。选「从本页听」或点句跳读才移动朗读位置。
+- 听书控制面板和通知栏的章节操作以音频章节为准。面板保留定时、声波样式、点句跳读。每个引擎分别保存声音和语速，所有引擎共用声波样式。停止入口在展开的悬浮球上。
+- 通话、系统中断或耳机断开后保留暂停。返回前台不主动恢复，点播放才继续。原生系统 TTS 会尽量按引擎报告的字位续读。
+- 本地和在线合成的同批短句共用音频。ttsTiming.ts 按 WAV 能量检测停顿，再按朗读顺序与原文匹配。没有可靠停顿时按发音字数和标点估计。仅更新高亮，不修改音频，也不删除连续相同的正文。
+
+## 设计沿革
+
 本文记录阅读页朗读悬浮球这一轮改动的目标、最终交互、音频/频谱数据流、原生桥约束以及踩过的坑。后续再改朗读 UI 或频谱时，请先读这份文档，尤其是「经验与坑」一节。
 
 ---
@@ -29,14 +38,15 @@
 | 当前状态 | 用户操作 | 结果 |
 |---|---|---|
 | 开始朗读（首次挂载） | 自动 | 展开完整形态，显示 3 秒后缩回 mini |
-| 播放中 · mini | 点击球/封面 | 切换暂停；暂停后自动展开完整形态并常驻 |
+| 播放中 · mini | 点击球 | 原地展开，继续朗读，3 秒后自动收起 |
+| 播放中 · 完整形态 | 点击封面上的暂停按钮 | 暂停并保持展开 |
 | 暂停 · 完整形态 | 点击封面上的橙色开始按钮 | 恢复播放，直接缩回 mini 频谱 |
 | 暂停 · 完整形态 | 点击红色退出叉 | 停止朗读并关闭悬浮球 |
-| 任意 · 完整形态 | 点击设置图标 | 打开 `VoicePicker` 朗读设置（模型/音色/语速） |
-| 加载中（buffering） | 自动 | 封面内显示大号旋转忙碌圈 + 秒数（32px 圈，数字居中）；不显示频谱 |
+| 任意 · 完整形态 | 点击设置图标 | 打开听书控制面板。底部引擎行进入声音与语速设置 |
+| 加载中（buffering） | 自动 | 封面内显示旋转图标。本地引擎加载期间，封面旁出现「正在加载模型」气泡 |
 | 暂停 | 自动 | 封面内显示橙色圆形开始按钮；不显示频谱 |
-| 播放中（mini 或完整封面内） | 自动 | 封面内显示白色频谱柱（渲染在封面圆内的半透明深色叠层上）；系统 TTS 在拿不到 PCM 时不显示 |
-| 任意页面 | 点击 mini（非阅读页同样） | **原地**切换暂停/播放并展开暂停面板，不再跳回阅读页 |
+| 播放中 · mini | 自动 | 封面内显示白色频谱柱，系统 TTS 在拿不到 PCM 时不显示 |
+| 任意页面 · 完整形态 | 点击设置 | 打开听书面板，保持当前播放状态 |
 | 任意页面 | 拖动球/面板 | 移动本身，不触发点击；详见第 4 节 |
 | 暂停 · 切到其他页面 | 自动 | 暂停面板继续保留；阅读页隐藏期间组件仍由 `ReadingSessions` 保活 |
 
@@ -63,7 +73,7 @@
 | `src/lib/systemTts.ts` | 系统 TTS 播放器：接收原生 `audio` 事件并按 session token 过滤后转发给 `subscribeSystemTtsAudio`；转发每句 `start` 事件 |
 | `src-tauri/gen/android/app/src/main/java/com/boobox/reader/SystemTtsBridge.kt` | 原生系统 TTS 桥：`UtteranceProgressListener.onAudioAvailable` 把 PCM 分成 base64 事件推给 WebView |
 | `src/pages/Reader.tsx` | 提供 `ttsPhase`、`audioElement`、书名/封面/进度/引擎/倍速；仅在 `ttsOn` 时挂载一个 `FloatingTtsBall` |
-| `src/index.css` | `.tts-spectrum` / `.tts-spectrum-bar` / `.tts-spectrum-dark` 频谱柱样式 |
+| 声波 | WaveStylePicker 与 wavePainter 共用 Canvas 绘制。所有引擎共用同一设置 |
 | `tests/reader-tts-toolbar.test.mjs` | 交互状态机、布局、频谱数据源、原生桥协议与防回归断言 |
 | `tests/wav-envelope.test.mjs` | WAV 解析、FFT 包络、频率归属、PCM base64 解码、流式/离线窗一致性 |
 
@@ -98,7 +108,7 @@ openFull(autoCollapse: boolean); // 清除定时器 + mode = "full"
         ▼
   openFull(true) ──3s──▶ mini（播放/加载中）
         ▲                    │
-        │              点击球/封面（onToggleSpeak）
+        │              点击球展开，再点封面（onToggleSpeak）
         │                    ▼
         │              ttsPhase = paused
         │                    │
@@ -401,7 +411,7 @@ node --test tests/*.test.mjs
   - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
 - `tests/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
-  - 点击球/封面调用 `onToggleSpeak`，无 `onMiniClick/pendingExpand/onBackToReader`；
+  - 点击迷你球调用 `openFull(true)`，点击展开后的封面调用 `onToggleSpeak`；
   - 拖动按迷你球几何、松手只在距停靠位 48px 内吸附并重启/保持计时；自由区保存原位置，极窄屏重叠选最近边；
   - 频谱只渲染在封面叠层，加载/暂停不显示频谱；`header` 内无占位；
   - 设置图标 `Settings2`、退出红色；展开固定 188px；右侧只按进度环外径 54.5px 计宽，左区 122.75px，按钮中心 40.375/82.375 与注释中轴 61.375 对齐；断言不再存在文字测宽/隐藏副本，Hojo 悬浮球展示简称已缩短且倍速仍不可收缩；

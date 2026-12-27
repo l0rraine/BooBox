@@ -5,7 +5,7 @@ import { buildSync } from "esbuild";
 
 const bundle = buildSync({
   stdin: {
-    contents: 'export * from "./src/lib/ttsChunks"; export { createTtsPlayer } from "./src/lib/tts";',
+    contents: 'export * from "./src/lib/ttsTiming"; export * from "./src/lib/ttsChunks"; export { createTtsPlayer, ttsSpeedFor } from "./src/lib/tts";',
     resolveDir: process.cwd(),
   },
   bundle: true, write: false, format: "iife", globalName: "reader",
@@ -23,7 +23,7 @@ function setup(provider = "hojo40", synth = audioFor) {
     }},
   });
   const context = vm.createContext({
-    window, document: new EventTarget(), setTimeout, clearTimeout, Event,
+    window, atob, document: new EventTarget(), setTimeout, clearTimeout, Event,
     Audio: class {
       currentTime = 0;
       paused = true;
@@ -45,7 +45,7 @@ function setup(provider = "hojo40", synth = audioFor) {
   const player = context.reader.createTtsPlayer({provider});
   player.onIndex = item => cues.push(item);
   player.onError = error => errors.push(error);
-  return { ...context.reader, calls, played, cues, errors, player };
+  return { ...context.reader, calls, played, cues, errors, player, window };
 }
 
 const {buildSpeakItems, planBatch, SpeechPace, openingText} = setup();
@@ -192,3 +192,76 @@ for (const provider of ["hojo40","hojo80"]) {
     assert.deepEqual(errors,[]);
   });
 }
+
+test("连续单字保留次数和上下文，低缓冲也不拆开三声啪", () => {
+  const items = buildSpeakItems(["但迎来的却是几声......", "啪！", "啪！", "啪！", "“你说谁烧？", "喵？”", "“让你乱说！”", "喵！", "“倒反天罡了你这家伙！”", "喵喵喵！！"]);
+  for (const budget of [22,38,72]) {
+    const batches = [];
+    for (let i = 0; i < items.length;) {
+      const batch = planBatch(items,i,budget);
+      batches.push(batch.text);
+      i = batch.end;
+    }
+    assert.ok(batches.some(text => text.includes("啪！\n啪！\n啪！")));
+    assert.equal(batches.join("\n"),items.map(it=>it.text).join("\n"));
+    assert.equal(batches.filter(t=>/^[啪喵]！$/.test(t)).length,0);
+  }
+});
+
+function pulseWav(frames) {
+  const total = frames.reduce((a,b)=>a+b,0) * 80;
+  const buf = Buffer.alloc(44 + total * 2);
+  buf.write("RIFF"); buf.writeUInt32LE(buf.length-8,4);
+  buf.write("WAVEfmt ",8); buf.writeUInt32LE(16,16);
+  buf.writeUInt16LE(1,20); buf.writeUInt16LE(1,22); buf.writeUInt32LE(8000,24);
+  buf.writeUInt32LE(16000,28);buf.writeUInt16LE(2,32);buf.writeUInt16LE(16,34);
+  buf.write("data",36);buf.writeUInt32LE(total*2,40);
+  let pos=44;
+  frames.forEach((length,index)=>{
+    const end=pos+length*160;
+    if(index%2===0)buf.fill(40,pos,end);
+    pos=end;
+  });
+  return "data:audio/wav;base64,"+buf.toString("base64");
+}
+
+test("单字跟读按实际波形停顿前进，缺少停顿时仍按原文顺序定位", () => {
+  const {cueStarts} = setup();
+  const items = buildSpeakItems(["啪！","啪！","啪！","“你说谁烧？”"]);
+  const starts = cueStarts(items,pulseWav([20,50,20,25,20,30,85]));
+  assert.deepEqual(Array.from(starts, x=>Math.round(x*250)),[0,63,108,158]);
+  for (const audio of [pulseWav([20,50,20,25,85]),pulseWav([20,50,20,25,20,30,50,15,20]),"mock"]) {
+    const xs = cueStarts(items,audio);
+    assert.equal(xs.length,4);
+    assert.equal(xs[0],0);
+    assert.ok(xs.every((x,i)=>x<1 && (!i || x>xs[i-1])));
+  }
+});
+
+test("中断后前台焦点和 WebView 自播都不能解除暂停，尾帧暂停恢复不重放旧批次",async () => {
+  const {player,window,played} = setup();
+  player.start([{para:0,text:"上一句。"},{para:1,text:"下一句。"}]);
+  await tick();
+  const audio = player.audioElement;
+  audio.pause();
+  window.dispatchEvent(new Event("focus"));
+  assert.equal(player.state,"paused");
+  audio.paused=false;
+  audio.onplaying();
+  assert.equal(audio.paused,true);
+  assert.deepEqual(played,["上一句。"]);
+  audio.ended=true;
+  audio.onended();
+  player.resume();
+  await tick();
+  assert.deepEqual(played,["上一句。","下一句。"]);
+  player.stop();
+});
+
+test("语速从对应引擎读取，缺省不会继承上一个引擎", () => {
+  const {ttsSpeedFor}=setup();
+  const settings={ttsSpeeds:{hojo40:1.25,system:0.8}};
+  assert.equal(ttsSpeedFor(settings,"system"),0.8);
+  assert.equal(ttsSpeedFor(settings,"hojo40"),1.25);
+  assert.equal(ttsSpeedFor(settings,"mimo"),1);
+});

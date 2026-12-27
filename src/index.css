@@ -347,6 +347,10 @@ button {
   margin-top: calc(var(--reader-line-height, 1.85) * 1em * var(--reader-paragraph-gap, 0.95));
 }
 
+.reader-article ::highlight(boobox-sentence) {
+  background-color: rgb(var(--rd-accent-rgb) / 0.21);
+}
+
 /* 正在朗读的段落：底色 + 左侧竖线。只动背景与内阴影，不加 padding/边框，
    避免朗读推进时行高变化导致重新分页、页面自己跳动。 */
 .reader-article p.tts-speaking {
@@ -354,28 +358,6 @@ button {
   border-radius: 4px;
 }
 
-
-/* 朗读悬浮球频谱柱（离线解析 WAV PCM 得到柱高，原生 audio.currentTime 取帧写入 transform） */
-.tts-spectrum {
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  gap: 2.5px;
-  height: 18px;
-  flex-shrink: 0;
-}
-.tts-spectrum-bar {
-  width: 3px;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--ux-accent);
-  transform-origin: bottom;
-  transform: scaleY(0.12);
-  will-change: transform;
-}
-.tts-spectrum-dark .tts-spectrum-bar {
-  background: #fff;
-}
 
 /* ---------- 纸张、书边与书脊 ---------- */
 .reader-paper-surface {

@@ -42,7 +42,6 @@ class SystemTtsBridge(private val activity: MainActivity) {
     private val pending = java.util.ArrayDeque<Speech>()
     private var submitted = 0
     private var active: Speech? = null
-    private var retried = false
 
     // Keep several utterances inside the system engine, including while JS is suspended.
     private fun fillQueue() {
@@ -97,7 +96,6 @@ class SystemTtsBridge(private val activity: MainActivity) {
                     } else {
                         offsets.remove(utteranceId)
                         baseOffsets.remove(utteranceId)
-                        retried = false
                         if (submitted > 0) {
                             submitted--
                             speakingId = next.id
@@ -131,15 +129,11 @@ class SystemTtsBridge(private val activity: MainActivity) {
                 val current = active ?: return@post
                 // Explicit pause/stop/seek already invalidated the old id.
                 if (utteranceId != current.id || speakingId != current.id) return@post
-                if (retried) {
-                    speakingId = null
-                    pending.clear()
-                    emitEvent("error", current.id, "系统中断了朗读，请检查后台运行权限")
-                    return@post
-                }
-                retried = true
+                // 不同引擎不一定提供字位。自动重试可能重念整句，或在来电期间抢回焦点。
+                speakingId = null
+                pending.clear()
                 submitted = 0
-                doSpeak(current.id, current.text, current.voice, current.rate, offsets[current.id] ?: 0, current.pitch)
+                emitEvent("interrupted", current.id, null)
             }
         }
 
@@ -274,7 +268,6 @@ class SystemTtsBridge(private val activity: MainActivity) {
         main.post {
             pending.clear()
             submitted = 0
-            retried = false
             doSpeak(id, text, voice, rate, offset, pitch)
         }
     }
@@ -289,7 +282,6 @@ class SystemTtsBridge(private val activity: MainActivity) {
             pending.clear()
             pending.addAll(queue)
             submitted = 0
-            retried = false
             doSpeak(id, lines.optString(0), voice, rate, offset, pitch)
         }
     }

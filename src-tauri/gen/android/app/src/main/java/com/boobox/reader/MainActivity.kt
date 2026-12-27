@@ -25,6 +25,7 @@ class MainActivity : TauriActivity() {
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
   private var ttsKeepAlive: Boolean = false
+  private var ttsPlaying = false
   /** 后台任务队列运行期间：锁屏/切后台时仍保持 WebView、CPU 和前台服务运行。 */
   private var backgroundTaskKeepAlive: Boolean = false
   private var downloadingUpdate = false
@@ -200,7 +201,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onPause() {
     activityPaused = true
-    if (ttsKeepAlive) acquireTtsWakeLock()
+    if (ttsKeepAlive && ttsPlaying) acquireTtsWakeLock()
     if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
     super.onPause()
     if (ttsKeepAlive || backgroundTaskKeepAlive || downloadingUpdate) {
@@ -229,6 +230,15 @@ class MainActivity : TauriActivity() {
   private fun setTtsKeepAlive(active: Boolean) {
     if (ttsKeepAlive == active) return
     ttsKeepAlive = active
+    if (active) {
+      ReadingService.command = { action ->
+        runJs("window.dispatchEvent(new CustomEvent('boobox-media',{detail:'$action'}))")
+      }
+    } else {
+      ttsPlaying = false
+      ReadingService.command = null
+      ReadingService.publish(null)
+    }
     val intent = Intent(this, ReadingService::class.java)
     try {
       if (!active) stopService(intent)
@@ -238,7 +248,7 @@ class MainActivity : TauriActivity() {
       Log.w("BooBox", "无法切换后台朗读服务", e)
     }
     if (active) {
-      if (activityPaused) acquireTtsWakeLock()
+      if (activityPaused && ttsPlaying) acquireTtsWakeLock()
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()
@@ -410,6 +420,16 @@ class MainActivity : TauriActivity() {
     /** 状态栏高度（物理像素）。前端按 devicePixelRatio 换算成 CSS 像素。 */
     @JavascriptInterface
     fun statusBarHeight(): Int = statusBarHeightPx()
+
+    @JavascriptInterface
+    fun publishListening(title: String, chapter: String, playing: Boolean, previous: Boolean, next: Boolean, systemTts: Boolean) {
+      runOnUiThread {
+        if (!ttsKeepAlive || android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread).host != "tauri.localhost") return@runOnUiThread
+        ttsPlaying = playing
+        if (!playing) releaseTtsWakeLock() else if (activityPaused) acquireTtsWakeLock()
+        ReadingService.publish(ReadingService.Track(title, chapter, playing, previous, next, systemTts))
+      }
+    }
 
     /** 朗读开始/停止时由前端通知：期间保持 WebView 运行并持有 WakeLock。 */
     @JavascriptInterface

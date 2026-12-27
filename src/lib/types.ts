@@ -478,6 +478,7 @@ export interface AppSettings {
   ttsStyle: string;
   /** 朗读时高亮当前段落 */
   ttsHighlight: boolean;
+  ttsWaveStyle: "bars" | "wave" | "aurora" | "dots" | "random" | "off";
   /** 每个本地模型各自的采样参数，键为模型 id；缺省用 TTS_PARAMS_DEFAULT */
   ttsModelParams?: Record<string, TtsModelParams>;
 

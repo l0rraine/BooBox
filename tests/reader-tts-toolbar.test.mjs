@@ -2,10 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE, COVER_RING_OUTSET,
-  EXPANDED_ACTION_GAP, EXPANDED_ACTION_INSET, EXPANDED_ACTION_SIZE, EXPANDED_BALL_WIDTH, EXPANDED_CONTROLS_WIDTH,
-  TTS_RING_OUTER_DIAMETER, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
-  ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, expandedControlsWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
+  BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE, BALL_COLUMN_WIDTH, BALL_PADDING,
+  EXPANDED_BALL_WIDTH, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
+  ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
 import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
 
@@ -91,28 +90,25 @@ test("拖动时以迷你球钳制，水平全屏自由", () => {
   });
 });
 
-test("展开态固定 188px，左控制区只延伸到进度环可见外缘", () => {
-  // 右侧占位不算封面槽白边：环半径 26、描边 2.5 → 可见外径 54.5，环外每侧留白 8.75。
+test("展开态两侧镜像，三个中心等距，说明文字位于两键正中", () => {
   assert.equal(BALL_SIZE, 72);
   assert.equal(TTS_RING_RADIUS, 26);
   assert.equal(TTS_RING_STROKE_WIDTH, 2.5);
-  assert.equal(TTS_RING_OUTER_DIAMETER, 54.5);
-  assert.equal(COVER_RING_OUTSET, 8.75);
   assert.equal(EXPANDED_BALL_WIDTH, 188);
-  // 左区 = 边框内的剩余空间去掉可见右块（从环最左缘起算），即 186 − 72 + 8.75 = 122.75。
-  assert.equal(EXPANDED_CONTROLS_WIDTH, 122.75);
-  assert.equal(EXPANDED_ACTION_SIZE, 36);
-  assert.equal(EXPANDED_ACTION_GAP, 6);
-  assert.equal(EXPANDED_ACTION_INSET, 22.375);
-  // 两个小按钮以左区中轴 x=61.375 对称：中心 40.375 / 82.375，间距 42。
-  const stopCenter = EXPANDED_ACTION_INSET + EXPANDED_ACTION_SIZE / 2;
-  const settingsCenter = EXPANDED_CONTROLS_WIDTH - EXPANDED_ACTION_INSET - EXPANDED_ACTION_SIZE / 2;
-  assert.equal(stopCenter, 40.375);
-  assert.equal(settingsCenter, 82.375);
-  assert.equal(settingsCenter - stopCenter, 42);
-  assert.equal((stopCenter + settingsCenter) / 2, 61.375);
-  // 设置点击区右缘到进度环最左外缘的间隔，等于左侧两按钮各自的留白。
-  assert.equal(EXPANDED_CONTROLS_WIDTH - settingsCenter - EXPANDED_ACTION_SIZE / 2, 22.375);
+  const inset = BALL_PADDING + 1;
+  assert.equal(BALL_COLUMN_WIDTH, 50 + 2 * 4);
+  assert.equal(2 * inset + BALL_COLUMN_WIDTH, BALL_SIZE);
+  const controls = EXPANDED_BALL_WIDTH - 2 * inset - BALL_COLUMN_WIDTH;
+  for (const mirror of [false, true]) {
+    const x = value => mirror ? EXPANDED_BALL_WIDTH - value : value;
+    const cover = x(BALL_SIZE / 2);
+    const settings = x(inset + BALL_COLUMN_WIDTH + controls / 4);
+    const stop = x(inset + BALL_COLUMN_WIDTH + 3 * controls / 4);
+    const label = x(inset + BALL_COLUMN_WIDTH + controls / 2);
+    assert.equal(Math.abs(settings - cover), 58);
+    assert.equal(settings - cover, stop - settings);
+    assert.equal(label, (settings + stop) / 2);
+  }
 
   // 宽度不再看文案；正常手机/桌面恒为 188，只有极窄视口才钳到左右各 10px 安全边距。
   assert.equal(expandedBallWidth(vp.width), 188);
@@ -123,10 +119,6 @@ test("展开态固定 188px，左控制区只延伸到进度环可见外缘", ()
   assert.equal(expandedBallWidth(0), 0);
   assert.equal(expandedBallWidth(-10), 0);
   assert.equal(expandedBallWidth(Number.NaN), 0);
-  assert.equal(expandedControlsWidth(188), 122.75);
-  assert.equal(expandedControlsWidth(160), 94.75);
-  assert.equal(expandedControlsWidth(0), 0);
-  assert.equal(expandedControlsWidth(Number.NaN), 0);
 });
 
 test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与进度环", () => {
@@ -138,14 +130,13 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /const FULL_WIDTH =/);
   assert.match(ball, /const FULL_HEIGHT = 72;/);
   assert.match(ball, /const fullWidth = expandedBallWidth\(vp\.width\);/);
-  assert.match(ball, /const controlsWidth = expandedControlsWidth\(fullWidth\);/);
-  // 左控制块保持 72px 高，上排从 18px 起排（按钮中心 y=36，与播放圆钮同高）；使用固定宽度，禁止再被 flex 压缩。
-  assert.match(ball, /"relative flex h-\[72px\] shrink-0 flex-col items-center pt-\[18px\] transition-opacity duration-150",/);
-  assert.equal(ball.includes('style={{ width: controlsWidth, transform: `translateX(${isRight ? COVER_RING_OUTSET : -COVER_RING_OUTSET}px)` }}'), true);
+  assert.match(ball, /paddingInline: BALL_PADDING/);
+  assert.ok(ball.includes("relative flex h-full min-w-0 flex-1 items-center"));
+  assert.equal(ball.split("grid h-[44px] w-[44px] min-w-0").length - 1, 2);
   // 外层容器和居中的图标行都随贴边方向镜像。
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   // 图标行在内容列里居中；右锚定只镜像图标顺序，不再贴封面留出外侧大片空白。
-  assert.match(ball, /"flex w-full items-center justify-center gap-1\.5", isRight && "flex-row-reverse"/);
+  assert.match(ball, /"flex w-full items-center justify-around", isRight && "flex-row-reverse"/);
   // 自由区展开：先取封面锚点方向，再钳制到视口安全区内；窄屏才允许水平平移整个完整面板。
   assert.match(ball, /const fullLeft = clamp\(\s*isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left,\s*BALL_MARGIN, vp\.width - fullWidth - BALL_MARGIN,\s*\);/);
   assert.match(ball, /\? \{ left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT \}/);
@@ -161,7 +152,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // resize 时即使还没拖动过也要读入实际位置，再按同一磁吸规则更新。
   assert.match(ball, /setPos\(current => snapBallToEdge\(\s*current \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),\s*vp, BALL_SIZE, BALL_SIZE,\s*\)\);/);
   // 引擎与倍速只用于显示，不再参与任何宽度计算或隐藏副本测量。
-  assert.match(ball, /const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-\[9px\] leading-\[11px\]";/);
+  assert.match(ball, /const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-\[10px\] leading-\[12px\]";/);
   assert.doesNotMatch(ball, /-left-\[9999px\]|w-max opacity-0/);
   assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
@@ -170,8 +161,8 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /useEffect\(\(\) => \{\s*openFull\(true\);/);
   assert.match(ball, /if \(ttsPhase === "paused"\) \{\s*openFull\(false\);\s*return;\s*\}\s*if \(prev === "paused"\) collapse\(\);/);
   assert.match(ball, /if \(ttsPhase === "paused"\) openFull\(false\);\s*else collapse\(\);/);
-  // 点击球/封面切换暂停与继续；去掉旧的展开/跳回阅读回调
-  assert.match(ball, /onClick=\{showFull \? undefined : guardClick\(onToggleSpeak\)\}/);
+  // 迷你球只展开，展开后的封面才切换播放
+  assert.match(ball, /onClick=\{showFull \? undefined : guardClick\(\(\) => openFull\(true\)\)\}/);
   assert.match(ball, /onClick=\{showFull \? guardClick\(onToggleSpeak\) : undefined\}/);
   assert.doesNotMatch(ball, /onMiniClick|pendingExpand|onBackToReader/);
   assert.doesNotMatch(ball, /\.setPointerCapture\(/);
@@ -179,7 +170,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // 进度弧保留，声波曲线已移除
   assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
   // 封面放大到 50px 填满进度环内圈（72 - 2×11），去掉多余内描边，由 overflow-hidden 圆形裁切
-  assert.match(ball, /className="relative m-\[11px\] h-\[50px\] w-\[50px\] shrink-0"/);
+  assert.match(ball, /className="relative mx-\[4px\] h-\[50px\] w-\[50px\] shrink-0"/);
   // 50px 圆封面自己必须 relative + overflow-hidden：暂停/频谱叠层 absolute inset-0 才不会按外层 72px 框铺成方块。
   assert.match(ball, /className="relative h-full w-full overflow-hidden rounded-\[25px\] bg-\[var\(--ux-surface\)\]">\s*<BookCover/);
   assert.match(ball, /<BookCover cover=\{cover\} name=\{bookName \|\| "阅读"\} showTitleInFallback=\{false\} className="h-full w-full rounded-\[25px\]" \/>/);
@@ -188,17 +179,15 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /className="pointer-events-none absolute -inset-\[11px\] h-\[72px\] w-\[72px\] -rotate-90"/);
   assert.match(read("src/components/BookCover.tsx"), /"h-full w-full object-cover transition-opacity duration-300"/);
   assert.doesNotMatch(ball, /buildWavePath|waveRef/);
-  // 横向柱状频谱只挂在封面圆内：mini 与完整形态播放时都显示，暂停/加载时不显示
-  assert.match(ball, /<span key=\{i\} ref=\{el => \{ barsRef\.current\[i\] = el; \}\} className="tts-spectrum-bar" \/>/);
-  assert.match(ball, /\{ttsPhase === "playing" && spectrumEnabled && <div className="tts-spectrum-dark/);
-  assert.doesNotMatch(ball, /!showFull && ttsPhase === "playing"/);
-  assert.equal((ball.match(/\{spectrum\(\)\}/g) ?? []).length, 1);
-  // 完整形态控件行不渲染频谱，也不为频谱留占位
-  assert.doesNotMatch(ball, /\{showFull && spectrum\(\)\}/);
-  // 加载时封面内大忙碌圈 + 圈内时间（mini/完整形态都显示）
-  assert.match(ball, /Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white\/90"/);
-  assert.match(ball, /<span className="text-\[10px\] font-semibold tabular-nums text-white">\{busySec\}s<\/span>/);
-  assert.doesNotMatch(ball, /!showFull && ttsPhase === "buffering"/);
+  // 迷你球只显示所选声波；模型加载提示单独浮在封面外。
+  assert.match(ball, /!showFull && ttsPhase === "playing" && spectrumEnabled && style !== "off"/);
+  assert.match(ball, /<WaveCanvas style=\{style\} painter=\{painter\}/);
+  assert.match(ball, /\{showFull && ttsPhase === "playing" && <div[^>]+>\s*<Pause/);
+  assert.equal((ball.match(/<WaveCanvas/g) ?? []).length, 1);
+  assert.match(ball, /loadingModel && ttsPhase === "buffering" && <div role="status"/);
+  assert.match(ball, /正在加载模型/);
+  assert.doesNotMatch(ball, /busySec|setBusySec/);
+  assert.match(ball, /ttsPhase === "buffering" && <div className="absolute inset-0/);
   // 暂停时封面内显示开始按钮；完整形态不再有状态文案，也没有大播放按钮
   assert.match(ball, /\{ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black\/50">/);
   assert.doesNotMatch(ball, /!showFull && ttsPhase === "paused"/);
@@ -208,9 +197,9 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /import \{ Loader2, Pause, Play, Settings2, X \} from "lucide-react";/);
   assert.match(ball, /<Settings2 className="h-\[18px\] w-\[18px\]" \/>/);
   assert.doesNotMatch(ball, /LongSettingsIcon|SlidersHorizontal|preserveAspectRatio="none"/);
-  assert.match(ball, /flex w-full items-center justify-center gap-1\.5[\s\S]{0,120}flex-row-reverse[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
-  // 引擎与倍速作为低优先级注释（9px、ink-3）放在左控制区底部，以整块左区为轴居中，不再挂在设置按钮列下。
-  assert.match(ball, /"absolute inset-x-0 bottom-2 min-w-0 overflow-hidden px-3 text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
+  assert.match(ball, /flex w-full items-center justify-around[\s\S]{0,120}flex-row-reverse[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
+  // 引擎与倍速作为低优先级注释（10px、ink-3）放在功能区底部，以两键中点为轴居中，不再挂在设置按钮列下。
+  assert.match(ball, /"absolute inset-x-0 bottom-\[6px\] min-w-0 overflow-hidden px-1 text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
   assert.match(ball, /"justify-center",/);
   assert.doesNotMatch(ball, /"mt-1 w-full|justify-center px-\[22px\]|justify-end pl-\[22px\]/);
   assert.doesNotMatch(ball, /justify-end pl-\[22px\]|justify-start pl-0\.5 pr-\[22px\]/);
@@ -225,11 +214,10 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(spectrum, /__bbRigDebug|__bbEnvelopeDebug|__bbSysDebug/);
   assert.match(spectrum, /analyzeWavDataUrl/);
   assert.match(spectrum, /levelsAtTime\(envelope, audio\.currentTime\)/);
-  assert.match(spectrum, /barsRef\.current/i);
-
-  const css = read("src/index.css");
-  assert.match(css, /\.tts-spectrum-bar \{[\s\S]*transform-origin: bottom;/);
-  assert.match(css, /\.tts-spectrum-dark \.tts-spectrum-bar/);
+  assert.match(spectrum, /painter\.current\?\.\(levels\)/);
+  const picker = read("src/components/WaveStylePicker.tsx");
+  assert.match(picker, /createPainter\(canvas,style/);
+  assert.match(picker, /persistSettings\(\{ttsWaveStyle:next\}\)/);
 
   const reader = read("src/pages/Reader.tsx");
   assert.equal((reader.match(/<FloatingTtsBall/g) ?? []).length, 1);

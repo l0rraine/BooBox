@@ -166,3 +166,15 @@ test("超限才用韵律边界，标点优先于预测分组", () => {
     assert.equal(parts.map(p=>p.text).join(""),text);
   }
 });
+
+test("弹幕里的问号是内容，普通问句和反复出现的感叹保留原标点", async () => {
+  const {r} = setup();
+  const input = "看到这一幕画面的观众们，无不是扣起了？。你说谁烧？喵喵喵！！";
+  for (const provider of ["hojo40","system","mimo"]) {
+    for (const readingMode of ["smart","off","dictionary"]) {
+      const plan = await r.prepareReading(input,{provider,readingMode});
+      assert.equal(plan.text,"看到这一幕画面的观众们，无不是扣起了问号。你说谁烧？喵喵喵！！");
+    }
+  }
+  assert.equal((await r.prepareReading(input,{...smart,readingMode:"raw"})).text,input);
+});

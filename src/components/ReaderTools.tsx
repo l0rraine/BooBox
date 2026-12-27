@@ -1,3 +1,4 @@
+import { voiceLabel } from "@/lib/listening";
 import { useState, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -42,7 +43,7 @@ export function TapSettings({grid, save, close}: Close & {grid:string[]; save:(g
   </Sheet>;
 }
 
-export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;themeClass:string}) {
+export function VoicePicker({close, start, themeClass, active}:Close & {start:()=>void;themeClass:string;active?:boolean}) {
   const navigate = useNavigate();
   const s = useAppStore(x => x.settings);
   const [models, setModels] = useState<TtsModelInfo[]>([]);
@@ -69,7 +70,7 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
     ...(s.ttsSpeeds ?? {}),
     [provider]: ttsSpeedFor(s, provider),
   }));
-  const speed = speeds[provider] ?? 1;
+  const speed = ttsSpeedFor({ttsSpeeds:speeds}, provider);
   const adjust = (value: number) => setSpeeds(old => ({ ...old, [provider]: value }));
   useEffect(() => {
     void ttsInfo().then(info => setModels(info.models)).catch(() => toast.error("无法读取朗读方式"));
@@ -78,24 +79,23 @@ export function VoicePicker({close, start, themeClass}:Close & {start:()=>void;t
   const model = models.find(m => m.id === provider);
   const available = provider === "system" ? sys?.ready : provider === "mimo" ? s.ttsMimoKey?.trim() : model?.installed;
   const voices = provider === "system" ? [] :
-    (model?.voices ?? []).map(v => {
-      const hojo = provider==="hojo40" ? /^hojo_zh_([fm])_0?(\d+)$/.exec(v) : null;
-      const label=hojo ? (hojo[1]==="f"?"中文女声 ":"中文男声 ")+hojo[2] : v;
-      return [v, v==="mimo_default" ? "默认音色" : label];
-    });
+    (model?.voices ?? []).map(v => [v, voiceLabel(provider, v)]);
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
   async function apply() {
     try {
+      const changed = provider !== storedProvider || selected !== (s.ttsVoice ?? "")
+        || speed !== ttsSpeedFor(s, provider) || (provider === "system" && pitch !== (s.ttsPitch ?? 1));
       await useAppStore.getState().persistSettings({ttsProvider:provider,ttsVoice:selected,ttsSpeeds:{...speeds,[provider]:speed},ttsPitch:pitch,ttsVoices:{...picks,[provider]:selected}});
-      close(); start();
+      close();
+      if (!active || changed) start();
     } catch { toast.error("保存朗读设置失败"); }
   }
   const engines = models.map(m=>({id:m.id,label:m.name.split(/[（(]/)[0].trim()}));
   if (systemTtsAvailable()) engines.push({id:"system",label:"系统朗读"});
-  return <Sheet open title="朗读设置" onClose={close} className={themeClass+" reader-speech"}
+  return <Sheet open title="声音与语速" description="每个引擎分别记住音色和语速。" onClose={close} className={themeClass+" reader-speech"}
     footer={<div className="flex items-center justify-between gap-3">
       <button className="py-2 text-sm text-[var(--rd-muted)]" onClick={() => {close(); navigate("/settings/tts");}}>更多设置 ›</button>
-      <button className="rounded-full bg-[var(--rd-accent)] px-5 py-3 text-sm font-semibold text-[var(--rd-surface)] disabled:opacity-40" disabled={!available} onClick={apply}>从当前页朗读</button>
+      <button className="rounded-full bg-[var(--rd-accent)] px-5 py-3 text-sm font-semibold text-[var(--rd-surface)] disabled:opacity-40" disabled={!available} onClick={apply}>{active ? "应用设置" : "从当前页朗读"}</button>
     </div>}>
     <div className="space-y-5 pb-2 text-sm">
       <div role="group" aria-label="朗读方式" ref={rail} className="flex gap-1 overflow-x-auto overscroll-x-contain rounded-2xl bg-[rgb(var(--rd-ink-rgb)/0.06)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">

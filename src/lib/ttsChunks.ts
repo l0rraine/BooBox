@@ -85,7 +85,9 @@ export function planBatch(items: SpeakItem[], start: number, budget: number, lim
     // 不把几字的应答、语气词单独送模。整句只差一个分句时也允许略超预算。
     const short = text.length < 16 || (text.length < 36 && (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 8);
     const tail = next.text.length <= 8 && (end + 1 === limit || items[end + 1].text.length > budget);
-    const allowance = weakEnd.test(prev.text) ? 8 : 0;
+    // 连续拟声词常是有意重复。允许一小组稍超预算，不把最后一声丢到另一批。
+    const sameCall = next.text === prev.text && next.text.length <= 5;
+    const allowance = sameCall ? 10 : weakEnd.test(prev.text) ? 8 : 0;
     // 遇到本就无法再按标点缩短的长句，允许它带上邻接的短语，避免只剩单字成批。
     if (size > budget + allowance && !short && !tail) break;
     text += gap + next.text;

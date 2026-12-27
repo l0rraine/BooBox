@@ -843,21 +843,19 @@ pub async fn tts_synth(
             // 先释放旧模型，避免两份同时驻留（80M 体量不小）
             *guard = None;
             let t_load = Instant::now();
+            let _ = app2.emit("tts-model-loading", &provider);
             let loaded = if provider == "hojo40" {
-                Loaded::H40 {
-                    model: hojo40::Hojo::new(&dir.to_string_lossy())
-                        .map_err(|e| format!("加载 40M 模型失败: {e}"))?,
-                    dir: dir.clone(),
-                }
+                hojo40::Hojo::new(&dir.to_string_lossy())
+                    .map(|model| Loaded::H40 { model, dir: dir.clone() })
+                    .map_err(|e| format!("加载 40M 模型失败: {e}"))
             } else {
-                Loaded::H80 {
-                    model: hojo80::Hojo80::new(&dir.to_string_lossy())
-                        .map_err(|e| format!("加载 80M 模型失败: {e}"))?,
-                    dir: dir.clone(),
-                }
+                hojo80::Hojo80::new(&dir.to_string_lossy())
+                    .map(|model| Loaded::H80 { model, dir: dir.clone() })
+                    .map_err(|e| format!("加载 80M 模型失败: {e}"))
             };
+            let _ = app2.emit("tts-model-loading", "");
             eprintln!("[tts] 加载 {provider} 用时 {}ms", t_load.elapsed().as_millis());
-            *guard = Some(loaded);
+            *guard = Some(loaded?);
         }
 
         let t0 = Instant::now();

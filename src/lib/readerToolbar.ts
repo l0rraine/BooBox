@@ -14,22 +14,12 @@ export const BALL_MARGIN = 10;
 export const BALL_SNAP_RANGE = 48;
 export const BALL_KEY = "reader.tts.ball.v1";
 
-/** 进度环的真实几何；展开态计算右侧占位时，只用环的外径，不含封面槽里的白边。 */
 export const TTS_RING_RADIUS = 26;
 export const TTS_RING_STROKE_WIDTH = 2.5;
-export const TTS_RING_OUTER_DIAMETER = TTS_RING_RADIUS * 2 + TTS_RING_STROKE_WIDTH;
-/** 72px 封面槽内进度环外侧的透明留白（每侧 8.75px），不计入右侧可见宽度。 */
-export const COVER_RING_OUTSET = (BALL_SIZE - TTS_RING_OUTER_DIAMETER) / 2;
-const EXPANDED_BORDER_WIDTH = 2;
-
-/** 展开态固定宽：封面槽 72 + 左控制块 114 + 两侧边框 2；不再随引擎文案伸缩。 */
 export const EXPANDED_BALL_WIDTH = 188;
-export const EXPANDED_ACTION_SIZE = 36;
-export const EXPANDED_ACTION_GAP = 6;
-/** 左控制块一直排到进度环最左外缘：188 − 2 − 72 + 8.75 = 122.75px。 */
-export const EXPANDED_CONTROLS_WIDTH = EXPANDED_BALL_WIDTH - EXPANDED_BORDER_WIDTH - BALL_SIZE + COVER_RING_OUTSET;
-/** 两颗按钮居中后，最左点击区距左缘的距离： (122.75 − 78) / 2 = 22.375px。 */
-export const EXPANDED_ACTION_INSET = (EXPANDED_CONTROLS_WIDTH - (EXPANDED_ACTION_SIZE * 2 + EXPANDED_ACTION_GAP)) / 2;
+// 封面中心保持在距边缘 36px 处。另两个中心等距排列，两端留白相同。
+export const BALL_COLUMN_WIDTH = (EXPANDED_BALL_WIDTH - BALL_SIZE) / 2;
+export const BALL_PADDING = (BALL_SIZE - BALL_COLUMN_WIDTH) / 2 - 1; // 扣除单侧边框
 
 export type ToolbarViewport = {
   width: number;
@@ -79,18 +69,12 @@ export function snapBallToEdge(
 }
 
 /**
- * 展开态固定 188px：按钮与注释共用同一块左区，不因文字长度改变按钮位置；
+ * 展开态固定 188px：按钮与注释共用同一功能区，不因文字长度改变按钮位置；
  * 仅极窄视口仍钳制在左右安全边距内。
  */
 export function expandedBallWidth(viewportWidth: number): number {
   const safeViewport = Number.isFinite(viewportWidth) ? viewportWidth : 0;
   return Math.max(0, Math.min(EXPANDED_BALL_WIDTH, Math.floor(safeViewport - BALL_MARGIN * 2)));
-}
-
-/** 左控制块的实际可用宽（含覆盖到封面槽左侧透明留白的那一段），随窄屏钳制同步收缩。 */
-export function expandedControlsWidth(ballWidth: number): number {
-  const safeWidth = Number.isFinite(ballWidth) ? ballWidth : 0;
-  return Math.max(0, safeWidth - EXPANDED_BORDER_WIDTH - BALL_SIZE + COVER_RING_OUTSET);
 }
 
 /** 缺省位置：贴右边缘、底部安全区上方（桌面同样右下角）。 */

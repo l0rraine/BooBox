@@ -1,3 +1,4 @@
+import { spokenSymbols } from "./ttsTiming";
 /**
  * Android 系统 TTS（window.__BBTts，MainActivity 注入 SystemTtsBridge）。
  *
@@ -47,7 +48,7 @@ interface NativeTtsBridge {
   openSettings?(): void;
 }
 
-type TtsEvent = { id: string; type: "start" | "done" | "error" | "audio"; message?: string; data?: string };
+type TtsEvent = { id: string; type: "start" | "done" | "error" | "audio" | "interrupted"; message?: string; data?: string };
 type Listener = (ev: TtsEvent) => void;
 export type SystemAudioEvent =
   | { type: "audio"; id: string; data: string }
@@ -183,7 +184,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   private phase: PlayerState = "idle";
   private watchdog: number | null = null;
 
-  onIndex?: (item: SpeakItem) => void;
+  onIndex?: (item: SpeakItem, index: number) => void;
   onState?: (state: PlayerState) => void;
   onEnd?: () => void;
   onError?: (msg: string) => void;
@@ -231,14 +232,15 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     // 系统引擎边合边播，没有可提前缓存的音频
   }
 
-  start(items: SpeakItem[], from = 0) {
+  start(items: SpeakItem[], from = 0, paused = false) {
     this.stop();
     this.policy = profile(this.cfg);
     window.addEventListener("boobox-readings", this.refreshRules);
     this.items = items;
     this.idx = Math.max(0, from);
     this.offset = 0;
-    this.speakCurrent();
+    if (paused) this.setPhase("paused");
+    else this.speakCurrent();
   }
 
   pause() {
@@ -326,7 +328,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
       this.idx = current;
       this.offset = 0;
       this.curId = ev.id;
-      this.onIndex?.(this.items[current]);
+      this.onIndex?.(this.items[current], current);
     }
     if (ev.type === "start") {
       this.clearWatchdog();
@@ -335,6 +337,10 @@ export class SystemTtsPlayer implements TtsPlayerLike {
         try { listener({ type: "start", id: ev.id }); } catch { /* 频谱异常不影响朗读 */ }
       }
       if (this.items.length - this.idx <= 2) this.onNearEnd?.();
+      return;
+    }
+    if (ev.type === "interrupted") {
+      this.pause();
       return;
     }
     if (ev.type === "done") {
@@ -388,6 +394,10 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     return lines;
   }
 
+  private pronounce(text: string) {
+    return this.policy.mode === "raw" ? text : spokenSymbols(correctReading(text, this.policy.rules));
+  }
+
   private async speakCurrent() {
     const b = bridge();
     const my = ++this.token;
@@ -403,7 +413,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     }
     let item = this.items[this.idx];
     // 暂停前刚好念完这一句（游标停在末尾）→ 直接进入下一句
-    if (this.offset >= correctReading(item.text, this.policy.rules).length) {
+    if (this.offset >= this.pronounce(item.text).length) {
       this.idx += 1;
       this.offset = 0;
       if (this.idx >= this.items.length) {
@@ -419,7 +429,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     this.curId = id;
     listeners.set(id, (ev) => this.handleEvent(my, id, ev));
     this.setPhase("buffering");
-    this.onIndex?.(item);
+    this.onIndex?.(item, this.idx);
     try {
       const {voice, speed, pitch} = this.cfg;
       let texts: string[];
@@ -431,7 +441,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
         if (next.length && b.speakChapter) void prepareSystemLines(next, this.cfg).catch(() => {});
       } else {
         texts = (b.speakChapter ? this.items.slice(this.idx) : [item])
-          .map(it => correctReading(it.text, this.policy.rules));
+          .map(it => this.pronounce(it.text));
       }
       this.armWatchdog(my);
       if (b.speakChapter) {

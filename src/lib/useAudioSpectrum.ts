@@ -2,11 +2,11 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import type { PlayerState } from "./tts";
 import { subscribeSystemTtsAudio } from "./systemTts";
 import {
-  analyzeWavDataUrl, computeEnvelope, decodePcm16Base64, levelsAtTime, SPECTRUM_BARS, type Envelope,
+  analyzeWavDataUrl, computeEnvelope, decodePcm16Base64, levelsAtTime, type Envelope,
 } from "./wavEnvelope";
 
-export { SPECTRUM_BARS } from "./wavEnvelope";
-const FLOOR = 0.12;
+
+const silence = new Float32Array(6);
 /** 系统 TTS 在本机引擎输出为 24kHz 单声道 16bit PCM，分片长度与实时播放同步 */
 const SYSTEM_TTS_SAMPLE_RATE = 24000;
 const SYSTEM_TTS_FPS = 30;
@@ -19,32 +19,28 @@ const MAX_SYSTEM_FRAMES = 1800;
 /**
  * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。
  * 直接离线解析当前片段 WAV 的 PCM 得到每帧频段强度，播放时按原生 audio.currentTime
- * 取帧写入柱子 transform。音量路径与加入频谱前完全一致。
+ * 取帧绘制声波。音量路径与加入频谱前完全一致。
  * 系统 TTS（audio === null）时改听原生 TextToSpeech 的 onAudioAvailable PCM 分片，
  * 同样按帧队列实时驱动柱子；拿不到 PCM 时不渲染频谱，绝不影响朗读本身。
  */
 export function useAudioSpectrum(
   audio: HTMLAudioElement | null,
   phase: PlayerState,
-  barsRef: RefObject<(HTMLSpanElement | null)[]>,
+  painter: RefObject<((levels: Float32Array) => void) | null>,
+  active: boolean,
 ): boolean {
   const [enabled, setEnabled] = useState(Boolean(audio));
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
 
   useEffect(() => {
-    if (!audio) return;
+    if (!active || !audio) return;
     let raf = 0;
     let last = 0;
     let token = 0;
     let cancelled = false;
     let analyzedSrc = "";
     let envelope: Envelope | null = null;
-    const paint = (v: number) => {
-      for (const el of barsRef.current ?? []) {
-        if (el) el.style.transform = `scaleY(${v})`;
-      }
-    };
     const analyze = (src: string) => {
       if (src === analyzedSrc) return;
       analyzedSrc = src;
@@ -61,7 +57,7 @@ export function useAudioSpectrum(
         if (cancelled || mine !== token) return;
         envelope = result;
         setEnabled(result !== null);
-        if (!result) paint(FLOOR);
+        if (!result) painter.current?.(silence);
       }, 0);
     };
     const tick = (now: number) => {
@@ -71,27 +67,24 @@ export function useAudioSpectrum(
       const src = audio.src;
       if (src !== analyzedSrc) analyze(src);
       if (phase !== "playing" || document.hidden || !envelope || src !== analyzedSrc) {
-        paint(FLOOR);
+        painter.current?.(silence);
         return;
       }
       const levels = levelsAtTime(envelope, audio.currentTime);
-      if (!levels) { paint(FLOOR); return; }
-      for (let i = 0; i < SPECTRUM_BARS; i++) {
-        const el = barsRef.current?.[i];
-        if (el) el.style.transform = `scaleY(${levels[i] ?? FLOOR})`;
-      }
+      if (!levels) { painter.current?.(silence); return; }
+      painter.current?.(levels);
     };
     raf = requestAnimationFrame(tick);
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
-      paint(FLOOR);
+      painter.current?.(silence);
     };
-  }, [audio, phase, barsRef]);
+  }, [audio, phase, painter, active]);
 
   // 系统 TTS：没有 <audio>，消费原生 onAudioAvailable 推送的 PCM 实时分片
   useEffect(() => {
-    if (audio) return;
+    if (!active || audio) return;
     setEnabled(false);
     let raf = 0;
     let nextFrameAt = 0;
@@ -101,17 +94,7 @@ export function useAudioSpectrum(
     const residuals = new Map<string, Float32Array>();
     let activeId = "";
     let activeQueue: Float32Array[] | null = null;
-    const paintFloor = () => {
-      for (const el of barsRef.current ?? []) {
-        if (el) el.style.transform = `scaleY(${FLOOR})`;
-      }
-    };
-    const paintLevels = (levels: Float32Array) => {
-      for (let i = 0; i < SPECTRUM_BARS; i++) {
-        const el = barsRef.current?.[i];
-        if (el) el.style.transform = `scaleY(${levels[i] ?? FLOOR})`;
-      }
-    };
+    const paintFloor = () => painter.current?.(silence);
     const reset = () => {
       queues.clear();
       residuals.clear();
@@ -164,7 +147,8 @@ export function useAudioSpectrum(
       if (!nextFrameAt) nextFrameAt = now;
       let painted = 0;
       while (activeQueue.length > 0 && now >= nextFrameAt && painted < 3) {
-        paintLevels(activeQueue.shift()!);
+        const frame = activeQueue.shift()!;
+        painter.current?.(frame);
         nextFrameAt += 1000 / SYSTEM_TTS_FPS;
         painted++;
       }
@@ -175,7 +159,7 @@ export function useAudioSpectrum(
       document.removeEventListener("visibilitychange", onVisibility);
       cancelAnimationFrame(raf);
     };
-  }, [audio, barsRef]);
+  }, [audio, painter, active]);
 
-  return enabled;
+  return active && enabled;
 }

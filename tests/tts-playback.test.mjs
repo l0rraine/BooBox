@@ -44,5 +44,17 @@ for (const provider of ["system","mimo","hojo40"]) {
     saveReadings([]);
     await new Promise(setImmediate);
     assert.equal(spoken.length,4);
+
+    const indices = [];
+    player.onIndex = (_, index) => indices.push(index);
+    player.start([{text:"甲",para:0},{text:"乙",para:1}], 1, true);
+    await new Promise(setImmediate);
+    assert.equal(player.state, "paused");
+    assert.equal(spoken.length, 4);
+    player.resume();
+    await new Promise(setImmediate);
+    assert.deepEqual(spoken.slice(4), ["乙"]);
+    assert.equal(indices.at(-1), 1);
+    player.stop();
   });
 }

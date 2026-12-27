@@ -288,6 +288,7 @@ impl EngineMode {
 }
 
 fn default_format() -> String { "boobox/v1".into() }
+fn default_wave_style() -> String { "wave".into() }
 fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -632,6 +633,8 @@ pub struct AppSettings {
     /// 朗读时是否跟随高亮当前段落
     #[serde(default = "default_true")]
     pub tts_highlight: bool,
+    #[serde(default = "default_wave_style")]
+    pub tts_wave_style: String,
     /// 每个本地模型各自的采样参数（键 = 模型 id，缺省用官方默认）
     #[serde(default)]
     pub tts_model_params: std::collections::BTreeMap<String, TtsModelParams>,
@@ -782,6 +785,7 @@ impl Default for AppSettings {
             tts_mimo_key: String::new(),
             tts_style: String::new(),
             tts_highlight: true,
+            tts_wave_style: default_wave_style(),
             tts_model_params: Default::default(),
 
             shelf_groups: Vec::new(),
