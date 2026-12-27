@@ -1992,9 +1992,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           ttsPhase={ttsPhase}
           audioElement={playerRef.current?.audioElement ?? null}
           engineLabel={settings.ttsProvider === "hojo40"
-            ? "Hojo 40M 本地"
+            ? "Hojo 40M"
             : settings.ttsProvider === "hojo80"
-              ? "Hojo 80M 本地"
+              ? "Hojo 80M"
               : settings.ttsProvider === "mimo"
                 ? "MiMo 在线"
                 : settings.ttsProvider === "system"

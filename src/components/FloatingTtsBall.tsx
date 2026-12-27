@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
@@ -6,8 +6,8 @@ import { BookCover } from "./BookCover";
 import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
-  BALL_MARGIN, BALL_SIZE,
-  ballSide, clamp, clampBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
+  BALL_MARGIN, BALL_SIZE, COVER_RING_OUTSET, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
+  ballSide, clamp, clampBallPosition, expandedBallWidth, expandedControlsWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
   type BallPosition, type ToolbarViewport,
 } from "@/lib/readerToolbar";
 import { cn } from "@/lib/utils";
@@ -21,9 +21,9 @@ type DragSession = {
   moved: boolean;
 };
 
-/** 完整形态高度固定；宽度由 expandedBallWidth 按按钮组与注释文字中较宽者计算。 */
+/** 完整形态固定尺寸；右侧封面槽中的环外白边不计入右块宽度，按钮与注释共用以进度环外缘为界的左块。 */
 const FULL_HEIGHT = 72;
-/** 注释与隐藏测量副本共用同一套字形、字号与段间距，避免测量值和实际排版漂移。 */
+/** 注释字形、字号与段间距：仍在控制区底部整块居中，保持低优先级。 */
 const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-[9px] leading-[11px]";
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
@@ -58,35 +58,13 @@ export function FloatingTtsBall({
   const [pos, setPos] = useState<BallPosition | null>(null);
   const [drag, setDrag] = useState<BallPosition | null>(null);
   const [busySec, setBusySec] = useState(0);
-  const [labelNaturalWidth, setLabelNaturalWidth] = useState(0);
-  const [widthTransitionReady, setWidthTransitionReady] = useState(false);
   const dragRef = useRef<DragSession | null>(null);
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
   const prevPhase = useRef(ttsPhase);
   const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
-  const labelMeasureRef = useRef<HTMLSpanElement | null>(null);
   const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
-
-  // 引擎名/倍速的自然宽度决定展开态是否比按钮组更宽；字体晚到或切换引擎时同步重测。
-  useLayoutEffect(() => {
-    const el = labelMeasureRef.current;
-    if (!el) return;
-    const update = () => {
-      const next = el.getBoundingClientRect().width;
-      setLabelNaturalWidth(current => Math.abs(current - next) < 0.01 ? current : next);
-    };
-    update();
-    // 首帧测量结果必须在绘制前直接落成最终宽度；下一帧才启用宽度过渡，避免先按按钮下限画出再慢慢变宽。
-    const raf = window.requestAnimationFrame(() => setWidthTransitionReady(true));
-    const observer = new ResizeObserver(update);
-    observer.observe(el);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      observer.disconnect();
-    };
-  }, [hidden, engineLabel, speedLabel]);
 
   const viewport = (): ToolbarViewport => {
     let bottomInset = 26;
@@ -114,7 +92,8 @@ export function FloatingTtsBall({
   const showFull = mode === "full" && !drag;
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
-  const fullWidth = expandedBallWidth(labelNaturalWidth, vp.width);
+  const fullWidth = expandedBallWidth(vp.width);
+  const controlsWidth = expandedControlsWidth(fullWidth);
   const fullLeft = clamp(
     isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left,
     BALL_MARGIN, vp.width - fullWidth - BALL_MARGIN,
@@ -128,11 +107,7 @@ export function FloatingTtsBall({
     : showFull
       ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
-  const boxTransition = drag
-    ? "none"
-    : widthTransitionReady
-      ? "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"
-      : "left 180ms ease, top 180ms ease, height 180ms ease";
+  const boxTransition = drag ? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease";
 
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -274,7 +249,7 @@ export function FloatingTtsBall({
 
   const toggleLabel = ttsPhase === "paused" || ttsPhase === "idle" ? "继续朗读" : "暂停朗读";
   const ringPct = Math.max(0, Math.min(100, chapterPct));
-  const miniR = 26;
+  const miniR = TTS_RING_RADIUS;
   const miniC = 2 * Math.PI * miniR;
   const headAngle = (ringPct / 100) * 2 * Math.PI;
   const headX = 36 + miniR * Math.cos(headAngle);
@@ -289,7 +264,7 @@ export function FloatingTtsBall({
 
   if (hidden) return createPortal(null, document.body);
 
-  return createPortal(<><div
+  return createPortal(<div
     role={showFull ? "region" : "button"}
     tabIndex={showFull ? -1 : 0}
     aria-label={showFull ? `朗读控制 · ${bookName}` : `${toggleLabel} · ${bookName}`}
@@ -340,17 +315,20 @@ export function FloatingTtsBall({
       {/* 封面外圈章节进度弧（不被 overflow-hidden 裁切） */}
       <svg aria-hidden="true" viewBox="0 0 72 72"
         className="pointer-events-none absolute -inset-[11px] h-[72px] w-[72px] -rotate-90">
-        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth="2.5" />
-        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth="2.5"
+        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-line-2)" strokeWidth={TTS_RING_STROKE_WIDTH} />
+        <circle cx="36" cy="36" r={miniR} fill="none" stroke="var(--ux-accent)" strokeWidth={TTS_RING_STROKE_WIDTH}
           strokeLinecap="round" strokeDasharray={miniC} strokeDashoffset={miniC * (1 - ringPct / 100)} />
         {ringPct > 0 && ringPct < 100 && <circle cx={headX} cy={headY} r="2" fill="var(--ux-accent)" />}
       </svg>
     </div>
-    {/* 完整形态控件：设置与红色退出在上，引擎倍速作为下方小字注释 */}
+    {/* 左控制块：上排设置/停止整体靠下与播放按钮同高；下排注释在整个左块底部居中。
+        宽 122.75px 的左块覆盖到进度环最左外缘，右边的封面槽白边不算进右侧宽度。 */}
     <div className={cn(
-      "flex h-[72px] min-w-0 flex-1 flex-col items-center justify-start pt-[18px] transition-opacity duration-150",
+      "relative flex h-[72px] shrink-0 flex-col items-center pt-[18px] transition-opacity duration-150",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
-    )} aria-hidden={!showFull} inert={!showFull}>
+    )}
+      style={{ width: controlsWidth, transform: `translateX(${isRight ? COVER_RING_OUTSET : -COVER_RING_OUTSET}px)` }}
+      aria-hidden={!showFull} inert={!showFull}>
       <div className={cn("flex w-full items-center justify-center gap-1.5", isRight && "flex-row-reverse")}>
         <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
           className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
@@ -364,25 +342,15 @@ export function FloatingTtsBall({
       <p
         title={`${engineLabel} · ${speedLabel}`}
         className={cn(
-          "mt-1 w-full min-w-0 overflow-hidden text-[var(--ux-ink-3)]",
+          "absolute inset-x-0 bottom-2 min-w-0 overflow-hidden px-3 text-[var(--ux-ink-3)]",
           LABEL_TEXT_CLASS,
-          // 注释位于胶囊底部，两端已收进半圆：左右各留 22px，既避开外侧圆角，也让文字
-          // 与上方居中的按钮组共用同一条中轴；空间不够时只省略引擎名，倍速不收缩。
-          "justify-center px-[22px]",
+          // 注释以整块左区为轴居中（不是以设置按钮为轴）；极窄时只省略引擎名，倍速不收缩。
+          "justify-center",
         )}
       >
         <span className="min-w-0 truncate">{engineLabel}</span>
         <span className="shrink-0 tabular-nums">· {speedLabel}</span>
       </p>
     </div>
-  </div>
-    <span
-      ref={labelMeasureRef}
-      aria-hidden="true"
-      className={cn("pointer-events-none fixed -left-[9999px] top-0 w-max opacity-0", LABEL_TEXT_CLASS)}
-    >
-      <span>{engineLabel}</span>
-      <span className="tabular-nums">· {speedLabel}</span>
-    </span>
-  </>, document.body);
+  </div>, document.body);
 }

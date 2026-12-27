@@ -14,11 +14,22 @@ export const BALL_MARGIN = 10;
 export const BALL_SNAP_RANGE = 48;
 export const BALL_KEY = "reader.tts.ball.v1";
 
-/** 展开态图标行最小宽度：两个 36px 按钮 + 6px 间距 + 两侧各 8px 呼吸空间。 */
-const EXPANDED_ACTIONS_MIN_WIDTH = 36 * 2 + 6 + 8 * 2;
-/** 注释行左右对称留白：每侧 22px，外侧避开底部圆角，两侧相等才能和按钮组共用中轴。 */
-const EXPANDED_LABEL_INSET = 22 + 22;
+/** 进度环的真实几何；展开态计算右侧占位时，只用环的外径，不含封面槽里的白边。 */
+export const TTS_RING_RADIUS = 26;
+export const TTS_RING_STROKE_WIDTH = 2.5;
+export const TTS_RING_OUTER_DIAMETER = TTS_RING_RADIUS * 2 + TTS_RING_STROKE_WIDTH;
+/** 72px 封面槽内进度环外侧的透明留白（每侧 8.75px），不计入右侧可见宽度。 */
+export const COVER_RING_OUTSET = (BALL_SIZE - TTS_RING_OUTER_DIAMETER) / 2;
 const EXPANDED_BORDER_WIDTH = 2;
+
+/** 展开态固定宽：封面槽 72 + 左控制块 114 + 两侧边框 2；不再随引擎文案伸缩。 */
+export const EXPANDED_BALL_WIDTH = 188;
+export const EXPANDED_ACTION_SIZE = 36;
+export const EXPANDED_ACTION_GAP = 6;
+/** 左控制块一直排到进度环最左外缘：188 − 2 − 72 + 8.75 = 122.75px。 */
+export const EXPANDED_CONTROLS_WIDTH = EXPANDED_BALL_WIDTH - EXPANDED_BORDER_WIDTH - BALL_SIZE + COVER_RING_OUTSET;
+/** 两颗按钮居中后，最左点击区距左缘的距离： (122.75 − 78) / 2 = 22.375px。 */
+export const EXPANDED_ACTION_INSET = (EXPANDED_CONTROLS_WIDTH - (EXPANDED_ACTION_SIZE * 2 + EXPANDED_ACTION_GAP)) / 2;
 
 export type ToolbarViewport = {
   width: number;
@@ -68,18 +79,18 @@ export function snapBallToEdge(
 }
 
 /**
- * 展开态宽度按内容取较宽者：图标按钮组与「引擎名 · 倍速」整行分别算最小需求，
- * 加上封面占位与边框；不写死面板宽度，窄视口仍钳制在左右安全边距内。
- * @param labelWidth 注释两段文字按自然宽度排版时的总宽（含段间距，不含行内边距）。
+ * 展开态固定 188px：按钮与注释共用同一块左区，不因文字长度改变按钮位置；
+ * 仅极窄视口仍钳制在左右安全边距内。
  */
-export function expandedBallWidth(labelWidth: number, viewportWidth: number): number {
-  const naturalLabel = Number.isFinite(labelWidth) ? Math.max(0, labelWidth) : 0;
-  const controlsWidth = Math.max(
-    EXPANDED_ACTIONS_MIN_WIDTH,
-    Math.ceil(naturalLabel + EXPANDED_LABEL_INSET),
-  );
-  const desired = BALL_SIZE + EXPANDED_BORDER_WIDTH + controlsWidth;
-  return Math.max(0, Math.min(desired, Math.floor(viewportWidth - BALL_MARGIN * 2)));
+export function expandedBallWidth(viewportWidth: number): number {
+  const safeViewport = Number.isFinite(viewportWidth) ? viewportWidth : 0;
+  return Math.max(0, Math.min(EXPANDED_BALL_WIDTH, Math.floor(safeViewport - BALL_MARGIN * 2)));
+}
+
+/** 左控制块的实际可用宽（含覆盖到封面槽左侧透明留白的那一段），随窄屏钳制同步收缩。 */
+export function expandedControlsWidth(ballWidth: number): number {
+  const safeWidth = Number.isFinite(ballWidth) ? ballWidth : 0;
+  return Math.max(0, safeWidth - EXPANDED_BORDER_WIDTH - BALL_SIZE + COVER_RING_OUTSET);
 }
 
 /** 缺省位置：贴右边缘、底部安全区上方（桌面同样右下角）。 */

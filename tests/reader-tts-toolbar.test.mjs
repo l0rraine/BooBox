@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE,
-  ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
+  BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE, COVER_RING_OUTSET,
+  EXPANDED_ACTION_GAP, EXPANDED_ACTION_INSET, EXPANDED_ACTION_SIZE, EXPANDED_BALL_WIDTH, EXPANDED_CONTROLS_WIDTH,
+  TTS_RING_OUTER_DIAMETER, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
+  ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, expandedControlsWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
 import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
 
@@ -89,21 +91,42 @@ test("拖动时以迷你球钳制，水平全屏自由", () => {
   });
 });
 
-test("展开宽度由按钮组与注释文字中较宽者决定，窄屏再钳制", () => {
-  // 按钮组下限：两个 36px 按钮 + 6px 间距 + 两侧各 8px = 94；加封面 72 与边框 2 得 168。
-  assert.equal(expandedBallWidth(0, vp.width), 168);
-  assert.equal(expandedBallWidth(-10, vp.width), 168);
-  assert.equal(expandedBallWidth(Number.NaN, vp.width), 168);
-  assert.equal(expandedBallWidth(40, vp.width), 168);
-  // 文字需求量 = ceil(自然宽度 + 左右各 22px 对称留白 44)，超过按钮组才由文字撑宽。
-  assert.equal(expandedBallWidth(70, vp.width), 188); // ceil(114) = 114，加封面 72 与边框 2
-  assert.equal(expandedBallWidth(70.2, vp.width), 189); // ceil(114.2) = 115
-  assert.equal(expandedBallWidth(75.6, vp.width), 194); // MiMo 在线 · 自然：120 + 72 + 2
-  assert.equal(expandedBallWidth(100.8, vp.width), 219); // Hojo 40M 本地 · 1.25×：145 + 72 + 2
-  assert.equal(expandedBallWidth(100.8, 220), 200); // 期望 219，但视口上限 200，需钳制
-  assert.equal(expandedBallWidth(100.8, 180), 160); // 上限 160，窄屏钳制
-  assert.equal(expandedBallWidth(999, 365), 345); // 超长文案也不越出左右安全边距
-  assert.equal(Number.isInteger(expandedBallWidth(75.6, vp.width)), true);
+test("展开态固定 188px，左控制区只延伸到进度环可见外缘", () => {
+  // 右侧占位不算封面槽白边：环半径 26、描边 2.5 → 可见外径 54.5，环外每侧留白 8.75。
+  assert.equal(BALL_SIZE, 72);
+  assert.equal(TTS_RING_RADIUS, 26);
+  assert.equal(TTS_RING_STROKE_WIDTH, 2.5);
+  assert.equal(TTS_RING_OUTER_DIAMETER, 54.5);
+  assert.equal(COVER_RING_OUTSET, 8.75);
+  assert.equal(EXPANDED_BALL_WIDTH, 188);
+  // 左区 = 边框内的剩余空间去掉可见右块（从环最左缘起算），即 186 − 72 + 8.75 = 122.75。
+  assert.equal(EXPANDED_CONTROLS_WIDTH, 122.75);
+  assert.equal(EXPANDED_ACTION_SIZE, 36);
+  assert.equal(EXPANDED_ACTION_GAP, 6);
+  assert.equal(EXPANDED_ACTION_INSET, 22.375);
+  // 两个小按钮以左区中轴 x=61.375 对称：中心 40.375 / 82.375，间距 42。
+  const stopCenter = EXPANDED_ACTION_INSET + EXPANDED_ACTION_SIZE / 2;
+  const settingsCenter = EXPANDED_CONTROLS_WIDTH - EXPANDED_ACTION_INSET - EXPANDED_ACTION_SIZE / 2;
+  assert.equal(stopCenter, 40.375);
+  assert.equal(settingsCenter, 82.375);
+  assert.equal(settingsCenter - stopCenter, 42);
+  assert.equal((stopCenter + settingsCenter) / 2, 61.375);
+  // 设置点击区右缘到进度环最左外缘的间隔，等于左侧两按钮各自的留白。
+  assert.equal(EXPANDED_CONTROLS_WIDTH - settingsCenter - EXPANDED_ACTION_SIZE / 2, 22.375);
+
+  // 宽度不再看文案；正常手机/桌面恒为 188，只有极窄视口才钳到左右各 10px 安全边距。
+  assert.equal(expandedBallWidth(vp.width), 188);
+  assert.equal(expandedBallWidth(220), 188);
+  assert.equal(expandedBallWidth(208), 188);
+  assert.equal(expandedBallWidth(207), 187);
+  assert.equal(expandedBallWidth(180), 160);
+  assert.equal(expandedBallWidth(0), 0);
+  assert.equal(expandedBallWidth(-10), 0);
+  assert.equal(expandedBallWidth(Number.NaN), 0);
+  assert.equal(expandedControlsWidth(188), 122.75);
+  assert.equal(expandedControlsWidth(160), 94.75);
+  assert.equal(expandedControlsWidth(0), 0);
+  assert.equal(expandedControlsWidth(Number.NaN), 0);
 });
 
 test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与进度环", () => {
@@ -111,11 +134,14 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态高 72；宽度由按钮组和注释文字自然宽度中较宽者计算，不再写死。
+  // 完整形态固定 188×72；按钮位置不随引擎文字变化。
   assert.doesNotMatch(ball, /const FULL_WIDTH =/);
   assert.match(ball, /const FULL_HEIGHT = 72;/);
-  assert.match(ball, /const fullWidth = expandedBallWidth\(labelNaturalWidth, vp\.width\);/);
-  assert.match(ball, /flex h-\[72px\] min-w-0 flex-1 flex-col items-center justify-start pt-\[18px\] transition-opacity/);
+  assert.match(ball, /const fullWidth = expandedBallWidth\(vp\.width\);/);
+  assert.match(ball, /const controlsWidth = expandedControlsWidth\(fullWidth\);/);
+  // 左控制块保持 72px 高，上排从 18px 起排（按钮中心 y=36，与播放圆钮同高）；使用固定宽度，禁止再被 flex 压缩。
+  assert.match(ball, /"relative flex h-\[72px\] shrink-0 flex-col items-center pt-\[18px\] transition-opacity duration-150",/);
+  assert.equal(ball.includes('style={{ width: controlsWidth, transform: `translateX(${isRight ? COVER_RING_OUTSET : -COVER_RING_OUTSET}px)` }}'), true);
   // 外层容器和居中的图标行都随贴边方向镜像。
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
   // 图标行在内容列里居中；右锚定只镜像图标顺序，不再贴封面留出外侧大片空白。
@@ -127,18 +153,16 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /originLeft: showFull && isRight \? box\.left \+ box\.width - BALL_SIZE : box\.left,/);
   assert.match(ball, /originTop: box\.top,/);
   assert.doesNotMatch(ball, /originLeft: effectivePos\.left|originTop: effectivePos\.top/);
-  // 首次测量直接落成最终宽度，下一帧才开启宽度过渡；之后的引擎切换/展开缩回仍连续形变。
-  assert.match(ball, /const boxTransition = drag\s*\? "none"\s*: widthTransitionReady\s*\? "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"\s*: "left 180ms ease, top 180ms ease, height 180ms ease";/);
+  // 固定宽后无需测量/宽度门控；mini↔full 仍连续形变，拖动时直接跟手。
+  assert.match(ball, /const boxTransition = drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease";/);
   assert.match(ball, /transition: boxTransition,/);
-  assert.match(ball, /requestAnimationFrame\(\(\) => setWidthTransitionReady\(true\)\)/);
+  assert.doesNotMatch(ball, /labelNaturalWidth|widthTransitionReady|labelMeasureRef|useLayoutEffect|ResizeObserver|getBoundingClientRect|requestAnimationFrame/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
   // resize 时即使还没拖动过也要读入实际位置，再按同一磁吸规则更新。
   assert.match(ball, /setPos\(current => snapBallToEdge\(\s*current \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),\s*vp, BALL_SIZE, BALL_SIZE,\s*\)\);/);
-  // 注释的自然宽度用隐藏副本实测，字体晚到或引擎/倍速变化时由 ResizeObserver 同步重测。
-  assert.match(ball, /useLayoutEffect\(\(\) => \{[\s\S]*getBoundingClientRect\(\)\.width[\s\S]*new ResizeObserver\(update\)[\s\S]*observer\.observe\(el\)/);
+  // 引擎与倍速只用于显示，不再参与任何宽度计算或隐藏副本测量。
   assert.match(ball, /const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-\[9px\] leading-\[11px\]";/);
-  assert.match(ball, /ref=\{labelMeasureRef\}[\s\S]{0,240}LABEL_TEXT_CLASS/);
-  assert.match(ball, /<span>\{engineLabel\}<\/span>\s*<span className="tabular-nums">· \{speedLabel\}<\/span>/);
+  assert.doesNotMatch(ball, /-left-\[9999px\]|w-max opacity-0/);
   assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
   assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
@@ -185,12 +209,10 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /<Settings2 className="h-\[18px\] w-\[18px\]" \/>/);
   assert.doesNotMatch(ball, /LongSettingsIcon|SlidersHorizontal|preserveAspectRatio="none"/);
   assert.match(ball, /flex w-full items-center justify-center gap-1\.5[\s\S]{0,120}flex-row-reverse[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
-  // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3），贴近封面一侧对齐；
-  // Hojo 的「本地」加 1.25× 较长，整行共用 truncate 会把倍速一起裁掉。
-  // 引擎名可省略，倍速始终完整；宽度按实测自然宽度撑开 + 外侧 22px 圆角留白，完整文案正常都能放下。
-  assert.match(ball, /"mt-1 w-full min-w-0 overflow-hidden text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
-  // 注释与按钮组共用同一条中轴：左右各留 22px 后居中，不再按左右锚定分开对齐。
-  assert.match(ball, /"justify-center px-\[22px\]"/);
+  // 引擎与倍速作为低优先级注释（9px、ink-3）放在左控制区底部，以整块左区为轴居中，不再挂在设置按钮列下。
+  assert.match(ball, /"absolute inset-x-0 bottom-2 min-w-0 overflow-hidden px-3 text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
+  assert.match(ball, /"justify-center",/);
+  assert.doesNotMatch(ball, /"mt-1 w-full|justify-center px-\[22px\]|justify-end pl-\[22px\]/);
   assert.doesNotMatch(ball, /justify-end pl-\[22px\]|justify-start pl-0\.5 pr-\[22px\]/);
   assert.match(ball, /<span className="min-w-0 truncate">\{engineLabel\}<\/span>/);
   assert.match(ball, /<span className="shrink-0 tabular-nums">· \{speedLabel\}<\/span>/);
@@ -211,6 +233,9 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
 
   const reader = read("src/pages/Reader.tsx");
   assert.equal((reader.match(/<FloatingTtsBall/g) ?? []).length, 1);
+  // 悬浮球固定左控制区较窄：Hojo 只显示模型简称，倍速仍完整；完整名称留在设置页。
+  assert.match(reader, /settings\.ttsProvider === "hojo40"\s*\? "Hojo 40M"\s*: settings\.ttsProvider === "hojo80"\s*\? "Hojo 80M"/);
+  assert.doesNotMatch(reader, /"Hojo 40M 本地"|"Hojo 80M 本地"/);
   assert.match(reader, /audioElement=\{playerRef\.current\?\.audioElement \?\? null\}/);
   assert.doesNotMatch(reader, /onBackToReader/);
   assert.match(reader, /setTtsOn\(true\);[\s\S]{0,120}setBarsVisible\(false\);\s*setMoreOpen\(false\);/);
