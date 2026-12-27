@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  BALL_KEY, BALL_MARGIN, BALL_SIZE,
+  BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE,
   ballSide, clampBallPosition, defaultBallPosition, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
 import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
@@ -20,7 +20,7 @@ globalThis.localStorage = {
 
 const vp = { width: 365, height: 800, topMargin: 28, bottomInset: 92 };
 
-test("悬浮球默认贴右边缘，位置记忆并吸附到最近边缘", () => {
+test("悬浮球默认贴右边缘，位置记忆保留自由区原位", () => {
   entries.clear();
   const def = defaultBallPosition(vp, BALL_SIZE, BALL_SIZE);
   assert.equal(def.left, 365 - BALL_SIZE - BALL_MARGIN);
@@ -32,15 +32,48 @@ test("悬浮球默认贴右边缘，位置记忆并吸附到最近边缘", () =>
   assert.deepEqual(loadBallPosition(vp, BALL_SIZE, BALL_SIZE), saved);
   assert.equal(ballSide(saved, vp), "right"); // 贴左 → 向右扩展
 
+  // 250 离右侧停靠位 33px，仍在磁吸区内，重新加载时贴右。
   entries.set(BALL_KEY, JSON.stringify({ left: 250, top: 180 }));
   assert.deepEqual(loadBallPosition(vp, BALL_SIZE, BALL_SIZE), {
     left: 365 - BALL_SIZE - BALL_MARGIN,
     top: 180,
   });
+  // 150 远离两侧停靠位，保存再读出必须原地不动。
+  const interior = { left: 150, top: 180 };
+  saveBallPosition(interior);
+  assert.deepEqual(loadBallPosition(vp, BALL_SIZE, BALL_SIZE), interior);
   assert.deepEqual(snapBallToEdge({ left: 40, top: 999 }, vp, BALL_SIZE, BALL_SIZE), {
     left: BALL_MARGIN,
     top: 800 - BALL_SIZE - BALL_MARGIN,
   });
+});
+
+test("只在距左右停靠位 48px 内磁吸，中间自由区松手原地停留", () => {
+  assert.equal(BALL_SNAP_RANGE, 48);
+  const leftRest = BALL_MARGIN;
+  const rightRest = vp.width - BALL_SIZE - BALL_MARGIN; // 365 宽时为 283
+  const snap = (left, top = 200) => snapBallToEdge({ left, top }, vp, BALL_SIZE, BALL_SIZE);
+
+  assert.equal(snap(leftRest + BALL_SNAP_RANGE - 1).left, leftRest);
+  assert.equal(snap(leftRest + BALL_SNAP_RANGE).left, leftRest); // 边界值包含在磁吸区内
+  assert.equal(snap(leftRest + BALL_SNAP_RANGE + 1).left, leftRest + BALL_SNAP_RANGE + 1); // 59 留在原地
+  assert.deepEqual(snap(150, 123), { left: 150, top: 123 });
+  assert.equal(snap(rightRest - BALL_SNAP_RANGE - 1).left, rightRest - BALL_SNAP_RANGE - 1); // 234 留在原地
+  assert.equal(snap(rightRest - BALL_SNAP_RANGE).left, rightRest); // 235 吸右
+  assert.equal(snap(rightRest).left, rightRest);
+
+  // 拖出视口先钳制，再根据钳制后的位置决定是否吸附；纵向照旧钳制、不参与横向磁吸。
+  assert.deepEqual(snap(-40, 999), { left: leftRest, top: 800 - BALL_SIZE - BALL_MARGIN });
+  assert.deepEqual(snap(999, 120), { left: rightRest, top: 120 });
+});
+
+test("极窄视口磁吸区重叠时选更近的停靠位", () => {
+  const narrow = { width: 150, height: 400, topMargin: 10 }; // 停靠位：10 与 68
+  const snapLeft = left => snapBallToEdge({ left, top: 100 }, narrow, BALL_SIZE, BALL_SIZE).left;
+  assert.equal(snapLeft(30), 10); // 距左 20、距右 38
+  assert.equal(snapLeft(40), 68); // 距左 30、距右 28
+  assert.equal(snapLeft(39), 10); // 都距 29，等距取左
+  assert.equal(snapLeft(50), 68); // 距左 40、距右 18
 });
 
 test("拖动时以迷你球钳制，水平全屏自由", () => {
@@ -67,9 +100,17 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /flex h-\[72px\] min-w-0 flex-1 flex-col items-center justify-start pt-\[18px\] transition-opacity/);
   assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 1);
   assert.match(ball, /isRight \? "flex-row-reverse pr-0\.5" : "pl-0\.5"/);
-  assert.match(ball, /const fullLeft = isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left/);
+  // 自由区展开：先取封面锚点方向，再钳制到视口安全区内；窄屏才允许水平平移整个完整面板。
+  assert.match(ball, /const fullLeft = clamp\(\s*isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left,\s*BALL_MARGIN, vp\.width - fullWidth - BALL_MARGIN,\s*\);/);
+  assert.match(ball, /\? \{ left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT \}/);
+  // 起拖取当前实际画出的封面端（完整面板向右展开时封面在右端），不能直接用面板左边或旧锚点。
+  assert.match(ball, /originLeft: showFull && isRight \? box\.left \+ box\.width - BALL_SIZE : box\.left,/);
+  assert.match(ball, /originTop: box\.top,/);
+  assert.doesNotMatch(ball, /originLeft: effectivePos\.left|originTop: effectivePos\.top/);
   assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
+  // resize 时即使还没拖动过也要读入实际位置，再按同一磁吸规则更新。
+  assert.match(ball, /setPos\(current => snapBallToEdge\(\s*current \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),\s*vp, BALL_SIZE, BALL_SIZE,\s*\)\);/);
   assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
   assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
@@ -87,8 +128,10 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /<circle cx="36" cy="36" r=\{miniR\}[\s\S]*strokeDashoffset=\{miniC \* \(1 - ringPct \/ 100\)\}/);
   // 封面放大到 50px 填满进度环内圈（72 - 2×11），去掉多余内描边，由 overflow-hidden 圆形裁切
   assert.match(ball, /className="relative m-\[11px\] h-\[50px\] w-\[50px\] shrink-0"/);
-  assert.match(ball, /className="h-full w-full overflow-hidden rounded-full bg-\[var\(--ux-surface\)\]">\s*<BookCover/);
-  assert.match(ball, /<BookCover cover=\{cover\} name=\{bookName \|\| "阅读"\} showTitleInFallback=\{false\} className="h-full w-full rounded-full" \/>/);
+  // 50px 圆封面自己必须 relative + overflow-hidden：暂停/频谱叠层 absolute inset-0 才不会按外层 72px 框铺成方块。
+  assert.match(ball, /className="relative h-full w-full overflow-hidden rounded-\[25px\] bg-\[var\(--ux-surface\)\]">\s*<BookCover/);
+  assert.match(ball, /<BookCover cover=\{cover\} name=\{bookName \|\| "阅读"\} showTitleInFallback=\{false\} className="h-full w-full rounded-\[25px\]" \/>/);
+  assert.doesNotMatch(ball, /BookCover[^\n]*className="h-full w-full rounded-full"/);
   assert.doesNotMatch(ball, /overflow-hidden rounded-full border border-\[var\(--ux-line\)\] bg-\[var\(--ux-surface\)\]">/);
   assert.match(ball, /className="pointer-events-none absolute -inset-\[11px\] h-\[72px\] w-\[72px\] -rotate-90"/);
   assert.match(read("src/components/BookCover.tsx"), /"h-full w-full object-cover transition-opacity duration-300"/);
@@ -117,7 +160,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3），贴近封面一侧对齐；
   // Hojo 的「本地」加 1.25× 较长，整行共用 truncate 会把倍速一起裁掉。
   // 引擎名可省略，倍速始终完整；204px + 外侧 22px 圆角留白下 Hojo 40M/80M 的完整文案正常都能放下。
-  assert.match(ball, /"mt-1 flex w-full min-w-0 items-center gap-1 whitespace-nowrap text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]"/);
+  assert.match(ball, /"mt-1 flex w-full min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]"/);
   assert.match(ball, /isRight \? "justify-end pl-\[22px\] pr-0\.5" : "justify-start pl-0\.5 pr-\[22px\]"/);
   assert.match(ball, /<span className="min-w-0 truncate">\{engineLabel\}<\/span>/);
   assert.match(ball, /<span className="shrink-0 tabular-nums">· \{speedLabel\}<\/span>/);

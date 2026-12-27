@@ -1,7 +1,8 @@
 /**
  * 朗读悬浮球的位置记忆、边缘吸附与视口钳制。
  *
- * 唯一定位点 = 迷你球左上角；水平方向吸附到左/右边缘，完整形态以迷你球为锚点向左或向右展开。
+ * 唯一定位点 = 迷你球左上角；水平方向只在靠近左/右停靠位时磁吸，其余位置原地停留；
+ * 完整形态按左右哪边空间更充分决定展开方向，并以迷你球为锚点。
  */
 
 export type BallPosition = { left: number; top: number };
@@ -9,6 +10,8 @@ export type BallSide = "left" | "right";
 
 export const BALL_SIZE = 72;
 export const BALL_MARGIN = 10;
+/** 松手位置距左/右停靠位不超过该值（CSS px）才吸附，其余区域保持自由。 */
+export const BALL_SNAP_RANGE = 48;
 export const BALL_KEY = "reader.tts.ball.v1";
 
 export type ToolbarViewport = {
@@ -36,7 +39,7 @@ export function ballSide(pos: BallPosition, vp: ToolbarViewport): BallSide {
   return pos.left + BALL_SIZE / 2 >= vp.width / 2 ? "left" : "right";
 }
 
-/** 松手后把迷你球吸附到最近的左/右边缘，垂直位置保持自由。 */
+/** 松手后只吸附到磁吸范围内的左/右停靠位；自由区保留钳制后的原位，垂直位置始终自由。 */
 export function snapBallToEdge(
   pos: BallPosition,
   vp: ToolbarViewport,
@@ -46,11 +49,16 @@ export function snapBallToEdge(
   const clamped = clampBallPosition(pos, vp, barWidth, barHeight);
   const leftEdge = BALL_MARGIN;
   const rightEdge = vp.width - barWidth - BALL_MARGIN;
-  const center = clamped.left + barWidth / 2;
-  return {
-    left: center >= vp.width / 2 ? rightEdge : leftEdge,
-    top: clamped.top,
-  };
+  const leftDistance = clamped.left - leftEdge;
+  const rightDistance = rightEdge - clamped.left;
+  // 磁吸区在极窄视口可能重叠：选更近的停靠位，等距取左。
+  if (leftDistance <= BALL_SNAP_RANGE && leftDistance <= rightDistance) {
+    return { left: leftEdge, top: clamped.top };
+  }
+  if (rightDistance <= BALL_SNAP_RANGE) {
+    return { left: rightEdge, top: clamped.top };
+  }
+  return clamped;
 }
 
 /** 缺省位置：贴右边缘、底部安全区上方（桌面同样右下角）。 */

@@ -130,11 +130,13 @@ openFull(autoCollapse: boolean); // 清除定时器 + mode = "full"
 
 ## 4. 位置、吸附与形变
 
-- 尺寸常量：`BALL_SIZE = 72`、`BALL_MARGIN = 10`、`FULL_WIDTH = 204`、`FULL_HEIGHT = 72`。
+- 尺寸常量：`BALL_SIZE = 72`、`BALL_MARGIN = 10`、`FULL_WIDTH = 204`、`FULL_HEIGHT = 72`、`BALL_SNAP_RANGE = 48`（磁吸范围，CSS px，只需调这一个常量）。
 - 位置存 `{ left, top }`（迷你球左上角，视口 CSS 像素）到 `localStorage["reader.tts.ball.v1"]`。
 - 读取/保存时按当前视口与安全区钳制：顶部取 `max(10, statusBarHeightCss() + 8)`；非阅读页底部避让由 `hostPathname` 计算（详情页 96，隐藏底栏页 24，带底栏页 92）；桌面/大屏同用视口宽度钳制。
-- **边缘吸附**：松手时 `snapBallToEdge()` 把球吸到最近左/右边缘，垂直位置自由保留。
+- **边缘磁吸**：先按安全区钳制；松手位置距左停靠位 `BALL_MARGIN` 或右停靠位 `vp.width - barWidth - BALL_MARGIN` 不超过 `BALL_SNAP_RANGE`（48px）时才吸附，其余区域原地停留，垂直位置始终自由。极窄屏两区重叠时吸到更近的停靠位，等距取左。365px 宽时停靠位为 10/283：松手 ≤58 吸左、≥235 吸右，59–234 保留原位。
+- **位置恢复**：读取已保存位置、resize 复用同一条件吸附，所以自由区位置能跨页/重启保留；视口缩小使位置被钳进磁吸区才会贴边。resize 即使还没拖动过也会把实际位置读入 state 再重算。
 - **展开方向**：`ballSide(pos, vp)`——球在右半边时 `side = "left"`（完整形态向左展开，封面留在右端）；在左半边时向右展开。主容器与图标行/文字对齐都会随方向镜像（`flex-row-reverse` 或条件对齐）。
+- **自由区展开**：先按方向算出让封面留在迷你锚点的 `fullLeft`，再钳制到 `[BALL_MARGIN, vp.width - fullWidth - BALL_MARGIN]`。屏幕足够宽时封面不移动；只有窄屏中间确实放不下完整面板时才水平平移刚好够用的距离，缩回仍回到保存的迷你位置。此时开始拖动以**实际画出的封面端**为起点（左锚定取完整面板左边，右锚定取 `left + fullWidth - BALL_SIZE`，迷你态取锚点），避免按下先跳一下。
 - **拖动过程中**：无论当前是 mini 还是 full，都按 72×72 迷你球几何跟手移动（整屏水平自由），不会受完整形态宽度限制；松手后按拖动前 mode 恢复。
 - **形变**：`left/top/width/height` 带 180ms 过渡；拖动中 `transition: none`。mini/full 是同一元素，封面 DOM 在锚点端着不动，其余控件只做 opacity 淡入淡出。
 - 完整形态宽度没有为频谱预留任何宽度；频谱叠层在封面圆内。
@@ -155,7 +157,7 @@ openFull(autoCollapse: boolean); // 清除定时器 + mode = "full"
 ```
 
 - 三个图标垂直中心对齐：封面叠层开始按钮（橙色 32px 圆底）、`Settings2` 标准设置图标、红色 `X`（`--ux-danger`，hover 淡红底）。
-- 设置和退出并排放在注释文字上方；封面容器宽度 72px（50px 圆封面 + 四周 11px 让外圈进度弧可见）。封面放大到 50px 以填满进度环内圈（环内径 49.5px），去掉内描边，通过 `overflow-hidden rounded-full` 圆形裁切与 `BookCover` 的 `object-cover` 居中缩放裁切，图片不会变形。
+- 设置和退出并排放在注释文字上方；封面容器宽度 72px（50px 圆封面 + 四周 11px 让外圈进度弧可见）。封面放大到 50px 以填满进度环内圈（环内径 49.5px），去掉内描边，由 **`relative h-full w-full overflow-hidden rounded-[25px]`** 的 50px 内层圆做定位与裁切，`BookCover` 同样 `rounded-[25px]` 并用 `object-cover` 居中缩放裁切，图片不会变形。内层 `relative` 不能省：暂停/频谱叠层是 `absolute inset-0`，缺了它就会相对外层 72px 框定位，显示成盖住圆角的灰色方块。
 - 注释文字：`text-[9px] leading-[11px] text-[var(--ux-ink-3)]`，引擎名与倍速在设置+退出列下方排成一行，靠封面一侧对齐（左锚定 `justify-start pl-0.5 pr-[22px]`，右锚定 `justify-end pl-[22px] pr-0.5`）。引擎名是 `min-w-0 truncate` 的可收缩片段，`· 倍速` 是 `shrink-0 tabular-nums` 的整体。注释位于胶囊底部，外侧 22px 留白让它避开半圆圆角；正常宽度下文字自然靠封面，由留白高度兜底。空间不足时只省略引擎名，倍速不收缩也不滑到圆角外。
 - 各代宽度调整：345 → 316 → 220 → 188 → 164 → 188 → **204**；164px 时 `Hojo 40M 本地 · 1.25×` 放不进注释区；188px 虽不触发省略，但只给底部半圆留出约 12px，首字母 H 的左下角仍被圆角裁切。最终为 204px，并加外侧 22px 留白，以拆分片段保证倍速始终完整。设置图标尝试过加边框胶囊、拉伸 `SlidersHorizontal`、自绘长条滑块，最终**回到原标准 `Settings2` 图标**（不要再给设置按钮加胶囊边框或拉伸变形）。
 
@@ -362,7 +364,7 @@ export function subscribeSystemTtsAudio(
 2. **完整形态文字被压没**：早期宽度 268px 时，72px 封面 + 频谱 + 三个按钮把文字区挤到约 5px。最终去掉完整形态里的频谱和大播放按钮，宽度收到 164px，文字 9px 作为注释。后来发现 164px 对 Hojo 的长标签仍不够：注释区只剩约 90px，`Hojo 40M 本地 · 1.25×` 在 9px 下连同倍速实际约 101px，会被整句截断。188px 能放下整行，但注释贴近底部，文字起点距胶囊左边只有约 12px，首字母仍会被半圆裁掉。现在为 204px，外侧再留 22px 圆弧安全区，并把引擎名与倍速拆成两个片段，空间不足时倍速不再跟着引擎名一起被截断。
 3. **胶囊边框设置图标丑**：试过透明胶囊加边框、横向拉伸标准 `SlidersHorizontal`、自绘长条滑块，最后回到原有标准 `Settings2`；不要再加边框胶囊或非等比拉伸图标。
 4. **拖拽只上下动**：完整形态按 292px 宽度钳制导致水平范围极小；改为拖动时按 72px 迷你球几何钳制，整屏自由。
-5. **松手跳位置**：早期完整形态展开位置与保存的迷你锚点不一致；现在唯一锚点是迷你球，贴左/贴右吸附，展开/缩回同一容器以锚点形变。
+5. **松手跳位置**：早期完整形态展开位置与保存的迷你锚点不一致；现在唯一锚点是迷你球，展开/缩回同一容器以锚点形变。后续支持停在自由区：只有距停靠位 48px 内才磁吸，窄屏展开被视口钳制时从实际封面端起拖，不能退回「按屏幕中心吸到最近边」或从保存的旧锚点起拖。
 6. **点封面/按钮无响应、返回手势失效**：`pointerdown` 调 `setPointerCapture`/`preventDefault` 会吞 click 和边缘手势；现在只记起点、window 监听、6px 阈值、拖后 300ms 屏蔽 click。
 7. **音量变小**：Web Audio `createMediaElementSource` 接管输出；改为离线 WAV 分析后恢复原生直放（无 GainNode）。
 8. **频谱偶发消失**：`captureStream` 在 Android WebView 间歇性断流；弃用 Web Audio 实时分析后不再存在。
@@ -371,6 +373,7 @@ export function subscribeSystemTtsAudio(
 11. **两处频谱实例抢 barsRef**：曾同时渲染 mini 叠层和隐藏的完整行各一份，隐藏实例覆盖 ref 导致可见柱不动；现在 `spectrum()` 只在封面叠层渲染一份。
 12. **进度环被裁**：原先进度环 SVG 放在封面 `overflow-hidden` 内部且向外扩 5px，被裁掉；已移到封面容器外层，尺寸 72×72。
 13. **切页时两个朗读条并存**：`ReadingSessions` 保活时必须在可见态判断上区分 `visible`；阅读页只渲染一个 `FloatingTtsBall`，非阅读页隐藏态由同一实例呈现。
+14. **切书/暂停后球形封面变方形**：50px 封面内层漏了 `relative`，`absolute inset-0` 的暂停黑罩与频谱暗层改为相对外层 72px 容器铺满，圆角裁不到，实际图片没坏但看起来像封面图片溢出。补上 `relative` 并改用显式 `rounded-[25px]` 后叠层被 50px 圆裁切；注释行同时加 `overflow-hidden`，引擎名/倍速只能在自己的行内省略，不再探出。
 
 ---
 
@@ -394,7 +397,7 @@ node --test tests/*.test.mjs
 - `tests/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
   - 点击球/封面调用 `onToggleSpeak`，无 `onMiniClick/pendingExpand/onBackToReader`；
-  - 拖动按迷你球几何、松手吸附并重启/保持计时；
+  - 拖动按迷你球几何、松手只在距停靠位 48px 内吸附并重启/保持计时；自由区保存原位置，极窄屏重叠选最近边；
   - 频谱只渲染在封面叠层，加载/暂停不显示频谱；`header` 内无占位；
   - 设置图标 `Settings2`、退出红色、完整形态宽度 204；注释外侧留 22px 圆角安全区，引擎名可省略而倍速不可收缩；
   - 频谱源码无 `AudioContext/createMediaElementSource/captureStream/createGain/createAnalyser/destination`；

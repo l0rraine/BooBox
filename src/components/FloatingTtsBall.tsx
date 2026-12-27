@@ -86,6 +86,26 @@ export function FloatingTtsBall({
 
   const effectivePos = pos ?? loadBallPosition(viewport(), BALL_SIZE, BALL_SIZE);
 
+  // 停在自由区时完整形态也要留在视口内：优先从空间更足的一侧展开，窄屏放不下才水平平移。
+  const vp = viewport();
+  const showFull = mode === "full" && !drag;
+  const side = ballSide(effectivePos, vp);
+  const isRight = side === "left";
+  const fullWidth = Math.min(FULL_WIDTH, vp.width - BALL_MARGIN * 2);
+  const fullLeft = clamp(
+    isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left,
+    BALL_MARGIN, vp.width - fullWidth - BALL_MARGIN,
+  );
+  const fullTop = clamp(
+    effectivePos.top,
+    vp.topMargin, vp.height - FULL_HEIGHT - BALL_MARGIN,
+  );
+  const box = drag
+    ? { left: drag.left, top: drag.top, width: BALL_SIZE, height: BALL_SIZE }
+    : showFull
+      ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
+      : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
+
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = null;
@@ -143,7 +163,11 @@ export function FloatingTtsBall({
   useEffect(() => {
     const onResize = () => {
       const vp = viewport();
-      setPos(current => current ? snapBallToEdge(current, vp, BALL_SIZE, BALL_SIZE) : current);
+      // 初始还没有 state 时也要把实际位置读入，否则自由区位置不会随视口变化重算。
+      setPos(current => snapBallToEdge(
+        current ?? loadBallPosition(vp, BALL_SIZE, BALL_SIZE),
+        vp, BALL_SIZE, BALL_SIZE,
+      ));
     };
     window.addEventListener("resize", onResize);
     window.visualViewport?.addEventListener("resize", onResize);
@@ -155,13 +179,14 @@ export function FloatingTtsBall({
 
   function beginDrag(e: ReactPointerEvent<HTMLElement>) {
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    // 以当前实际画出的封面位置为起点（窄屏展开被钳制时可能偏离保存的迷你锚点）。
     // 不在 pointerdown 抢指针：保证内部按钮 click 与系统返回手势可用
     dragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      originLeft: effectivePos.left,
-      originTop: effectivePos.top,
+      originLeft: showFull && isRight ? box.left + box.width - BALL_SIZE : box.left,
+      originTop: box.top,
       moved: false,
     };
   }
@@ -234,22 +259,6 @@ export function FloatingTtsBall({
     ))}
   </div> : null;
 
-  const vp = viewport();
-  const showFull = mode === "full" && !drag;
-  const side = ballSide(effectivePos, vp);
-  const isRight = side === "left";
-  const fullWidth = Math.min(FULL_WIDTH, vp.width - BALL_MARGIN * 2);
-  const fullLeft = isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left;
-  const fullTop = clamp(
-    effectivePos.top,
-    vp.topMargin, vp.height - FULL_HEIGHT - BALL_MARGIN,
-  );
-  const box = drag
-    ? { left: drag.left, top: drag.top, width: BALL_SIZE, height: BALL_SIZE }
-    : showFull
-      ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
-      : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
-
   if (hidden) return createPortal(null, document.body);
 
   return createPortal(<div
@@ -282,8 +291,9 @@ export function FloatingTtsBall({
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); guardClick(onToggleSpeak)(); }
       } : undefined}
     >
-      <div className="h-full w-full overflow-hidden rounded-full bg-[var(--ux-surface)]">
-        <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-full" />
+      {/* 50px 圆封面自己必须是定位容器：暂停/频谱叠层是 absolute inset-0，少了 relative 会按外层 72px 框铺成方块，盖住圆角。 */}
+      <div className="relative h-full w-full overflow-hidden rounded-[25px] bg-[var(--ux-surface)]">
+        <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-[25px]" />
         {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
           <div className="relative grid h-8 w-8 place-items-center">
             <Loader2 className="absolute inset-0 h-8 w-8 animate-spin text-white/90" strokeWidth={1.5} />
@@ -326,7 +336,7 @@ export function FloatingTtsBall({
       <p
         title={`${engineLabel} · ${speedLabel}`}
         className={cn(
-          "mt-1 flex w-full min-w-0 items-center gap-1 whitespace-nowrap text-[9px] leading-[11px] text-[var(--ux-ink-3)]",
+          "mt-1 flex w-full min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[9px] leading-[11px] text-[var(--ux-ink-3)]",
           // 注释位于胶囊底部，两端已收进半圆。给外侧留 22px，空间不够时只省略引擎名，
           // 不让倍速滑到圆角外被裁掉（正常宽度下注释自然靠封面，padding 不改变位置）。
           isRight ? "justify-end pl-[22px] pr-0.5" : "justify-start pl-0.5 pr-[22px]",
