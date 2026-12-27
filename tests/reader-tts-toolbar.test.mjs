@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE,
-  ballSide, clampBallPosition, defaultBallPosition, loadBallPosition, saveBallPosition, snapBallToEdge,
+  ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
 } from "../src/lib/readerToolbar.ts";
 import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
 
@@ -89,17 +89,37 @@ test("拖动时以迷你球钳制，水平全屏自由", () => {
   });
 });
 
+test("展开宽度由按钮组与注释文字中较宽者决定，窄屏再钳制", () => {
+  // 按钮组下限：两个 36px 按钮 + 6px 间距 + 两侧各 8px = 94；加封面 72 与边框 2 得 168。
+  assert.equal(expandedBallWidth(0, vp.width), 168);
+  assert.equal(expandedBallWidth(-10, vp.width), 168);
+  assert.equal(expandedBallWidth(Number.NaN, vp.width), 168);
+  assert.equal(expandedBallWidth(40, vp.width), 168);
+  // 文字需求量 = ceil(自然宽度 + 段间距/行内边距 24)，超过按钮组才由文字撑宽。
+  assert.equal(expandedBallWidth(70, vp.width), 168); // ceil(94) 仍不高于按钮下限
+  assert.equal(expandedBallWidth(70.2, vp.width), 169); // ceil(94.2) = 95
+  assert.equal(expandedBallWidth(75.6, vp.width), 174); // MiMo 在线 · 自然：100 + 72 + 2
+  assert.equal(expandedBallWidth(100.8, vp.width), 199); // Hojo 40M 本地 · 1.25×：125 + 72 + 2
+  assert.equal(expandedBallWidth(100.8, 220), 199); // 上限 200，不额外撑宽
+  assert.equal(expandedBallWidth(100.8, 180), 160); // 上限 160，窄屏钳制
+  assert.equal(expandedBallWidth(999, 365), 345); // 超长文案也不越出左右安全边距
+  assert.equal(Number.isInteger(expandedBallWidth(75.6, vp.width)), true);
+});
+
 test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与进度环", () => {
   assert.equal(SPECTRUM_BARS, 6);
   const ball = read("src/components/FloatingTtsBall.tsx");
   assert.match(ball, /const showFull = mode === "full" && !drag/);
   assert.match(ball, /const isRight = side === "left"/);
-  // 完整形态：封面/开始、设置、退出三图标一行，下方是注释；宽 204、高 72
-  assert.match(ball, /const FULL_WIDTH = 204;/);
+  // 完整形态高 72；宽度由按钮组和注释文字自然宽度中较宽者计算，不再写死。
+  assert.doesNotMatch(ball, /const FULL_WIDTH =/);
   assert.match(ball, /const FULL_HEIGHT = 72;/);
+  assert.match(ball, /const fullWidth = expandedBallWidth\(labelNaturalWidth, vp\.width\);/);
   assert.match(ball, /flex h-\[72px\] min-w-0 flex-1 flex-col items-center justify-start pt-\[18px\] transition-opacity/);
-  assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 1);
-  assert.match(ball, /isRight \? "flex-row-reverse pr-0\.5" : "pl-0\.5"/);
+  // 外层容器和居中的图标行都随贴边方向镜像。
+  assert.equal((ball.match(/isRight && "flex-row-reverse"/g) ?? []).length, 2);
+  // 图标行在内容列里居中；右锚定只镜像图标顺序，不再贴封面留出外侧大片空白。
+  assert.match(ball, /"flex w-full items-center justify-center gap-1\.5", isRight && "flex-row-reverse"/);
   // 自由区展开：先取封面锚点方向，再钳制到视口安全区内；窄屏才允许水平平移整个完整面板。
   assert.match(ball, /const fullLeft = clamp\(\s*isRight \? effectivePos\.left \+ BALL_SIZE - fullWidth : effectivePos\.left,\s*BALL_MARGIN, vp\.width - fullWidth - BALL_MARGIN,\s*\);/);
   assert.match(ball, /\? \{ left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT \}/);
@@ -107,10 +127,18 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /originLeft: showFull && isRight \? box\.left \+ box\.width - BALL_SIZE : box\.left,/);
   assert.match(ball, /originTop: box\.top,/);
   assert.doesNotMatch(ball, /originLeft: effectivePos\.left|originTop: effectivePos\.top/);
-  assert.match(ball, /transition: drag \? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"/);
+  // 首次测量直接落成最终宽度，下一帧才开启宽度过渡；之后的引擎切换/展开缩回仍连续形变。
+  assert.match(ball, /const boxTransition = drag\s*\? "none"\s*: widthTransitionReady\s*\? "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"\s*: "left 180ms ease, top 180ms ease, height 180ms ease";/);
+  assert.match(ball, /transition: boxTransition,/);
+  assert.match(ball, /requestAnimationFrame\(\(\) => setWidthTransitionReady\(true\)\)/);
   assert.match(ball, /snapBallToEdge\(dragPoint\(e, session\), viewport\(\), BALL_SIZE, BALL_SIZE\)/);
   // resize 时即使还没拖动过也要读入实际位置，再按同一磁吸规则更新。
   assert.match(ball, /setPos\(current => snapBallToEdge\(\s*current \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),\s*vp, BALL_SIZE, BALL_SIZE,\s*\)\);/);
+  // 注释的自然宽度用隐藏副本实测，字体晚到或引擎/倍速变化时由 ResizeObserver 同步重测。
+  assert.match(ball, /useLayoutEffect\(\(\) => \{[\s\S]*getBoundingClientRect\(\)\.width[\s\S]*new ResizeObserver\(update\)[\s\S]*observer\.observe\(el\)/);
+  assert.match(ball, /const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-\[9px\] leading-\[11px\]";/);
+  assert.match(ball, /ref=\{labelMeasureRef\}[\s\S]{0,240}LABEL_TEXT_CLASS/);
+  assert.match(ball, /<span>\{engineLabel\}<\/span>\s*<span className="tabular-nums">· \{speedLabel\}<\/span>/);
   assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
   assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
@@ -152,15 +180,15 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /!showFull && ttsPhase === "paused"/);
   assert.doesNotMatch(ball, /statusTitle|正在朗读|已暂停|正在准备语音/);
   assert.doesNotMatch(ball, /viewBox="0 0 46 46"|ringR|ringOffset/);
-  // 设置换回原标准 Settings2 图标；与红色退出并排、靠封面一侧对齐
+  // 设置换回原标准 Settings2 图标；与红色退出并排在内容列居中，右锚定时镜像顺序。
   assert.match(ball, /import \{ Loader2, Pause, Play, Settings2, X \} from "lucide-react";/);
   assert.match(ball, /<Settings2 className="h-\[18px\] w-\[18px\]" \/>/);
   assert.doesNotMatch(ball, /LongSettingsIcon|SlidersHorizontal|preserveAspectRatio="none"/);
-  assert.match(ball, /flex w-full items-center gap-1\.5[\s\S]{0,120}flex-row-reverse pr-0\.5[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
+  assert.match(ball, /flex w-full items-center justify-center gap-1\.5[\s\S]{0,120}flex-row-reverse[\s\S]{0,900}aria-label="停止朗读"[\s\S]{0,260}text-\[var\(--ux-danger\)\]/);
   // 引擎与倍速在图标行下方作为低优先级注释（9px、ink-3），贴近封面一侧对齐；
   // Hojo 的「本地」加 1.25× 较长，整行共用 truncate 会把倍速一起裁掉。
-  // 引擎名可省略，倍速始终完整；204px + 外侧 22px 圆角留白下 Hojo 40M/80M 的完整文案正常都能放下。
-  assert.match(ball, /"mt-1 flex w-full min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-\[9px\] leading-\[11px\] text-\[var\(--ux-ink-3\)\]"/);
+  // 引擎名可省略，倍速始终完整；宽度按实测自然宽度撑开 + 外侧 22px 圆角留白，完整文案正常都能放下。
+  assert.match(ball, /"mt-1 w-full min-w-0 overflow-hidden text-\[var\(--ux-ink-3\)\]",\s*LABEL_TEXT_CLASS,/);
   assert.match(ball, /isRight \? "justify-end pl-\[22px\] pr-0\.5" : "justify-start pl-0\.5 pr-\[22px\]"/);
   assert.match(ball, /<span className="min-w-0 truncate">\{engineLabel\}<\/span>/);
   assert.match(ball, /<span className="shrink-0 tabular-nums">· \{speedLabel\}<\/span>/);

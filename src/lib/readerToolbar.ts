@@ -14,6 +14,12 @@ export const BALL_MARGIN = 10;
 export const BALL_SNAP_RANGE = 48;
 export const BALL_KEY = "reader.tts.ball.v1";
 
+/** 展开态图标行最小宽度：两个 36px 按钮 + 6px 间距 + 两侧各 8px 呼吸空间。 */
+const EXPANDED_ACTIONS_MIN_WIDTH = 36 * 2 + 6 + 8 * 2;
+/** 注释行水平内边距：外侧 22px 圆角安全区 + 靠封面一侧 2px。 */
+const EXPANDED_LABEL_INSET = 22 + 2;
+const EXPANDED_BORDER_WIDTH = 2;
+
 export type ToolbarViewport = {
   width: number;
   height: number;
@@ -59,6 +65,21 @@ export function snapBallToEdge(
     return { left: rightEdge, top: clamped.top };
   }
   return clamped;
+}
+
+/**
+ * 展开态宽度按内容取较宽者：图标按钮组与「引擎名 · 倍速」整行分别算最小需求，
+ * 加上封面占位与边框；不写死面板宽度，窄视口仍钳制在左右安全边距内。
+ * @param labelWidth 注释两段文字按自然宽度排版时的总宽（含段间距，不含行内边距）。
+ */
+export function expandedBallWidth(labelWidth: number, viewportWidth: number): number {
+  const naturalLabel = Number.isFinite(labelWidth) ? Math.max(0, labelWidth) : 0;
+  const controlsWidth = Math.max(
+    EXPANDED_ACTIONS_MIN_WIDTH,
+    Math.ceil(naturalLabel + EXPANDED_LABEL_INSET),
+  );
+  const desired = BALL_SIZE + EXPANDED_BORDER_WIDTH + controlsWidth;
+  return Math.max(0, Math.min(desired, Math.floor(viewportWidth - BALL_MARGIN * 2)));
 }
 
 /** 缺省位置：贴右边缘、底部安全区上方（桌面同样右下角）。 */

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
@@ -7,7 +7,7 @@ import { useAudioSpectrum, SPECTRUM_BARS } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
   BALL_MARGIN, BALL_SIZE,
-  ballSide, clamp, clampBallPosition, loadBallPosition, saveBallPosition, snapBallToEdge,
+  ballSide, clamp, clampBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
   type BallPosition, type ToolbarViewport,
 } from "@/lib/readerToolbar";
 import { cn } from "@/lib/utils";
@@ -21,9 +21,10 @@ type DragSession = {
   moved: boolean;
 };
 
-/** 完整形态：封面/开始、设置、退出三个图标一行，设置与退出在注释文字上方 */
-const FULL_WIDTH = 204;
+/** 完整形态高度固定；宽度由 expandedBallWidth 按按钮组与注释文字中较宽者计算。 */
 const FULL_HEIGHT = 72;
+/** 注释与隐藏测量副本共用同一套字形、字号与段间距，避免测量值和实际排版漂移。 */
+const LABEL_TEXT_CLASS = "flex items-center gap-1 whitespace-nowrap text-[9px] leading-[11px]";
 /** 完整形态自动缩回 mini 球的时长 */
 const AUTO_COLLAPSE_MS = 3000;
 
@@ -57,13 +58,35 @@ export function FloatingTtsBall({
   const [pos, setPos] = useState<BallPosition | null>(null);
   const [drag, setDrag] = useState<BallPosition | null>(null);
   const [busySec, setBusySec] = useState(0);
+  const [labelNaturalWidth, setLabelNaturalWidth] = useState(0);
+  const [widthTransitionReady, setWidthTransitionReady] = useState(false);
   const dragRef = useRef<DragSession | null>(null);
   const suppressClickUntil = useRef(0);
   const timerRef = useRef<number | null>(null);
   const prevVisible = useRef(visible);
   const prevPhase = useRef(ttsPhase);
   const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
+  const labelMeasureRef = useRef<HTMLSpanElement | null>(null);
   const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, barsRef);
+
+  // 引擎名/倍速的自然宽度决定展开态是否比按钮组更宽；字体晚到或切换引擎时同步重测。
+  useLayoutEffect(() => {
+    const el = labelMeasureRef.current;
+    if (!el) return;
+    const update = () => {
+      const next = el.getBoundingClientRect().width;
+      setLabelNaturalWidth(current => Math.abs(current - next) < 0.01 ? current : next);
+    };
+    update();
+    // 首帧测量结果必须在绘制前直接落成最终宽度；下一帧才启用宽度过渡，避免先按按钮下限画出再慢慢变宽。
+    const raf = window.requestAnimationFrame(() => setWidthTransitionReady(true));
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [hidden, engineLabel, speedLabel]);
 
   const viewport = (): ToolbarViewport => {
     let bottomInset = 26;
@@ -91,7 +114,7 @@ export function FloatingTtsBall({
   const showFull = mode === "full" && !drag;
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
-  const fullWidth = Math.min(FULL_WIDTH, vp.width - BALL_MARGIN * 2);
+  const fullWidth = expandedBallWidth(labelNaturalWidth, vp.width);
   const fullLeft = clamp(
     isRight ? effectivePos.left + BALL_SIZE - fullWidth : effectivePos.left,
     BALL_MARGIN, vp.width - fullWidth - BALL_MARGIN,
@@ -105,6 +128,11 @@ export function FloatingTtsBall({
     : showFull
       ? { left: fullLeft, top: fullTop, width: fullWidth, height: FULL_HEIGHT }
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
+  const boxTransition = drag
+    ? "none"
+    : widthTransitionReady
+      ? "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease"
+      : "left 180ms ease, top 180ms ease, height 180ms ease";
 
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -261,7 +289,7 @@ export function FloatingTtsBall({
 
   if (hidden) return createPortal(null, document.body);
 
-  return createPortal(<div
+  return createPortal(<><div
     role={showFull ? "region" : "button"}
     tabIndex={showFull ? -1 : 0}
     aria-label={showFull ? `朗读控制 · ${bookName}` : `${toggleLabel} · ${bookName}`}
@@ -271,7 +299,7 @@ export function FloatingTtsBall({
     onKeyDown={e => { if (!showFull && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); guardClick(onToggleSpeak)(); } }}
     style={{
       ...box,
-      transition: drag ? "none" : "left 180ms ease, top 180ms ease, width 180ms ease, height 180ms ease",
+      transition: boxTransition,
     }}
     className={cn(
       "fixed z-50 flex touch-none select-none items-center overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] cursor-grab active:cursor-grabbing",
@@ -323,7 +351,7 @@ export function FloatingTtsBall({
       "flex h-[72px] min-w-0 flex-1 flex-col items-center justify-start pt-[18px] transition-opacity duration-150",
       showFull ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0",
     )} aria-hidden={!showFull} inert={!showFull}>
-      <div className={cn("flex w-full items-center gap-1.5", isRight ? "flex-row-reverse pr-0.5" : "pl-0.5")}>
+      <div className={cn("flex w-full items-center justify-center gap-1.5", isRight && "flex-row-reverse")}>
         <button type="button" onClick={guardClick(onOpenTtsSetup)} aria-label="朗读设置" title="朗读设置"
           className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--ux-ink-2)] transition-colors hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)] active:scale-95">
           <Settings2 className="h-[18px] w-[18px]" />
@@ -336,7 +364,8 @@ export function FloatingTtsBall({
       <p
         title={`${engineLabel} · ${speedLabel}`}
         className={cn(
-          "mt-1 flex w-full min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[9px] leading-[11px] text-[var(--ux-ink-3)]",
+          "mt-1 w-full min-w-0 overflow-hidden text-[var(--ux-ink-3)]",
+          LABEL_TEXT_CLASS,
           // 注释位于胶囊底部，两端已收进半圆。给外侧留 22px，空间不够时只省略引擎名，
           // 不让倍速滑到圆角外被裁掉（正常宽度下注释自然靠封面，padding 不改变位置）。
           isRight ? "justify-end pl-[22px] pr-0.5" : "justify-start pl-0.5 pr-[22px]",
@@ -346,5 +375,14 @@ export function FloatingTtsBall({
         <span className="shrink-0 tabular-nums">· {speedLabel}</span>
       </p>
     </div>
-  </div>, document.body);
+  </div>
+    <span
+      ref={labelMeasureRef}
+      aria-hidden="true"
+      className={cn("pointer-events-none fixed -left-[9999px] top-0 w-max opacity-0", LABEL_TEXT_CLASS)}
+    >
+      <span>{engineLabel}</span>
+      <span className="tabular-nums">· {speedLabel}</span>
+    </span>
+  </>, document.body);
 }
