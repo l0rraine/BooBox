@@ -8,6 +8,36 @@ const bundle = buildSync({
   bundle:true,write:false,format:"iife",globalName:"reader"
 }).outputFiles[0].text;
 
+test("锁屏丢失 ended 时补一次续播，暂停和停止后不抢播", async () => {
+  const window = Object.assign(new EventTarget(), {
+    setTimeout, clearTimeout,
+    __TAURI_INTERNALS__: { invoke: async () => ({ data_url:"mock", audio_ms:1000 }) },
+  });
+  const context = vm.createContext({
+    window, Event, document:Object.assign(new EventTarget(), {hidden:true}), setTimeout, clearTimeout,
+    Audio:class {async play(){} pause(){} removeAttribute(){}},
+  });
+  vm.runInContext(bundle, context);
+  const player = context.reader.createTtsPlayer({provider:"hojo40", readingMode:"raw"});
+  const check = () => window.dispatchEvent(new Event("boobox-playback-check"));
+  let ends = 0;
+  player.onEnd = () => ends++;
+  for (const action of ["pause","stop","play"]) {
+    player.start([{text:"山雨初歇。",para:0}]);
+    await new Promise(setImmediate);
+    const audio = player.audioElement;
+    const late = audio.onended;
+    if (action !== "play") player[action]();
+    audio.ended = true;
+    check();
+    check();
+    late();
+    assert.equal(ends, action === "play" ? 1 : 0);
+    audio.ended = false;
+    player.stop();
+  }
+});
+
 test("修改默认引擎不影响 Hojo 续读，显式应用或重新起播才采用新配置", async () => {
   const spoken = [];
   const window = Object.assign(new EventTarget(), {

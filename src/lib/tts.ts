@@ -372,11 +372,18 @@ export class TtsPlayer implements TtsPlayerLike {
     this.idx = Math.max(0, from);
     this.starting = true;
     document.addEventListener("visibilitychange", this.recover);
+    window.addEventListener("boobox-playback-check", this.checkEnded);
     window.addEventListener("pageshow", this.recover);
     window.addEventListener("focus", this.recover);
     if (paused) this.phase("paused");
     else void this.playCurrent();
   }
+
+  private checkEnded = () => {
+    if (this.state === "playing" && this.audioToken === this.token && this.audio?.ended) {
+      this.next(this.token);
+    }
+  };
 
   private recover = () => {
     const audio = this.audio;
@@ -410,6 +417,7 @@ export class TtsPlayer implements TtsPlayerLike {
     this.preparing.clear();
     window.removeEventListener("boobox-readings", this.refreshRules);
     document.removeEventListener("visibilitychange", this.recover);
+    window.removeEventListener("boobox-playback-check", this.checkEnded);
     window.removeEventListener("pageshow", this.recover);
     window.removeEventListener("focus", this.recover);
     if (this.audio) {

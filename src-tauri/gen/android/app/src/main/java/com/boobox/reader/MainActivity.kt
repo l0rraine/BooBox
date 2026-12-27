@@ -25,11 +25,10 @@ class MainActivity : TauriActivity() {
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
   private var ttsKeepAlive: Boolean = false
-  private var ttsPlaying = false
+  private var webAudioPlaying = false
   /** 后台任务队列运行期间：锁屏/切后台时仍保持 WebView、CPU 和前台服务运行。 */
   private var backgroundTaskKeepAlive: Boolean = false
   private var downloadingUpdate = false
-  private var ttsWakeLock: PowerManager.WakeLock? = null
   private var backgroundTaskWakeLock: PowerManager.WakeLock? = null
   /** 当前是否已在书架首页：此时关闭回调，让系统直接处理返回手势。 */
   private var backAtRoot = false
@@ -197,11 +196,11 @@ class MainActivity : TauriActivity() {
    * 朗读期间切后台或熄屏：
    * 1) WryActivity.onPause 会调用 mWebView.onPause() 冻结 JS，导致当前音频播完后
    *    onended 不触发、下一段不会合成。这里在朗读进行中立刻把 WebView 恢复运行。
-   * 2) 持一个 PARTIAL_WAKE_LOCK，避免熄屏后 CPU 休眠把合成/播放一起停掉。
+   * 2) 播放服务持有 CPU 锁，后台由原生定期检查是否错过音频结束事件。
    */
   override fun onPause() {
     activityPaused = true
-    if (ttsKeepAlive && ttsPlaying) acquireTtsWakeLock()
+    schedulePlaybackCheck()
     if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
     super.onPause()
     if (ttsKeepAlive || backgroundTaskKeepAlive || downloadingUpdate) {
@@ -216,7 +215,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     activityPaused = false
-    releaseTtsWakeLock()
+    schedulePlaybackCheck()
     releaseBackgroundTaskWakeLock()
     if (ttsKeepAlive || backgroundTaskKeepAlive) {
       try {
@@ -235,7 +234,7 @@ class MainActivity : TauriActivity() {
         runJs("window.dispatchEvent(new CustomEvent('boobox-media',{detail:'$action'}))")
       }
     } else {
-      ttsPlaying = false
+      webAudioPlaying = false
       ReadingService.command = null
       ReadingService.publish(null)
     }
@@ -247,36 +246,29 @@ class MainActivity : TauriActivity() {
     } catch (e: RuntimeException) {
       Log.w("BooBox", "无法切换后台朗读服务", e)
     }
+    schedulePlaybackCheck()
     if (active) {
-      if (activityPaused && ttsPlaying) acquireTtsWakeLock()
       try {
         mainWebView?.resumeTimers()
         mainWebView?.onResume()
       } catch (_: Throwable) {
       }
-    } else {
-      releaseTtsWakeLock()
     }
   }
 
-  private fun acquireTtsWakeLock() {
-    try {
-      if (ttsWakeLock?.isHeld == true) return
-      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-      val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BooBox:tts")
-      lock.setReferenceCounted(false)
-      lock.acquire()
-      ttsWakeLock = lock
-    } catch (_: Throwable) {
+  // 锁屏时 WebView 的定时器和 ended 回调都可能延迟。仅检查已结束的音频，不自动恢复暂停。
+  private val playbackHandler = android.os.Handler(android.os.Looper.getMainLooper())
+  private val playbackCheck = object : Runnable {
+    override fun run() {
+      if (!activityPaused || !ttsKeepAlive || !webAudioPlaying) return
+      runJs("window.dispatchEvent(new Event('boobox-playback-check'))")
+      playbackHandler.postDelayed(this, 4000L)
     }
   }
 
-  private fun releaseTtsWakeLock() {
-    try {
-      if (ttsWakeLock?.isHeld == true) ttsWakeLock?.release()
-    } catch (_: Throwable) {
-    }
-    ttsWakeLock = null
+  private fun schedulePlaybackCheck() {
+    playbackHandler.removeCallbacks(playbackCheck)
+    if (activityPaused && ttsKeepAlive && webAudioPlaying) playbackHandler.postDelayed(playbackCheck, 4000L)
   }
 
   /**
@@ -425,8 +417,8 @@ class MainActivity : TauriActivity() {
     fun publishListening(title: String, chapter: String, playing: Boolean, previous: Boolean, next: Boolean, systemTts: Boolean) {
       runOnUiThread {
         if (!ttsKeepAlive || android.net.Uri.parse(mainWebView?.url ?: return@runOnUiThread).host != "tauri.localhost") return@runOnUiThread
-        ttsPlaying = playing
-        if (!playing) releaseTtsWakeLock() else if (activityPaused) acquireTtsWakeLock()
+        webAudioPlaying = playing && !systemTts
+        schedulePlaybackCheck()
         ReadingService.publish(ReadingService.Track(title, chapter, playing, previous, next, systemTts))
       }
     }

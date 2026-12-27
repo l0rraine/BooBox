@@ -16,6 +16,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 
 /** Playback stays in the existing reader. All session state changes run on the main thread. */
@@ -35,6 +36,18 @@ class ReadingService : Service() {
       track = value
       if (value != null) service?.refresh(value)
     }
+  }
+
+  // 播放和缓冲期间连续持锁，锁屏、短暂回前台和换章均不释放。
+  private val cpu by lazy {
+    getSystemService(PowerManager::class.java)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BooBox:tts")
+      .apply { setReferenceCounted(false) }
+  }
+
+  private fun keepCpu(playing: Boolean) {
+    if (playing && !cpu.isHeld) cpu.acquire()
+    else if (!playing && cpu.isHeld) cpu.release()
   }
 
   private lateinit var session: MediaSession
@@ -150,6 +163,7 @@ class ReadingService : Service() {
       .setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken)
         .setShowActionsInCompactView(*IntArray(count) { it }))
       .setCategory(Notification.CATEGORY_TRANSPORT).build())
+    keepCpu(t.playing)
     // HTMLAudioElement already owns focus via Chromium. A second request pauses our own audio.
     if (!t.systemTts) releaseFocus()
     else if (t.playing) acquireFocus() else releaseFocus()
@@ -162,6 +176,7 @@ class ReadingService : Service() {
 
   override fun onDestroy() {
     service = null
+    keepCpu(false)
     unregisterReceiver(unplugged)
     releaseFocus()
     session.release()
