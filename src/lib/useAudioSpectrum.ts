@@ -21,7 +21,7 @@ const MAX_SYSTEM_TOTAL_FRAMES = 3600;
  * 翻页动画结束后再让频谱静默一小段。WebView 在动画落位后还要用百毫秒级补栅格新页，
  * 此时第一帧频谱重绘若与其重叠，真机实测会拉出 50–140ms 长帧；等栅格余量回落后再画。
  */
-const TURN_SETTLE_MS = 250;
+const TURN_SETTLE_MS = 600;
 
 /**
  * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。

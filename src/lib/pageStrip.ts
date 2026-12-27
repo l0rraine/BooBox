@@ -27,6 +27,14 @@ export class PageStrip {
   private curlNodes: HTMLElement[] = [];
   /** 仿真翻页的附加动画（纸面受光、底层投影） */
   private extras: Animation[] = [];
+  /** 滑动翻页时手指拖动的图层偏移；仅 slide 模式使用 */
+  private dragActive = false;
+  private dragOrigin = 0;
+  private dragOffset = 0;
+  /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
+  private animFrom = 0;
+  private animTo = 0;
+  private animCenter = 0;
   animation: Animation | null = null;
 
   constructor(
@@ -65,7 +73,39 @@ export class PageStrip {
       animation.onfinish = null;
       animation.cancel();
     }
+    this.dragActive = false;
+    this.dragOffset = 0;
+    this.layer.style.transform = "";
     this.clearCurl();
+  }
+
+  private slide = (px: number) => `translate3d(${px}px, 0, 0)`;
+
+  /** 滑动模式专属：清除预热用的宿主层样式。 */
+  private restoreHost() {
+    if (this.mode !== "slide") return;
+    const host = this.layer.parentElement;
+    if (!host) return;
+    host.style.overflow = "";
+    host.style.opacity = "";
+  }
+
+  /**
+   * 预热相邻页：让裁剪宿主保持近不透明合成组并放开 overflow，
+   * 合成器会把左侧上一页、右侧下一页一起栅格化到本层（两页安静时都在屏幕外，画面不变）。
+   * 注意不能在 touchstart 或动画开始才切回 overflow:clip：切换宿主裁剪会让刚预热的 tile
+   * 失效并在手指刚落下时触发重栅格，真机实测反而更卡；保持同一合成状态才能复用 tile。
+   */
+  private syncWarm() {
+    if (this.mode !== "slide") return;
+    const host = this.layer.parentElement;
+    if (!host) return;
+    if (document.hidden || !this.padding) {
+      this.restoreHost();
+      return;
+    }
+    host.style.opacity = "0.999";
+    host.style.overflow = "visible";
   }
 
   private prepare = () => {
@@ -76,6 +116,7 @@ export class PageStrip {
     this.layer.style.width = `calc(100% + ${2 * this.padding}px)`;
     this.layer.style.willChange = enabled ? "transform" : "auto";
     this.center(this.target);
+    this.syncWarm();
   };
 
   moveTo(x: number) {
@@ -96,35 +137,114 @@ export class PageStrip {
       return;
     }
 
-    const progress = this.animation?.effect?.getComputedTiming().progress ?? 1;
-    const from = this.animation ? this.start + (previous - this.start) * progress : previous;
     const interrupted = !!this.animation;
+    const dragged = this.dragActive;
+    let from = previous;
+    if (this.animation) {
+      const progress = this.animation.effect?.getComputedTiming().progress ?? 1;
+      const offset = this.animFrom + (this.animTo - this.animFrom) * progress;
+      from = this.animCenter - offset;
+    } else if (dragged) {
+      from = previous - this.dragOffset;
+    }
     this.cancel();
     this.target = x;
     // 首次定位、跨多屏跳转、后台朗读均直接落位。
     if (!this.padding || Math.abs(x - previous) !== this.step || Math.abs(x - from) < 0.5) {
       this.center(x);
+      this.syncWarm();
       return;
     }
 
-    // 连续快速翻页时，从当前视觉位置续动，最多保留一屏未完成的位移。
-    if (interrupted) this.center(previous);
+    // 连续快速翻页或松手时，从当前视觉位置续动，最多保留一屏未完成的位移。
+    // 正文始终对齐上一目标页；上一页已光栅化的区域不重新坐标化，只让新页从旁边露出。
+    this.center(previous);
     this.start = Math.max(previous - this.step, Math.min(previous + this.step, from));
-    const start = previous - this.start;
-    const end = previous - x;
-    const slide = (px: number) => `translate3d(${px}px, 0, 0)`;
-    const frames: Keyframe[] = [{ transform: slide(start) }];
-    frames.push({ transform: slide(end) });
+    const startOffset = previous - this.start;
+    const endOffset = previous - x;
+    const distance = Math.abs(endOffset - startOffset);
+    const duration = interrupted ? 155
+      : dragged ? Math.max(110, Math.round(220 * Math.min(1, distance / this.step))) : 220;
+    const frames: Keyframe[] = [{ transform: this.slide(startOffset) }, { transform: this.slide(endOffset) }];
     const animation = this.layer.animate(frames, {
-      duration: interrupted ? 155 : 220,
+      duration,
       easing: "cubic-bezier(.22,1,.36,1)",
       fill: "both",
     });
     this.animation = animation;
+    this.animFrom = startOffset;
+    this.animTo = endOffset;
+    this.animCenter = previous;
     animation.onfinish = () => {
       if (this.animation !== animation) return;
       this.center(x);
       this.cancel();
+      this.syncWarm();
+    };
+  }
+
+  /**
+   * 手指按下：接管正在进行的平移动画，把正文对齐到目标页并用图层偏移保留当前画面。
+   * curl / none 模式不跟手，返回 false，继续使用原来的抬手翻页。
+   */
+  beginDrag(): boolean {
+    if (this.mode !== "slide" || !this.padding) return false;
+    const animation = this.animation;
+    let offset = 0;
+    let centered = this.target;
+    if (animation) {
+      const progress = animation.effect?.getComputedTiming().progress ?? 0;
+      offset = this.animFrom + (this.animTo - this.animFrom) * progress;
+      centered = this.animCenter;
+      this.animation = null;
+      animation.onfinish = null;
+      animation.cancel();
+    }
+    this.center(this.target);
+    const held = this.target - centered + offset;
+    this.syncWarm();
+    this.dragActive = true;
+    this.dragOrigin = held;
+    this.dragOffset = held;
+    this.layer.style.transform = this.slide(held);
+    return true;
+  }
+
+  /** 手指移动：图层直接跟手平移，限制在一屏以内，不触发 React 重渲染。 */
+  dragTo(delta: number) {
+    if (!this.dragActive) return;
+    const next = Math.max(-this.step, Math.min(this.step, this.dragOrigin + delta));
+    this.dragOffset = next;
+    this.layer.style.transform = this.slide(next);
+  }
+
+  /** 手势未翻页或无法翻页：从当前跟手位置回弹到原页。 */
+  cancelDrag() {
+    if (!this.dragActive) return;
+    const from = this.dragOffset;
+    this.dragActive = false;
+    this.dragOffset = 0;
+    if (Math.abs(from) < 0.5) {
+      this.layer.style.transform = "";
+      this.syncWarm();
+      return;
+    }
+    this.center(this.target);
+    const duration = Math.max(90, Math.round(180 * Math.min(1, Math.abs(from) / this.step)));
+    this.syncWarm();
+    const animation = this.layer.animate(
+      [{ transform: this.slide(from) }, { transform: this.slide(0) }],
+      { duration, easing: "cubic-bezier(.22,1,.36,1)", fill: "both" },
+    );
+    this.animation = animation;
+    this.animFrom = from;
+    this.animTo = 0;
+    this.animCenter = this.target;
+    animation.onfinish = () => {
+      if (this.animation !== animation) return;
+      this.center(this.target);
+      this.cancel();
+      this.syncWarm();
     };
   }
 
@@ -344,6 +464,7 @@ export class PageStrip {
   destroy() {
     document.removeEventListener("visibilitychange", this.prepare);
     this.cancel();
+    this.restoreHost();
     this.article.style.transform = "";
     this.layer.style.left = "";
     this.layer.style.width = "";

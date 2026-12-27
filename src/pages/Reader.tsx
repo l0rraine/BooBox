@@ -1870,36 +1870,67 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           if (e.touches.length!==1 || !t) {
             touchStartRef.current=null;
             suppressTapRef.current=Date.now();
+            pageStrip.current?.cancelDrag();
             return;
           }
           const selecting=!!window.getSelection()?.toString();
           suppressTapRef.current=selecting ? Date.now() : 0;
           touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
+          // 滑动翻页在手指按下时就接管画面：拖动跟手，松手只补完剩余位移。
+          if (paged && !selecting) pageStrip.current?.beginDrag();
         }}
         onTouchMove={(e) => {
           const start=touchStartRef.current;
           const t=e.touches[0];
-          if (start && t && (Math.abs(t.clientX-start.x)>10 || Math.abs(t.clientY-start.y)>10)) touchMovedRef.current=true;
+          if (!start || !t) return;
+          const dx=t.clientX-start.x, dy=t.clientY-start.y;
+          if (Math.abs(dx)>10 || Math.abs(dy)>10) touchMovedRef.current=true;
+          // 只让横向意图明确的拖动带走页面；纵向手势不动图层，松手会回弹。
+          if (paged && !start.selecting && Math.abs(dx)>6 && Math.abs(dx)>Math.abs(dy)*0.8) {
+            pageStrip.current?.dragTo(dx);
+          }
         }}
         onTouchCancel={() => {
           touchStartRef.current=null;
           touchMovedRef.current=false;
+          pageStrip.current?.cancelDrag();
         }}
         onTouchEnd={(e) => {
           const start=touchStartRef.current;
           touchStartRef.current=null;
           const t=e.changedTouches[0];
-          if (!start || !t || start.id!==t.identifier || start.selecting || window.getSelection()?.toString()) return;
+          if (!start || !t || start.id!==t.identifier || start.selecting || window.getSelection()?.toString()) {
+            pageStrip.current?.cancelDrag();
+            return;
+          }
           const dx=t.clientX-start.x, dy=t.clientY-start.y;
-          if (!touchMovedRef.current && Math.max(Math.abs(dx),Math.abs(dy))<=10) return;
+          // 点击（未翻页）要把可能已轻微跟手的页面弹回；如果正在播放上一段翻页动画，
+          // cancelDrag 也会把它平稳补完，不会停在半路。
+          if (!touchMovedRef.current && Math.max(Math.abs(dx),Math.abs(dy))<=10) {
+            pageStrip.current?.cancelDrag();
+            return;
+          }
           suppressTapRef.current=Date.now();
           const dir=pageSwipe(dx,dy,e.timeStamp-start.at,paged);
-          if (!dir) return;
+          if (!dir) {
+            pageStrip.current?.cancelDrag();
+            return;
+          }
           if (contentLoading || waitingForPosition) {
+            pageStrip.current?.cancelDrag();
             if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now()};
             return;
           }
           pendingSwipe.current=null;
+          // 本章边界 / 无效目标不会触发 pageIdx → PageStrip.moveTo，先回弹再由原逻辑接上下章
+          if (paged) {
+            const next = pageIdxRef.current + dir * colsPerView;
+            if (next < 0 || next >= pageCount) {
+              pageStrip.current?.cancelDrag();
+              advancePage(dir);
+              return;
+            }
+          }
           advancePage(dir);
         }}
       >

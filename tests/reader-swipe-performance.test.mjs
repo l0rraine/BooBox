@@ -25,7 +25,7 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(spectrum, /worker\.onerror = \(\) => \{[\s\S]*worker = undefined;[\s\S]*pending = true;/);
   assert.match(spectrum, /else receive\(analyzeWavDataUrl\(src\)\)/);
   // 翻页动画期间以及结束后补栅格窗口内都不绘制，避免第一帧重绘撞上 WebView 补栅格。
-  assert.match(spectrum, /const TURN_SETTLE_MS = 250;/);
+  assert.match(spectrum, /const TURN_SETTLE_MS = 600;/);
   assert.match(spectrum, /if \(isPageTurning\(\)\) \{ settleUntil = now \+ TURN_SETTLE_MS; return; \}/);
   assert.match(spectrum, /if \(now < settleUntil \|\| now - last < 33 \|\| phaseRef\.current !== "playing" \|\| document\.hidden\) return;/);
   assert.match(worker, /import \{ analyzeWavDataUrl \} from "\.\/wavEnvelope";/);
@@ -72,4 +72,35 @@ test("播放态频谱画布提升为独立合成层，设置页模拟预览不�
   assert.match(picker, /<WaveCanvas style=\{style\}\/>/);
   assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
   assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
+});
+test("滑动翻页跟手拖动并预热相邻页避免滑入时重栅格", () => {
+  const strip = read("src/lib/pageStrip.ts");
+  const reader = read("src/pages/Reader.tsx");
+
+  // slide 模式：手指按下接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
+  assert.match(strip, /private dragActive = false;/);
+  assert.match(strip, /beginDrag\(\): boolean \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);/);
+  assert.match(strip, /dragTo\(delta: number\) \{[\s\S]*?Math\.max\(-this\.step, Math\.min\(this\.step, this\.dragOrigin \+ delta\)\)[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);/);
+  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?this\.layer\.animate\([\s\S]*?this\.animTo = 0;/);
+  assert.match(strip, /from = previous - this\.dragOffset;/);
+  assert.match(strip, /duration = interrupted \? 155[\s\S]*?dragged \? Math\.max\(110, Math\.round\(220 \* Math\.min\(1, distance \/ this\.step\)\)\) : 220;/);
+  assert.equal((strip.match(/this\.syncWarm\(\);/g) ?? []).length, 7);
+
+  // 预热：静止时宿主成为近不透明合成组并放开 overflow，让相邻页进入同一层的栅格缓存；
+  // 不能在 touchstart 切回裁剪，否则 tile 失效会重新引入掉帧。
+  assert.match(strip, /host\.style\.opacity = "0\.999";/);
+  assert.match(strip, /host\.style\.overflow = "visible";/);
+  assert.match(strip, /host\.style\.overflow = "";\s*host\.style\.opacity = "";/);
+  assert.match(strip, /private syncWarm\(\) \{[\s\S]*?if \(document\.hidden \|\| !this\.padding\) \{[\s\S]*?this\.restoreHost\(\);/);
+  assert.doesNotMatch(strip, /syncWarm\(true\)|overflow = active/);
+
+  // 离开阅读页 / 切换翻页模式 / 页面隐藏时必须撤销预热宿主样式。
+  assert.match(strip, /destroy\(\) \{[\s\S]*?this\.restoreHost\(\);/);
+
+  // 阅读页手势接线：横向才跟手，取消/未识别/无效目标都回弹，成功翻页由 moveTo 接续动画。
+  assert.match(reader, /if \(paged && !selecting\) pageStrip\.current\?\.beginDrag\(\);/);
+  assert.match(reader, /if \(paged && !start\.selecting && Math\.abs\(dx\)>6 && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8\) \{\s*pageStrip\.current\?\.dragTo\(dx\);/);
+  assert.match(reader, /onTouchCancel=\{\(\) => \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);/);
+  assert.match(reader, /const next = pageIdxRef\.current \+ dir \* colsPerView;\s*if \(next < 0 \|\| next >= pageCount\) \{\s*pageStrip\.current\?\.cancelDrag\(\);/);
+  assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
 });
