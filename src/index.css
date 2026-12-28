@@ -669,6 +669,15 @@ button {
 }
 
 /* ---------- 仿真翻页 ---------- */
+/* 固定纸纹和暗角覆盖所有纸面，卷页过程中纸色不变。 */
+.reader-paper-surface.reader-curl {
+  isolation: auto;
+}
+.reader-curl > .reader-paper-texture,
+.reader-curl > .reader-vignette,
+.reader-curl > .reader-spine {
+  z-index: 11;
+}
 .paper-fold-front {
   z-index: 26;
   background: var(--rd-paper);
@@ -686,16 +695,15 @@ button {
   inset: 0;
   transform-origin: 0 0;
   will-change: transform;
-  background: linear-gradient(90deg, transparent 35%, rgb(0 0 0 / .09) 97%, rgb(0 0 0 / .16)), var(--rd-paper);
-  box-shadow: inset -1px 0 rgb(255 255 255 / .6);
+  background: var(--rd-paper);
+  box-shadow: inset -2px 0 2px rgb(0 0 0 / .12);
 }
 .paper-fold-back {
   position: absolute;
   inset: 0;
   will-change: transform, opacity;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .32) 27%,
-    transparent 39%, rgb(0 0 0 / .17) 49%, rgb(0 0 0 / .29) 50%,
-    rgb(0 0 0 / .1) 66%, transparent 96%);
+  background: linear-gradient(90deg, transparent 28%, rgb(0 0 0 / .06) 47%,
+    rgb(0 0 0 / .17) 50%, rgb(0 0 0 / .05) 61%, transparent 80%);
 }
 
 /* ---------- 动画 ---------- */

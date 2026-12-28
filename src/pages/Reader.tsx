@@ -2026,7 +2026,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         )}
       </AnimatePresence>
 
-          <div className={`reader-paper-surface ${paperTextureClass}`} aria-hidden>
+          <div className={`reader-paper-surface ${paperTextureClass} ${turnMode === "curl" ? "reader-curl" : ""}`} aria-hidden>
             <div className="reader-paper-texture" />
             <div className="reader-vignette" />
             {paged && settings.bookEdges && (
