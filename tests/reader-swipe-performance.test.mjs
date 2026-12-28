@@ -183,7 +183,10 @@ test("Android 静态阅读时释放高刷，横拖结束后覆盖回弹时长", 
   const activity = read("src-tauri/gen/android/app/src/main/java/com/boobox/reader/MainActivity.kt");
   assert.ok(activity.includes("if (!readerVisible || activityPaused || !readerTurning)"));
   assert.ok(activity.includes("view.postDelayed(releaseRefresh, 400L)"));
-  assert.match(activity, /ACTION_DOWN -> [^}]*beginReaderRefresh\(\)[^}]*postDelayed\(releaseRefresh, 350L\)/);
+  assert.match(activity, /ACTION_DOWN -> [\s\S]*?beginReaderRefresh\(\)[^}]*postDelayed\(releaseRefresh, 350L\)/);
+  assert.match(activity, /if \(!readerTurning && Build.VERSION.SDK_INT >= 30[^}]*SOURCE_TOUCHSCREEN[^}]*SOURCE_CLASS_POINTER[^}]*postDelayed\(restoreInput, 48L\)/);
+  assert.match(activity, /val restoreInput = Runnable [^}]*SOURCE_CLASS_NONE/);
+  assert.match(activity, /ACTION_CANCEL -> if \(readerTurning\) \{\s*finishEarlyInput\(\)/);
   assert.ok(activity.includes("params.preferredDisplayModeId = target.modeId"));
   assert.ok(activity.includes("web?.requestedFrameRate = target.refreshRate"));
   assert.ok(activity.includes("params.preferredDisplayModeId = previous.modeId"));

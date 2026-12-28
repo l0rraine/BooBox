@@ -44,6 +44,22 @@ class MainActivity : TauriActivity() {
     private set
   private var downX = 0f
   private var downY = 0f
+  // 低刷切换时下一次 vsync 可能晚几十毫秒，先把起拖坐标交给 WebView。
+  // 只在升频初段关闭输入合批，稳定后恢复 Android 的触摸重采样。
+  private var earlyInput = false
+  private val restoreInput = Runnable {
+    if (earlyInput && Build.VERSION.SDK_INT >= 30) {
+      earlyInput = false
+      window.decorView.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_NONE)
+    }
+  }
+
+  private fun finishEarlyInput() {
+    if (!earlyInput) return
+    window.decorView.removeCallbacks(restoreInput)
+    restoreInput.run()
+  }
+
   private val releaseRefresh = Runnable {
     readerTurning = false
     updateReaderRefreshRate()
@@ -65,6 +81,11 @@ class MainActivity : TauriActivity() {
         android.view.MotionEvent.ACTION_DOWN -> {
           downX = event.x
           downY = event.y
+          if (!readerTurning && Build.VERSION.SDK_INT >= 30 && event.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)) {
+            earlyInput = true
+            view.requestUnbufferedDispatch(android.view.InputDevice.SOURCE_CLASS_POINTER)
+            view.postDelayed(restoreInput, 48L)
+          }
           beginReaderRefresh()
           view.postDelayed(releaseRefresh, 350L)
         }
@@ -76,6 +97,7 @@ class MainActivity : TauriActivity() {
           }
         }
         android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (readerTurning) {
+          finishEarlyInput()
           view.removeCallbacks(releaseRefresh)
           view.postDelayed(releaseRefresh, 400L)
         }
@@ -88,6 +110,7 @@ class MainActivity : TauriActivity() {
     try {
       val params = window.attributes
       if (!readerVisible || activityPaused || !readerTurning) {
+        finishEarlyInput()
         window.decorView.removeCallbacks(releaseRefresh)
         val previous = savedRefresh ?: return
         params.preferredRefreshRate = previous.rate
