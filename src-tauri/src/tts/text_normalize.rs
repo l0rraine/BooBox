@@ -43,9 +43,6 @@ pub fn hojo_panel(text: &str) -> String {
     static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)([0-9０-９]+)h\s*[:：]\s*([0-9０-９]+)m\s*[:：]\s*([0-9０-９]+)s").unwrap()
     });
-    static PEOPLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"([0-9０-９]+)\s*[/／]\s*([0-9０-９]+)人([^，。！？；]*)").unwrap()
-    });
     static INDEX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"[（(]([0-9０-９]+)[）)]$").unwrap()
     });
@@ -66,8 +63,7 @@ pub fn hojo_panel(text: &str) -> String {
     if body.is_none() {
         return expanded.into_owned();
     }
-    let numbered = INDEX.replace(expanded.trim(), "，$1");
-    PEOPLE.replace_all(&numbered, "${1}人${3}，目标${2}人").into_owned()
+    INDEX.replace(expanded.trim(), "，$1").into_owned()
 }
 
 /// 把全文规范化为适合 HOJO 中文模型朗读的文本。

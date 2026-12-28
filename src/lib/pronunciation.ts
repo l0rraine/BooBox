@@ -1,7 +1,7 @@
 import { homophoneText } from "./readingAdapters.ts";
 import { DEFAULT_READINGS } from "./defaultReadings.ts";
 
-/** hojoOnly：仅用于兼容旧数据，新词条统一保存同音字。 */
+/** hojoOnly 用于 Hojo 专属内置规则和旧版注音。 */
 export type ReadingRule = { word: string; replacement: string; regex?: boolean; hojoOnly?: boolean };
 export type BuiltinReadingState = "default" | "modified" | "deleted";
 export type BuiltinReading = { rule: ReadingRule; state: BuiltinReadingState };
@@ -93,7 +93,10 @@ export function loadReadings(hojo = false): ReadingRule[] {
   const stored = readStored(storage);
   const sig = `${storedSig}\u0001${hojo ? "1" : "0"}`;
   if (storage === cacheStorage && sig === cacheSig && cacheHojo === hojo) return cacheRules;
-  const selected = hojo ? stored.rules : stored.rules.flatMap(rule => {
+  // 专属内置规则编辑后仍按列表原顺序执行，保留引擎范围。
+  const overrides = new Map(stored.rules.filter(r => defaultByWord.get(r.word)?.hojoOnly).map(r => [r.word, r]));
+  const other = stored.rules.filter(r => !overrides.has(r.word));
+  const selected = hojo ? other : other.flatMap(rule => {
     if (!requiresHojo(rule)) return [rule];
     const replacement = homophoneText(rule.replacement);
     if (replacement.includes("<zh_")) return [];
@@ -102,7 +105,8 @@ export function loadReadings(hojo = false): ReadingRule[] {
   const seen = new Set(selected.map(r => r.word));
   const result = [
     ...selected,
-    ...DEFAULT_READINGS.filter(r => !seen.has(r.word) && !stored.disabled.has(r.word)),
+    ...DEFAULT_READINGS.filter(r => !seen.has(r.word) && !stored.disabled.has(r.word))
+      .map(r => overrides.has(r.word) ? { ...overrides.get(r.word)!, hojoOnly: true } : r),
   ];
   cacheStorage = storage;
   cacheSig = sig;
@@ -168,6 +172,7 @@ export function saveCustomReadings(rules: ReadingRule[]) {
 export function saveBuiltinReading(rule: ReadingRule) {
   const builtin = defaultByWord.get(rule.word);
   if (!builtin) throw new Error("不是系统内置规则");
+  if (builtin.hojoOnly) rule = { ...rule, hojoOnly: true };
   const storage = globalThis.localStorage;
   if (!storage) return;
   const stored = readStored(storage);

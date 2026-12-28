@@ -489,6 +489,19 @@ const LITERAL: Pair[] = [
 ];
 
 export const DEFAULT_READINGS: ReadingRule[] = [
+  // Hojo 面板读法。先匹配明确标注的任务进度，再处理普通数值。
+  {
+    word: String.raw`(^|[\[［【\n])\s*任务进度\s*[:：]?\s*([0-9０-９]+)\s*[/／]\s*([0-9０-９]+)(?=\s*[。！？!?]?(?:[\]］】\n]|$))`,
+    replacement: "$1任务进度，已完成$2，共$3", regex: true, hojoOnly: true,
+  },
+  {
+    word: String.raw`(?<=\p{Script=Han})[ \t　]+(?=[0-9０-９]+\s*[/／]\s*[0-9０-９])`,
+    replacement: "，", regex: true, hojoOnly: true,
+  },
+  {
+    word: String.raw`(?<=[0-9０-９])[ \t　]*[/／][ \t　]*(?=[0-9０-９])`,
+    replacement: "斜杠", regex: true, hojoOnly: true,
+  },
   ...REGEX.map(([word, replacement]) => ({ word, replacement, regex: true })),
   ...LITERAL.map(([word, replacement]) => ({ word, replacement })),
 ];

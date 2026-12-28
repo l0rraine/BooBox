@@ -56,10 +56,11 @@ function adapt(rule: ReadingRule, adapter: Adapter): ReadingRule {
 
 const adapted = new WeakMap<ReadingRule[], Map<Adapter, ReadingRule[]>>();
 export function adaptReadings(rules: ReadingRule[], adapter: Adapter) {
-  if (!adapter.annotate) return rules;
   let cache = adapted.get(rules);
   if (!cache) adapted.set(rules, cache = new Map());
   let list = cache.get(adapter);
-  if (!list) cache.set(adapter, list = rules.map(rule => adapt(rule, adapter)));
+  if (!list) cache.set(adapter, list = adapter.annotate
+    ? rules.map(rule => adapt(rule, adapter))
+    : rules.filter(rule => !rule.hojoOnly));
   return list;
 }

@@ -38,6 +38,31 @@ function setup(predict = () => []) {
   return { r:context.reader,window,calls,spoken,chapters };
 }
 
+test("Hojo 面板纠错可修改或停用，普通人数和属性不推断为任务", async () => {
+  const {r} = setup();
+  const read = async (text, provider = "hojo40", readingMode = "smart") =>
+    (await r.prepareReading(text, {provider, readingMode}, [])).text;
+  assert.equal(await read("敏捷  5/10"), "敏捷，5斜杠10");
+  assert.equal(await read("【生命值 ８０ ／ １００】", "hojo80", "dictionary"), "【生命值，８０斜杠１００】");
+  assert.equal(await read("[让1976/2000人摸摸你]"), "[让1976斜杠2000人摸摸你]");
+  assert.equal(await read("120km/h"), "120km/h");
+  assert.equal(await read("任务进度 5/10"), "任务进度，已完成5，共10");
+  const slash = r.DEFAULT_READINGS.find(rule => rule.replacement === "斜杠");
+  r.saveBuiltinReading({word:slash.word, regex:true, replacement:"比"});
+  assert.equal(await read("5/10"), "5<zh_bi3>10");
+  assert.equal(await read("[任务进度：5/10]"), "[任务进度，已完成5，共10]");
+  for (const provider of ["mimo", "system"]) {
+    for (const mode of ["smart", "dictionary"]) {
+      assert.equal(await read("任务进度 5/10", provider, mode), "任务进度 5/10");
+    }
+  }
+  assert.equal(await read("5/10", "hojo40", "raw"), "5/10");
+  r.saveReadings(r.DEFAULT_READINGS.filter(rule => rule !== slash));
+  assert.equal(await read("5/10"), "5/10");
+  r.restoreBuiltinReading(slash.word);
+  assert.equal(await read("5/10"), "5斜杠10");
+});
+
 test("按引擎保存模式，安装和移除共用模型不会覆盖显式选择", () => {
   const {r} = setup();
   r.noteInstalled(false);
