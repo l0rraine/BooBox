@@ -15,6 +15,44 @@ const bundle = buildSync({
 
 const tick = () => new Promise(setImmediate);
 const smart = { provider:"hojo40", readingMode:"smart" };
+
+test("自定义和内置词条替换为空时只跳过命中的词，保留两侧文字", async () => {
+  const {r} = setup();
+  r.saveCustomReadings([{word:"广告", replacement:""}]);
+  r.saveBuiltinReading({word:"重庆", replacement:""});
+  for (const provider of ["hojo40","hojo80","mimo","system"]) {
+    for (const readingMode of ["dictionary","smart"]) {
+      const read = async text => (await r.prepareReading(text, {provider, readingMode}, [])).text;
+      assert.equal(await read("甲广告乙"), "甲乙");
+      assert.equal(await read("甲重庆乙广告丙"), "甲乙丙");
+    }
+  }
+});
+
+test("空替换保留词条并跳过整段，不向引擎提交空文本", async () => {
+  for (const provider of ["hojo40", "mimo", "system"]) {
+    const {r,spoken,chapters,window} = setup();
+    r.saveCustomReadings([{word:"忽略", replacement:""}, {word:"广告[0-9]+", replacement:"", regex:true}]);
+    assert.equal(r.loadCustomReadings().length, 2);
+    const cfg = {...smart,provider};
+    assert.equal((await r.prepareReading("甲忽略广告12乙",cfg)).text, "甲乙");
+    assert.equal((await r.prepareReading("忽略",{...cfg,readingMode:"raw"})).text, "忽略");
+    const p = r.createTtsPlayer(cfg);
+    const lines = ["忽略","广告2","甲","忽略","乙"];
+    p.start(lines.map((text,para)=>({text,para})));
+    await tick();
+    if (provider === "system") {
+      assert.deepEqual(chapters[0].lines, ["甲"]);
+      window.__bbTtsEvent({type:"done",id:chapters[0].id});
+      await tick();
+      assert.deepEqual(chapters[1].lines, ["乙"]);
+    } else {
+      assert.equal(spoken[0], "甲");
+      assert.ok(!spoken.includes(""));
+    }
+    p.stop();
+  }
+});
 const hint = (offset, pinyin="zhi1", confidence=0.99) => ({ offset, pinyin, confidence, boundary:2 });
 function setup(predict = () => []) {
   const calls = [], spoken = [], chapters = [], data = new Map();

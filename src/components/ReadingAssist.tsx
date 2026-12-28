@@ -254,7 +254,7 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
         <p className="mt-1 break-words text-sm leading-6">{plan.text}</p>
         {plan.decisions.map((d,i)=><button key={i} className={cn(action,"flex w-full justify-between gap-2 text-left")}
           onClick={()=>editAt(d.offset,d.word)}>
-          <span>{d.word} → {d.value}</span><span className={secondary}>{d.source} ›</span>
+          <span>{d.word} → {d.value || "跳过朗读"}</span><span className={secondary}>{d.source} ›</span>
         </button>)}
       </>}
       {previewHint ? <p className={secondary}>{previewHint}</p> : provider==="mimo" &&

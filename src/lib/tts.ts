@@ -136,6 +136,9 @@ export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boole
   const prepared = await prepareReading(text, cfg);
   const analysisMs = usesSemantic(cfg.readingMode) ? Math.max(0, Date.now() - start) : 0;
   if (valid && !valid()) throw new Error("已取消朗读");
+  if (!prepared.text.trim()) {
+    return { dataUrl: "", provider: cfg.provider, chars: 0, synthMs: 0, audioMs: 0, firstMs: 0 };
+  }
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
       text: prepared.text,
@@ -494,6 +497,7 @@ export class TtsPlayer implements TtsPlayerLike {
       const batch = this.queue[0] ??= planBatch(this.items, this.idx, START_BUDGET, this.items.length, this.cfg.provider);
       const out = await this.render(batch);
       if (token !== this.token || this.state === "paused") return;
+      if (!out.dataUrl && out.chars === 0) return this.next(token);
       this.durationMs = out.audioMs || batch.text.length * 200;
       if (this.starting) {
         this.starting = false;

@@ -107,7 +107,7 @@ function RuleEditor({
 
   const isBuiltin = editor.source === "builtin";
   const title = editor.source === "add" ? "加入纠错列表" : isBuiltin ? "编辑内置词条" : "编辑词条";
-  const canSave = Boolean(word.trim() && replacement.trim());
+  const canSave = Boolean(word.trim());
   const canDelete = editor.source === "custom";
   const canRestore = isBuiltin && editor.builtinState !== "default" && Boolean(editor.originalWord);
 
@@ -220,6 +220,7 @@ function RuleEditor({
           onChange={setReplacement}
           placeholder={regex ? "用 $1 引用第一个分组" : "用同音字替换，例如「崇庆」"}
         />
+        <p className="mt-1 text-xs text-[var(--ux-ink-2)]">留空会跳过匹配的文字，原文保持不变。</p>
       </div>
 
       <div className="mt-3 rounded-xl border border-[var(--ux-line)] bg-[var(--ux-surface-2)] p-3 text-sm">
@@ -535,7 +536,7 @@ export function ReadingRules({initialWord="",onClose}:{initialWord?:string;onClo
                     </span>
                     <span className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 whitespace-pre-wrap break-all text-sm leading-relaxed">
                       <span className="line-clamp-2">{rule.word}</span><span className="text-[var(--ux-ink-3)]">→</span>
-                      <span className="line-clamp-2 text-[var(--ux-accent)]">{homophoneText(rule.replacement)}</span>
+                      <span className="line-clamp-2 text-[var(--ux-accent)]">{homophoneText(rule.replacement) || "跳过朗读"}</span>
                     </span>
                   </button>
                 );

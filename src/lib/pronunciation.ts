@@ -27,7 +27,7 @@ function writeDisabled(storage: Storage, disabled: Set<string>) {
 function isRule(value: unknown): value is ReadingRule {
   const rule = value as Partial<ReadingRule> | null;
   return typeof rule?.word === "string" && rule.word.trim().length > 0
-    && typeof rule?.replacement === "string" && rule.replacement.trim().length > 0;
+    && typeof rule?.replacement === "string";
 }
 
 type StoredState = { rules: ReadingRule[]; disabled: Set<string> };

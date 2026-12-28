@@ -413,7 +413,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     }
     let item = this.items[this.idx];
     // 暂停前刚好念完这一句（游标停在末尾）→ 直接进入下一句
-    if (this.offset >= this.pronounce(item.text).length) {
+    while (this.offset >= this.pronounce(item.text).trimEnd().length) {
       this.idx += 1;
       this.offset = 0;
       if (this.idx >= this.items.length) {
@@ -443,6 +443,16 @@ export class SystemTtsPlayer implements TtsPlayerLike {
         texts = (b.speakChapter ? this.items.slice(this.idx) : [item])
           .map(it => this.pronounce(it.text));
       }
+      // 纠错可删除整行。分批提交，保持 Android 回调序号与原文一一对应。
+      const empty = texts.findIndex(text => !text.trim());
+      if (empty === 0) {
+        listeners.delete(id);
+        this.curId = "";
+        this.idx++;
+        this.offset = 0;
+        return void this.speakCurrent();
+      }
+      if (empty > 0) texts.length = empty;
       this.armWatchdog(my);
       if (b.speakChapter) {
         b.speakChapter(id,JSON.stringify(texts),voice || "",speed || 1,this.offset,pitch ?? 1);
