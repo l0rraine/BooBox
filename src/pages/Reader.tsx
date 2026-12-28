@@ -54,7 +54,7 @@ import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
 import { readBookmarks, rememberSwitchCandidate, remapBookmarksForSwitch } from "@/lib/sourceSwitch";
 import { isActiveCacheJob, observeCacheJob, useCacheTasks } from "@/store/cacheTasks";
 import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/backgroundTasks";
-import { toast, defaultSettings } from "@/store/toast";
+import { toast } from "@/store/toast";
 import { backFromReader, readerFrom, registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
 import { createPortal } from "react-dom";
@@ -312,6 +312,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // ---------- 分页 / 工具栏 ----------
   const [barsVisible, setBarsVisible] = useState(false);
+  const [panel, setPanel] = useState<HTMLDivElement | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
   const [pageCount, setPageCount] = useState(1);
   // 切到上一章时置位：等新章内容排好版后直接落到最后一页/最底部，而不是从开头读
@@ -1977,19 +1978,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 )}
                 <span className="block text-[13px] font-medium">{cacheActive ? "缓存进行中 · 点击查看进度" : "下载后续章节"}</span>
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={contentLoading || currentIdx < 0}
-                onClick={() => {
-                  setMoreOpen(false);
-                  reloadChapter(true);
-                }}
-                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
-              >
-                <RotateCw className={`h-[17px] w-[17px] shrink-0 ${contentLoading ? "animate-spin" : ""}`} />
-                <span className="block text-[13px] font-medium">重新加载本章</span>
-              </button>
             </motion.div>
           </motion.div>
         )}
@@ -2350,13 +2338,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       /></div>, document.body)}
 
       <ReaderSettingsSheet
+        panelRef={setPanel}
         open={settingsOpen}
         onClose={() => { setDemoId(0); setSettingsOpen(false); }}
         onDemo={() => setDemoId(v => v + 1)}
         settings={settings}
         themeClass={readerThemeClass}
         onPatch={patchSettings}
-        onReload={() => reloadChapter(true)}
         pageWidthMatters={pageWidthMatters}
       />
 
@@ -3057,22 +3045,22 @@ const marginControls = [
 ] as const;
 
 const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
+  panelRef,
   open,
   onClose,
   onDemo,
   settings,
   themeClass,
   onPatch,
-  onReload,
   pageWidthMatters,
 }: {
+  panelRef: (el: HTMLDivElement | null) => void;
   open: boolean;
   onClose: () => void;
   onDemo: () => void;
   settings: AppSettings;
   themeClass: string;
   onPatch: (patch: Partial<AppSettings>) => void;
-  onReload: () => void;
   /** 版心宽度各档位在当前屏幕下是否真能产生差异；false 时整组隐藏 */
   pageWidthMatters: boolean;
 }) {
@@ -3187,23 +3175,14 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
     </button>;
   }
 
-  function resetLayout() {
-    const { fontSize, lineHeight, paragraphGap, fontWeight, letterSpacing, paragraphIndent, textAlign,
-      pageMarginTop, pageMarginBottom, pageMarginLeft, pageMarginRight, pageWidth, dualPage,
-      bookEdges, paperTexture, pageTurn } = defaultSettings;
-    onPatch({ fontSize, lineHeight, paragraphGap, fontWeight, letterSpacing, paragraphIndent, textAlign,
-      pageMarginTop, pageMarginBottom, pageMarginLeft, pageMarginRight, pageWidth, dualPage,
-      bookEdges, paperTexture, pageTurn });
-    toast.success("已恢复默认排版");
-  }
-
   return (
     <>
     <AnimatePresence>
       {open && (
         <motion.div key="reader-settings" className="absolute inset-0 z-50 flex items-end justify-center"
+          inert={fontOpen} style={{ visibility: fontOpen ? "hidden" : "visible" }}
           onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-          <motion.div role="dialog" aria-label="排版" className="reader-typeset"
+          <motion.div ref={fontOpen ? undefined : panelRef} role="dialog" aria-label="排版" className="reader-typeset"
             initial={{ y: "100%" }} animate={{ y: 0 }} exit={{ y: "100%" }}
             transition={{ duration: 0.2, ease: "easeOut" }}>
             <header className="flex min-h-12 shrink-0 items-center gap-4">
@@ -3255,7 +3234,8 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
                       style={{ fontFamily: cssFamilyOf(opt.value, settings.customFonts) }}
                       aria-pressed={settings.fontFamily === opt.value}
                       onClick={() => onPatch({ fontFamily: opt.value })}>{opt.label}</button>)}
-                    <button type="button" onClick={() => setFontOpen(true)} aria-label="字体库" aria-pressed={externalFont}>
+                    <button type="button" onClick={() => setFontOpen(true)} aria-label="字体库" aria-pressed={externalFont}
+                      style={{ flexGrow: externalFont ? 1.9 : 1 }}>
                       <span className="truncate">{externalFont ? fontLabel(settings.fontFamily, settings.customFonts) : "字体库"}</span>
                       <ChevronRight className="size-3 shrink-0"/>
                     </button>
@@ -3291,10 +3271,6 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
                   {choices("分页布局", dualPageOptions, settings.dualPage, dualPage => onPatch({dualPage}))}
                   {toggle("bookEdges", "书边页叠")}
                 </> : <p className="text-xs text-[var(--rd-muted)]">分页布局与书边仅在分页模式下可用</p>}
-                <button type="button" className="flex h-11 w-full items-center gap-2 text-[13px]"
-                  onClick={() => { onClose(); onReload(); }}><RotateCw size={15}/>重新加载本章（忽略缓存）</button>
-                <button type="button" className="h-11 w-full border-t border-[var(--rd-line)] text-xs text-[var(--rd-muted)]"
-                  onClick={resetLayout}>恢复默认排版</button>
               </>}
             </div>
           </motion.div>
@@ -3302,6 +3278,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
       )}
     </AnimatePresence>
     <FontPickerDialog
+      panelRef={panelRef}
       open={fontOpen && open}
       settings={settings}
       themeClass={themeClass}

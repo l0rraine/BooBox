@@ -138,7 +138,7 @@ export function cssFamilyOf(
 }
 
 export function fontTitle(font: CustomFont) {
-  return localStorage.getItem("font-title:"+font.id) || "自定义字体";
+  return localStorage.getItem("font-title:"+font.id) || font.name || "自定义字体";
 }
 
 export async function readTitle(bytes:ArrayBuffer) {
@@ -155,7 +155,7 @@ export async function rememberTitle(font:CustomFont, title?:string) {
   const key = "font-title:"+font.id;
   if (!title && localStorage.getItem(key)) return;
   try {
-    localStorage.setItem(key, title || await readTitle(await readFontBytes(font.id)) || "自定义字体");
+    localStorage.setItem(key, title || (font.sourceSlug && font.name) || await readTitle(await readFontBytes(font.id)) || font.name || "自定义字体");
   } catch { /* 字体不可用时保留原有标签 */ }
 }
 

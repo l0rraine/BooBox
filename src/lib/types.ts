@@ -393,6 +393,7 @@ export interface CustomFont {
   name: string;
   /** 落盘绝对路径 */
   path: string;
+  sourceSlug?: string;
 }
 
 /** 本地模型的采样参数（每个模型一份，存进设置的 ttsModelParams） */

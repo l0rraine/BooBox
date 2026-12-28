@@ -507,6 +507,8 @@ pub struct CustomFont {
     pub name: String,
     /// 落盘绝对路径
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_slug: Option<String>,
 }
 
 /// 本地 Hojo 模型的采样参数。每个模型一份，存在设置的 ttsModelParams 里；

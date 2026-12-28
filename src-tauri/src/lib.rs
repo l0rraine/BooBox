@@ -5,6 +5,7 @@ mod preview;
 mod db;
 mod fanqie_app;
 mod models;
+mod online_fonts;
 mod rules;
 mod system_fonts;
 mod tts;
@@ -2362,8 +2363,19 @@ fn custom_font_import_finish(
     let token = safe_font_id(&token)?;
     let dir = font_dir(&app)?;
     let part = dir.join(format!(".import-{}.part", token));
-    let mut bytes = std::fs::read(&part).map_err(|e| format!("读取字体临时文件失败: {}", e))?;
+    let bytes = std::fs::read(&part).map_err(|e| format!("读取字体临时文件失败: {}", e))?;
     let _ = std::fs::remove_file(&part);
+    normalize_font_ext(&ext)?;
+    save_custom_font(&dir, bytes, &name, None)
+}
+
+fn save_custom_font(
+    dir: &std::path::Path,
+    mut bytes: Vec<u8>,
+    name: &str,
+    source_slug: Option<String>,
+) -> Result<CustomFont, String> {
+    use std::io::Write;
     if bytes.len() < 512 {
         return Err("字体文件为空或已损坏".into());
     }
@@ -2374,12 +2386,13 @@ fn custom_font_import_finish(
         .ok_or_else(|| "不是有效的字体文件（支持 ttf / otf / ttc / woff / woff2）".to_string())?;
     patch_font_for_webview(&mut bytes);
     // 以文件头识别的格式为准，避免用户把 .ttf 改名成别的后缀时 Content-Type 不匹配
-    let _ = normalize_font_ext(&ext)?;
     let ext = sniffed;
     let id = sha256_hex(&bytes)[..16].to_string();
     let path = dir.join(format!("{}.{}", id, ext));
     if !path.exists() {
-        std::fs::write(&path, &bytes).map_err(|e| format!("保存字体失败: {}", e))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("创建字体文件失败: {e}"))?;
+        tmp.write_all(&bytes).map_err(|e| format!("保存字体失败: {e}"))?;
+        tmp.persist(&path).map_err(|e| format!("保存字体失败: {e}"))?;
     }
     let trimmed = name.trim();
     let name = if trimmed.is_empty() {
@@ -2391,6 +2404,7 @@ fn custom_font_import_finish(
         id,
         name,
         path: path.to_string_lossy().to_string(),
+        source_slug,
     })
 }
 
@@ -4850,6 +4864,8 @@ pub fn run() {
             custom_font_import_chunk,
             custom_font_import_finish,
             custom_font_import_cancel,
+            online_fonts::list_online_fonts,
+            online_fonts::download_online_font,
             system_fonts::list_system_fonts,
             custom_font_read_chunk,
             delete_custom_font,

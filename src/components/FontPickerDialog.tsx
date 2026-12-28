@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, FileUp, Loader2, Trash2, X } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { Check, Download, FileUp, Loader2, Trash2, X } from "lucide-react";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AppSettings, CustomFont } from "@/lib/types";
 import {
   builtinStacks,
@@ -39,12 +39,28 @@ function readBlobSliceAsBase64(blob: Blob): Promise<string> {
 }
 
 const builtinOptions = [
-  { value: "serif" as const, label: "宋体", hint: "默认，正文最好读", stack: builtinStacks.serif },
-  { value: "sans" as const, label: "黑体", hint: "清晰利落", stack: builtinStacks.sans },
-  { value: "kai" as const, label: "楷体", hint: "偏手写感", stack: builtinStacks.kai },
-];
+  { value: "serif", label: "宋体" },
+  { value: "sans", label: "黑体" },
+  { value: "kai", label: "楷体" },
+] as const;
+
+type OnlineFont = { slug: string; nameZh: string };
+
+function OnlineName({ font }: { font: OnlineFont }) {
+  const [loaded, setLoaded] = useState(false);
+  const [name, ...suffix] = font.nameZh.split(" ");
+  return <span className="flex min-w-0 items-center gap-2">
+    <img alt="" referrerPolicy="no-referrer" className={loaded ? "h-[21px] max-w-[45vw]" : "hidden"}
+      style={{ filter: "var(--font-preview-filter, none)" }}
+      src={`https://fonts.1jia.life/previews/${font.slug}.svg`}
+      onLoad={() => setLoaded(true)} onError={() => setLoaded(false)} />
+    {!loaded && <span>{name}</span>}
+    {!!suffix.length && <span className="truncate text-xs text-[var(--rd-muted)]">{suffix.join(" ")}</span>}
+  </span>;
+}
 
 export function FontPickerDialog({
+  panelRef,
   open,
   settings,
   themeClass,
@@ -52,6 +68,7 @@ export function FontPickerDialog({
   onApply,
   onFontsChange,
 }: {
+  panelRef: (el: HTMLDivElement | null) => void;
   open: boolean;
   settings: AppSettings;
   themeClass: string;
@@ -61,22 +78,26 @@ export function FontPickerDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [, setFontPreviewTick] = useState(0);
+  const [tab, setTab] = useState<"在线" | "我的" | "系统">("在线");
+  const [catalog, setCatalog] = useState<OnlineFont[] | null>(null);
+  const [pending, setPending] = useState("");
+  const session = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fonts = useMemo(() => settings.customFonts ?? [], [settings.customFonts]);
 
-  // 打开字体库时预加载所有已导入字体，供列表里的「书」字预览使用
   useEffect(() => {
-    if (!open || fonts.length === 0) return;
+    if (!open) return;
+    return () => { session.current++; };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || tab !== "在线" || catalog) return;
     let alive = true;
-    void Promise.all(fonts.map((f) => loadCustomFont(f))).then(async () => {
-      for (const font of fonts) { if (!alive) return; await rememberTitle(font); }
-      if (alive) setFontPreviewTick((n) => n + 1);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [open, fonts]);
+    void invoke<OnlineFont[]>("list_online_fonts").then(list => {
+      if (alive) setCatalog(list);
+    }).catch(() => { if (alive) setCatalog([]); });
+    return () => { alive = false; };
+  }, [open, tab, catalog]);
 
   useEffect(() => {
     if (!open) return;
@@ -99,6 +120,41 @@ export function FontPickerDialog({
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const selectFont = async (key: string, local?: CustomFont) => {
+    if (busy) return;
+    const current = session.current;
+    setPending(key);
+    setBusy(true);
+    setProgress(0);
+    try {
+      let saved = local;
+      if (!saved) {
+        const progress = new Channel<number>();
+        progress.onmessage = setProgress;
+        saved = await invoke<CustomFont>("download_online_font", { slug: key, progress });
+        setProgress(100);
+      }
+      const ok = await loadCustomFont(saved);
+      if (!ok) {
+        if (!fonts.some(font => font.id === saved.id)) {
+          await invoke("delete_custom_font", { id: saved.id }).catch(() => undefined);
+        }
+        throw new Error(customFontError(saved.id) || "字体无法加载");
+      }
+      if (!local) {
+        await rememberTitle(saved, saved.name);
+        await onFontsChange([saved, ...fonts.filter(font => font.id !== saved.id)]);
+      }
+      if (session.current === current) onApply(`custom:${saved.id}`);
+    } catch (e) {
+      toast.error(local ? "字体无法加载" : "下载字体失败", e instanceof Error ? e.message : String(e));
+    } finally {
+      setPending("");
+      setBusy(false);
+      setProgress(0);
+    }
+  };
 
   const handlePick = async (file: File | undefined) => {
     if (!file) return;
@@ -177,145 +233,82 @@ export function FontPickerDialog({
     }
   };
 
+  const importing = busy && !pending && !!inputRef.current?.files?.length;
+
   return (
-    <div className="fixed inset-0 z-[70] flex items-end justify-center sm:items-center">
-      <button
-        type="button"
-        aria-label="关闭字体选择"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/45 backdrop-blur-[2px]"
-      />
-      <div
-        className={`${themeClass} relative flex max-h-[86vh] w-full max-w-[520px] flex-col overflow-hidden rounded-t-3xl border border-[var(--rd-line)] bg-[var(--rd-bg)] text-[var(--rd-ink)] shadow-2xl sm:rounded-3xl`}
-      >
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--rd-line)] px-5 py-4">
-          <div>
-            <p className="text-sm font-semibold">字体库</p>
-            <p className="mt-0.5 text-[11px] text-[var(--rd-muted)]">
-              内置、系统及导入字体，选中即应用
-            </p>
-          </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="grid h-9 w-9 place-items-center rounded-xl border border-[var(--rd-line)] transition-colors hover:border-[var(--rd-accent)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="scroll-area flex-1 overflow-y-auto px-5 py-4">
-          <p className="mb-2 text-[11px] font-semibold tracking-wide text-[var(--rd-muted)]">
-            默认字体
-          </p>
-          <div className="space-y-2">
-            {builtinOptions.map((opt) => {
-              const active = settings.fontFamily === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onApply(opt.value)}
-                  className={`flex w-full items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition-all ${
-                    active
-                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                  }`}
-                >
-                  <span
-                    className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-lg"
-                    style={{ fontFamily: opt.stack }}
-                  >
-                    书
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-sm font-medium">{opt.label}</span>
-                    <span className="block text-[11px] text-[var(--rd-muted)]">{opt.hint}</span>
-                  </span>
-                  {active && <Check className="h-4 w-4 shrink-0 text-[var(--rd-accent)]" />}
-                </button>
-              );
-            })}
-          </div>
-
-          <SystemFonts current={settings.fontFamily} onApply={onApply}/>
-          <p className="mb-2 mt-5 text-[11px] font-semibold tracking-wide text-[var(--rd-muted)]">
-            自定义字体（{fonts.length}）
-          </p>
-          {fonts.length === 0 ? (
-            <p className="rounded-2xl border border-dashed border-[var(--rd-line)] px-3.5 py-4 text-[12px] leading-relaxed text-[var(--rd-muted)]">
-              还没有导入字体。点下方「选择字体文件」，从本地挑一个 ttf / otf / ttc / woff / woff2
-              文件，导入后会永久保存在应用数据目录里。
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {fonts.map((font) => {
-                const active = settings.fontFamily === `custom:${font.id}`;
-                return (
-                  <div
-                    key={font.id}
-                    className={`flex items-center gap-3 rounded-2xl border px-3.5 py-3 transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                        : "border-[var(--rd-line)]"
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onApply(`custom:${font.id}`)}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                    >
-                      <span
-                        className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-lg"
-                        style={{ fontFamily: `"${customFamily(font.id)}", serif` }}
-                      >
-                        书
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{fontTitle(font)}</span>
-                        <span className="block truncate text-[11px] text-[var(--rd-muted)]">
-                          {active ? "使用中" : "点击应用"}
-                        </span>
-                      </span>
-                      {active && <Check className="h-4 w-4 shrink-0 text-[var(--rd-accent)]" />}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`删除字体 ${fontTitle(font)}`}
-                      disabled={busy}
-                      onClick={() => void handleDelete(font)}
-                      className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[var(--rd-line)] text-[var(--ux-danger)] transition-colors hover:border-[rgb(var(--ux-danger-rgb)_/_0.6)] disabled:opacity-50"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="border-t border-[var(--rd-line)] px-5 py-4">
-          <input
-            ref={inputRef}
-            type="file"
+    <div className="fixed inset-0 z-[70] flex items-end justify-center">
+      <button type="button" aria-label="关闭字体选择" onClick={onClose} className="absolute inset-0" />
+      <div ref={panelRef} role="dialog" aria-label="字体库" aria-modal="true"
+        className={`${themeClass} reader-typeset relative`} style={{ maxHeight: "72dvh" }}>
+        <header className="flex min-h-12 shrink-0 items-center gap-3">
+          <h2 className="text-base font-semibold">字体库</h2>
+          <input ref={inputRef} type="file" className="hidden"
             accept=".ttf,.otf,.ttc,.woff,.woff2,font/ttf,font/otf,font/collection,font/woff,font/woff2"
-            className="hidden"
-            onChange={(e) => void handlePick(e.target.files?.[0])}
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => inputRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--rd-accent)] py-3 text-sm font-semibold text-[var(--ux-on-accent)] transition-opacity disabled:opacity-60"
-          >
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
-            {busy ? (progress > 0 ? `正在导入 ${progress}%` : "正在导入…") : "选择字体文件"}
+            onChange={e => void handlePick(e.target.files?.[0])} />
+          <button type="button" onClick={() => inputRef.current?.click()} disabled={busy}
+            className="ml-auto flex h-11 items-center gap-1.5 text-[13px] text-[var(--rd-accent)]">
+            {importing ? <><Loader2 size={16} className="animate-spin"/>{progress}%</> : <><FileUp size={16}/>导入</>}
           </button>
-          <p className="mt-2 text-center text-[11px] text-[var(--rd-muted)]">
-            字体文件会复制到应用数据目录，卸载重装前一直有效
-          </p>
+          <button type="button" aria-label="关闭" onClick={onClose} className="grid h-11 w-8 place-items-center">
+            <X size={18}/>
+          </button>
+        </header>
+        <div className="type-options shrink-0" role="group" aria-label="默认字体">
+          {builtinOptions.map(({ value, label }) => (
+            <button key={value} type="button" disabled={busy} aria-pressed={settings.fontFamily === value}
+              style={{fontFamily: builtinStacks[value]}} onClick={() => onApply(value)}>{label}</button>
+          ))}
+        </div>
+        <div role="group" aria-label="字体来源" className="mt-2 flex shrink-0 gap-6 border-b border-[var(--rd-line)]">
+          {(["在线", "我的", "系统"] as const).map(name => (
+            <button type="button" key={name} disabled={busy} aria-pressed={name === tab} onClick={() => setTab(name)}
+              className="flex h-11 items-center gap-1 text-sm text-[var(--rd-muted)] aria-pressed:font-semibold aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-[inset_0_-2px_currentColor]">
+              {name}{name === "我的" && fonts.length > 0 && <span className="text-xs">{fonts.length}</span>}
+            </button>
+          ))}
+        </div>
+        <div key={tab} className="min-h-0 overflow-y-auto overscroll-contain">
+          {tab === "在线" && (!catalog ? (
+            <div role="status" aria-label="读取在线字体" className="grid h-28 place-items-center">
+              <Loader2 size={20} className="animate-spin"/>
+            </div>
+          ) : !catalog.length ? (
+            <button className="h-24 w-full text-sm text-[var(--rd-accent)]" type="button"
+              onClick={() => setCatalog(null)}>字体清单加载失败，点击重试</button>
+          ) : catalog.map(font => {
+            const saved = fonts.find(f => f.sourceSlug === font.slug);
+            const active = saved && settings.fontFamily === `custom:${saved.id}`;
+            return (
+              <button key={font.slug} type="button" disabled={busy} aria-pressed={!!active}
+                aria-label={`${saved ? "选用" : "下载并选用"}${font.nameZh}`}
+                className="flex h-12 w-full items-center justify-between gap-2 border-b border-[var(--rd-line)] text-sm last:border-0"
+                onClick={() => void selectFont(font.slug, saved)}>
+                <OnlineName font={font}/>
+                <span className="flex shrink-0 items-center gap-1.5 text-xs text-[var(--rd-accent)]">
+                  {pending === font.slug ? <><Loader2 className="animate-spin" size={15}/>{progress === 100 || saved ? "加载中" : progress ? `${progress}%` : "下载中"}</>
+                    : active ? <Check size={18}/> : saved ? "选用" : <Download size={17}/>}
+                </span>
+              </button>
+            );
+          }))}
+          {tab === "我的" && (!fonts.length ? (
+            <p className="py-8 text-center text-sm text-[var(--rd-muted)]">暂无本地字体</p>
+          ) : fonts.map(font => (
+            <div key={font.id} className="flex h-12 items-center gap-2 border-b border-[var(--rd-line)] last:border-0">
+              <button type="button" disabled={busy} onClick={() => void selectFont(font.id, font)}
+                aria-pressed={settings.fontFamily === `custom:${font.id}`}
+                className="flex h-full min-w-0 flex-1 items-center justify-between gap-2 text-sm aria-pressed:text-[var(--rd-accent)]">
+                <span className="truncate" style={{ fontFamily: `"${customFamily(font.id)}", serif` }}>{fontTitle(font)}</span>
+                {pending === font.id ? <Loader2 className="animate-spin" size={16}/> :
+                  settings.fontFamily === `custom:${font.id}` && <Check className="shrink-0" size={18}/>}
+              </button>
+              <button type="button" aria-label={`删除字体 ${fontTitle(font)}`} disabled={busy}
+                onClick={() => void handleDelete(font)} className="grid h-11 w-10 place-items-center text-[var(--rd-muted)]">
+                <Trash2 size={16}/>
+              </button>
+            </div>
+          )))}
+          {tab === "系统" && <SystemFonts current={settings.fontFamily} onApply={onApply}/>}
         </div>
       </div>
     </div>
@@ -323,7 +316,6 @@ export function FontPickerDialog({
 }
 type SystemFont = {id:string;name:string;chinese:boolean};
 function SystemFonts({current,onApply}:{current:AppSettings["fontFamily"];onApply:(family:AppSettings["fontFamily"])=>void}) {
-  const [expanded,toggle]=useState(current.startsWith("system:"));
   const [list,setList]=useState<SystemFont[]|null>(null);
   const [query,search]=useState("");
   const [all,showAll]=useState(false);
@@ -337,7 +329,7 @@ function SystemFonts({current,onApply}:{current:AppSettings["fontFamily"];onAppl
     return ()=>{alive.current=false;};
   },[]);
   useEffect(()=>{
-    if(!expanded || list) return;
+    if(list) return;
     let active=true;
     void invoke<SystemFont[]>("list_system_fonts").then(fonts=>{
       if(!active) return;
@@ -345,7 +337,7 @@ function SystemFonts({current,onApply}:{current:AppSettings["fontFamily"];onAppl
       showAll(!fonts.some(f=>f.chinese) || fonts.some(f=>!f.chinese && current==="system:"+f.id));
     }).catch(()=>{if(active) {setList([]);toast.error("读取系统字体失败");}});
     return ()=>{active=false;};
-  },[expanded,list,current]);
+  },[list,current]);
   async function apply(font:SystemFont) {
     setLoading(font.id);
     const ok=await loadCustomFont(font);
@@ -358,12 +350,9 @@ function SystemFonts({current,onApply}:{current:AppSettings["fontFamily"];onAppl
   }
   const chinese=list?.filter(f=>f.chinese).length ?? 0;
   const matches=(list ?? []).filter(f=>(all||f.chinese) && f.name.toLowerCase().includes(query.trim().toLowerCase()));
-  return <section className="mt-4 border-y border-[var(--rd-line)] py-2">
-    <button className="flex w-full items-center justify-between py-2 text-sm font-medium" aria-expanded={expanded} onClick={()=>toggle(!expanded)}>
-      系统字体<span className="text-xs text-[var(--rd-muted)]">{list ? chinese+" 款支持中文" : "查看本机字体"} {expanded?"▴":"▾"}</span>
-    </button>
-    {expanded && (!list ? <p className="py-3 text-xs">正在读取字体名称…</p> : !list.length ?
-      <p className="py-3 text-xs text-[var(--rd-muted)]">系统没有开放可用字体，可从下方导入字体文件。</p> :
+  return <section className="py-2">
+    {(!list ? <p className="py-3 text-xs">正在读取字体…</p> : !list.length ?
+      <p className="py-3 text-xs text-[var(--rd-muted)]">暂无可用系统字体</p> :
       <div className="space-y-3 py-2">
         <div className="flex items-center gap-2 text-xs">
           {["中文 "+chinese,"全部 "+list.length].map((label,i)=><button key={i} aria-pressed={all===!!i}

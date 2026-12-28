@@ -291,6 +291,7 @@ button {
 }
 
 .reader-night {
+  --font-preview-filter: invert(1);
   --rd-bg: #101113;
   --rd-bg-2: #16171A;
   --rd-ink: #D6D1C7;
