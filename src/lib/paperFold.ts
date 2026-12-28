@@ -12,11 +12,13 @@ export function foldGeometry(progress: number, aspect: number, touchY: number) {
   const m = tilt * aspect;
   const q = 1 + m * m;
   const a = (m * m - 1) / q, b = 2 * m / q, tx = 2 * top / q;
+  const angle = Math.atan(m);
   return {
     clipPath: `polygon(0 0, ${top * 100}% 0, ${bottom * 100}% 100%, 0 100%)`,
-    flapClip: `polygon(${top * 100}% 0, 100% 0, 100% 100%, ${bottom * 100}% 100%)`,
+    mask: `translate3d(${-100 * p}%,0,0) skewX(${angle}rad)`,
+    inverse: `translate3d(${100 * p}%,0,0) skewX(${-angle}rad)`,
     flapTransform: `translate3d(${100 * tx}%,${-100 * m * tx * aspect}%,0) matrix(${a},${b},${b},${-a},0,0)`,
-    transform: `translate3d(${-p * 100}%,0,0) skewX(${Math.atan(tilt * aspect)}rad) scaleX(${width})`,
+    transform: `translate3d(${(0.5 - p) * 100}%,0,0) skewX(${angle}rad) scaleX(${width * 2})`,
     opacity: Math.min(1, lift * 9),
   };
 }
@@ -24,6 +26,7 @@ export function foldGeometry(progress: number, aspect: number, touchY: number) {
 /** 正面保留文字排版，纸背和折痕单独绘制。拖动和松手共用同一几何。 */
 export class PaperFold {
   private readonly front: HTMLElement;
+  private readonly surface?: HTMLElement;
   private readonly stage: HTMLElement;
   private readonly flap: HTMLElement;
   private readonly back: HTMLElement;
@@ -31,8 +34,9 @@ export class PaperFold {
   private readonly touchY: number;
   private animations: Animation[] = [];
 
-  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85) {
+  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement) {
     this.front = front;
+    this.surface = surface;
     this.aspect = width / Math.max(1, height);
     this.touchY = Math.min(1, Math.max(0, touchY));
     const doc = front.ownerDocument;
@@ -45,32 +49,38 @@ export class PaperFold {
     this.flap.className = "paper-fold-flap";
     this.back = doc.createElement("div");
     this.back.className = "paper-fold-back";
-    this.stage.append(this.flap, this.back);
+    // 纸背与正文共用裁切边界。章内通过反向变换固定文字，不在拖动时重绘多边形遮罩。
+    (surface ?? front).appendChild(this.flap);
+    this.stage.appendChild(this.back);
     front.classList.add("paper-fold-front");
     front.parentElement!.appendChild(this.stage);
   }
 
   seek(progress: number) {
-    const { clipPath, flapClip, flapTransform, transform, opacity } = foldGeometry(progress, this.aspect, this.touchY);
-    this.front.style.clipPath = clipPath;
-    this.flap.style.clipPath = flapClip;
+    const { clipPath, mask, inverse, flapTransform, transform, opacity } = foldGeometry(progress, this.aspect, this.touchY);
+    if (this.surface) {
+      this.front.style.transform = mask;
+      this.surface.style.transform = inverse;
+    } else this.front.style.clipPath = clipPath;
     this.flap.style.transform = flapTransform;
     this.back.style.transform = transform;
     this.back.style.opacity = String(opacity);
   }
 
   play(from: number, to: number, duration: number, preview = false) {
-    const face: Keyframe[] = [], flap: Keyframe[] = [], back: Keyframe[] = [];
+    const face: Keyframe[] = [], paper: Keyframe[] = [], flap: Keyframe[] = [], back: Keyframe[] = [];
     for (let i = 0; i <= 24; i++) {
       const t = i / 24;
       const p = from + (to - from) * (preview ? Math.sin(Math.PI * t) : t);
-      const { clipPath, flapClip, flapTransform, transform, opacity } = foldGeometry(p, this.aspect, this.touchY);
-      face.push({ clipPath });
-      flap.push({ clipPath: flapClip, transform: flapTransform });
+      const { clipPath, mask, inverse, flapTransform, transform, opacity } = foldGeometry(p, this.aspect, this.touchY);
+      face.push(this.surface ? { transform: mask } : { clipPath });
+      paper.push({ transform: inverse });
+      flap.push({ transform: flapTransform });
       back.push({ transform, opacity });
     }
     const timing = { duration, fill: "both", easing: preview ? "linear" : "cubic-bezier(.23,.55,.33,1)" } as const;
     this.animations = [this.front.animate(face, timing), this.flap.animate(flap, timing), this.back.animate(back, timing)];
+    if (this.surface) this.animations.push(this.surface.animate(paper, timing));
     return this.animations[0];
   }
 
@@ -80,7 +90,12 @@ export class PaperFold {
       animation.cancel();
     }
     this.front.classList.remove("paper-fold-front");
+    if (this.surface) {
+      this.front.style.transform = "";
+      this.surface.style.transform = "";
+    }
     this.front.style.clipPath = "";
+    this.flap.remove();
     this.stage.remove();
   }
 }

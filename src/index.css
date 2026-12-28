@@ -671,7 +671,6 @@ button {
 .paper-fold-front {
   z-index: 26;
   background: var(--rd-paper);
-  will-change: clip-path;
   pointer-events: none;
 }
 .paper-fold-stage {
@@ -685,25 +684,17 @@ button {
   position: absolute;
   inset: 0;
   transform-origin: 0 0;
-  will-change: transform, clip-path;
+  will-change: transform;
   background: linear-gradient(90deg, transparent 35%, rgb(0 0 0 / .09) 97%, rgb(0 0 0 / .16)), var(--rd-paper);
   box-shadow: inset -1px 0 rgb(255 255 255 / .6);
 }
 .paper-fold-back {
   position: absolute;
   inset: 0;
-  transform-origin: right center;
   will-change: transform, opacity;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .32) 54%,
-    transparent 77%, rgb(0 0 0 / .15) 97%, rgb(0 0 0 / .25));
-  box-shadow: 85px 0 125px rgb(0 0 0 / .38);
-}
-.paper-fold-flap::after, .paper-fold-front::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image: var(--paper-grain);
-  opacity: .28;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .32) 27%,
+    transparent 39%, rgb(0 0 0 / .17) 49%, rgb(0 0 0 / .29) 50%,
+    rgb(0 0 0 / .1) 66%, transparent 96%);
 }
 
 /* ---------- 动画 ---------- */

@@ -22,7 +22,14 @@ test("仿真翻页的纸背沿斜折线反射，上下起手方向相反，首�
     for (const y of [0.1, 0.9]) {
       for (const p of [0, 0.25, 0.5, 0.75, 1]) {
         const fold = foldGeometry(p, aspect, y);
+        const mask = value => value.match(/translate3d\(([^%]+)%,0,0\) skewX\(([^r]+)rad\)/).slice(1).map(Number);
+        const [move, angle] = mask(fold.mask);
+        const [counter, reverse] = mask(fold.inverse);
+        assert.equal(move + counter, 0);
+        assert.equal(angle + reverse, 0);
         const [top, bottom] = [...fold.clipPath.matchAll(/([\d.]+)% (?:0|100%)/g)].map(m => Number(m[1]) / 100);
+        assert.ok(Math.abs(1 + move / 100 - Math.tan(angle) / aspect / 2 - top) < 1e-8);
+        assert.ok(Math.abs(1 + move / 100 + Math.tan(angle) / aspect / 2 - bottom) < 1e-8);
         const [tx, ty, a, b, c, d] = fold.flapTransform.match(/translate3d\(([^%]+)%,([^%]+)%,0\) matrix\(([^,]+),([^,]+),([^,]+),([^,]+),0,0\)/).slice(1).map(Number);
         // 以页高为单位，反射矩阵保持折线两端不动，且反转朝向。
         for (const [x, h] of [[aspect * top, 0], [aspect * bottom, 1]]) {

@@ -196,7 +196,7 @@ export class PageStrip {
   private clearCurl() {
     this.fold?.destroy();
     this.fold = null;
-    if (this.sheet) this.sheet.style.visibility = "hidden";
+    if (this.sheet) this.sheet.style.opacity = "0";
   }
 
   private cancel() {
@@ -401,13 +401,15 @@ export class PageStrip {
     sheet.className = "absolute inset-0 overflow-clip pointer-events-none";
     sheet.setAttribute("aria-hidden", "true");
     sheet.inert = true;
-    sheet.style.visibility = "hidden";
+    sheet.style.opacity = "0";
+    sheet.style.willChange = "transform, opacity";
     // 复用同一份多栏排版。纸面不参与辅助功能、选区及朗读定位。
     const copy = this.article.cloneNode(true) as HTMLElement;
     copy.removeAttribute("id");
-    // 允许隐藏的纸面提前完成分栏，首个 touchmove 不再触发整章排版。
-    if (copy.firstElementChild instanceof HTMLElement) copy.firstElementChild.style.visibility = "";
-    sheet.appendChild(copy);
+    const surface = this.layer.ownerDocument.createElement("div");
+    surface.className = "absolute inset-0 will-change-transform";
+    surface.appendChild(copy);
+    sheet.appendChild(surface);
     host.appendChild(sheet);
     this.sheet = sheet;
   }
@@ -419,10 +421,11 @@ export class PageStrip {
     const width = pageWidth * cols + gap * (cols - 1);
     this.transitionDir = dir;
     this.center(dir > 0 ? next : from);
-    const face = sheet.firstElementChild as HTMLElement;
+    const surface = sheet.firstElementChild as HTMLElement;
+    const face = surface.firstElementChild as HTMLElement;
     face.style.transform = `translate3d(${-(dir > 0 ? from : next)}px, 0, 0)`;
-    sheet.style.visibility = "visible";
-    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY);
+    sheet.style.opacity = "1";
+    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY, surface);
   }
 
   private settleFold(commit: boolean, total: number) {
