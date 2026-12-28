@@ -5,10 +5,11 @@
  * - 记录最远推进点，反向必须累计超过 2px 才算真正回退；
  * - 松手仍处于推进态就完成，明显回退则取消（哪怕已经拖过一半）；
  * - 页边界不移动纸页，只有推进超过 32px 才请求跨章；
- * - 补间时长按剩余/已走比例线性计算，总时长 300ms。
+ * - 补间时长按剩余/已走比例线性计算，平移下一页 240ms，上一页和回弹 300ms。
  *
  * 纯 TS 逻辑，不依赖 DOM，供 PageStrip / Reader 共用并被单测覆盖。
  */
+export const FORWARD_SLIDE_MS = 240;
 export const SLIDE_TURN_MS = 300;
 export const KEY_TURN_MS = 100;
 export const TURN_DIRECTION_SLOP = 6;

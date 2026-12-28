@@ -88,6 +88,7 @@ test("修改默认引擎不影响 Hojo 续读，显式应用或重新起播才�
 for (const provider of ["system","mimo","hojo40"]) {
   test(provider + " applies pronunciation edits while playing and detaches on stop", async () => {
     const spoken = [];
+    let drain;
     const window = Object.assign(new EventTarget(),{
       setTimeout, clearTimeout,
       __TAURI_INTERNALS__: { invoke: async (_, {args}) => {
@@ -96,6 +97,7 @@ for (const provider of ["system","mimo","hojo40"]) {
       }},
       __BBTts: {
         stop(){}, offsetOf(){return 0;},
+        drainQueue(id){ drain = () => window.__bbTtsEvent({type:"done",id}); },
         speakChapter(id, texts){
           spoken.push(...JSON.parse(texts));
           window.__bbTtsEvent({type:"start",id});
@@ -118,21 +120,27 @@ for (const provider of ["system","mimo","hojo40"]) {
     saveReadings([{word:"重庆",replacement:"仲庆"}]);
     await new Promise(setImmediate);
     const second = provider === "hojo40" ? "<zh_zhong4>庆" : "仲庆";
-    assert.deepEqual(spoken.slice(2), [second,second + "市"]);
+
+    if (provider === "system") {
+      assert.equal(spoken.length, 2);
+      drain();
+      await new Promise(setImmediate);
+    }
+    assert.deepEqual(spoken.slice(2), [second + "市"]);
     player.stop();
     saveReadings([]);
     await new Promise(setImmediate);
-    assert.equal(spoken.length,4);
+    assert.equal(spoken.length,3);
 
     const indices = [];
     player.onIndex = (_, index) => indices.push(index);
     player.start([{text:"甲",para:0},{text:"乙",para:1}], 1, true);
     await new Promise(setImmediate);
     assert.equal(player.state, "paused");
-    assert.equal(spoken.length, 4);
+    assert.equal(spoken.length, 3);
     player.resume();
     await new Promise(setImmediate);
-    assert.deepEqual(spoken.slice(4), ["乙"]);
+    assert.deepEqual(spoken.slice(3), ["乙"]);
     assert.equal(indices.at(-1), 1);
     player.stop();
   });

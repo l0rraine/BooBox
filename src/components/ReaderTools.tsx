@@ -94,7 +94,7 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
         ttsVoices:{...s.ttsVoices,...picks,[provider]:selected},
       });
       close();
-      if (changed) start(readerTtsConfig(useAppStore.getState().settings));
+      if (!active || provider !== active.provider) start(readerTtsConfig(useAppStore.getState().settings));
     } catch { toast.error("保存朗读设置失败"); }
   }
   const engines = models.map(m=>({id:m.id,label:m.name.split(/[（(]/)[0].trim()}));

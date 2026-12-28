@@ -30,7 +30,7 @@ function* clauses(sentence: string, target: number) {
       if (sentence.length - end < 10) break;
       yield sentence.slice(start, end);
       start = end;
-      if (sentence.length - start <= target / 2) break;
+      if (sentence.length - start <= target) break;
     }
   }
   yield sentence.slice(start);
@@ -40,7 +40,7 @@ export function buildSpeakItems(
   paragraphs: string[],
   opts?: { maxChars?: number; limit?: number; fromPara?: number; offset?: number },
 ): SpeakItem[] {
-  const target = Math.max(16, opts?.maxChars ?? 42);
+  const target = Math.max(16, opts?.maxChars ?? 64);
   const out: SpeakItem[] = [];
   const start = Math.max(0, opts?.fromPara ?? 0);
   for (let para = start; para < paragraphs.length; para++) {
@@ -82,6 +82,10 @@ export function planBatch(items: SpeakItem[], start: number, budget: number, lim
     if (next.offset == null) break;
     const gap = prev.para !== next.para ? "\n" : next.offset > prev.offset! + prev.text.length ? " " : "";
     const size = text.length + gap.length + next.text.length;
+    // 不用本批剩余的几个字去装下一长句的前半截。
+    if (prev.para === next.para && !weakEnd.test(prev.text) && weakEnd.test(next.text)
+        && end + 1 < limit && items[end + 1].para === next.para
+        && size + items[end + 1].text.length > budget) break;
     // 不把几字的应答、语气词单独送模。整句只差一个分句时也允许略超预算。
     const short = text.length < 16 || (text.length < 36 && (text.match(/[\p{L}\p{N}]/gu)?.length ?? 0) < 8);
     const tail = next.text.length <= 8 && (end + 1 === limit || items[end + 1].text.length > budget);

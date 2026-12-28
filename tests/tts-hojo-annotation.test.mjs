@@ -60,7 +60,10 @@ for (const provider of ["system", "mimo", "hojo40"]) {
     saveBuiltinReading({ word: "重庆", replacement: "<zh_zhong4>庆", hojoOnly: true });
     await new Promise(setImmediate);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken, provider === "mimo" ? [first] : [first, provider === "hojo40" ? "<zh_zhong4>庆" : "众庆"]);
+    assert.deepEqual(spoken, [first], "保存纠错不打断当前句");
+    player.start([{ text: "重庆", para: 0 }]);
+    await new Promise(setImmediate);
+    assert.deepEqual(spoken, provider === "mimo" ? [first, first] : [first, provider === "hojo40" ? "<zh_zhong4>庆" : "众庆"]);
     player.stop();
   });
 }

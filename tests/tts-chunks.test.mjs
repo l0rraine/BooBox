@@ -64,10 +64,10 @@ test("无标点不硬切，保留跨旧预算点的三小只、时间、金额�
 test("长句只沿标点拆开，收尾引号、连续省略号及原文偏移保持完整", () => {
   const raw = "  “好？！”  😀" + "甲".repeat(25) + "……" + "乙".repeat(25) + "，" + "丙".repeat(24) + "，走。";
   const items = buildSpeakItems(["略",raw], {fromPara:1, offset:2});
-  assert.equal(items.length, 4);
+  assert.equal(items.length, 3);
   assert.equal(items[0].text, "“好？！”");
   assert.ok(items[1].text.endsWith("……"));
-  assert.ok(items[3].text.endsWith("，走。"));
+  assert.ok(items[2].text.endsWith("，走。"));
   for (const it of items) {
     assert.equal(it.para, 1);
     assert.equal(raw.slice(it.offset, it.offset + it.text.length), it.text);
@@ -264,4 +264,38 @@ test("语速从对应引擎读取，缺省不会继承上一个引擎", () => {
   assert.equal(ttsSpeedFor(settings,"system"),0.8);
   assert.equal(ttsSpeedFor(settings,"hojo40"),1.25);
   assert.equal(ttsSpeedFor(settings,"mimo"),1);
+});
+
+test("预算不足时不拆开常见的带逗号长句", () => {
+  const full = "甲".repeat(24) + "，" + "乙".repeat(25) + "。";
+  const items = buildSpeakItems([full + full]);
+  assert.equal(items.length, 2);
+  assert.equal(planBatch(items, 0, 22).text, full);
+  assert.equal(planBatch(items, 1, 22).text, full);
+});
+
+test("准备、播放和暂停时修改同一引擎设置，均不重复队首", async () => {
+  const {player, played, errors} = setup("hojo40");
+  const config = { provider: "hojo40", voice: "A", speed: 1.2 };
+  player.start([{text:"甲",para:0},{text:"乙",para:1},{text:"丙",para:2}]);
+  player.setConfig(config);
+  await tick();
+  player.setConfig({...config, voice:"B"});
+  await tick();
+  player.pause();
+  player.setConfig({...config, speed:1.5});
+  await tick();
+  assert.equal(player.state,"paused");
+  assert.deepEqual(played,["甲"]);
+  player.resume();
+  await tick();
+  // 模拟 Audio 会把继续播放同一个 src 也记录为一次 play。
+  assert.deepEqual(played,["甲","甲"]);
+  for (let i=0;i<3;i++) {
+    player.audioElement.finish();
+    await tick();
+  }
+  assert.deepEqual(played.slice(1),["甲","乙","丙"]);
+  assert.deepEqual(errors,[]);
+  assert.equal(player.state,"idle");
 });

@@ -42,6 +42,8 @@ interface NativeTtsBridge {
   info(): string;
   retry?(): void;
   speak(id: string, text: string, voice: string, rate: number, offset: number, pitch?: number): void;
+  setSpectrumEnabled?(enabled: boolean): void;
+  drainQueue?(id: string): void;
   speakChapter?(id:string, texts:string, voice:string, rate:number, offset:number, pitch:number):void;
   stop(): void;
   offsetOf(id: string): number;
@@ -61,7 +63,14 @@ let eventHooked = false;
 /** 订阅原生系统 TTS 的实时 PCM 分片（base64 16bit 小端单声道）与每句开始事件，用于按句对齐频谱 */
 export function subscribeSystemTtsAudio(listener: (ev: SystemAudioEvent) => void): () => void {
   audioListeners.add(listener);
-  return () => { audioListeners.delete(listener); };
+  const update = () => bridge()?.setSpectrumEnabled?.(!document.hidden && audioListeners.size > 0);
+  document.addEventListener("visibilitychange", update);
+  update();
+  return () => {
+    audioListeners.delete(listener);
+    document.removeEventListener("visibilitychange", update);
+    update();
+  };
 }
 
 declare global {
@@ -205,27 +214,18 @@ export class SystemTtsPlayer implements TtsPlayerLike {
 
   private policy: ReturnType<typeof profile>;
   private refreshRules = () => {
-    const text = this.items[this.idx]?.text;
-    if (this.cfg.readingMode === "raw") return;
-    this.cfg = { ...this.cfg, readingMode:readingModeFor("system") };
-    const next = profile(this.cfg);
-    if (next.signature === this.policy.signature) return;
-    const changed = this.policy.mode !== next.mode || next.semantic
-      || (text && correctReading(text,this.policy.rules) !== correctReading(text,next.rules));
-    const upcoming = !changed && this.items.slice(this.idx+1).some(({text})=>
-      correctReading(text,this.policy.rules)!==correctReading(text,next.rules));
-    this.policy = next;
-    if (changed) this.offset = 0;
-    if ((!changed && !upcoming) || this.phase === "paused" || !this.curId) return;
-    if (!changed) this.offset = bridge()?.offsetOf(this.curId) ?? 0;
-    listeners.delete(this.curId.split(":")[0]);
-    this.speakCurrent();
+    if (this.cfg.readingMode !== "raw")
+      this.setConfig({ ...this.cfg, readingMode: readingModeFor("system") });
   };
 
   private queueStart = 0;
 
   setConfig(cfg: TtsConfig) {
+    const policy = profile(cfg);
+    const changed = policy.signature !== this.policy.signature || JSON.stringify(cfg) !== JSON.stringify(this.cfg);
     this.cfg = cfg;
+    this.policy = policy;
+    if (changed && this.curId) bridge()?.drainQueue?.(this.curId.split(":")[0]);
   }
 
   async warm(_texts: string[]): Promise<void> {

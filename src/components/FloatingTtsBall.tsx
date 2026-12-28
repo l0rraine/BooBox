@@ -77,7 +77,6 @@ export function FloatingTtsBall({
   const [randomStyle] = useState(() => styles[Math.floor(Math.random() * styles.length)]);
   const style = choice === "random" ? randomStyle : choice;
   const painter = useRef<((levels: Float32Array) => void) | null>(null);
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, style !== "off", isPageTurning);
 
   // Android 的状态栏高度要同步跨桥读取，只在挂载和视口变化时查询。
   const [statusHeight, setStatusHeight] = useState(statusBarHeightCss);
@@ -110,6 +109,7 @@ export function FloatingTtsBall({
 
   // 停在自由区时完整形态也要留在视口内：优先从空间更足的一侧展开，窄屏放不下才水平平移。
   const showFull = mode === "full" && !drag;
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning);
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
   const fullWidth = expandedBallWidth(vp.width);
@@ -267,13 +267,14 @@ export function FloatingTtsBall({
   const headX = 36 + miniR * Math.cos(headAngle);
   const headY = 36 + miniR * Math.sin(headAngle);
 
-  if (hidden) return createPortal(null, document.body);
+  if (hidden) return createPortal(loadingModel ? <div role="status"
+    className="pointer-events-none fixed left-1/2 top-[20%] z-[200] -translate-x-1/2 rounded-2xl bg-[var(--ux-ink)] px-4 py-2 text-sm text-[var(--ux-surface)]">正在加载模型</div> : null, document.body);
 
   const above = box.top >= vp.topMargin + 54;
   const anchor = box.left + (showFull && isRight ? box.width - BALL_SIZE / 2 : BALL_SIZE / 2);
   const tipLeft = clamp(anchor - 74, 8, vp.width - 156);
   return createPortal(<>
-    {loadingModel && ttsPhase === "buffering" && <div role="status"
+    {loadingModel && <div role="status"
       style={{ ...translateBox(tipLeft, above ? box.top - 48 : box.top + box.height + 10), transition: boxTransition }}
       className={cn("pointer-events-none fixed z-50 flex h-[38px] w-[148px] items-center justify-center gap-2 rounded-2xl bg-[var(--ux-ink)] text-[13px] font-medium text-[var(--ux-surface)] shadow-lg", visible && themeClass)}>
       <span aria-hidden="true" className="absolute size-2.5 rotate-45 rounded-sm bg-[var(--ux-ink)]"

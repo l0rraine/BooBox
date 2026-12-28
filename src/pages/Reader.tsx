@@ -65,7 +65,7 @@ import { PageStrip } from "@/lib/pageStrip";
 import { PaperFold } from "@/lib/paperFold";
 import { layoutPresets, selectedLayout } from "@/lib/readerLayout";
 import { lineInsets, measureReaderLines, type LineBox } from "@/lib/readerLines";
-import { EDGE_BOUNDARY_DISTANCE, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
+import { EDGE_BOUNDARY_DISTANCE, FORWARD_SLIDE_MS, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
@@ -424,9 +424,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, []);
   const speechRequest = useRef(0);
   const [switchingSpeech, setSwitchingSpeech] = useState(false);
+  const [startingModel, setStartingModel] = useState(false);
   const [loadingModel, setLoadingModel] = useState("");
   useEffect(() => {
-    const listener = listen<string>("tts-model-loading", e => setLoadingModel(e.payload)).catch(() => undefined);
+    const listener = listen<string>("tts-model-loading", e => {
+      setLoadingModel(e.payload);
+      if (e.payload === trackRef.current?.config.provider) setStartingModel(false);
+    }).catch(() => undefined);
     return () => { void listener.then(off => off?.()); };
   }, []);
   const [sentence, setSentence] = useState(0);
@@ -1178,7 +1182,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       };
     }
     const at = (x: number) => ({ transform: `translate3d(${x}px, 0, 0)` });
-    const timing = { duration: SLIDE_TURN_MS, easing: "linear", fill: "both" } as const;
+    const timing = { duration: distance > 0 ? FORWARD_SLIDE_MS : SLIDE_TURN_MS, easing: "linear", fill: "both" } as const;
     const outgoing = from.animate([at(0), at(-distance)], timing);
     const incoming = to.animate([at(distance), at(0)], timing);
     chapterAnimation.current = incoming;
@@ -1445,6 +1449,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       p = createTtsPlayer(cfg);
       p.onIndex = (_item, index) => onSentence.current(index);
       p.onState = (s) => {
+        if (s === "playing" || s === "paused" || s === "idle") setStartingModel(false);
         window.clearTimeout(bufferingTimer.current);
         // 已预取的短句会立即开始播放，避免每句都切换一次加载动画。
         if (s === "buffering" && lastPhase.current === "playing") {
@@ -1499,6 +1504,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         warmChapterRef.current = null;
         warmContent.current = null;
       }
+      const changedEngine = trackRef.current?.config.provider !== config.provider;
       updateTrack(selected);
       pauseAfterLoad.current = false;
       // 起播时上下工具条自动回位，只显示悬浮球完整形态
@@ -1510,10 +1516,24 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       setSentence(index);
       setSpeakPara(items[index].para);
       next.start(items, index, paused);
+      setStartingModel(!paused && (!source || changedEngine) && config.provider.startsWith("hojo"));
       if (paused) onSentence.current(index);
     },
     [pageItems, firstVisible, ensurePlayer, currentIdx, content, contentLoading, waitingForPosition, setFollowing, updateTrack],
   );
+
+  // 设置页和阅读面板共用同一入口。换引擎由明确的播放动作接管。
+  useEffect(() => {
+    const current = trackRef.current;
+    if (!current) return;
+    const provider = current.config.provider;
+    const config = readerTtsConfig(provider === settings.ttsProvider ? settings : {
+      ...settings, ttsProvider: provider, ttsVoice: settings.ttsVoices?.[provider] ?? current.config.voice,
+    });
+    if (JSON.stringify(current.config) === JSON.stringify(config)) return;
+    playerRef.current?.setConfig(config);
+    updateTrack({ ...current, config });
+  }, [settings, updateTrack]);
 
   const stopSpeak = useCallback(() => {
     speechRequest.current++;
@@ -1683,7 +1703,18 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     : provider === "hojo80"
       ? "Hojo 80M" : provider === "mimo" ? "MiMo 在线" : "系统朗读";
 
+  const pendingSentence = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(pendingSentence.current), []);
   onSentence.current = index => {
+    window.clearTimeout(pendingSentence.current);
+    // 拖动期间只保留最新的句子，避免同步测量 DOM、写进度和重绘高亮。
+    if (pagedRef.current && isPageTurning()) {
+      const request = speechRequest.current;
+      pendingSentence.current = window.setTimeout(() => {
+        if (speechRequest.current === request) onSentence.current(index);
+      }, 80);
+      return;
+    }
     const source = trackRef.current;
     const item = source?.items[index];
     const chapter = source && chaptersRef.current[source.chapter];
@@ -2435,7 +2466,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         <FloatingTtsBall
           visible={visible}
           isPageTurning={isPageTurning}
-          loadingModel={loadingModel === provider}
+          loadingModel={startingModel || loadingModel === provider}
           reserveBottom={visible && !following}
           hidden={hostPathname.startsWith("/settings/tts") || controls || picking || tocOpen || ttsSetupOpen || (visible && (barsVisible || settingsOpen))}
           hostPathname={hostPathname}

@@ -47,7 +47,7 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(ball, /const savedPos = useMemo\(\(\) => pos \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),/);
   assert.match(ball, /function translateBox\(left: number, top: number\) \{\s*return \{ left: 0, top: 0, transform: `translate3d\(\$\{left\}px, \$\{top\}px, 0\)` \};\s*\}/);
   assert.match(ball, /const boxTransition = drag \? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";/);
-  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter, style !== "off", isPageTurning\)/);
+  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter, !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning\)/);
 
   // 阅读页：翻页 / 滚动动画期间暂停频谱，同句定位复用页码避免 Range 强制布局。
   assert.match(reader, /const isPageTurning = useCallback\(\(\) => !!pageStrip\.current\?\.animation \|\|/);
@@ -75,32 +75,20 @@ test("播放态频谱画布提升为独立合成层，设置页模拟预览不�
   assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
   assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
 });
-test("滑动翻页：线性剩余补间、接缝光影与稳定的正文图层", () => {
+test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", () => {
   const strip = read("src/lib/pageStrip.ts");
   const reader = read("src/pages/Reader.tsx");
 
   // slide 模式：横拖时接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
   assert.match(strip, /private dragActive = false;/);
   assert.match(strip, /beginDrag\(touchY = 0\.85\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
-  assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);[\s\S]*?this\.paintShadow\(next\);/);
+  assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);/);
   assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
   assert.match(strip, /from = previous - this\.dragOffset;/);
   assert.match(strip, /const duration = settleMs\(0, Math\.min\(1, distance \/ this\.step\), Math\.max\(0, durationMs\)\);[\s\S]*?easing: "linear"/);
   assert.doesNotMatch(strip, /interrupted \? 155|Math\.max\(110, Math\.round\(220|cubic-bezier\(\.22,1,\.36,1\)", fill: "both" \},\s*\);\s*this\.animation = animation;\s*this\.animTo = 0/);
 
-  // 接缝光影：两个 pointer-events:none 的绝对定位层跟随图层，只压在新页露出侧；
-  // 强度用 sin(pi*p)，0/1 严格归零；rAF 只更新两个光影节点，不触发 React state。
-  assert.match(strip, /el\.dataset\.pageTurnShadow = "true";/);
-  assert.match(strip, /pointerEvents: "none"/);
-  // 光影层从创建起就常驻提升，补间只插值 opacity；动态提升或逐帧写样式都会在真机抢主线程。
-  assert.match(strip, /willChange: "opacity"/);
-  assert.match(strip, /linear-gradient\(to right, rgba\(0,0,0,0\.34\) 0%, rgba\(0,0,0,0\.12\) 42%, rgba\(0,0,0,0\) 100%\)/);
-  assert.match(strip, /linear-gradient\(to left, rgba\(0,0,0,0\.34\) 0%, rgba\(0,0,0,0\.12\) 42%, rgba\(0,0,0,0\) 100%\)/);
-  assert.match(strip, /const strength = dir === 0 \|\| progress <= 0 \|\| progress >= 1 \? 0 : Math\.sin\(Math\.PI \* progress\);/);
-  assert.match(strip, /Math\.min\(30 \/ \(window\.devicePixelRatio \|\| 1\), span \* 0\.08\)/);
-  assert.match(strip, /private animateShadow\(startOffset: number, endOffset: number, duration: number\) \{[\s\S]*?if \(crossesZero\) \{\s*this\.startShadowLoop\(\);\s*return;\s*\}[\s\S]*?const parts = 12;[\s\S]*?this\.shadowAnim = active\.animate\(frames, \{ duration, easing: "linear", fill: "both" \}\);/);
-  assert.match(strip, /private startShadowLoop\(\) \{[\s\S]*?this\.paintShadow\(this\.currentOffset\(\)\);[\s\S]*?requestAnimationFrame\(tick\);/);
-  assert.match(strip, /destroy\(\) \{[\s\S]*?this\.shadows\?\.forward\.remove\(\);[\s\S]*?this\.shadows\?\.backward\.remove\(\);/);
+  assert.doesNotMatch(strip, /pageTurnShadow|paintShadow|linear-gradient/);
 
   // 仅视口裁剪正文，固定的三屏裁剪层会截掉后续页面。
   assert.match(reader, /turnMode === "slide" \|\| old \? "absolute top-0 h-full w-full overflow-visible"/);
@@ -124,7 +112,7 @@ test("滑动翻页：线性剩余补间、接缝光影与稳定的正文图层",
   assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
 });
 
-test("单页和双页接缝预先定位，拖动与动画接手不再同步读取宽度", t => {
+test("单页和双页不再创建接缝，拖动与动画接手不再同步读取宽度", t => {
   globalThis.window = { devicePixelRatio: 2 };
   globalThis.document = {
     addEventListener() {}, removeEventListener() {},
@@ -143,31 +131,27 @@ test("单页和双页接缝预先定位，拖动与动画接手不再同步读�
     });
     const article = document.createElement();
     const strip = new PageStrip(layer, article, step, "slide", 0, {pageWidth: 360, gap: 40, cols});
-    const [forward, backward] = shadows;
-    assert.equal(forward.style.width, "15px");
-    assert.equal(parseFloat(forward.style.left), step);
-    assert.equal(parseFloat(backward.style.left), -40 - 15);
+    assert.deepEqual(shadows, []);
     assert.equal(strip.beginDrag(), 0);
     strip.dragTo(-step / 2, 1);
-    assert.equal(forward.style.opacity, "1");
     strip.moveTo(step);
     const animation = strip.animation;
-    assert.equal(animation.duration, 150);
+    assert.equal(animation.duration, 120);
     strip.moveTo(step);
     assert.equal(strip.animation, animation, "React 同步页码不能重启动画");
     assert.equal(strip.beginDrag(), step / 4);
-    assert.equal(forward.style.transform, "");
     assert.equal(layer.style.transform, "translate3d(" + (-step * 0.75) + "px, 0, 0)");
     strip.dragTo(-10, 1);
-    assert.equal(forward.style.transform, "translate3d(" + step + "px, 0, 0)");
     strip.cancelDrag();
     strip.animation.onfinish();
     assert.equal(layer.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
-    assert.equal(forward.style.opacity, "0");
+    let previousPage = 1;
     for (const page of [2, 3, 4, 5, 4, 3, 2, 1, 0]) {
       const before = layer.style.transform;
       strip.moveTo(page * step);
       const { frames } = strip.animation;
+      assert.equal(strip.animation.duration, page > previousPage ? 240 : 300);
+      previousPage = page;
       assert.equal(frames[0].transform, before);
       const final = frames[1].transform;
       assert.equal(layer.style.transform, final);
@@ -192,4 +176,11 @@ test("阅读页通知 Android 进入和退出，兼容仅支持选词的旧桥�
   delete window.__BBAndroidUi;
   setReaderVisible(false);
   assert.deepEqual(changes, [true, false, "legacy"]);
+});
+
+test("Android 静态阅读时释放高刷，横拖结束后覆盖回弹时长", () => {
+  const activity = read("src-tauri/gen/android/app/src/main/java/com/boobox/reader/MainActivity.kt");
+  assert.ok(activity.includes("if (!readerVisible || activityPaused || !readerTurning)"));
+  assert.ok(activity.includes("view.postDelayed(releaseRefresh, 400L)"));
+  assert.ok(activity.includes("params.preferredRefreshRate = previous"));
 });

@@ -37,12 +37,48 @@ class MainActivity : TauriActivity() {
   private var readerVisible = false
   private var previousRefreshRate: Float? = null
 
-  /** 只给前台阅读窗口申请高刷，保留系统对分辨率、省电和温控的决定权。 */
+
+  @Volatile var readerTurning = false
+    private set
+  private var downX = 0f
+  private var downY = 0f
+  private val releaseRefresh = Runnable {
+    readerTurning = false
+    updateReaderRefreshRate()
+  }
+
+  // 在 WebView 识别横拖之前申请高刷，松手后覆盖剩余动画和连续翻页。
+  override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+    if (readerVisible && !activityPaused) {
+      val view = window.decorView
+      when (event.actionMasked) {
+        android.view.MotionEvent.ACTION_DOWN -> {
+          downX = event.x
+          downY = event.y
+        }
+        android.view.MotionEvent.ACTION_MOVE -> {
+          val dx = kotlin.math.abs(event.x - downX)
+          if (dx > 2f && dx > kotlin.math.abs(event.y - downY)) {
+            view.removeCallbacks(releaseRefresh)
+            if (!readerTurning) {
+              readerTurning = true
+              updateReaderRefreshRate()
+            }
+          }
+        }
+        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (readerTurning) {
+          view.removeCallbacks(releaseRefresh)
+          view.postDelayed(releaseRefresh, 400L)
+        }
+      }
+    }
+    return super.dispatchTouchEvent(event)
+  }
   @Suppress("DEPRECATION")
   private fun updateReaderRefreshRate() {
     try {
       val params = window.attributes
-      if (!readerVisible || activityPaused) {
+      if (!readerVisible || activityPaused || !readerTurning) {
         val previous = previousRefreshRate ?: return
         params.preferredRefreshRate = previous
         window.attributes = params
@@ -229,6 +265,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onPause() {
     activityPaused = true
+    readerTurning = false
     updateReaderRefreshRate()
     schedulePlaybackCheck()
     if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
@@ -514,6 +551,7 @@ class MainActivity : TauriActivity() {
     fun setReaderVisible(active: Boolean) {
       runOnUiThread {
         readerVisible = active
+        if (!active) readerTurning = false
         updateReaderRefreshRate()
       }
     }

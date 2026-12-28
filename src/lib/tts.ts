@@ -1,5 +1,4 @@
 import { cueStarts } from "./ttsTiming";
-import { correctReading } from "./pronunciation";
 import { readingAdapter } from "./readingAdapters";
 import { prepareReading, profile, usesSemantic, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
@@ -193,7 +192,7 @@ export function createTtsPlayer(cfg: TtsConfig): TtsPlayerLike {
   return new TtsPlayer(cfg);
 }
 
-type QueuedBatch = Batch & { request?: Promise<SynthOut> };
+type QueuedBatch = Batch & { synthesis?: Promise<SynthOut>; request?: Promise<SynthOut> };
 
 /** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
@@ -222,6 +221,7 @@ export class TtsPlayer implements TtsPlayerLike {
   private starting = false;
   private audioToken = -1;
   private cueTimer?: number;
+  private timingWorker?: Worker;
 
   constructor(cfg: TtsConfig) {
     this.cfg = cfg;
@@ -234,8 +234,12 @@ export class TtsPlayer implements TtsPlayerLike {
       this.cache.clear();
       this.preparing.clear();
       this.pace = new SpeechPace();
-      for (const batch of this.queue) batch.request = undefined;
+      for (const batch of this.queue.slice(1)) batch.request = batch.synthesis = undefined;
+
       this.policy = policy;
+      this.cfg = cfg;
+      if (this.state === "playing") void this.prefetch(this.token);
+      return;
     }
     this.cfg = cfg;
   }
@@ -246,7 +250,7 @@ export class TtsPlayer implements TtsPlayerLike {
     this.onState?.(value);
   }
 
-  private synth(text: string) {
+  private synth(text: string, batch?: QueuedBatch) {
     const hit = this.cache.get(text);
     if (hit) {
       this.cache.delete(text);
@@ -255,18 +259,20 @@ export class TtsPlayer implements TtsPlayerLike {
     }
     const online = this.cfg.provider === "mimo";
     const cfg = this.cfg;
+    // 切换设置后，只有正在播放或准备的队首允许沿用旧请求。
+    const retained = () => this.cache.get(text) === request || (!!batch && batch === this.queue[0] && batch.synthesis === request);
     const valid = (): boolean => {
-      if (this.cache.get(text) !== request) return false;
+      if (!retained()) return false;
       this.preparing.delete(text);
       return true;
     };
     this.preparing.add(text);
     const request: Promise<SynthOut> = ttsSynth(text, cfg, valid).catch(async error => {
       if (!online || !/请求 MiMo 失败|读取响应失败|MiMo 接口 5\d\d/.test(String(error))) throw error;
-      if (this.cache.get(text) !== request) throw error;
+      if (!retained()) throw error;
       this.preparing.add(text);
       await new Promise(resolve=>setTimeout(resolve, 1200));
-      if (this.cache.get(text) !== request) throw error;
+      if (!retained()) throw error;
       return ttsSynth(text, cfg, valid);
     }).then(out => {
       if (this.cache.get(text) === request) this.pace.observe(text.length, out.synthMs, out.audioMs);
@@ -290,7 +296,8 @@ export class TtsPlayer implements TtsPlayerLike {
   // 预取和播放共享已经确定的边界与请求。切换音频时只移除队首，不重排在途批次。
   private render(batch: QueuedBatch): Promise<SynthOut> {
     if (batch.request) return batch.request;
-    const request = this.synth(batch.text).catch(async error => {
+    batch.synthesis = this.synth(batch.text, batch);
+    const request = batch.synthesis.catch(async error => {
       const index = this.queue.indexOf(batch);
       if (index < 0 || batch.request !== request) throw error;
       if (!supportsPronunciationAnnotation(this.cfg.provider) || !String(error).includes("生成达到上限")) {
@@ -347,22 +354,8 @@ export class TtsPlayer implements TtsPlayerLike {
   }
 
   private refreshRules = () => {
-    const text = this.queue[0]?.text;
-    const hojo = supportsPronunciationAnnotation(this.cfg.provider);
-    if (this.cfg.readingMode === "raw") return;
-    const previous = this.policy;
-    const before = text && correctReading(text, previous.rules, hojo);
-    this.setConfig({ ...this.cfg, readingMode: readingModeFor(this.cfg.provider) });
-    if (previous.signature === this.policy.signature) return;
-    if (text && (previous.mode !== this.policy.mode || this.policy.semantic
-      || before !== correctReading(text, this.policy.rules, hojo))) {
-      this.audioToken = -1;
-      if (this.audio) {
-        this.audio.onended = null;
-        this.audio.pause();
-      }
-      if (this.state !== "paused") void this.playCurrent();
-    } else if (this.state === "playing") void this.prefetch(this.token);
+    if (this.cfg.readingMode !== "raw")
+      this.setConfig({ ...this.cfg, readingMode: readingModeFor(this.cfg.provider) });
   };
 
   start(items: SpeakItem[], from = 0, paused = false) {
@@ -413,6 +406,8 @@ export class TtsPlayer implements TtsPlayerLike {
 
   stop() {
     this.token++;
+    this.timingWorker?.terminate();
+    this.timingWorker = undefined;
     window.clearTimeout(this.cueTimer);
     for (const text of this.preparing) this.cache.delete(text);
     this.preparing.clear();
@@ -465,7 +460,20 @@ export class TtsPlayer implements TtsPlayerLike {
       const audio = this.audio ?? (this.audio = new Audio());
       this.audioToken = token;
       audio.src = out.dataUrl;
-      const starts = cueStarts(this.items.slice(batch.start, batch.end), out.dataUrl);
+      const items = this.items.slice(batch.start, batch.end);
+      // 先按字数定位，WAV 解码和停顿对齐放到后台，避免手势中同步扫描整段音频。
+      let starts = cueStarts(items, "");
+      if (items.length > 1 && typeof Worker !== "undefined") {
+        try {
+          const worker = this.timingWorker ??= new Worker(new URL("./ttsTiming.worker.ts", import.meta.url), { type: "module" });
+          worker.onmessage = ({ data }) => {
+            if (data.token !== this.token || token !== this.token) return;
+            starts = data.starts;
+            sync();
+          };
+          worker.postMessage({ token, items, dataUrl: out.dataUrl });
+        } catch { /* 不支持 Worker 时保留字数定位。 */ }
+      }
       let cue = 0;
       const sync = () => {
         if (token !== this.token || this.state !== "playing") return;

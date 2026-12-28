@@ -34,6 +34,13 @@ class SystemTtsBridge(private val activity: MainActivity) {
     private val main = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
 
+    @Volatile private var spectrumEnabled = false
+
+    @JavascriptInterface
+    fun setSpectrumEnabled(enabled: Boolean) {
+        spectrumEnabled = enabled
+    }
+
     @Volatile private var ready = false
     @Volatile private var initError: String? = null
     @Volatile private var infoCache: String = ""
@@ -69,7 +76,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
     @Volatile private var startedId: String? = null
     private val progressListener = object : UtteranceProgressListener() {
         override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
-            if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+            if (!spectrumEnabled || activity.readerTurning || utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
             val obj = JSONObject()
             obj.put("id", utteranceId)
             obj.put("type", "audio")
@@ -269,6 +276,16 @@ class SystemTtsBridge(private val activity: MainActivity) {
             pending.clear()
             submitted = 0
             doSpeak(id, text, voice, rate, offset, pitch)
+        }
+    }
+
+    @JavascriptInterface
+    fun drainQueue(id: String) {
+        main.post {
+            // 已提交给引擎的语句自然播完，未提交部分交回 JS 按新设置准备。
+            if (speakingId?.substringBefore(":") == id) {
+                while (pending.size > submitted) pending.removeLast()
+            }
         }
     }
 

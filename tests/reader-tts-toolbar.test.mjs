@@ -185,7 +185,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.match(ball, /<WaveCanvas style=\{style\} painter=\{painter\}/);
   assert.match(ball, /\{showFull && ttsPhase === "playing" && <div[^>]+>\s*<Pause/);
   assert.equal((ball.match(/<WaveCanvas/g) ?? []).length, 1);
-  assert.match(ball, /loadingModel && ttsPhase === "buffering" && <div role="status"/);
+  assert.match(ball, /loadingModel && <div role="status"/);
   assert.match(ball, /正在加载模型/);
   assert.doesNotMatch(ball, /busySec|setBusySec/);
   assert.match(ball, /ttsPhase === "buffering" && <div className="absolute inset-0/);
