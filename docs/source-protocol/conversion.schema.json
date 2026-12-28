@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BooBox conversion draft 0.1",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/response"
+    }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "target",
+        "source"
+      ],
+      "properties": {
+        "protocol": {
+          "const": "0.1"
+        },
+        "target": {
+          "const": "boobox/v1-static"
+        },
+        "source": {
+          "type": "object",
+          "required": [
+            "bookSourceName",
+            "bookSourceUrl"
+          ],
+          "properties": {
+            "bookSourceName": {
+              "type": "string",
+              "minLength": 1
+            },
+            "bookSourceUrl": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "expr"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "css",
+            "json",
+            "template",
+            "const",
+            "regex"
+          ]
+        },
+        "expr": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attr": {
+          "type": "string",
+          "minLength": 1
+        },
+        "regex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "replacement": {
+          "type": "string"
+        }
+      }
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "search",
+        "bookInfo",
+        "toc",
+        "content"
+      ],
+      "properties": {
+        "search": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "url",
+            "method",
+            "list",
+            "name",
+            "bookUrl"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "minLength": 1
+            },
+            "method": {
+              "enum": [
+                "GET",
+                "POST"
+              ]
+            },
+            "body": {
+              "type": "string",
+              "minLength": 1
+            },
+            "charset": {
+              "type": "string",
+              "minLength": 1
+            },
+            "list": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "$ref": "#/$defs/field"
+            },
+            "bookUrl": {
+              "$ref": "#/$defs/field"
+            },
+            "author": {
+              "$ref": "#/$defs/field"
+            },
+            "kind": {
+              "$ref": "#/$defs/field"
+            },
+            "wordCount": {
+              "$ref": "#/$defs/field"
+            },
+            "lastChapter": {
+              "$ref": "#/$defs/field"
+            },
+            "intro": {
+              "$ref": "#/$defs/field"
+            },
+            "coverUrl": {
+              "$ref": "#/$defs/field"
+            }
+          },
+          "if": {
+            "properties": {
+              "method": {
+                "const": "POST"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "body"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "body"
+              ]
+            }
+          }
+        },
+        "bookInfo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/field"
+            },
+            "author": {
+              "$ref": "#/$defs/field"
+            },
+            "kind": {
+              "$ref": "#/$defs/field"
+            },
+            "wordCount": {
+              "$ref": "#/$defs/field"
+            },
+            "lastChapter": {
+              "$ref": "#/$defs/field"
+            },
+            "intro": {
+              "$ref": "#/$defs/field"
+            },
+            "coverUrl": {
+              "$ref": "#/$defs/field"
+            },
+            "tocUrl": {
+              "$ref": "#/$defs/field"
+            }
+          }
+        },
+        "toc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "list",
+            "name",
+            "url"
+          ],
+          "properties": {
+            "list": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "$ref": "#/$defs/field"
+            },
+            "url": {
+              "$ref": "#/$defs/field"
+            },
+            "nextUrl": {
+              "$ref": "#/$defs/field"
+            },
+            "reverse": {
+              "type": "boolean"
+            }
+          }
+        },
+        "content": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "content"
+          ],
+          "properties": {
+            "content": {
+              "$ref": "#/$defs/field"
+            },
+            "title": {
+              "$ref": "#/$defs/field"
+            },
+            "nextUrl": {
+              "$ref": "#/$defs/field"
+            }
+          }
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "target",
+        "converterVersion",
+        "status",
+        "issues"
+      ],
+      "properties": {
+        "protocol": {
+          "const": "0.1"
+        },
+        "target": {
+          "const": "boobox/v1-static"
+        },
+        "converterVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "candidate",
+            "needsEvidence",
+            "unsupported"
+          ]
+        },
+        "rules": {
+          "$ref": "#/$defs/rules"
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "stage",
+              "field",
+              "code"
+            ],
+            "properties": {
+              "stage": {
+                "enum": [
+                  "source",
+                  "search",
+                  "detail",
+                  "toc",
+                  "content"
+                ]
+              },
+              "field": {
+                "type": "string",
+                "minLength": 1
+              },
+              "code": {
+                "enum": [
+                  "missingEntry",
+                  "ambiguousRequest",
+                  "missingSample",
+                  "requiresRuntime",
+                  "requiresSession",
+                  "unsupportedRule"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "candidate"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "issues": {
+            "maxItems": 0
+          }
+        }
+      },
+      "else": {
+        "not": {
+          "required": [
+            "rules"
+          ]
+        },
+        "properties": {
+          "issues": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  }
+}

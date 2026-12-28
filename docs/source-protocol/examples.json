@@ -1,0 +1,98 @@
+[
+  {
+    "protocol": "0.1",
+    "target": "boobox/v1-static",
+    "source": {
+      "bookSourceName": "示例",
+      "bookSourceUrl": "https://books.example",
+      "searchUrl": "https://books.example/r?x7={{key}}",
+      "ruleSearch": {
+        "bookList": "$.items",
+        "name": "$.title",
+        "bookUrl": "$.url"
+      },
+      "ruleBookInfo": {
+        "tocUrl": "$.catalog"
+      },
+      "ruleToc": {
+        "chapterList": "$.chapters",
+        "chapterName": "$.title",
+        "chapterUrl": "$.url"
+      },
+      "ruleContent": {
+        "content": "$.text"
+      }
+    }
+  },
+  {
+    "protocol": "0.1",
+    "target": "boobox/v1-static",
+    "converterVersion": "example-1",
+    "status": "candidate",
+    "issues": [],
+    "rules": {
+      "search": {
+        "url": "https://books.example/r?x7={{key}}",
+        "method": "GET",
+        "list": "json:$.items",
+        "name": {
+          "kind": "json",
+          "expr": "$.title"
+        },
+        "bookUrl": {
+          "kind": "json",
+          "expr": "$.url"
+        }
+      },
+      "bookInfo": {
+        "tocUrl": {
+          "kind": "json",
+          "expr": "$.catalog"
+        }
+      },
+      "toc": {
+        "list": "json:$.chapters",
+        "name": {
+          "kind": "json",
+          "expr": "$.title"
+        },
+        "url": {
+          "kind": "json",
+          "expr": "$.url"
+        }
+      },
+      "content": {
+        "content": {
+          "kind": "json",
+          "expr": "$.text"
+        }
+      }
+    }
+  },
+  {
+    "protocol": "0.1",
+    "target": "boobox/v1-static",
+    "converterVersion": "example-1",
+    "status": "needsEvidence",
+    "issues": [
+      {
+        "stage": "search",
+        "field": "searchUrl",
+        "code": "ambiguousRequest"
+      }
+    ]
+  },
+  {
+    "protocol": "0.1",
+    "target": "boobox/v1-static",
+    "converterVersion": "example-1",
+    "status": "unsupported",
+    "issues": [
+      {
+        "stage": "search",
+        "field": "ruleSearch.bookList",
+        "code": "requiresRuntime"
+      }
+    ]
+  }
+]
