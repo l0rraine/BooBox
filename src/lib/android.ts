@@ -24,7 +24,8 @@ interface AndroidUi {
   setBackAtRoot?: (atRoot: boolean) => void;
   /** 当前是否连着 WiFi；用于决定自动同步是否允许使用流量。 */
   isWifiConnected?: () => boolean;
-  /** 阅读页显示期间请求高刷并使用自绘选词工具条。 */
+  requestPageRefresh?: () => void;
+  /** 阅读页可见性用于手势高刷和自绘选词工具条。 */
   setReaderVisible?: (active: boolean) => void;
   /** 旧版仅支持选词工具条。 */
   setReaderSelectionMode?: (active: boolean) => void;
@@ -244,6 +245,12 @@ export function setBackAtRoot(atRoot: boolean) {
 /** 当前是否连着 WiFi；非 Android 或旧桥返回 false。 */
 export function isWifiConnected(): boolean {
   try { return bridge()?.isWifiConnected?.() === true; } catch { return false; }
+}
+
+/** 没有触摸事件的朗读翻页和跨章动画也需要短时高刷。 */
+export function requestPageRefresh(): void {
+  if (document.hidden) return;
+  try { bridge()?.requestPageRefresh?.(); } catch { /* 兼容旧版 */ }
 }
 
 export function setReaderVisible(active: boolean): void {

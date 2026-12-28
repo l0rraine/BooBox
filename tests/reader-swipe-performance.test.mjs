@@ -183,7 +183,14 @@ test("Android 静态阅读时释放高刷，横拖结束后覆盖回弹时长", 
   const activity = read("src-tauri/gen/android/app/src/main/java/com/boobox/reader/MainActivity.kt");
   assert.ok(activity.includes("if (!readerVisible || activityPaused || !readerTurning)"));
   assert.ok(activity.includes("view.postDelayed(releaseRefresh, 400L)"));
-  assert.ok(activity.includes("params.preferredRefreshRate = previous"));
+  assert.match(activity, /ACTION_DOWN -> [^}]*beginReaderRefresh\(\)[^}]*postDelayed\(releaseRefresh, 350L\)/);
+  assert.ok(activity.includes("params.preferredDisplayModeId = target.modeId"));
+  assert.ok(activity.includes("web?.requestedFrameRate = target.refreshRate"));
+  assert.ok(activity.includes("params.preferredDisplayModeId = previous.modeId"));
+  assert.ok(activity.includes("mainWebView?.requestedFrameRate = previous.webRate"));
+  assert.ok(activity.includes("params.preferredRefreshRate = previous.rate"));
+  assert.match(activity, /fun requestPageRefresh\(\)[^}]*beginReaderRefresh\(\)[^}]*postDelayed\(releaseRefresh, 400L\)/);
+  assert.match(read("src/pages/Reader.tsx"), /function alignCuePage[^}]*requestPageRefresh\(\);[^}]*setPageIdx\(target\);/);
 });
 
 test("频谱在翻页时休眠，回到前台只恢复一个时钟，卸载取消定时器", t => {

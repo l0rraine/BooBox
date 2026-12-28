@@ -44,7 +44,7 @@ import { FloatingTtsBall } from "@/components/FloatingTtsBall";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible } from "@/lib/android";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible, requestPageRefresh } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -1165,6 +1165,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const oldLayer = from.firstElementChild as HTMLElement;
     oldLayer.style.transform = `translate3d(${-leaving.page * stride}px, 0, 0)`;
     if (waitingForPosition || layoutPending) return;
+    requestPageRefresh();
     const distance = Math.sign(content.idx - leaving.content.idx) * stride * colsPerView;
     if (turnMode === "curl") {
       if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
@@ -1244,11 +1245,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       }
       detach();
       // 在输入事件内直接启动合成动画，不等 React 更新菜单、进度和朗读状态。
+      if (durationMs === KEY_TURN_MS && turnMode !== "none") requestPageRefresh();
       pageStrip.current?.moveTo(next * stride, durationMs);
       pageIdxRef.current = next;
       setPageIdx(next);
     },
-    [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn],
+    [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn, turnMode],
   );
 
   // 滚动模式下「翻一页」= 平滑滚动一屏；已到本章底部/顶部则接上一章/下一章
@@ -1430,12 +1432,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
     function alignCuePage(target: number) {
       if (reveal && target !== pageIdxRef.current) {
+        if (turnMode !== "none" && Math.abs(target - pageIdxRef.current) === colsPerView) requestPageRefresh();
         pageIdxRef.current = target;
         setPageIdx(target);
       }
       return target === pageIdxRef.current;
     }
-  }, [paged, stride, colsPerView]);
+  }, [paged, stride, colsPerView, turnMode]);
 
   const ensurePlayer = useCallback((cfg: TtsConfig) => {
     let p = playerRef.current;

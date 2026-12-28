@@ -37,8 +37,8 @@ class MainActivity : TauriActivity() {
   private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
   private var wifiConnected = false
   private var readerVisible = false
-  private var previousRefreshRate: Float? = null
-
+  private data class RefreshPreference(val modeId: Int, val rate: Float, val webRate: Float?)
+  private var savedRefresh: RefreshPreference? = null
 
   @Volatile var readerTurning = false
     private set
@@ -49,7 +49,15 @@ class MainActivity : TauriActivity() {
     updateReaderRefreshRate()
   }
 
-  // 在 WebView 识别横拖之前申请高刷，松手后覆盖剩余动画和连续翻页。
+  private fun beginReaderRefresh() {
+    window.decorView.removeCallbacks(releaseRefresh)
+    if (!readerTurning) {
+      readerTurning = true
+      updateReaderRefreshRate()
+    }
+  }
+
+  // 按下即预热。停住选字不会一直占用高刷，之后开始横拖可重新申请。
   override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
     if (readerVisible && !activityPaused) {
       val view = window.decorView
@@ -57,15 +65,14 @@ class MainActivity : TauriActivity() {
         android.view.MotionEvent.ACTION_DOWN -> {
           downX = event.x
           downY = event.y
+          beginReaderRefresh()
+          view.postDelayed(releaseRefresh, 350L)
         }
         android.view.MotionEvent.ACTION_MOVE -> {
           val dx = kotlin.math.abs(event.x - downX)
           if (dx > 2f && dx > kotlin.math.abs(event.y - downY)) {
-            view.removeCallbacks(releaseRefresh)
-            if (!readerTurning) {
-              readerTurning = true
-              updateReaderRefreshRate()
-            }
+            beginReaderRefresh()
+            view.postDelayed(releaseRefresh, 600L)
           }
         }
         android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (readerTurning) {
@@ -81,24 +88,38 @@ class MainActivity : TauriActivity() {
     try {
       val params = window.attributes
       if (!readerVisible || activityPaused || !readerTurning) {
-        val previous = previousRefreshRate ?: return
-        params.preferredRefreshRate = previous
+        window.decorView.removeCallbacks(releaseRefresh)
+        val previous = savedRefresh ?: return
+        params.preferredRefreshRate = previous.rate
+        params.preferredDisplayModeId = previous.modeId
         window.attributes = params
-        previousRefreshRate = null
+        if (Build.VERSION.SDK_INT >= 35 && previous.webRate != null) {
+          mainWebView?.requestedFrameRate = previous.webRate
+        }
+        savedRefresh = null
         return
       }
+      if (savedRefresh != null) return
       val screen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display ?: return
                    else windowManager.defaultDisplay
       val current = screen.mode
-      val highest = screen.supportedModes.asSequence()
+      val target = screen.supportedModes.asSequence()
         .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
-        .map { it.refreshRate }
-        .filter { it.isFinite() && it > 60f }
-        .maxOrNull() ?: return
-      if (params.preferredRefreshRate >= highest) return
-      if (previousRefreshRate == null) previousRefreshRate = params.preferredRefreshRate
-      params.preferredRefreshRate = highest
+        .filter { it.refreshRate.isFinite() && it.refreshRate > 60.5f }
+        .maxByOrNull { it.refreshRate } ?: return
+      val web = mainWebView
+      val webRate = if (Build.VERSION.SDK_INT >= 35) web?.requestedFrameRate else null
+      savedRefresh = RefreshPreference(params.preferredDisplayModeId, params.preferredRefreshRate, webRate)
+      // 指定同分辨率、可无缝切换的模式。其余设备只提示期望帧率。
+      val seamless = Build.VERSION.SDK_INT >= 31 && (current.modeId == target.modeId ||
+        current.alternativeRefreshRates.any { kotlin.math.abs(it - target.refreshRate) < 0.5f })
+      if (seamless) {
+        params.preferredDisplayModeId = target.modeId
+      } else {
+        params.preferredRefreshRate = target.refreshRate
+      }
       window.attributes = params
+      if (Build.VERSION.SDK_INT >= 35) web?.requestedFrameRate = target.refreshRate
     } catch (e: RuntimeException) {
       Log.w("BooBox", "无法更新阅读窗口刷新率", e)
     }
@@ -256,7 +277,7 @@ class MainActivity : TauriActivity() {
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     // 系统弹窗、下拉通知栏等会让状态栏重新出现，失焦回来后需要按当前期望状态再应用一次
-    if (hasFocus) applyStatusBar()
+    if (hasFocus) applyStatusBar() else if (readerTurning) releaseRefresh.run()
   }
 
   /**
@@ -593,6 +614,15 @@ class MainActivity : TauriActivity() {
     /** 当前是否连着 WiFi。连 WiFi 时自动同步不受「使用流量自动同步」开关限制。 */
     @JavascriptInterface
     fun isWifiConnected(): Boolean = wifiConnected
+
+    @JavascriptInterface
+    fun requestPageRefresh() {
+      runOnUiThread {
+        if (!readerVisible || activityPaused || !hasWindowFocus()) return@runOnUiThread
+        beginReaderRefresh()
+        window.decorView.postDelayed(releaseRefresh, 400L)
+      }
+    }
 
     @JavascriptInterface
     fun setReaderVisible(active: Boolean) {
