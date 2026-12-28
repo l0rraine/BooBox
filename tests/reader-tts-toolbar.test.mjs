@@ -190,7 +190,11 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /busySec|setBusySec/);
   assert.match(ball, /ttsPhase === "buffering" && <div className="absolute inset-0/);
   // 暂停时封面内显示开始按钮；完整形态不再有状态文案，也没有大播放按钮
-  assert.match(ball, /\{ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black\/50">/);
+  assert.match(ball, /\{ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center">/);
+  assert.match(ball, /style !== "off" \|\| showFull \|\| ttsPhase === "paused" \|\| ttsPhase === "buffering"[\s\S]{0,110}bg-black\/50/);
+  const paint = read("src-tauri/gen/android/app/src/main/java/com/boobox/reader/ListeningPainter.kt");
+  assert.match(paint, /if \(data\.optString\("style"\) != "off" \|\| width > 95f[^}]*c\.drawColor\(0x80000000\.toInt\(\)\)/);
+  assert.doesNotMatch(paint.slice(paint.indexOf("private fun wave")), /drawColor/);
   assert.doesNotMatch(ball, /!showFull && ttsPhase === "paused"/);
   assert.doesNotMatch(ball, /statusTitle|正在朗读|已暂停|正在准备语音/);
   assert.doesNotMatch(ball, /viewBox="0 0 46 46"|ringR|ringOffset/);

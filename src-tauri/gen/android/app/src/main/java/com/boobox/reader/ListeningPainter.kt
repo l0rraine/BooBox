@@ -24,7 +24,42 @@ internal class ListeningPainter {
         p.color = color
     }
 
+    // 收起播放时，只有频谱逐帧变化。复用一张小底图，避免每帧重算阴影和缩放封面。
+    private var background: Bitmap? = null
+    private var cachedState: JSONObject? = null
+    private var cachedCover: Bitmap? = null
+
     fun draw(c: Canvas, data: JSONObject, width: Float, cover: Bitmap?, levels: FloatArray?, now: Long) {
+        if (width != 72f || data.optString("phase") != "playing") {
+            drawBase(c, data, width, cover, now)
+            return
+        }
+        val left = if (data.optBoolean("right")) 116f else 0f
+        val size = ceil(88 * data.getDouble("scale").coerceIn(0.5, 8.0)).toInt()
+        val image = background?.takeIf { it.width == size }
+            ?: Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { background = it }
+        // update 每次传入新的不可变状态快照，包括进度、主题和频谱开关。
+        if (cachedState !== data || cachedCover !== cover) {
+            image.eraseColor(Color.TRANSPARENT)
+            val base = Canvas(image)
+            base.scale(size / 88f, size / 88f)
+            base.translate(-left, 0f)
+            drawBase(base, data, width, cover, now)
+            cachedState = data
+            cachedCover = cover
+        }
+        box.set(left, 0f, left + 88f, 88f)
+        fill(Color.WHITE)
+        c.drawBitmap(image, null, box, p)
+        if (levels == null) return
+        c.translate(left + 44f, 44f)
+        path.reset()
+        path.addCircle(0f, 0f, 24.5f, Path.Direction.CW)
+        c.clipPath(path)
+        wave(c, data.optString("style"), levels, (now % 1000000) * .001f)
+    }
+
+    private fun drawBase(c: Canvas, data: JSONObject, width: Float, cover: Bitmap?, now: Long) {
         val right = data.optBoolean("right")
         val sign = if (right) -1f else 1f
         val bg = data.optInt("bg") or Color.BLACK
@@ -90,14 +125,16 @@ internal class ListeningPainter {
             c.drawRoundRect(-10f,-8f,10f,8f,2f,2f,p)
             c.drawLine(0f,-8f,0f,8f,p)
         }
+        // 换段时即使还没有下一帧频谱，也保留相同的封面亮度。
+        if (data.optString("style") != "off" || width > 95f || phase == "paused" || phase == "buffering") {
+            c.drawColor(0x80000000.toInt())
+        }
         when {
             phase == "buffering" -> {
-                c.drawColor(0x88000000.toInt())
                 line(Color.WHITE,2.6f)
                 c.drawArc(-12f,-12f,12f,12f,t*360f,265f,false,p)
             }
             phase == "paused" -> {
-                c.drawColor(0x77000000)
                 fill(accent)
                 c.drawCircle(0f,0f,16f,p)
                 fill(Color.WHITE)
@@ -106,12 +143,10 @@ internal class ListeningPainter {
                 c.drawPath(path,p)
             }
             width > 95f -> {
-                c.drawColor(0x77000000)
                 fill(Color.WHITE)
                 c.drawRoundRect(-7f,-8f,-2f,8f,1f,1f,p)
                 c.drawRoundRect(2f,-8f,7f,8f,1f,1f,p)
             }
-            levels != null -> wave(c, data.optString("style"), levels, t)
         }
         c.restore()
         line((ink and 0xffffff) or 0x38000000,2.5f)
@@ -128,7 +163,6 @@ internal class ListeningPainter {
     private fun wave(c: Canvas, style: String, v: FloatArray, t: Float) {
         val r = (v.maxOrNull()!! * .85f + v.sum()/12).coerceAtMost(1f)
         power = .68f * power + .32f * r
-        c.drawColor(0x7808111e)
         when (style) {
             "bars" -> for (i in v.indices) {
                 val x = (i-2.5f)*6.2f

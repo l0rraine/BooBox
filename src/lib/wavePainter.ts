@@ -11,44 +11,10 @@ export const styles = Object.keys(waveNames) as WaveStyle[];
 const tau = 2 * Math.PI,
   clamp = (v: number) => Math.max(0, Math.min(1, v));
 
-// 封面以 object-cover 居中裁切，采样声波所在的中间区域。
-export function lightCover(image: HTMLImageElement) {
-  const canvas = document.createElement("canvas");
-  canvas.width = 12;
-  canvas.height = 6;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return false;
-  const w = image.naturalWidth,
-    h = image.naturalHeight,
-    size = Math.min(w, h);
-  try {
-    ctx.drawImage(
-      image,
-      w / 2 - size * 0.36,
-      h / 2 - size * 0.22,
-      size * 0.72,
-      size * 0.44,
-      0,
-      0,
-      12,
-      6,
-    );
-    const pixels = ctx.getImageData(0, 0, 12, 6).data;
-    let sum = 0;
-    for (let i = 0; i < pixels.length; i += 4)
-      sum +=
-        0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2];
-    return sum / 72 > 154;
-  } catch {
-    return false;
-  }
-}
-
 // 每颗球独立保留约 2/3 秒历史，用于峰值缓落和光晕的滞后。
 export function createPainter(
   canvas: HTMLCanvasElement,
   style: WaveStyle,
-  isLight: () => boolean,
 ) {
   const c = canvas.getContext("2d")!;
   const history: number[][] = [];
@@ -80,21 +46,7 @@ export function createPainter(
       c.fillStyle = color;
       c.fill();
     };
-    const dark = isLight(),
-      ink = dark ? "#103e42" : "#fffaf0",
-      accent = dark ? "#16827a" : "#8debe4";
-    const veil = c.createLinearGradient(0, -23, 0, 23),
-      rgb = dark ? "255,255,250" : "10,19,28";
-    for (const [at, alpha] of [
-      [0, 0],
-      [0.28, 0.54],
-      [0.5, 0.64],
-      [0.72, 0.54],
-      [1, 0],
-    ])
-      veil.addColorStop(at, "rgba(" + rgb + "," + alpha + ")");
-    c.fillStyle = veil;
-    c.fillRect(-25, -25, 50, 50);
+    const ink = "#fffaf0", accent = "#8debe4";
     c.strokeStyle = c.fillStyle = ink;
 
     if (style === "wave") {
@@ -123,27 +75,12 @@ export function createPainter(
       }
       let power = 0.67 * fast + 0.33 * slow,
         phase = t * 1.62;
-      const blue = dark ? "#36469c" : "#b5caff",
-        mint = dark ? "#008478" : "#6fffe3";
+      const blue = "#b5caff",
+        mint = "#6fffe3";
 
       if (style === "bars") {
-        const hues = dark
-          ? ["#007361", "#006791", "#2849be", "#6d30b4", "#ae216a", "#c33b12"]
-          : ["#48ffbd", "#52eaff", "#83baff", "#c39aff", "#ff91d0", "#ffb353"];
-        const tips = dark
-          ? ["#00a67c", "#0096aa", "#496df5", "#a052ea", "#ea3081", "#f36718"]
-          : ["#b5ffe3", "#bafcff", "#c4e4ff", "#e9d1ff", "#ffd3ed", "#ffea99"];
-        const band = c.createLinearGradient(0, -20, 0, 19);
-        const paper = dark ? "255,255,255" : "5,10,28";
-        for (const [s, o] of [
-          [0, 0],
-          [0.24, 0.56],
-          [0.8, 0.56],
-          [1, 0],
-        ])
-          band.addColorStop(s, "rgba(" + paper + "," + o + ")");
-        c.fillStyle = band;
-        c.fillRect(-25, -20, 50, 39);
+        const hues = ["#48ffbd", "#52eaff", "#83baff", "#c39aff", "#ff91d0", "#ffb353"];
+        const tips = ["#b5ffe3", "#bafcff", "#c4e4ff", "#e9d1ff", "#ffd3ed", "#ffea99"];
         f.forEach((h, k) => {
           const x = (k - 2.5) * 6.2,
             level = Math.pow(clamp(h), 0.79),
@@ -156,7 +93,7 @@ export function createPainter(
           c.beginPath();
           c.moveTo(x, base);
           c.lineTo(x, top);
-          c.strokeStyle = dark ? "#ffffffcf" : "#091022d9";
+          c.strokeStyle = "#091022d9";
           c.lineWidth = 5.6;
           c.stroke();
           c.strokeStyle = gradient;
@@ -228,7 +165,7 @@ export function createPainter(
           1.8 * Math.cos(phase),
           1.6 * Math.sin(phase),
           3.5 + 4.5 * fast,
-          dark ? "#dbfff6" : "#ffffff",
+          "#ffffff",
           0.95,
         );
       } else {

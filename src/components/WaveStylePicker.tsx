@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState, type RefObject} from 'react'
 import { Shuffle, CircleOff } from "lucide-react"
-import {createPainter,lightCover,styles,waveNames,type WaveChoice,type WaveStyle} from "@/lib/wavePainter"
+import {createPainter,styles,waveNames,type WaveChoice,type WaveStyle} from "@/lib/wavePainter"
 import {useAppStore} from "@/store/app"
 import {toast} from "@/store/toast"
 
@@ -8,12 +8,7 @@ export function WaveCanvas({style,painter}:{style:WaveStyle;painter?:RefObject<(
  const element=useRef<HTMLCanvasElement>(null)
  useEffect(()=>{
  const canvas=element.current!
- let light=false
- const img=canvas.parentElement?.querySelector("img")
- const sample=()=>{if(img?.naturalWidth)light=lightCover(img)}
- sample()
- img?.addEventListener("load",sample)
- const draw=createPainter(canvas,style,()=>light)
+ const draw=createPainter(canvas,style)
  let raf=0
  if(painter)painter.current=draw
  else{
@@ -30,7 +25,7 @@ export function WaveCanvas({style,painter}:{style:WaveStyle;painter?:RefObject<(
  }
  raf=requestAnimationFrame(frame)
  }
- return ()=>{img?.removeEventListener("load",sample);if(painter)painter.current=null;cancelAnimationFrame(raf)}
+ return ()=>{if(painter)painter.current=null;cancelAnimationFrame(raf)}
  },[style,painter])
  // 播放频谱必须单独提升为合成层：直接画在页面图层里时，每次频谱重绘在翻页期间都会让
  // WebView 重新栅格化正文大图层（真机主线程 50–140ms 长帧）；translateZ + will-change 后

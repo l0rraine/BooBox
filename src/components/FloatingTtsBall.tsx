@@ -350,15 +350,17 @@ const BallSurface = memo(function BallSurface({
       {/* 50px 圆封面自己必须是定位容器：暂停/频谱叠层是 absolute inset-0，少了 relative 会按外层 72px 框铺成方块，盖住圆角。 */}
       <div className="relative h-full w-full overflow-hidden rounded-[25px] bg-[var(--ux-surface)]">
         <BookCover cover={cover} name={bookName || "阅读"} showTitleInFallback={false} className="h-full w-full rounded-[25px]" />
-        {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center bg-black/60">
+        {(style !== "off" || showFull || ttsPhase === "paused" || ttsPhase === "buffering") &&
+          <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-black/50" />}
+        {ttsPhase === "buffering" && <div className="absolute inset-0 flex items-center justify-center">
           <Loader2 className="h-7 w-7 animate-spin text-white/90" strokeWidth={1.8} />
         </div>}
-        {ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center bg-black/50">
+        {ttsPhase === "paused" && <div className="absolute inset-0 grid place-items-center">
           <span className="grid h-8 w-8 place-items-center rounded-full bg-[var(--ux-accent)] text-white shadow-sm">
             <Play className="h-4 w-4 translate-x-[1px]" />
           </span>
         </div>}
-        {showFull && ttsPhase === "playing" && <div className="absolute inset-0 grid place-items-center bg-black/50">
+        {showFull && ttsPhase === "playing" && <div className="absolute inset-0 grid place-items-center">
           <Pause aria-hidden="true" className="size-5 fill-white text-white" />
         </div>}
         {!showFull && ttsPhase === "playing" && spectrumEnabled && style !== "off" && (
