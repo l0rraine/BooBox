@@ -50,6 +50,38 @@ function setup(provider = "hojo40", synth = audioFor) {
 
 const {buildSpeakItems, planBatch, SpeechPace, openingText} = setup();
 
+test("从页首或点选处起读只回到最近停顿，长句回退过远时就地起读", () => {
+  const {startAtPage} = setup();
+  const raw = "前文，第二句，下午12:30才到。";
+  const items = buildSpeakItems([raw]);
+  const start = startAtPage(items, 0, 0, raw.indexOf("30"));
+  assert.equal(start.items[start.index].text, "下午12:30才到。");
+  assert.equal(start.items.map(it => it.text).join(""), raw);
+  assert.equal(items.length, 1);
+  const long = buildSpeakItems(["甲".repeat(60) + "乙丙。"]);
+  const here = startAtPage(long, 0, 0, 60);
+  assert.equal(here.items[here.index].offset, 60);
+  assert.equal(here.items[here.index].text, "乙丙。");
+});
+
+test("原文试听沿正文标点分批完整播放，不整段送入短句模型", async () => {
+  const {player, played, errors} = setup("hojo40", text => {
+    if (text.length > 48) throw Error("样文过长");
+    return audioFor(text);
+  });
+  player.setConfig({provider:"hojo40",readingMode:"raw"});
+  const sample = "长街尽头，雨停了。她提着灯，朝渡口轻声问：“你还记得回家的路吗？”重重暮色里，忽然传来一声——“娘，我回来了！”她笑了。手里的灯没有晃，满河的星光却碎了。";
+  player.start(buildSpeakItems([sample]));
+  await tick();
+  for (let i = 0; i < 10 && player.state === "playing"; i++) {
+    player.audioElement.finish();
+    await tick();
+  }
+  assert.deepEqual(errors, []);
+  assert.equal(played.join(""), sample);
+  assert.equal(player.state, "idle");
+});
+
 test("无标点不硬切，保留跨旧预算点的三小只、时间、金额和版本号", () => {
   for (const word of ["三小只", "12:30", "２３：５９", "1,234.56", "2008/12/31", "v1.2.3"]) {
     const raw = "甲".repeat(109) + word + "乙".repeat(70);

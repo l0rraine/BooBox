@@ -49,8 +49,8 @@ import { Switch } from "@/components/ui/controls";
 import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
-import { openSystemTtsSettings, systemTtsAvailable, systemTtsInfo, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
-import { createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
+import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo } from "@/lib/systemTts";
+import { buildSpeakItems, createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
@@ -393,7 +393,6 @@ function TtsSection() {
   const navigate = useNavigate();
 
   const [info, setInfo] = useState<TtsInfo | null>(null);
-  const [sysInfo, setSysInfo] = useState<SystemTtsInfo | null>(() => systemTtsInfo());
   const [downloading, setDownloading] = useState<string | null>(null);
   const [deleteModelId, setDeleteModelId] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
@@ -423,11 +422,8 @@ function TtsSection() {
 
   useEffect(() => {
     void refreshInfo();
-    if (sysAvail) {
-      void waitSystemTtsInfo(4000).then((r) => {
-        if (r) setSysInfo(r);
-      });
-    }
+    // 只预热。系统引擎可在 speak 时完成初始化，超时快照不能永久禁用试听。
+    if (sysAvail) void waitSystemTtsInfo(4000);
   
   return () => {
       playerRef.current?.stop();
@@ -549,7 +545,7 @@ function TtsSection() {
         setAuditioning(null);
         playerRef.current = null;
       };
-      player.start([{ text: sampleText, para: 0 }], 0);
+      player.start(buildSpeakItems([sampleText]));
     } catch (e) {
       stopAudition();
       toast.error("试听失败", cleanError(e));
@@ -602,7 +598,7 @@ function TtsSection() {
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
   const previewHint = isLocal && !currentModel?.installed ? "请先下载所选模型。"
     : provider === "mimo" && !mimoKey.trim() ? "请先填写 MiMo 密钥。"
-    : provider === SYSTEM_TTS_ID && !sysInfo?.ready ? "正在等待系统语音服务就绪。"
+    : provider === SYSTEM_TTS_ID && !sysAvail ? "当前设备不支持系统语音服务。"
     : "";
   const savePlayback = (patch: {speed?: number; ttsPitch?: number}) => {
     stopAudition();

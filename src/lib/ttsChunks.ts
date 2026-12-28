@@ -72,6 +72,27 @@ export interface Batch {
   text: string;
 }
 
+/** 起读时只拆开页首所在的单元，保留前文供进度条回跳。 */
+export function startAtPage(items: SpeakItem[], index: number, para: number, offset = 0) {
+  const item = items[index];
+  if (!item || item.para !== para || item.offset == null || offset <= item.offset) return { items, index };
+  const at = offset - item.offset;
+  let cut = 0;
+  for (const end of pauses(item.text)) {
+    if (end > at) break;
+    cut = end;
+  }
+  // 没有就近停顿时从可见字开始，避免无标点长句倒退数行。
+  if (at - cut > 24) cut = at;
+  if (!cut) return { items, index };
+  const rest = item.text.slice(cut).trimStart();
+  if (!spoken.test(rest)) return { items, index: index + 1 };
+  const result = items.slice();
+  result.splice(index, 1, { ...item, text: item.text.slice(0, cut) },
+    { text: rest, para, offset: item.offset + item.text.length - rest.length });
+  return { items: result, index: index + 1 };
+}
+
 export function planBatch(items: SpeakItem[], start: number, budget: number, limit = items.length): Batch {
   const first = items[start];
   let text = first.text;

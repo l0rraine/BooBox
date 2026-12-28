@@ -69,7 +69,7 @@ import { EDGE_BOUNDARY_DISTANCE, FORWARD_SLIDE_MS, KEY_TURN_MS, ReaderTurnDrag, 
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
-import { openingText } from "@/lib/ttsChunks";
+import { openingText, startAtPage, type SpeakItem } from "@/lib/ttsChunks";
 import { buildSpeakItems, createTtsPlayer, readerTtsConfig, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
 
 import {
@@ -1332,6 +1332,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // ---------- 朗读：分段 → 合成 → 播放 → 对齐翻页 ----------
   const pageItems = useMemo(() => buildSpeakItems(paragraphs), [paragraphs]);
+  const openingCue = useRef<{ item: SpeakItem; offset: number } | null>(null);
   const items = track?.items ?? pageItems;
   const audioIdx = track?.chapter ?? currentIdx;
   const audioChapter = chapters[audioIdx];
@@ -1481,7 +1482,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, [updateTrack]);
 
   const startSpeak = useCallback(
-    (requested?: number, paused = false, source?: SpeechSource, applied?: TtsConfig) => {
+    (requested?: number | { fromPara: number; offset: number }, paused = false, source?: SpeechSource, applied?: TtsConfig) => {
       const config = applied ?? readerTtsConfig(useAppStore.getState().settings, trackRef.current?.config);
       // 没有可用引擎（桌面端默认的系统 TTS 不可用）时先弹出朗读设置
       if (config.provider === "system" && !systemTtsAvailable()) {
@@ -1490,9 +1491,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       }
       if (!source && (!content || contentLoading || waitingForPosition)) return;
       const selected = { ...(source ?? { chapter: currentIdx, content: content!, items: pageItems }), config };
-      const items = selected.items;
-      const page = requested == null ? firstVisible() : null;
-      const index = page ? sentenceAt(items, page.fromPara, page.offset) : requested ?? 0;
+      const page = typeof requested === "number" ? null : requested ?? firstVisible();
+      const { items, index } = page
+        ? startAtPage(selected.items, sentenceAt(selected.items, page.fromPara, page.offset), page.fromPara, page.offset)
+        : { items: selected.items, index: typeof requested === "number" ? requested : 0 };
+      selected.items = items;
       speechRequest.current++;
       setSwitchingSpeech(false);
       if (!source) setFollowing(true);
@@ -1508,6 +1511,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         warmContent.current = null;
       }
       const changedEngine = trackRef.current?.config.provider !== config.provider;
+      // 可以读页首前的半句，但跟读视图留在当前页。
+      openingCue.current = page?.offset != null && items[index].para === page.fromPara && (items[index].offset ?? 0) < page.offset
+        ? { item: items[index], offset: page.offset } : null;
       updateTrack(selected);
       pauseAfterLoad.current = false;
       // 起播时上下工具条自动回位，只显示悬浮球完整形态
@@ -1676,7 +1682,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const mark = resumeMark.current;
     resumeMark.current = undefined;
     const index = mark && mark.index === currentIdx ? sentenceAt(pageItems, mark.para, mark.offset) : -1;
-    startSpeak(index < 0 ? undefined : index);
+    startSpeak(mark && index >= 0 ? { fromPara: mark.para, offset: mark.offset } : undefined);
   }, [waitingForPosition, autoTtsParam, booted, contentLoading, content, paragraphs, startSpeak]);
 
   // 听书换章和阅读换章各自取消过期请求。等正文时仍可暂停、停止或自由翻页。
@@ -1747,7 +1753,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, []);
   useLayoutEffect(() => {
     if (!visible || picking || !cue || contentLoading || waitingForPosition) return;
-    if (followingRef.current) locateCue(cue.para, cue.offset ?? 0, true);
+    const opening = openingCue.current;
+    if (opening && opening.item !== cue) openingCue.current = null;
+    if (followingRef.current) locateCue(cue.para, openingCue.current?.offset ?? cue.offset ?? 0, true);
     else if (paged) rejoin.current();
     else checkAfterScroll();
   }, [following, cue, visible, picking, contentLoading, waitingForPosition, locateCue, pageIdx, paged, checkAfterScroll, pageH]);
@@ -1865,8 +1873,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (!row || !articleRef.current?.contains(row)) return;
       const range = document.caretRangeFromPoint?.(e.clientX, e.clientY);
       if (!range || !row.contains(range.startContainer)) return;
-      const index = sentenceAt(pageItems, Number(row.dataset.para), range.startOffset);
-      if (index >= 0) { setPicking(false); startSpeak(index); }
+      setPicking(false);
+      startSpeak({ fromPara: Number(row.dataset.para), offset: range.startOffset });
       return;
     }
     if (settingsOpen) {

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Brain, ChevronRight, Download, Loader2, Volume2 } from "lucide-react";
-import { createTtsPlayer, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
+import { buildSpeakItems, createTtsPlayer, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
 import { Switch } from "./ui/controls";
 import { correctionMode, noteInstalled, prepareReading, preferredMode, readingModeFor, semanticEnabled, semanticInstalled, setReadingMode, setSemanticEnabled, usesList, usesSemantic, type ReadingPlan } from "@/lib/readingPolicy";
 import { cn } from "@/lib/utils";
@@ -185,7 +185,9 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
 
   function audition(which: "before"|"after") {
     stop();
-    if (!plan || which === playing) return;
+    if (which === playing) return;
+    const items = buildSpeakItems([which === "before" ? text : plan?.text ?? ""]);
+    if (!items.length) { toast.info("没有可朗读的文字"); return; }
     const p = createTtsPlayer({...cfg, readingMode:"raw"});
     player.current = p;
     setPlaying(which);
@@ -193,7 +195,7 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
     p.onError = error => {
       if (player.current === p) { stop(); toast.error("试听失败", error); }
     };
-    p.start([{para:0, text:which === "before" ? text : plan.text}]);
+    p.start(items);
   }
 
   const boundaries = new Set(plan?.hints.filter(h=>h.boundary>0).map(h=>h.offset));
@@ -258,7 +260,7 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
       {previewHint ? <p className={secondary}>{previewHint}</p> : provider==="mimo" &&
         <p className={secondary}>试听会把对应文本发送给 MiMo，并使用你的 API 额度。</p>}
       <div className="mt-3 flex gap-2">
-        {(["before","after"] as const).map(which=><button key={which} disabled={!plan || !!previewHint}
+        {(["before","after"] as const).map(which=><button key={which} disabled={!!previewHint || (which === "before" ? !text : !plan)}
           onClick={()=>audition(which)} className={cn(action,"flex-1 rounded-xl bg-[var(--ux-accent-soft)]")}>
           <Volume2 size={15}/>{playing===which ? "停止" : which==="before"?"原文试听":"纠错后试听"}
         </button>)}
