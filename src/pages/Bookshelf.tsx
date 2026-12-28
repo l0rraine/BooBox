@@ -23,7 +23,7 @@ import { UnverifiedCoverMark } from "@/components/SourceStatus";
 import { Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
-import { cleanError, cn, formatRelativeTime, unreadBadgeText } from "@/lib/utils";
+import { cleanError, cn, unreadBadgeText } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import { revealIntro, toggleProgress } from "@/store/backgroundTips";
@@ -52,8 +52,6 @@ const SHELF_REFRESH_KEY = "catalog:shelf";
 type ShelfUpdateScope = "category" | "all";
 
 interface ShelfRefreshState {
-  /** 长按单本书“刷新目录”时的忙碌状态 */
-  busy: boolean;
   /** 书架批量更新的范围，null 表示当前没有批量更新 */
   scope: ShelfUpdateScope | null;
   label: string;
@@ -65,13 +63,7 @@ interface ShelfRefreshState {
 
 const SHELF_REFRESH_IDLE = { scope: null, label: "", done: 0, total: 0, updatingBooks: [] as { id: string; name: string }[] };
 
-const useShelfRefresh = create<ShelfRefreshState>(() => ({ busy: false, ...SHELF_REFRESH_IDLE }));
-function beginRefresh() {
-  const state = useShelfRefresh.getState();
-  if (state.busy || state.scope !== null) return false;
-  useShelfRefresh.setState({ busy: true });
-  return true;
-}
+const useShelfRefresh = create<ShelfRefreshState>(() => ({ ...SHELF_REFRESH_IDLE }));
 function beginShelfUpdate(scope: ShelfUpdateScope, label: string, total: number) {
   useShelfRefresh.setState({ scope, label, done: 0, total, updatingBooks: [] });
 }
@@ -110,52 +102,19 @@ export function BookshelfPage() {
   const effectiveColumns = columns || autoColumns;
   const gridStyle = columns >= 2 && columns <= 8
     ? {gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`} : undefined;
-  const localRefreshing = useShelfRefresh(s => s.busy);
   const updateScope = useShelfRefresh((s) => s.scope);
   const updateLabel = useShelfRefresh((s) => s.label);
   const updateDone = useShelfRefresh((s) => s.done);
   const updateTotal = useShelfRefresh((s) => s.total);
   const updatingBooks = useShelfRefresh((s) => s.updatingBooks);
-  const refreshing = localRefreshing || updateScope !== null;
+  const refreshing = updateScope !== null;
   const shelfTask = useBackgroundTasks((s) =>
     [...s.tasks].reverse().find((task) => task.key === SHELF_REFRESH_KEY && isActiveBackgroundTask(task)));
   const [newGroup, setNewGroup] = useState("");
   const [manageOpen, setManageOpen] = useState(false);
-  const [actionBook, setActionBook] = useState<Book | null>(null);
-  const [groupPickFor, setGroupPickFor] = useState<Book | null>(null);
-  const [sourcePickFor, setSourcePickFor] = useState<Book | null>(null);
-  const [removeTarget, setRemoveTarget] = useState<Book | null>(null);
-  const [removing, setRemoving] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<string | null>(null);
   const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
   const refreshMenuRef = useRef<HTMLDivElement>(null);
-  const longPress = useRef<number | null>(null);
-  const pressOrigin = useRef({ x: 0, y: 0 });
-  const cancelPress = useCallback(() => {
-    if (longPress.current !== null) window.clearTimeout(longPress.current);
-    longPress.current = null;
-  }, []);
-  useEffect(() => cancelPress, [cancelPress]);
-  const longPressHandlers = useCallback((b: Book) => ({
-    onContextMenu: (e: React.MouseEvent) => {
-      e.preventDefault();
-      setActionBook(b);
-    },
-    onPointerDown: (e: React.PointerEvent) => {
-      cancelPress();
-      pressOrigin.current = { x: e.clientX, y: e.clientY };
-      longPress.current = window.setTimeout(() => setActionBook(b), 480);
-    },
-    onPointerMove: (e: React.PointerEvent) => {
-      if (longPress.current === null) return;
-      const { x, y } = pressOrigin.current;
-      if (Math.hypot(e.clientX - x, e.clientY - y) > 8) cancelPress();
-    },
-    onPointerUp: cancelPress,
-    onPointerLeave: cancelPress,
-    onPointerCancel: cancelPress,
-  }), [cancelPress]);
-
   useEffect(() => {
     if (!refreshMenuOpen) return;
     const closeOutside = (event: PointerEvent) => {
@@ -262,7 +221,7 @@ export function BookshelfPage() {
   const doRefresh = useCallback(
     async (scope: ShelfUpdateScope) => {
       const current = useShelfRefresh.getState();
-      if (current.busy || current.scope !== null) {
+      if (current.scope !== null) {
         toggleProgress("shelf-refresh");
         return;
       }
@@ -377,7 +336,7 @@ export function BookshelfPage() {
     [books, visible, group, refreshBookshelf, sourcePassedById],
   );
 
-  const modalOpen = !!(displayOpen || manageOpen || actionBook || groupPickFor || sourcePickFor || removeTarget || deleteGroupTarget);
+  const modalOpen = !!(displayOpen || manageOpen || deleteGroupTarget);
 
   const rememberShelfPosition = useCallback(() => {
     const main = shelfRef.current?.closest("main");
@@ -463,60 +422,6 @@ export function BookshelfPage() {
     }
   };
 
-  const setBookGroup = async (book: Book, target: string) => {
-    try {
-      await api.setBookGroup(book.id, target === UNGROUPED ? "" : target);
-      await refreshBookshelf();
-      setGroupPickFor(null);
-      setActionBook(null);
-      toast.success(target === UNGROUPED ? "已移出分组" : `已加入「${target}」`, book.name);
-    } catch (e) {
-      toast.error("修改分组失败", cleanError(e));
-    }
-  };
-
-  const changeSource = async (book: Book, sourceId: string) => {
-    try {
-      await api.batchChangeBookSource([book.id], sourceId);
-      await refreshBookshelf();
-      setSourcePickFor(null);
-      setActionBook(null);
-      toast.success("已更换书源", sourceId === book.sourceId ? "归属未变化" : "只更改归属，不刷新目录");
-    } catch (e) {
-      toast.error("更换书源失败", cleanError(e));
-    }
-  };
-
-  const refreshOne = async (book: Book) => {
-    setActionBook(null);
-    if (!beginRefresh()) return;
-    toast.info(`刷新《${book.name}》…`);
-    try {
-      const res = await api.refreshBook(book.id);
-      await refreshBookshelf();
-      toast.success("目录已更新", `共 ${res.total} 章`);
-    } catch (e) {
-      toast.error("刷新目录失败", cleanError(e));
-    } finally {
-      useShelfRefresh.setState({ busy: false });
-    }
-  };
-
-  const confirmRemove = async () => {
-    if (!removeTarget) return;
-    setRemoving(true);
-    try {
-      await api.removeBook(removeTarget.id);
-      await refreshBookshelf();
-      toast.success("已移出书架", removeTarget.name);
-      setRemoveTarget(null);
-    } catch (e) {
-      toast.error("移除失败", cleanError(e));
-    } finally {
-      setRemoving(false);
-    }
-  };
-
   const started = books.filter((b) => b.currentChapterIdx >= 0).length;
   const unreadBooksCount = books.filter((b) => b.unread > 0).length;
   const updateScopeText = updateScope === "all"
@@ -525,9 +430,7 @@ export function BookshelfPage() {
       ? `分类「${updateLabel}」`
       : null;
   const refreshLabel = refreshing
-    ? updateScope
-      ? `正在更新${updateScopeText} ${updateDone}/${updateTotal}`
-      : "正在更新目录"
+    ? `正在更新${updateScopeText} ${updateDone}/${updateTotal}`
     : `更新当前分类「${group}」`;
 
   return (
@@ -839,7 +742,7 @@ export function BookshelfPage() {
       ) : visible.length === 0 ? (
         <div className="paper-card px-6 py-12 text-center">
           <p className="text-sm text-[var(--ux-ink-2)]">「{group}」里还没有书</p>
-          <p className="mt-1 text-xs text-[var(--ux-ink-3)]">长按或右键任意一本书，把它加入这个分组。</p>
+          <p className="mt-1 text-xs text-[var(--ux-ink-3)]">在书籍详情页点击「分组」，把书加入这个分组。</p>
         </div>
       ) : view === "grid" ? (
         <div style={gridStyle} className="grid grid-cols-3 gap-x-3.5 gap-y-[18px] sm:grid-cols-4 md:grid-cols-6 md:gap-x-5 md:gap-y-8 lg:grid-cols-7">
@@ -853,7 +756,6 @@ export function BookshelfPage() {
                 type="button"
                 data-book-id={b.id}
                 onClick={() => openBookDetail(b)}
-                {...longPressHandlers(b)}
                 className="group relative flex w-full flex-col items-stretch self-start text-left transition-transform active:scale-[0.98]"
               >
                 <div className="relative aspect-[3/4] w-full overflow-hidden rounded-[11px] shadow-[0_6px_18px_rgba(26,25,23,0.14),0_1px_3px_rgba(26,25,23,0.08)]">
@@ -893,7 +795,6 @@ export function BookshelfPage() {
                 type="button"
                 data-book-id={b.id}
                 onClick={() => openBookDetail(b)}
-                {...longPressHandlers(b)}
                 className="flex w-full items-center gap-3.5 rounded-[16px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-3 text-left transition-transform active:scale-[0.985]"
               >
                 <div className="relative h-[70px] w-[52px] shrink-0">
@@ -1054,156 +955,6 @@ export function BookshelfPage() {
         )}
       </Sheet>
 
-      {/* ---- 弹层：长按操作 ---- */}
-      <Sheet
-        open={actionBook !== null}
-        onClose={() => setActionBook(null)}
-        title={actionBook?.name || "书籍操作"}
-        description={actionBook ? `${actionBook.author || "未知作者"} · ${actionBook.sourceName || "未知书源"} · 更新于 ${formatRelativeTime(actionBook.updatedAt)}` : undefined}
-      >
-        {actionBook && (
-          <div className="flex flex-col gap-1.5 pb-1">
-            <ActionRow icon={<BookOpen className="h-4 w-4" />} label="阅读" onClick={() => { rememberShelfPosition(); navigate(`/read/${actionBook.id}`); }} />
-            <ActionRow icon={<RefreshCw className="h-4 w-4" />} label="刷新目录" onClick={() => void refreshOne(actionBook)} />
-            <ActionRow
-              icon={<FolderPlus className="h-4 w-4" />}
-              label={`分组：${actionBook.group || "未分组"}`}
-              onClick={() => setGroupPickFor(actionBook)}
-            />
-            <ActionRow
-              icon={<List className="h-4 w-4" />}
-              label={`书源：${actionBook.sourceName || "未知"}`}
-              onClick={() => setSourcePickFor(actionBook)}
-            />
-            <ActionRow
-              icon={<Trash2 className="h-4 w-4" />}
-              label="移出书架"
-              danger
-              onClick={() => {
-                setRemoveTarget(actionBook);
-                setActionBook(null);
-              }}
-            />
-          </div>
-        )}
-      </Sheet>
-
-      <Sheet
-        open={groupPickFor !== null}
-        onClose={() => { setGroupPickFor(null); setNewGroup(""); }}
-        title="加入分组"
-        description={groupPickFor ? `为《${groupPickFor.name}》选择分组` : undefined}
-      >
-        {groupPickFor && (
-          <div className="flex flex-col gap-2">
-            {[...customGroups, UNGROUPED].map((g) => {
-              const cur = groupPickFor.group || UNGROUPED;
-              const active = cur === g;
-              return (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => void setBookGroup(groupPickFor, g)}
-                  className={cn(
-                    "flex items-center justify-between rounded-[16px] px-4 py-3 text-left text-sm transition-colors",
-                    active
-                      ? "bg-[var(--ux-accent-soft)] font-medium text-[var(--ux-accent)]"
-                      : "bg-[var(--ux-surface-2)] text-[var(--ux-ink)]",
-                  )}
-                >
-                  <span>{g}</span>
-                  {active && <Check className="h-4 w-4" />}
-                </button>
-              );
-            })}
-            <div className="mt-1 flex items-center gap-2">
-              <input
-                value={newGroup}
-                onChange={(e) => setNewGroup(e.target.value)}
-                maxLength={20}
-                placeholder="新建分组并加入"
-                className="h-11 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
-              />
-              <button
-                type="button"
-                disabled={!newGroup.trim()}
-                onClick={async () => {
-                  const name = newGroup.trim();
-                  if (!name) return;
-                  if (name === ALL || name === UNGROUPED) {
-                    toast.error("分组名不可用", `「${name}」为保留名称`);
-                    return;
-                  }
-                  if (customGroups.includes(name)) {
-                    toast.error("分组已存在", name);
-                    return;
-                  }
-                  try {
-                    await persistSettings({ shelfGroups: [...customGroups, name] });
-                    setNewGroup("");
-                    await setBookGroup(groupPickFor, name);
-                  } catch (e) {
-                    toast.error("新建分组失败", cleanError(e));
-                  }
-                }}
-                className="h-11 shrink-0 rounded-full bg-[var(--ux-ink)] px-4 text-xs font-medium text-[var(--ux-page)] disabled:opacity-40"
-              >
-                新建并加入
-              </button>
-            </div>
-          </div>
-        )}
-      </Sheet>
-
-      <Sheet
-        open={sourcePickFor !== null}
-        onClose={() => setSourcePickFor(null)}
-        title="更换书源"
-        description="只更改书籍归属的书源，不会重新搜索或刷新目录。"
-      >
-        {sourcePickFor && (
-          <div className="flex flex-col gap-2">
-            {sources.length === 0 && (
-              <p className="py-4 text-center text-sm text-[var(--ux-ink-2)]">还没有书源</p>
-            )}
-            {sources.map((s) => {
-              const active = s.id === sourcePickFor.sourceId;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  disabled={!s.enabled}
-                  onClick={() => void changeSource(sourcePickFor, s.id)}
-                  className={cn(
-                    "flex items-center justify-between gap-3 rounded-[16px] px-4 py-3 text-left transition-colors disabled:opacity-40",
-                    active ? "bg-[var(--ux-accent-soft)]" : "bg-[var(--ux-surface-2)]",
-                  )}
-                >
-                  <span className="min-w-0">
-                    <span className={cn("block truncate text-sm", active ? "font-medium text-[var(--ux-accent)]" : "text-[var(--ux-ink)]")}>
-                      {s.name}
-                    </span>
-                    {!s.enabled && <span className="text-[11px] text-[var(--ux-ink-3)]">已停用</span>}
-                  </span>
-                  {active && <Check className="h-4 w-4 shrink-0 text-[var(--ux-accent)]" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </Sheet>
-
-      <ConfirmDialog
-        open={removeTarget !== null}
-        onOpenChange={(v) => !v && setRemoveTarget(null)}
-        title="移出书架？"
-        description={`将《${removeTarget?.name ?? ""}》移出书架，已缓存的目录、正文与阅读进度会一并删除。`}
-        confirmLabel="移出书架"
-        danger
-        loading={removing}
-        onConfirm={confirmRemove}
-      />
-
       <ConfirmDialog
         open={deleteGroupTarget !== null}
         onOpenChange={(v) => !v && setDeleteGroupTarget(null)}
@@ -1219,31 +970,5 @@ export function BookshelfPage() {
         }}
       />
     </>
-  );
-}
-
-function ActionRow({
-  icon,
-  label,
-  onClick,
-  danger,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
-  danger?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "flex w-full items-center gap-3 rounded-[16px] bg-[var(--ux-surface-2)] px-4 py-3 text-left text-sm font-medium transition-colors hover:brightness-[0.98]",
-        danger ? "text-[var(--ux-danger)]" : "text-[var(--ux-ink)]",
-      )}
-    >
-      <span className={danger ? "text-[var(--ux-danger)]" : "text-[var(--ux-ink-2)]"}>{icon}</span>
-      {label}
-    </button>
   );
 }
