@@ -144,12 +144,15 @@ enum Loaded {
 
 pub struct TtsState {
     engine: Mutex<Option<Loaded>>,
+    // 合成期间 engine 会持续上锁，设置页只读独立的模型名。
+    loaded: Mutex<String>,
 }
 
 impl Default for TtsState {
     fn default() -> Self {
         Self {
             engine: Mutex::new(None),
+            loaded: Mutex::new(String::new()),
         }
     }
 }
@@ -385,23 +388,21 @@ fn apply_speed(samples: Vec<f32>, speed: f64) -> Vec<f32> {
 // ---------------------------------------------------------------- 命令
 
 #[tauri::command]
-pub fn tts_info(app: AppHandle, state: State<'_, TtsState>) -> Result<TtsInfo, String> {
+pub async fn tts_info(app: AppHandle) -> Result<TtsInfo, String> {
     let root = models_root(&app)?;
-    let loaded = match state.engine.lock().ok().and_then(|g| {
-        g.as_ref().map(|l| match l {
-            Loaded::H40 { .. } => "hojo40".to_string(),
-            Loaded::H80 { .. } => "hojo80".to_string(),
-        })
-    }) {
-        Some(v) => v,
-        None => String::new(),
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        model_info(&root, &app.state::<TtsState>())
+    }).await.map_err(|e| e.to_string())
+}
+
+fn model_info(root: &Path, state: &TtsState) -> TtsInfo {
+    let loaded = state.loaded.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut models = Vec::new();
     for spec in MODELS {
         let installed = if spec.id == "mimo" {
             true
         } else {
-            spec_complete(&root, spec)
+            spec_complete(root, spec)
         };
         models.push(ModelInfo {
             id: spec.id.to_string(),
@@ -412,12 +413,12 @@ pub fn tts_info(app: AppHandle, state: State<'_, TtsState>) -> Result<TtsInfo, S
             partial_bytes: if spec.id == "mimo" {
                 0
             } else {
-                partial_bytes(&root, spec)
+                partial_bytes(root, spec)
             },
-            voices: voices_for(&root, spec.id),
+            voices: voices_for(root, spec.id),
         });
     }
-    Ok(TtsInfo {
+    TtsInfo {
         provider: String::new(),
         models,
         loaded,
@@ -426,7 +427,16 @@ pub fn tts_info(app: AppHandle, state: State<'_, TtsState>) -> Result<TtsInfo, S
         } else {
             None
         },
-    })
+    }
+}
+
+#[test]
+fn settings_can_read_models_during_synthesis() {
+    let state = TtsState::new();
+    let _busy = state.engine.lock().unwrap();
+    *state.loaded.lock().unwrap() = "hojo40".into();
+    let root = tempfile::tempdir().unwrap();
+    assert_eq!(model_info(root.path(), &state).loaded, "hojo40");
 }
 
 /// 音色清单：40M 读模型自带 npz 里的 voice_ids；80M 用参考音频目录里的文件；
@@ -627,6 +637,7 @@ pub fn tts_model_delete(app: AppHandle, model: String, state: State<'_, TtsState
         };
         if same {
             *g = None;
+            state.loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
     if dir.exists() {
@@ -858,6 +869,7 @@ pub async fn tts_synth(
         if need_load {
             // 先释放旧模型，避免两份同时驻留（80M 体量不小）
             *guard = None;
+            state.loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let t_load = Instant::now();
             let _ = app2.emit("tts-model-loading", &provider);
             let loaded = if provider == "hojo40" {
@@ -872,6 +884,7 @@ pub async fn tts_synth(
             let _ = app2.emit("tts-model-loading", "");
             eprintln!("[tts] 加载 {provider} 用时 {}ms", t_load.elapsed().as_millis());
             *guard = Some(loaded?);
+            *state.loaded.lock().unwrap_or_else(|e| e.into_inner()) = provider.clone();
         }
 
         let t0 = Instant::now();

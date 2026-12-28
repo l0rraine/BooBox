@@ -422,17 +422,17 @@ function TtsSection() {
 
   useEffect(() => {
     void refreshInfo();
-    // 只预热。系统引擎可在 speak 时完成初始化，超时快照不能永久禁用试听。
-    if (sysAvail) void waitSystemTtsInfo(4000);
-  
-  return () => {
+    return () => {
       playerRef.current?.stop();
       playerRef.current = null;
     };
-  }, [refreshInfo, sysAvail]);
+  }, [refreshInfo]);
 
   const selectedProvider = settings.ttsProvider || "system";
   const provider = editing ?? selectedProvider;
+  useEffect(() => {
+    if (provider === SYSTEM_TTS_ID && sysAvail) void waitSystemTtsInfo(4000);
+  }, [provider, sysAvail]);
   const currentSpeed = ttsSpeedFor(settings, provider);
   const models = info?.models ?? [];
   const currentModel = models.find((m) => m.id === provider);

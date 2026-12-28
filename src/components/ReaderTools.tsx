@@ -72,8 +72,13 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
   const adjust = (value: number) => setSpeeds(old => ({ ...old, [provider]: value }));
   useEffect(() => {
     void ttsInfo().then(info => setModels(info.models)).catch(() => toast.error("无法读取朗读方式"));
-    if (systemTtsAvailable()) void waitSystemTtsInfo(10000).then(setSys).catch(() => {});
   }, []);
+  useEffect(() => {
+    if (provider !== "system" || !systemTtsAvailable()) return;
+    let active = true;
+    void waitSystemTtsInfo(10000).then(info => { if (active) setSys(info); }).catch(() => {});
+    return () => { active = false; };
+  }, [provider]);
   const model = models.find(m => m.id === provider);
   const available = provider === "system" ? sys?.ready : provider === "mimo" ? s.ttsMimoKey?.trim() : model?.installed;
   const voices = provider === "system" ? [] :
