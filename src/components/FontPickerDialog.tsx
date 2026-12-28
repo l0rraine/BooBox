@@ -78,7 +78,7 @@ export function FontPickerDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [tab, setTab] = useState<"在线" | "我的" | "系统">("在线");
+  const [tab, setTab] = useState<"我的" | "系统" | "在线">("我的");
   const [catalog, setCatalog] = useState<OnlineFont[] | null>(null);
   const [pending, setPending] = useState("");
   const session = useRef(0);
@@ -86,7 +86,7 @@ export function FontPickerDialog({
   const fonts = useMemo(() => settings.customFonts ?? [], [settings.customFonts]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) { setTab("我的"); return; }
     return () => { session.current++; };
   }, [open]);
 
@@ -260,7 +260,7 @@ export function FontPickerDialog({
           ))}
         </div>
         <div role="group" aria-label="字体来源" className="mt-2 flex shrink-0 gap-6 border-b border-[var(--rd-line)]">
-          {(["在线", "我的", "系统"] as const).map(name => (
+          {(["我的", "系统", "在线"] as const).map(name => (
             <button type="button" key={name} disabled={busy} aria-pressed={name === tab} onClick={() => setTab(name)}
               className="flex h-11 items-center gap-1 text-sm text-[var(--rd-muted)] aria-pressed:font-semibold aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-[inset_0_-2px_currentColor]">
               {name}{name === "我的" && fonts.length > 0 && <span className="text-xs">{fonts.length}</span>}

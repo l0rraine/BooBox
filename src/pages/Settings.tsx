@@ -1,3 +1,5 @@
+import { LayoutSettingsPage } from "./Reader";
+import { TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { readingModeFor } from "@/lib/readingPolicy";
 import { voiceLabel } from "@/lib/listening";
 import { waveNames } from "@/lib/wavePainter";
@@ -16,6 +18,7 @@ import {
   Settings as SettingsIcon,
   ArrowLeft,
   BookText,
+  Grid3X3,
   Check,
   ChevronRight,
   Cloud,
@@ -93,12 +96,6 @@ const GUARD_OPTIONS = [
   { value: "off", label: "禁用守卫", desc: "不检测站点验证" },
 ] as const;
 
-const PAPER_THEMES: { value: AppSettings["readerTheme"]; label: string; bg: string; fg: string }[] = [
-  { value: "paper", label: "日间", bg: "#FAF8F4", fg: "#24211D" },
-  { value: "sepia", label: "羊皮", bg: "#F0E6D2", fg: "#3A2E20" },
-  { value: "green", label: "护眼", bg: "#E2ECE1", fg: "#1F3022" },
-];
-
 // 本地备份保留天数的档位。0 = 永久保留。旧设置里不在档位上的值（比如手填的 45）
 // 照样能加减：adjacentStep 会落到最近的档位上。
 const KEEP_DAY_STEPS: readonly number[] = [0, 1, 2, 3, 5, 7, 10, 14, 21, 30, 60, 90, 180, 365];
@@ -149,6 +146,7 @@ function SubHeader({ title, desc }: { title: string; desc?: string }) {
 
 export function SettingsPage() {
   const { section } = useParams<{ section?: string }>();
+  if (section === "layout") return <LayoutSettingsPage />;
   if (section === "tts") return <TtsSection />;
   if (section === "storage") return <StorageSection />;
   if (section === "guard") return <GuardSection />;
@@ -163,8 +161,8 @@ function SettingsHome() {
   useEffect(() => { void getVersion().then(setVersion).catch(() => {}); }, []);
   const navigate = useNavigate();
   const settings = useAppStore((s) => s.settings);
-  const resolvedTheme = useAppStore((s) => s.resolvedTheme);
-  const autoNight = resolvedTheme === "dark";
+  const [gridOpen, setGridOpen] = useState(false);
+  const [grid, changeGrid] = useTapGrid();
   const overview = useAppStore((s) => s.overview);
   const sources = useAppStore((s) => s.sources);
   const persistSettings = useAppStore((s) => s.persistSettings);
@@ -191,11 +189,11 @@ function SettingsHome() {
     <div className="page-enter mx-auto min-w-0 max-w-2xl overflow-x-clip [overflow-wrap:anywhere]">
       <header className="mb-4 md:mb-8">
         <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-[var(--ux-ink)] md:text-[32px]">设置</h1>
-        <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">外观、阅读默认、朗读与缓存</p>
+        <p className="mt-1.5 text-[13px] text-[var(--ux-ink-2)]">外观、阅读、朗读与缓存</p>
       </header>
 
-      {/* 外观与阅读 */}
-      <p className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">外观与阅读</p>
+      {/* 外观 */}
+      <p className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">外观</p>
       <section className="paper-card mb-5 divide-y divide-[var(--ux-line)] p-5">
         <div className="pt-0">
           <div className="flex items-center gap-3">
@@ -239,54 +237,16 @@ function SettingsHome() {
           </div>
         </div>
 
-        <div className="pt-4">
-          <div className="flex items-center gap-3">
-            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-[var(--ux-surface-2)] text-[var(--ux-ink)]">
-              <BookText className="h-4 w-4" />
-            </span>
-            <div>
-              <p className="text-[14.5px] font-medium text-[var(--ux-ink)]">默认阅读纸色</p>
-              <p className="mt-0.5 text-xs text-[var(--ux-ink-3)]">浅色外观下使用的纸色；深色外观会自动切换为深色阅读配色</p>
-            </div>
-          </div>
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            {PAPER_THEMES.map((t) => {
-              const active = !autoNight && (settings.readerTheme ?? "paper") === t.value;
-            
-  return (
-                <button
-                  key={t.value}
-                  type="button"
-                  disabled={autoNight}
-                  onClick={async () => {
-                    try {
-                      await persistSettings({ readerTheme: t.value });
-                    } catch (e) {
-                      toast.error("保存失败", cleanError(e));
-                    }
-                  }}
-                  style={{ background: t.bg, color: t.fg }}
-                  className={cn(
-                    "flex h-10 items-center justify-center gap-1 rounded-[12px] border text-xs font-medium transition-all",
-                    autoNight
-                      ? "cursor-not-allowed border-[var(--ux-line)] opacity-45"
-                      : active ? "border-[var(--ux-accent)] ring-2 ring-[rgb(var(--ux-accent-rgb)/0.35)]" : "border-[var(--ux-line)]",
-                  )}
-                >
-                  {active && <Check className="h-3.5 w-3.5" />}
-                  {t.label}
-                </button>
-              );
-            })}
-          </div>
-          {autoNight && (
-            <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-              当前为深色外观，阅读配色自动使用夜间；切回浅色外观后恢复这里选择的纸色。
-            </p>
-          )}
-        </div>
-
       </section>
+
+      <p className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">阅读</p>
+      <section className="paper-card mb-5 overflow-hidden">
+        <SettingsLinkRow icon={<BookText size={18}/>} title="排版"
+          sub="字体、间距、纸色与翻页动画" onClick={() => navigate("/settings/layout")} />
+        <SettingsLinkRow icon={<Grid3X3 size={18}/>} title="点击热区"
+          sub="设置阅读页面各区域的点击操作" onClick={() => setGridOpen(true)} />
+      </section>
+      {gridOpen && <TapSettings grid={grid} save={changeGrid} close={() => setGridOpen(false)} />}
 
       {/* 语音朗读 */}
       <p className="mb-2 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">语音朗读 (TTS)</p>

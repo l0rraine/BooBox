@@ -41,20 +41,18 @@ test("旧纸色归一化保留羊皮纸/护眼，夜间归为日间", () => {
   assert.equal(normalizeReaderPaperTheme(null), "paper");
 });
 
-test("阅读器和设置页的可选纸色里都不再出现夜间", () => {
+test("纸色只在排版中设置，设置首页保留排版和热区入口", () => {
   const readerOptions = readerSource.match(/const themeOptions:[\s\S]*?\n\];/)?.[0];
   assert.ok(readerOptions, "Reader themeOptions must exist");
   for (const value of ["paper", "sepia", "green"]) {
     assert.match(readerOptions, new RegExp(`value: "${value}"`));
   }
   assert.doesNotMatch(readerOptions, /night|夜间/);
+  assert.doesNotMatch(settingsSource, /默认阅读纸色|PAPER_THEMES/);
+  assert.match(settingsSource, /navigate\("\/settings\/layout"\)/);
+  assert.match(settingsSource, /<TapSettings /);
 
-  const settingsOptions = settingsSource.match(/const PAPER_THEMES:[\s\S]*?\n\];/)?.[0];
-  assert.ok(settingsOptions, "Settings PAPER_THEMES must exist");
-  for (const value of ["paper", "sepia", "green"]) {
-    assert.match(settingsOptions, new RegExp(`value: "${value}"`));
-  }
-  assert.doesNotMatch(settingsOptions, /night|夜间/);
+
 });
 
 test("阅读器接入外观解析结果，阅读页切换实际配色时同步刷新状态栏", () => {

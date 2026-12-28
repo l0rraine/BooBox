@@ -44,7 +44,7 @@ import { FloatingTtsBall } from "@/components/FloatingTtsBall";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible, requestPageRefresh } from "@/lib/android";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible, requestPageRefresh, statusBarHeightCss } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -253,7 +253,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   const settings = useAppStore((s) => s.settings);
   const resolvedTheme = useAppStore((s) => s.resolvedTheme);
-  const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
   // 是否夜间只看外观模式；浅色外观下才使用保存的阅读纸色。
   const readerThemeClass = resolveReaderThemeClass(settings.readerTheme, resolvedTheme);
 
@@ -300,7 +299,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     currentIdx >= 0 ? (chapters[currentIdx]?.title ?? content?.title ?? "") : "";
   const loadingRef = useRef(false);
   loadingRef.current = contentLoading;
-  const persistTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
   // slide 翻页的方向锁/回退滞回/回弹判定全部在纯状态机里，拖动期间不写 React state。
   const turnDragRef = useRef<ReaderTurnDrag | null>(null);
@@ -685,34 +683,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, [opening, currentIdx]);
 
   // ---------- 设置持久化（防抖） ----------
-  const patchSettings = useCallback(
-    (patch: Partial<AppSettings>) => {
-      if (!patch.pageTurn) setDemoId(0);
-      updateSettingsLocal(patch);
-      if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
-      persistTimerRef.current = window.setTimeout(() => {
-        persistTimerRef.current = null;
-        void useAppStore
-          .getState()
-          .persistSettings()
-          .catch(() => {});
-      }, 450);
-    },
-    [updateSettingsLocal],
-  );
-
-  useEffect(() => {
-    return () => {
-      if (persistTimerRef.current) {
-        window.clearTimeout(persistTimerRef.current);
-        persistTimerRef.current = null;
-        void useAppStore
-          .getState()
-          .persistSettings()
-          .catch(() => {});
-      }
-    };
-  }, []);
+  const patchSettings = useLayoutPatch(setDemoId);
 
   // ---------- Android 状态栏（仅阅读页生效，离开时复位） ----------
   useLayoutEffect(() => {
@@ -3135,6 +3106,72 @@ function BookEdge({ side, width }: { side: "left" | "right"; width: number }) {
       })}
     </div>
   );
+}
+
+function useLayoutPatch(setDemoId: (id: number) => void) {
+  const timer = useRef<number | undefined>(undefined);
+  const flush = useCallback(() => {
+    if (timer.current == null) return;
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    void useAppStore.getState().persistSettings().catch(() => toast.error("保存排版设置失败"));
+  }, []);
+  useEffect(() => flush, [flush]);
+  return useCallback((patch: Partial<AppSettings>) => {
+    if (!patch.pageTurn) setDemoId(0);
+    useAppStore.getState().updateSettingsLocal(patch);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(flush, 450);
+  }, [flush, setDemoId]);
+}
+
+/** 设置页不打开真实章节，复用阅读器的排版面板和字体加载流程。 */
+export function LayoutSettingsPage() {
+  const navigate = useNavigate();
+  const settings = useAppStore(s => s.settings);
+  const loaded = useAppStore(s => s.settingsLoaded);
+  const theme = resolveReaderThemeClass(settings.readerTheme, useAppStore(s => s.resolvedTheme));
+  const family = useReadingFont(loaded, settings);
+  const [demo, setDemo] = useState(0);
+  const patch = useLayoutPatch(setDemo);
+  const [width, setWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const resize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const close = useCallback(() => {
+    if (window.history.state?.idx > 0) navigate(-1);
+    else navigate("/settings", { replace: true });
+  }, [navigate]);
+  const {pageMarginLeft, pageMarginRight, pageMarginTop, pageMarginBottom, pageTurn} = settings;
+  const animate = demo && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return createPortal(
+    <div className={`reader-shell ${theme} fixed inset-0 z-[100] overflow-hidden`}>
+      <div className={`paper-tex-${settings.paperTexture} relative h-full overflow-hidden bg-[var(--rd-paper)]`}
+        style={{padding: `${statusBarHeightCss() + pageMarginTop}px ${pageMarginRight}px ${pageMarginBottom}px ${pageMarginLeft}px`}}>
+        <div className="reader-paper-texture" aria-hidden />
+        <motion.article key={demo} aria-label="排版预览" className="reader-article relative mx-auto"
+          initial={!animate || pageTurn === "none" ? false : pageTurn === "scroll" ? {y: 80} :
+            pageTurn === "curl" ? {rotateY: -60, transformPerspective: 900} : {x: "100%"}}
+          animate={{x: 0, y: 0, rotateY: 0}} transition={{duration: 0.35}}
+          style={{
+            maxWidth: settings.pageWidth >= FULL_WIDTH ? undefined : settings.pageWidth,
+            fontFamily: family ?? undefined, fontSize: settings.fontSize, fontWeight: FONT_WEIGHT_MIN,
+            WebkitTextStrokeWidth: fontWeightStroke(settings.fontWeight), lineHeight: settings.lineHeight,
+            letterSpacing: `${settings.letterSpacing}em`, textAlign: settings.textAlign,
+            "--reader-line-height": settings.lineHeight, "--reader-paragraph-gap": settings.paragraphGap,
+            "--reader-indent": settings.paragraphIndent ? "2em" : "0em",
+          } as React.CSSProperties}>
+          <p>雨刚停，书店门口的风铃响了两声。小满收起伞，沿着木楼梯走到二楼。靠窗的那张桌子上，摊着一本翻到一半的书。</p>
+          <p>她认得那一页。去年夏天，她在这里夹了一片银杏叶，还用铅笔在页边写下一个日期。</p>
+          <p>窗外的树又绿了。她轻轻翻过一页，发现有人在背面画了一只小小的纸船。</p>
+        </motion.article>
+      </div>
+      <ReaderSettingsSheet open panelRef={() => {}} onClose={close} settings={settings}
+        onDemo={() => setDemo(n => n + 1)} themeClass={theme} onPatch={patch}
+        pageWidthMatters={width - pageMarginLeft - pageMarginRight > PAGE_WIDTH_MIN}/>
+    </div>, document.body);
 }
 
 const readingControls = [

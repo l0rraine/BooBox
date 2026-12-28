@@ -23,7 +23,16 @@ export function useTapGrid() {
     } catch { /* 使用默认热区 */ }
     return defaults;
   });
-  return [grid, (next: string[]) => { localStorage.setItem(key, JSON.stringify(next)); setGrid(next); }] as const;
+  // 后台听书时阅读器仍然挂载，两处入口需要同步。
+  useEffect(() => {
+    const sync = (event: Event) => setGrid((event as CustomEvent<string[]>).detail);
+    window.addEventListener(key, sync);
+    return () => window.removeEventListener(key, sync);
+  }, []);
+  return [grid, (next: string[]) => {
+    localStorage.setItem(key, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent(key, { detail: next }));
+  }] as const;
 }
 
 const primary = "rounded-xl px-4 py-2.5 text-sm bg-[var(--ux-accent)] text-[var(--ux-on-accent)] disabled:opacity-40";
