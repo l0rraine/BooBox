@@ -1,3 +1,4 @@
+import { startSpectrumClock } from "../src/lib/spectrumClock.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -27,9 +28,8 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(spectrum, /worker\.onerror = \(\) => \{[\s\S]*worker = undefined;[\s\S]*pending = true;/);
   assert.match(spectrum, /else receive\(analyzeWavDataUrl\(src\)\)/);
   // 翻页动画期间以及结束后补栅格窗口内都不绘制，避免第一帧重绘撞上 WebView 补栅格。
-  assert.match(spectrum, /const TURN_SETTLE_MS = 600;/);
-  assert.match(spectrum, /if \(isPageTurning\(\)\) \{ settleUntil = now \+ TURN_SETTLE_MS; return; \}/);
-  assert.match(spectrum, /if \(now < settleUntil \|\| now - last < 33 \|\| phaseRef\.current !== "playing" \|\| document\.hidden\) return;/);
+  assert.doesNotMatch(spectrum, /requestAnimationFrame/);
+  assert.equal(spectrum.split("startSpectrumClock(isPageTurning, tick)").length, 3);
   assert.match(worker, /import \{ analyzeWavDataUrl \} from "\.\/wavEnvelope";/);
   assert.match(worker, /self\.postMessage\(\{ generation: data\.generation, envelope: analyzeWavDataUrl\(data\.src\) \}\)/);
 
@@ -39,9 +39,10 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(spectrum, /const frame = activeQueue\[count - 1\];/);
   assert.match(spectrum, /painter\.current\(computeEnvelope\(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS\)\.levels\[0\]\)/);
   assert.match(spectrum, /for \(const q of queues\.values\(\)\) total \+= q\.length;/);
-  assert.match(spectrum, /if \(now < settleUntil \|\| !painter\.current\) return;/);
-  assert.equal((spectrum.match(/settleUntil = now \+ TURN_SETTLE_MS/g) ?? []).length, 2);
 
+  assert.match(ball, /const BallSurface = memo/);
+  assert.match(ball, /if \(isPageTurning\(\)\) timer = window.setTimeout\(settle, 150\)/);
+  assert.match(reader, /onToggleSpeak=\{toggleFromBall\}/);
   // 悬浮球：跨桥状态栏高度只在挂载 / resize 读取，形变走 transform。
   assert.match(ball, /const \[statusHeight, setStatusHeight\] = useState\(statusBarHeightCss\);/);
   assert.match(ball, /const savedPos = useMemo\(\(\) => pos \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),/);
@@ -183,4 +184,40 @@ test("Android 静态阅读时释放高刷，横拖结束后覆盖回弹时长", 
   assert.ok(activity.includes("if (!readerVisible || activityPaused || !readerTurning)"));
   assert.ok(activity.includes("view.postDelayed(releaseRefresh, 400L)"));
   assert.ok(activity.includes("params.preferredRefreshRate = previous"));
+});
+
+test("频谱在翻页时休眠，回到前台只恢复一个时钟，卸载取消定时器", t => {
+  const timers = new Map();
+  let seq = 0, turning = false, draws = 0;
+  globalThis.document = new EventTarget();
+  globalThis.window = {
+    setTimeout(fn, ms) { timers.set(++seq, {fn, ms}); return seq; },
+    clearTimeout(id) { timers.delete(id); }
+  };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  function run(delay) {
+    assert.equal(timers.size, 1);
+    const [id, task] = [...timers][0];
+    assert.equal(task.ms, delay);
+    timers.delete(id);
+    task.fn();
+  }
+  const stop = startSpectrumClock(() => turning, () => draws++);
+  run(0);
+  turning = true;
+  run(1000 / 30);
+  run(150);
+  turning = false;
+  run(150);
+  assert.equal(draws, 1);
+  run(600);
+  assert.equal(draws, 2);
+  document.hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(timers.size, 0);
+  document.hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  run(0);
+  stop();
+  assert.equal(timers.size, 0);
 });

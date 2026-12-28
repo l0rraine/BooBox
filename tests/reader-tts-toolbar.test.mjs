@@ -157,7 +157,7 @@ test("横向柱状频谱改为离线 PCM 分析：原生直放、镜像按钮与
   assert.doesNotMatch(ball, /-left-\[9999px\]|w-max opacity-0/);
   assert.match(ball, /if \(mode === "full"\) openFull\(ttsPhase !== "paused"\);\s*else collapse\(\);/);
   assert.match(ball, /const AUTO_COLLAPSE_MS = 3000;/);
-  assert.match(ball, /setTimeout\(\(\) => \{[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
+  assert.match(ball, /setTimeout\(function shrink\(\) \{[\s\S]*isPageTurning\(\)[\s\S]*setMode\("mini"\)[\s\S]*\}, AUTO_COLLAPSE_MS\)/);
   // 起播完整形态 3 秒；暂停时常驻展开；从暂停恢复直接回 mini；切页暂停仍保留完整面板
   assert.match(ball, /useEffect\(\(\) => \{\s*openFull\(true\);/);
   assert.match(ball, /if \(ttsPhase === "paused"\) \{\s*openFull\(false\);\s*return;\s*\}\s*if \(prev === "paused"\) collapse\(\);/);
@@ -258,7 +258,7 @@ test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改�
   assert.match(system, /export function subscribeSystemTtsAudio/);
   assert.match(system, /if \(ev\.type === "audio"\)/);
   assert.match(system, /for \(const listener of audioListeners\)/);
-  assert.match(system, /listener\(\{ type: "audio", id: ev\.id, data: ev\.data \}\)/);
+  assert.match(system, /listener\(\{ type: "audio", id: ev\.id, data: ev\.data, current: ev\.id === this\.curId && this\.phase === "playing" \}\)/);
   assert.match(system, /listener\(\{ type: "start", id: ev\.id \}\)/);
   assert.match(system, /this\.phase !== "paused" && this\.phase !== "idle"/);
 
@@ -271,7 +271,7 @@ test("系统 TTS 通过原生 onAudioAvailable 实时 PCM 驱动频谱，不改�
   assert.match(spectrum, /while \(merged\.length - offset >= SYSTEM_TTS_FFT_SIZE\)/);
   // 按 utteranceId 分开缓存，每句 onStart 时切到自己的队列并从第一帧重新计时
   assert.match(spectrum, /const queues = new Map<string, Float32Array\[\]>\(\);/);
-  assert.match(spectrum, /if \(ev\.type === "start"\) \{[\s\S]*activeId = ev\.id;[\s\S]*nextFrameAt = performance\.now\(\);/);
+  assert.match(spectrum, /if \(ev\.type === "start" \|\| \(ev\.current && !activeId\)\) \{[\s\S]*activeId = ev\.id;[\s\S]*nextFrameAt = performance\.now\(\);/);
   assert.match(spectrum, /const target = queues\.get\(ev\.id\) \?\? \[\];/);
   assert.match(spectrum, /const frame = activeQueue\[count - 1\]/);
   assert.match(spectrum, /const MAX_SYSTEM_TOTAL_FRAMES = 3600;/);

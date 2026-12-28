@@ -1,3 +1,4 @@
+import { startSpectrumClock } from "./spectrumClock";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import type { PlayerState } from "./tts";
 import { subscribeSystemTtsAudio } from "./systemTts";
@@ -17,11 +18,6 @@ const SYSTEM_TTS_FFT_SIZE = 1024;
 const MAX_SYSTEM_FRAMES = 1800;
 /** 所有句子合计的采样窗上限（约 120 秒 / 14MB）；只防引擎预合成整章时内存膨胀 */
 const MAX_SYSTEM_TOTAL_FRAMES = 3600;
-/**
- * 翻页动画结束后再让频谱静默一小段。WebView 在动画落位后还要用百毫秒级补栅格新页，
- * 此时第一帧频谱重绘若与其重叠，真机实测会拉出 50–140ms 长帧；等栅格余量回落后再画。
- */
-const TURN_SETTLE_MS = 600;
 
 /**
  * 朗读频谱驱动：不创建 AudioContext，也不接管 <audio> 的输出。
@@ -43,14 +39,12 @@ export function useAudioSpectrum(
 
   useEffect(() => {
     if (!active || !audio) return;
-    let raf = 0;
-    let last = 0;
-    let settleUntil = 0;
     let pending = true;
     let requestedSrc = "";
     let envelope: Envelope | null = null;
+    let received: Envelope | null | undefined;
     // src 是整段 WAV 的 data URL。只在换段时读取，避免每帧解析并比较长字符串。
-    // loadstart 可能晚于 rAF 派发才到达，只有 src 真的变了才让在途结果失效。
+    // loadstart 可能晚于时钟回调 派发才到达，只有 src 真的变了才让在途结果失效。
     const onLoad = () => {
       if ((audio.getAttribute("src") ?? "") !== requestedSrc) pending = true;
     };
@@ -58,9 +52,7 @@ export function useAudioSpectrum(
     let worker: Worker | undefined;
     let generation = 0;
     const receive = (result: Envelope | null) => {
-      envelope = result;
-      setEnabled(result !== null);
-      if (!result) painter.current?.(silence);
+      received = result;
     };
     const analyze = (src: string) => {
       if (worker) worker.postMessage({ generation: ++generation, src });
@@ -78,29 +70,32 @@ export function useAudioSpectrum(
         pending = true;
       };
     } catch { /* 旧 WebView 不支持模块 Worker，沿用本地分析。 */ }
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      // 每帧都检查翻页态，动画最后一帧之后完整静默 TURN_SETTLE_MS 再恢复绘制。
-      if (isPageTurning()) { settleUntil = now + TURN_SETTLE_MS; return; }
-      if (now < settleUntil || now - last < 33 || phaseRef.current !== "playing" || document.hidden) return;
-      last = now;
+    const tick = () => {
+      if (phaseRef.current !== "playing") return;
       if (pending) {
         pending = false;
         envelope = null;
+        received = undefined;
         const src = audio.getAttribute("src") ?? "";
         requestedSrc = src;
         analyze(src);
+      }
+      // 只在绘制时钟运行时提交分析结果，避免 Worker 在翻页中途挂载画布。
+      if (received !== undefined) {
+        envelope = received;
+        received = undefined;
+        setEnabled(envelope !== null);
       }
       if (!envelope || !painter.current) return;
       const levels = levelsAtTime(envelope, audio.currentTime);
       if (!levels) { painter.current?.(silence); return; }
       painter.current?.(levels);
     };
-    raf = requestAnimationFrame(tick);
+    const stopClock = startSpectrumClock(isPageTurning, tick);
     return () => {
       audio.removeEventListener("loadstart", onLoad);
       worker?.terminate();
-      cancelAnimationFrame(raf);
+      stopClock();
       painter.current?.(silence);
     };
   }, [audio, painter, active, isPageTurning]);
@@ -109,16 +104,18 @@ export function useAudioSpectrum(
   useEffect(() => {
     if (!active || audio) return;
     setEnabled(false);
-    let raf = 0;
     let nextFrameAt = 0;
-    let settleUntil = 0;
     let hasAudio = false;
     /** 按 utteranceId 分开缓存：引擎会提前合成后面的句子，不能混进当前句的播放队列 */
     const queues = new Map<string, Float32Array[]>();
     const residuals = new Map<string, Float32Array>();
     let activeId = "";
     let activeQueue: Float32Array[] | null = null;
-    const paintFloor = () => painter.current?.(silence);
+    let painted = false;
+    const paintFloor = () => {
+      if (painted) painter.current?.(silence);
+      painted = false;
+    };
     const reset = () => {
       queues.clear();
       residuals.clear();
@@ -130,7 +127,8 @@ export function useAudioSpectrum(
     const unsubscribe = subscribeSystemTtsAudio((ev) => {
       const current = phaseRef.current;
       if (current === "paused" || current === "idle" || document.hidden) return;
-      if (ev.type === "start") {
+      // 悬浮球收起后才订阅时，当前句的 start 可能已发出。
+      if (ev.type === "start" || (ev.current && !activeId)) {
         // 每句真正开播时切到该句自己的队列，并从第一帧重新计时
         if (activeId && activeId !== ev.id) {
           queues.delete(activeId);
@@ -140,8 +138,9 @@ export function useAudioSpectrum(
         activeQueue = queues.get(ev.id) ?? [];
         queues.set(ev.id, activeQueue);
         nextFrameAt = performance.now();
-        return;
+        if (ev.type === "start") return;
       }
+      if (isPageTurning()) return;
       const chunk = decodePcm16Base64(ev.data);
       if (!chunk.length) return;
       // 保留跨分片的剩余样本，按 1024 点窗 + 800 步长取重叠帧，与离线分析完全一致
@@ -179,18 +178,12 @@ export function useAudioSpectrum(
     });
     const onVisibility = () => { if (document.hidden) { reset(); paintFloor(); } };
     document.addEventListener("visibilitychange", onVisibility);
-    let last = 0;
     const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      // 翻页动画及其落位后的补栅格窗口内不绘制，恢复后按播放时钟直接取最新帧。
-      if (isPageTurning()) { settleUntil = now + TURN_SETTLE_MS; return; }
-      if (now - last < 33) return;
-      last = now;
       if (document.hidden) { reset(); paintFloor(); return; }
       const current = phaseRef.current;
       if (current === "paused" || current === "idle") { reset(); paintFloor(); return; }
-      if (now < settleUntil || !painter.current) return;
-      // 缓冲阶段只收集分片；真正开播后按 30fps 的绝对节奏释放，不因 rAF 抖动掉帧
+      if (!painter.current) return;
+      // 缓冲阶段只收集分片；真正开播后按 30fps 的绝对节奏释放，跳过错过的帧
       if (current !== "playing") { paintFloor(); return; }
       if (!activeQueue || activeQueue.length === 0) { nextFrameAt = 0; paintFloor(); return; }
       if (!nextFrameAt) nextFrameAt = now;
@@ -201,13 +194,14 @@ export function useAudioSpectrum(
       const frame = activeQueue[count - 1];
       activeQueue.splice(0, count);
       nextFrameAt += count * 1000 / SYSTEM_TTS_FPS;
+      painted = true;
       painter.current(computeEnvelope(frame, SYSTEM_TTS_SAMPLE_RATE, SYSTEM_TTS_FPS).levels[0]);
     };
-    raf = requestAnimationFrame(tick);
+    const stopClock = startSpectrumClock(isPageTurning, tick);
     return () => {
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
-      cancelAnimationFrame(raf);
+      stopClock();
     };
   }, [audio, painter, active, isPageTurning]);
 

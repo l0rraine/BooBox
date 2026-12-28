@@ -366,7 +366,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const scrollSettled = useRef<number | undefined>(undefined);
   // 翻页/滚动动画期间暂停频谱绘制，避免抢占手势主线程；动画结束后自然续上。
   const isPageTurning = useCallback(() => !!pageStrip.current?.animation || !!chapterAnimation.current ||
-    (pagedRef.current && !!touchStartRef.current && touchMovedRef.current) ||
+    (pagedRef.current && !!touchStartRef.current) ||
     (!pagedRef.current && scrollSettled.current !== undefined), []);
   const measuredCue = useRef<{ para: number; offset: number; page: number } | null>(null);
 
@@ -1657,6 +1657,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     else playerRef.current?.pause();
   }, [ttsOn, ttsPhase, startSpeak, switchingSpeech]);
 
+  // 页码改变会重建 startSpeak，悬浮球无需跟着每次翻页重绘。
+  const latestToggle = useRef(toggleSpeak);
+  useLayoutEffect(() => { latestToggle.current = toggleSpeak; }, [toggleSpeak]);
+  const toggleFromBall = useCallback(() => latestToggle.current(), []);
+  const openBallControls = useCallback(() => { setBarsVisible(false); setControls(true); }, []);
+
   // 从书架「听书」/ 详情页进入（?tts=1）：正文就绪后自动开始朗读
   const autoTtsParam = searchParams.get("tts") === "1";
   const autoTtsFiredRef = useRef(false);
@@ -2478,9 +2484,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           audioElement={playerRef.current?.audioElement ?? null}
           engineLabel={engineLabel}
           speedLabel={speedLabel(provider, track.config.speed)}
-          onToggleSpeak={toggleSpeak}
+          onToggleSpeak={toggleFromBall}
           onStopSpeak={stopSpeak}
-          onOpenTtsSetup={() => {setBarsVisible(false); setControls(true);}}
+          onOpenTtsSetup={openBallControls}
         />
       )}
     </div>

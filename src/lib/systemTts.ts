@@ -53,7 +53,7 @@ interface NativeTtsBridge {
 type TtsEvent = { id: string; type: "start" | "done" | "error" | "audio" | "interrupted"; message?: string; data?: string };
 type Listener = (ev: TtsEvent) => void;
 export type SystemAudioEvent =
-  | { type: "audio"; id: string; data: string }
+  | { type: "audio"; id: string; data: string; current: boolean }
   | { type: "start"; id: string };
 
 const listeners = new Map<string, Listener>();
@@ -317,7 +317,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
     if (ev.type === "audio") {
       if (ev.data && this.phase !== "paused" && this.phase !== "idle") {
         for (const listener of audioListeners) {
-          try { listener({ type: "audio", id: ev.id, data: ev.data }); } catch { /* 频谱异常不影响朗读 */ }
+          try { listener({ type: "audio", id: ev.id, data: ev.data, current: ev.id === this.curId && this.phase === "playing" }); } catch { /* 频谱异常不影响朗读 */ }
         }
       }
       return;

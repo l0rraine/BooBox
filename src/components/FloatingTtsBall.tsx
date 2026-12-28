@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, Pause, Play, Settings2, X } from "lucide-react";
 import { statusBarHeightCss } from "@/lib/android";
@@ -59,7 +59,23 @@ export type FloatingTtsBallProps = {
  * 朗读悬浮球：以迷你球为唯一定位点，贴左/右边缘，完整形态从锚点向内侧展开；
  * 拖动时先收成迷你球跟手，松手吸附到最近边缘，展开/缩回为同一容器的连续形变。
  */
-export function FloatingTtsBall({
+export const FloatingTtsBall = memo(function FloatingTtsBall(props: FloatingTtsBallProps) {
+  const { reserveBottom, isPageTurning } = props;
+  const [reserved, setReserved] = useState(reserveBottom);
+  useEffect(() => {
+    if (reserved === reserveBottom) return;
+    let timer: number;
+    const settle = () => {
+      if (isPageTurning()) timer = window.setTimeout(settle, 150);
+      else setReserved(reserveBottom);
+    };
+    settle();
+    return () => window.clearTimeout(timer);
+  }, [reserveBottom, reserved, isPageTurning]);
+  return <BallSurface {...props} reserveBottom={reserved} />;
+});
+
+const BallSurface = memo(function BallSurface({
   visible, isPageTurning, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
   ttsPhase, loadingModel, reserveBottom, audioElement, engineLabel, speedLabel,
   onToggleSpeak, onStopSpeak, onOpenTtsSetup,
@@ -141,7 +157,11 @@ export function FloatingTtsBall({
     clearTimer();
     setMode("full");
     if (autoCollapse) {
-      timerRef.current = window.setTimeout(() => {
+      timerRef.current = window.setTimeout(function shrink() {
+        if (isPageTurning()) {
+          timerRef.current = window.setTimeout(shrink, 180);
+          return;
+        }
         timerRef.current = null;
         setMode("mini");
       }, AUTO_COLLAPSE_MS);
@@ -294,6 +314,8 @@ export function FloatingTtsBall({
       width: box.width,
       height: box.height,
       paddingInline: BALL_PADDING,
+      contain: "layout paint",
+      willChange: "transform",
       transition: boxTransition,
     }}
     className={cn(
@@ -370,4 +392,4 @@ export function FloatingTtsBall({
       </p>
     </div>
   </div></>, document.body);
-}
+});
