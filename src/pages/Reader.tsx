@@ -364,6 +364,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const chapterAnimation = useRef<Animation | null>(null);
   // 分页用实际句首所在栏，滚动等手势结束再检查，防止拖动途中抢回页面。
   const scrollSettled = useRef<number | undefined>(undefined);
+  const nextScrollRefresh = useRef(0);
   // 翻页/滚动动画期间暂停频谱绘制，避免抢占手势主线程；动画结束后自然续上。
   const isPageTurning = useCallback(() => !!pageStrip.current?.animation || !!chapterAnimation.current ||
     (pagedRef.current && !!touchStartRef.current) ||
@@ -1268,6 +1269,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           return;
         }
         detach();
+        requestPageRefresh();
         el.scrollBy({ top: Math.min(step, remain), behavior: "smooth" });
       } else {
         if (el.scrollTop <= 12) {
@@ -1275,6 +1277,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           return;
         }
         detach();
+        requestPageRefresh();
         el.scrollBy({ top: -Math.min(step, el.scrollTop), behavior: "smooth" });
       }
     },
@@ -1428,7 +1431,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const view = sc.getBoundingClientRect();
     const inset = lineInsets(scrollLines.current, sc.scrollTop, sc.clientHeight);
     const inView = r.top >= view.top + inset.top && r.bottom <= view.bottom - inset.bottom;
-    if (reveal && !inView) sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
+    if (reveal && !inView) {
+      requestPageRefresh();
+      sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
+    }
     return inView;
 
     function alignCuePage(target: number) {
@@ -2238,6 +2244,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 : () => {
                     const el = scrollRef.current;
                     if (!el) return;
+                    // 惯性滚动可能比原生的 400ms 高刷窗口更长，节流续期。
+                    const now = performance.now();
+                    if (now >= nextScrollRefresh.current) {
+                      nextScrollRefresh.current = now + 180;
+                      requestPageRefresh();
+                    }
                     const height = el.clientHeight, y = el.scrollTop;
                     const max = el.scrollHeight - height;
                     clipScrollLines(el, y, height);

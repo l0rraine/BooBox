@@ -105,6 +105,7 @@ internal class ListeningSurface(private val host: MainActivity) : SurfaceView(ho
 
     fun levels(data: String, seconds: Double) {
         worker.post {
+            if (!visibleToUser) return@post
             audio = runCatching { Base64.decode(data, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
             position = seconds
             clock = SystemClock.uptimeMillis()
@@ -126,7 +127,7 @@ internal class ListeningSurface(private val host: MainActivity) : SurfaceView(ho
         if (!capture || !visibleToUser) return
         val samples = bytes.copyOf()
         worker.post {
-            if (!capture) return@post
+            if (!capture || !visibleToUser) return@post
             if (!speech.containsKey(id) && speech.size >= 8) {
                 speech.keys.firstOrNull { it != utterance }?.let { speech.remove(it) }
             }
@@ -148,7 +149,14 @@ internal class ListeningSurface(private val host: MainActivity) : SurfaceView(ho
 
     fun foreground(active: Boolean) {
         visibleToUser = active
-        worker.post { if (active) wake() else { worker.removeCallbacks(frame); scheduled = false } }
+        worker.post {
+            if (active) wake() else {
+                worker.removeCallbacks(frame)
+                scheduled = false
+                speech.clear()
+                audio = ByteArray(0)
+            }
+        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {

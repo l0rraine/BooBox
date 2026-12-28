@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Envelope } from "./wavEnvelope";
 
 interface BallBridge {
+  isSpectrumForeground?(): boolean;
   listeningBall(state: string): void;
   listeningCover(data: string): void;
   listeningLevels(data: string, seconds: number): void;
@@ -23,9 +24,29 @@ function rgb(css: string | undefined, fallback: number) {
   return channels && channels.length >= 3 ? channels[0] * 65536 + channels[1] * 256 + channels[2] : fallback;
 }
 
+// 后台保活会恢复 WebView，document.hidden 不能单独代表 Activity 是否可见。
+function spectrumVisible() {
+  return !document.hidden && (getBridge()?.isSpectrumForeground?.() ?? true);
+}
+
+export function useSpectrumVisible() {
+  const [visible, setVisible] = useState(spectrumVisible);
+  useEffect(() => {
+    const sync = () => setVisible(spectrumVisible());
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("boobox-foreground", sync);
+    sync();
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("boobox-foreground", sync);
+    };
+  }, []);
+  return visible;
+}
+
 // Android 负责像素，WebView 保留原来的触摸区域、键盘操作和无障碍语义。
 export function useNativeListeningBall(state: BallState, hidden: boolean, theme: string, cover: string | undefined,
-  audio: HTMLAudioElement | null) {
+  audio: HTMLAudioElement | null, foreground: boolean) {
   const root = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState(false);
   const bridge = failed ? null : getBridge();
@@ -75,7 +96,7 @@ export function useNativeListeningBall(state: BallState, hidden: boolean, theme:
   }, [bridge, active, cover]);
 
   // 每段一次传入 6 个频带的量化数据。原生按播放时钟取帧，不依赖 JS 帧回调。
-  const analyze = active && !state.system && state.style !== "off";
+  const analyze = foreground && active && !state.system && state.style !== "off";
   useEffect(() => {
     if (!bridge || !audio || !analyze) return;
     let worker: Worker;
@@ -85,6 +106,7 @@ export function useNativeListeningBall(state: BallState, hidden: boolean, theme:
     let previous = "";
     const sync = () => bridge.listeningTime(audio.currentTime, !audio.paused && !audio.ended);
     const load = () => {
+      if (!spectrumVisible()) return;
       const src = audio.getAttribute("src") || "";
       if (previous === src) return;
       previous = src;
@@ -93,7 +115,7 @@ export function useNativeListeningBall(state: BallState, hidden: boolean, theme:
     };
     worker.onerror = () => setFailed(true);
     worker.onmessage = ({data}: MessageEvent<{ generation: number; envelope: Envelope | null }>) => {
-      if (data.generation !== generation || !data.envelope) return;
+      if (data.generation !== generation || !data.envelope || !spectrumVisible()) return;
       const bytes = new Uint8Array(data.envelope.levels.length * 6);
       data.envelope.levels.forEach((levels, i) => {
         for (let b = 0; b < 6; b++) bytes[i*6+b] = Math.round(255 * levels[b]);

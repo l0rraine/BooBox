@@ -26,6 +26,8 @@ class MainActivity : TauriActivity() {
   private var mainWebView: WebView? = null
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
+  @Volatile internal var spectrumForeground = false
+    private set
   private var ttsKeepAlive: Boolean = false
   private var webAudioPlaying = false
   /** 后台任务队列运行期间：锁屏/切后台时仍保持 WebView、CPU 和前台服务运行。 */
@@ -91,7 +93,7 @@ class MainActivity : TauriActivity() {
         }
         android.view.MotionEvent.ACTION_MOVE -> {
           val dx = kotlin.math.abs(event.x - downX)
-          if (dx > 2f && dx > kotlin.math.abs(event.y - downY)) {
+          if (dx > 2f || kotlin.math.abs(event.y - downY) > 2f) {
             beginReaderRefresh()
             view.postDelayed(releaseRefresh, 600L)
           }
@@ -112,6 +114,17 @@ class MainActivity : TauriActivity() {
       if (!readerVisible || activityPaused || !readerTurning) {
         finishEarlyInput()
         window.decorView.removeCallbacks(releaseRefresh)
+        if (!spectrumForeground && ttsKeepAlive) {
+          if (savedRefresh == null) {
+            val rate = if (Build.VERSION.SDK_INT >= 35) mainWebView?.requestedFrameRate else null
+            savedRefresh = RefreshPreference(params.preferredDisplayModeId, params.preferredRefreshRate, rate)
+          }
+          params.preferredDisplayModeId = 0
+          params.preferredRefreshRate = 1f
+          window.attributes = params
+          if (Build.VERSION.SDK_INT >= 35) mainWebView?.requestedFrameRate = 1f
+          return
+        }
         val previous = savedRefresh ?: return
         params.preferredRefreshRate = previous.rate
         params.preferredDisplayModeId = previous.modeId
@@ -297,10 +310,22 @@ class MainActivity : TauriActivity() {
     }, "onnx-preload").start()
   }
 
+  private fun updateForeground(focused: Boolean) {
+    val foreground = focused && !activityPaused
+    if (!foreground) readerTurning = false
+    if (spectrumForeground != foreground) {
+      spectrumForeground = foreground
+      listeningSurface?.foreground(foreground)
+      runJs("window.dispatchEvent(new Event('boobox-foreground'))")
+    }
+    updateReaderRefreshRate()
+  }
+
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
     // 系统弹窗、下拉通知栏等会让状态栏重新出现，失焦回来后需要按当前期望状态再应用一次
-    if (hasFocus) applyStatusBar() else if (readerTurning) releaseRefresh.run()
+    if (hasFocus) applyStatusBar()
+    updateForeground(hasFocus)
   }
 
   /**
@@ -311,9 +336,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onPause() {
     activityPaused = true
-    listeningSurface?.foreground(false)
-    readerTurning = false
-    updateReaderRefreshRate()
+    updateForeground(false)
     schedulePlaybackCheck()
     if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
     super.onPause()
@@ -329,8 +352,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     activityPaused = false
-    listeningSurface?.foreground(true)
-    updateReaderRefreshRate()
+    updateForeground(hasWindowFocus())
     schedulePlaybackCheck()
     releaseBackgroundTaskWakeLock()
     if (ttsKeepAlive || backgroundTaskKeepAlive) {
@@ -345,6 +367,7 @@ class MainActivity : TauriActivity() {
   private fun setTtsKeepAlive(active: Boolean) {
     if (ttsKeepAlive == active) return
     ttsKeepAlive = active
+    updateReaderRefreshRate()
     if (active) {
       ReadingService.command = { action ->
         runJs("window.dispatchEvent(new CustomEvent('boobox-media',{detail:'$action'}))")
@@ -498,6 +521,7 @@ class MainActivity : TauriActivity() {
         try {
           val parent = findViewById<android.view.ViewGroup>(android.R.id.content)
           val view = listeningSurface ?: ListeningSurface(this@MainActivity).also {
+            it.foreground(spectrumForeground)
             listeningSurface = it
             parent.addView(it, 1, 1)
           }
@@ -637,6 +661,9 @@ class MainActivity : TauriActivity() {
     /** 当前是否连着 WiFi。连 WiFi 时自动同步不受「使用流量自动同步」开关限制。 */
     @JavascriptInterface
     fun isWifiConnected(): Boolean = wifiConnected
+
+    @JavascriptInterface
+    fun isSpectrumForeground(): Boolean = spectrumForeground
 
     @JavascriptInterface
     fun requestPageRefresh() {

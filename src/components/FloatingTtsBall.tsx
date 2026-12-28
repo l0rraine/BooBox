@@ -6,7 +6,7 @@ import { BookCover } from "./BookCover";
 import { WaveCanvas } from "./WaveStylePicker";
 import { styles } from "@/lib/wavePainter";
 import { useAppStore } from "@/store/app";
-import { useNativeListeningBall } from "@/lib/nativeListeningBall";
+import { useNativeListeningBall, useSpectrumVisible } from "@/lib/nativeListeningBall";
 import { useAudioSpectrum } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
@@ -145,12 +145,13 @@ const BallSurface = memo(function BallSurface({
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
   const boxTransition = drag ? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";
 
+  const foreground = useSpectrumVisible();
   const native = useNativeListeningBall({
     left: box.left, top: box.top, width: box.width, right: isRight, dragging: !!drag,
     phase: ttsPhase, style, label: engineLabel + " · " + speedLabel, progress: chapterPct, system,
-  }, hidden, themeClass, cover, audioElement);
+  }, hidden, themeClass, cover, audioElement, foreground);
   const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter,
-    !native.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning);
+    foreground && !native.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning);
 
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);

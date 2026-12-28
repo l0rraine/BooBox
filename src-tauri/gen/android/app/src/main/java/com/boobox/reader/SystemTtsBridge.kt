@@ -77,6 +77,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
     private val progressListener = object : UtteranceProgressListener() {
         override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
             if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+            if (!activity.spectrumForeground) return
             activity.listeningSurface?.pcm(utteranceId, audio)
             if (!spectrumEnabled || activity.readerTurning) return
             val obj = JSONObject()

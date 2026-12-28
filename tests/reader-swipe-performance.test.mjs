@@ -48,7 +48,7 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(ball, /const savedPos = useMemo\(\(\) => pos \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),/);
   assert.match(ball, /function translateBox\(left: number, top: number\) \{\s*return \{ left: 0, top: 0, transform: `translate3d\(\$\{left\}px, \$\{top\}px, 0\)` \};\s*\}/);
   assert.match(ball, /const boxTransition = drag \? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";/);
-  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter,\s*!native\.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning\)/);
+  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter,\s*foreground && !native\.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning\)/);
 
   // 阅读页：翻页 / 滚动动画期间暂停频谱，同句定位复用页码避免 Range 强制布局。
   assert.match(reader, /const isPageTurning = useCallback\(\(\) => !!pageStrip\.current\?\.animation \|\|/);
@@ -230,6 +230,18 @@ test("频谱在翻页时休眠，回到前台只恢复一个时钟，卸载取�
   run(0);
   stop();
   assert.equal(timers.size, 0);
+});
+
+test("后台朗读请求 1Hz，停止原生 PCM 和网页频谱分析，滚动中续期高刷", () => {
+  const dir = "src-tauri/gen/android/app/src/main/java/com/boobox/reader/";
+  const activity = read(dir + "MainActivity.kt");
+  const ball = read("src/lib/nativeListeningBall.ts");
+  assert.match(activity, /override fun onPause\(\)[^}]*updateForeground\(false\)/);
+  assert.match(activity, /!spectrumForeground && ttsKeepAlive[\s\S]*preferredRefreshRate = 1f[\s\S]*requestedFrameRate = 1f/);
+  assert.match(read(dir + "SystemTtsBridge.kt"), /if \(!activity.spectrumForeground\) return\s*activity.listeningSurface\?\.pcm/);
+  assert.match(ball, /const analyze = foreground && active/);
+  assert.match(ball, /worker\.terminate\(\)/);
+  assert.match(read("src/pages/Reader.tsx"), /now >= nextScrollRefresh.current[^}]*requestPageRefresh\(\)/);
 });
 
 test("Android 悬浮球使用独立 Surface，翻页期间继续取音频帧", () => {
