@@ -34,8 +34,37 @@ class MainActivity : TauriActivity() {
   private var backAtRoot = false
   private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
   private var wifiConnected = false
-  /** 只在阅读页显示期间屏蔽系统选词工具条。 */
-  @Volatile private var readerSelectionMode = false
+  private var readerVisible = false
+  private var previousRefreshRate: Float? = null
+
+  /** 只给前台阅读窗口申请高刷，保留系统对分辨率、省电和温控的决定权。 */
+  @Suppress("DEPRECATION")
+  private fun updateReaderRefreshRate() {
+    try {
+      val params = window.attributes
+      if (!readerVisible || activityPaused) {
+        val previous = previousRefreshRate ?: return
+        params.preferredRefreshRate = previous
+        window.attributes = params
+        previousRefreshRate = null
+        return
+      }
+      val screen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display ?: return
+                   else windowManager.defaultDisplay
+      val current = screen.mode
+      val highest = screen.supportedModes.asSequence()
+        .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+        .map { it.refreshRate }
+        .filter { it.isFinite() && it > 60f }
+        .maxOrNull() ?: return
+      if (params.preferredRefreshRate >= highest) return
+      if (previousRefreshRate == null) previousRefreshRate = params.preferredRefreshRate
+      params.preferredRefreshRate = highest
+      window.attributes = params
+    } catch (e: RuntimeException) {
+      Log.w("BooBox", "无法更新阅读窗口刷新率", e)
+    }
+  }
 
   /**
    * 阅读页选字时禁止系统自带的 ActionMode 工具条（复制/翻译等）：
@@ -43,7 +72,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onActionModeStarted(mode: ActionMode?) {
     super.onActionModeStarted(mode)
-    if (mode == null || !readerSelectionMode) return
+    if (mode == null || !readerVisible) return
     // 不能调用 invalidate()，否则 WebView 会立刻重新填充系统菜单。
     // 先清空并隐藏；系统可能在本次回调后再弹一次，下一帧再清一次兜底。
     val hide = Runnable {
@@ -200,6 +229,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onPause() {
     activityPaused = true
+    updateReaderRefreshRate()
     schedulePlaybackCheck()
     if (backgroundTaskKeepAlive) acquireBackgroundTaskWakeLock()
     super.onPause()
@@ -215,6 +245,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     activityPaused = false
+    updateReaderRefreshRate()
     schedulePlaybackCheck()
     releaseBackgroundTaskWakeLock()
     if (ttsKeepAlive || backgroundTaskKeepAlive) {
@@ -480,8 +511,11 @@ class MainActivity : TauriActivity() {
     fun isWifiConnected(): Boolean = wifiConnected
 
     @JavascriptInterface
-    fun setReaderSelectionMode(active: Boolean) {
-      readerSelectionMode = active
+    fun setReaderVisible(active: Boolean) {
+      runOnUiThread {
+        readerVisible = active
+        updateReaderRefreshRate()
+      }
     }
   }
 

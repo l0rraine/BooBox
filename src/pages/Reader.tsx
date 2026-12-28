@@ -38,7 +38,7 @@ import { FloatingTtsBall } from "@/components/FloatingTtsBall";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderSelectionMode } from "@/lib/android";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -56,7 +56,7 @@ import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
-import { KEY_TURN_MS, ReaderTurnDrag } from "@/lib/pageTurnMotion";
+import { EDGE_BOUNDARY_DISTANCE, KEY_TURN_MS, ReaderTurnDrag, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
@@ -220,8 +220,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const cacheJob = useCacheTasks((state) => (bookId ? state.jobs[bookId] : undefined));
   const cacheActive = isActiveCacheJob(cacheJob);
   useEffect(() => {
-    setReaderSelectionMode(visible);
-    return () => setReaderSelectionMode(false);
+    if (!visible) return;
+    setReaderVisible(true);
+    return () => setReaderVisible(false);
   }, [visible]);
   useEffect(() => {
     const stop = () => { void api.stopPrefetch().catch(() => {}); };
@@ -291,7 +292,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
   // slide 翻页的方向锁/回退滞回/回弹判定全部在纯状态机里，拖动期间不写 React state。
   const turnDragRef = useRef<ReaderTurnDrag | null>(null);
-  const turnDurationRef = useRef<number | undefined>(undefined);
   const pendingSwipe = useRef<{dir:number; token:number; at:number} | null>(null);
   const touchMovedRef = useRef(false);
   // 滑动结束后浏览器若仍补发一次 click，用它把这次点击挡掉，避免「滑一页又翻一页」
@@ -837,6 +837,20 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     return () => ro.disconnect();
   }, [booted]);
 
+  // 滚动与分页互切时，在重新测量之前交给已有的进度恢复逻辑。
+  // 滚动使用实时位置，不能取隐藏工具栏上一次渲染时的百分比。
+  const previousPaged = useRef(paged);
+  const pagedFractionRef = useRef(0);
+  useLayoutEffect(() => {
+    if (previousPaged.current !== paged && content && !contentLoading && !waitingForPosition) {
+      restoreProgressRef.current = paged
+        ? { page: 0, scrollPct: 0, pageRatio: scrollProgressRef.current }
+        : { page: 0, scrollPct: pagedFractionRef.current };
+    }
+    previousPaged.current = paged;
+    if (paged) pagedFractionRef.current = viewCount > 1 ? viewIdx / (viewCount - 1) : 0;
+  }, [paged, viewIdx, viewCount, content, contentLoading, waitingForPosition]);
+
   // 在浏览器首次绘制正文前完成页数测量与进度恢复。
   useLayoutEffect(() => {
     // 翻页只平移整层，同一句的页码可复用到下次排版。
@@ -1011,9 +1025,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode, singleW, columnGap, spread]);
 
   useLayoutEffect(() => {
-    const duration = turnDurationRef.current;
-    turnDurationRef.current = undefined;
-    pageStrip.current?.moveTo(pageIdx * stride, duration);
+    // 恢复进度、拖进度条和朗读定位也会改变页码。已启动的手动翻页在 moveTo 内去重。
+    pageStrip.current?.moveTo(pageIdx * stride);
   }, [pageIdx, stride]);
 
   const turnPage = useCallback(
@@ -1031,11 +1044,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         return;
       }
       detach();
-      turnDurationRef.current = durationMs;
+      // 在输入事件内直接启动合成动画，不等 React 更新菜单、进度和朗读状态。
+      pageStrip.current?.moveTo(next * stride, durationMs);
       pageIdxRef.current = next;
       setPageIdx(next);
     },
-    [contentLoading, paged, pageCount, colsPerView, hasPrev, hasNext, goRelative, ttsOn],
+    [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn],
   );
 
   // 滚动模式下「翻一页」= 平滑滚动一屏；已到本章底部/顶部则接上一章/下一章
@@ -1098,35 +1112,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       ? Math.round((viewIdx / (viewCount - 1)) * 100)
       : 100
     : Math.round(scrollProgress * 100);
-
-  // 切换翻页模式时保持本章内相对位置
-  const lastFractionRef = useRef(0);
-  const modeRef = useRef(settings.pageTurn);
-  useEffect(() => {
-    lastFractionRef.current = paged
-      ? viewCount > 1
-        ? viewIdx / (viewCount - 1)
-        : 0
-      : scrollProgress;
-  }, [paged, viewIdx, viewCount, scrollProgress]);
-
-  useEffect(() => {
-    if (modeRef.current === settings.pageTurn) return;
-    const toPaged = settings.pageTurn !== "scroll";
-    modeRef.current = settings.pageTurn;
-    if (!content || contentLoading || waitingForPosition) return;
-    const fraction = lastFractionRef.current;
-    const timer = window.setTimeout(() => {
-      if (toPaged) {
-        const targetView = Math.round(fraction * Math.max(0, Math.ceil(pageCount / colsPerView) - 1));
-        setPageIdx(targetView * colsPerView);
-      } else {
-        const el = scrollRef.current;
-        if (el) el.scrollTop = fraction * Math.max(0, el.scrollHeight - el.clientHeight);
-      }
-    }, 80);
-    return () => window.clearTimeout(timer);
-  }, [settings.pageTurn, pageCount, colsPerView, content, contentLoading, waitingForPosition]);
 
   const seekChapter = (pct: number) => {
     const clamped = Math.max(0, Math.min(100, pct));
@@ -1653,7 +1638,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     if (rect.width === 0 || rect.height === 0) return;
     const cell = (v: number) => Math.min(2, Math.max(0, Math.floor(3 * v)));
     const action = grid[cell((e.clientY - rect.top) / rect.height) * 3 + cell((e.clientX - rect.left) / rect.width)];
-    if (contentError || action === "菜单") return setBarsVisible(true);
+    if (contentError || action === "菜单") {
+      if (!paged) setScrollProgress(scrollProgressRef.current);
+      return setBarsVisible(true);
+    }
     if (action === "目录") return setTocOpen(true);
     if (action === "排版") return setSettingsOpen(true);
     if (contentLoading) return;
@@ -1884,12 +1872,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           const selecting=!!window.getSelection()?.toString();
           suppressTapRef.current=selecting ? Date.now() : 0;
           touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
-          // 滑动翻页在手指按下时就接管画面：拖动跟手，松手只补完剩余位移。
-          // curl / none 返回 null，继续走原来的 pageSwipe；slide 返回接手的初始偏移。
-          const base=paged && !selecting ? pageStrip.current?.beginDrag() : undefined;
-          if (typeof base==="number") {
-            turnDragRef.current=new ReaderTurnDrag({startX:t.clientX,width:stride*colsPerView,initialOffset:base});
-          }
         }}
         onTouchMove={(e) => {
           const start=touchStartRef.current;
@@ -1899,15 +1881,21 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           if (Math.abs(dx)>10 || Math.abs(dy)>10) touchMovedRef.current=true;
           // 只让横向意图明确的拖动带走页面；纵向手势不动图层，松手会回弹。
           // 方向一旦锁定不再被小幅度回摆改写；到章界时纸页保持静止，只累计推进距离。
-          const drag=turnDragRef.current;
-          if (drag && (drag.locked || Math.abs(dx)>Math.abs(dy)*0.8)) {
-            drag.update(t.clientX);
-            if (drag.locked) {
-              const dir=drag.direction;
-              const next=pageIdxRef.current+dir*colsPerView;
-              const atEdge=dir>0 ? next>=pageCount : next<0;
-              if (!atEdge) pageStrip.current?.dragTo(drag.offset,dir);
+          // 识别横拖后才接手，轻触或长按不会把尚未落位的合成动画冻住。
+          if (!turnDragRef.current && paged && turnMode==="slide" && !start.selecting &&
+              Math.abs(dx)>=TURN_DIRECTION_SLOP && Math.abs(dx)>Math.abs(dy)*0.8) {
+            const base=pageStrip.current?.beginDrag();
+            if (typeof base==="number") {
+              turnDragRef.current=new ReaderTurnDrag({startX:start.x,width:stride*colsPerView,initialOffset:base});
             }
+          }
+          const drag=turnDragRef.current;
+          if (drag) {
+            drag.update(t.clientX);
+            const dir=drag.direction;
+            const next=pageIdxRef.current+dir*colsPerView;
+            const atEdge=dir>0 ? next>=pageCount : next<0;
+            if (!atEdge) pageStrip.current?.dragTo(drag.offset,dir);
           }
         }}
         onTouchCancel={() => {
@@ -1927,18 +1915,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             return;
           }
           const dx=t.clientX-start.x, dy=t.clientY-start.y;
-          // 点击（未翻页）要把可能已轻微跟手的页面弹回；如果正在播放上一段翻页动画，
-          // cancelDrag 也会把它平稳补完，不会停在半路。
+          // 点击时把可能已轻微跟手的页面弹回。
           if (!touchMovedRef.current && Math.max(Math.abs(dx),Math.abs(dy))<=10) {
             pageStrip.current?.cancelDrag();
             return;
           }
           suppressTapRef.current=Date.now();
           if (drag) {
-            if (!drag.locked) {
-              pageStrip.current?.cancelDrag();
-              return;
-            }
             const dir=drag.direction;
             const next=pageIdxRef.current+dir*colsPerView;
             const atEdge=dir>0 ? next>=pageCount : next<0;
@@ -1964,6 +1947,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             advancePage(dir);
             return;
           }
+          // 快速甩动可能只有 touchstart / touchend，沿用起终点判定并保留跨章门槛。
           const dir=pageSwipe(dx,dy,e.timeStamp-start.at,paged);
           if (!dir) {
             pageStrip.current?.cancelDrag();
@@ -1980,6 +1964,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             const next = pageIdxRef.current + dir * colsPerView;
             if (next < 0 || next >= pageCount) {
               pageStrip.current?.cancelDrag();
+              if (turnMode==="slide" && Math.abs(dx)<=EDGE_BOUNDARY_DISTANCE) return;
               advancePage(dir);
               return;
             }
@@ -2018,10 +2003,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                     if (!followingRef.current) checkAfterScroll();
                     const pct = max > 0 ? el.scrollTop / max : 0;
 
-                    if (Math.round(pct * 100) !== Math.round(scrollProgressRef.current * 100)) {
+                    // 隐藏工具栏时仅记录精确进度，呼出时再同步百分比。
+                    if (barsVisible && Math.round(pct * 100) !== Math.round(scrollProgressRef.current * 100)) {
                       setScrollProgress(pct);
                     }
-                    lastFractionRef.current = pct;
                     scrollProgressRef.current = pct;
                     if (!bookId || !progressReadyRef.current || currentIdxRef.current < 0) return;
                     if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);

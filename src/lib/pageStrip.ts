@@ -5,7 +5,7 @@
  * 仿真模式在位移之外再叠一张 3D 翻页纸：把当前页克隆到独立纸叶上，
  * 绕左侧书脊（双页模式为中间书脊）旋转，并配合纸面受光与底层投影。
  */
-import { SLIDE_TURN_MS, settleMs } from "./pageTurnMotion";
+import { SLIDE_TURN_MS, settleMs } from "./pageTurnMotion.ts";
 
 export interface PageStripGeometry {
   /** 单栏宽度 */
@@ -36,8 +36,6 @@ export class PageStrip {
   private animFrom = 0;
   private animTo = 0;
   private animCenter = 0;
-  /** 当前正文实际对齐的页坐标（center() 写入），接缝光影据此定位 */
-  private centered = 0;
   /** 当前平移/拖动对应的视觉方向：1 新页从右进，-1 旧页从左进，0 静止 */
   private transitionDir: -1 | 0 | 1 = 0;
   private shadows: { forward: HTMLElement; backward: HTMLElement } | null = null;
@@ -65,7 +63,6 @@ export class PageStrip {
   }
 
   private center(x: number) {
-    this.centered = x;
     this.article.style.transform = `translateX(${this.padding - x}px)`;
   }
 
@@ -79,13 +76,20 @@ export class PageStrip {
   private ensureShadows() {
     if (this.mode !== "slide" || this.shadows) return;
     const doc = this.layer.ownerDocument;
-    const make = (background: string) => {
+    // 与正文共用同一套排版尺寸，单双页切换或尺寸变化会重建 PageStrip。
+    // 拖动时不能在写 transform 后再读 clientWidth，避免强制 WebView 同步布局。
+    const { pageWidth, gap, cols } = this.geometry;
+    const span = pageWidth * cols + gap * (cols - 1);
+    const shadowWidth = Math.max(6, Math.min(30 / (window.devicePixelRatio || 1), span * 0.08));
+    const make = (left: number, background: string) => {
       const el = doc.createElement("div");
       el.setAttribute("aria-hidden", "true");
       el.dataset.pageTurnShadow = "true";
       Object.assign(el.style, {
         position: "absolute",
         top: "0px",
+        left: `${left}px`,
+        width: `${shadowWidth}px`,
         height: "100%",
         zIndex: "1",
         pointerEvents: "none",
@@ -99,8 +103,8 @@ export class PageStrip {
     // 与 novel-sound _RevealedPage 一致：只在被露出的新页接缝一侧压一道
     // 由深到透的接触阴影，宽约 30 物理像素，随纸页抬起再落下而淡入淡出。
     this.shadows = {
-      forward: make("linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
-      backward: make("linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+      forward: make(2 * this.step, "linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+      backward: make(span - shadowWidth, "linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
     };
   }
 
@@ -115,28 +119,11 @@ export class PageStrip {
     const backwardOpacity = dir < 0 ? String(strength) : "0";
     if (shadows.forward.style.opacity !== forwardOpacity) shadows.forward.style.opacity = forwardOpacity;
     if (shadows.backward.style.opacity !== backwardOpacity) shadows.backward.style.opacity = backwardOpacity;
-    if (!strength) return;
-    const host = this.layer.parentElement;
-    const span = host?.clientWidth ?? this.geometry.pageWidth;
-    const shadowWidth = Math.max(6, Math.min(30 / (window.devicePixelRatio || 1), span * 0.08));
-    if (dir > 0) {
-      // 正向：若还在接近当前目标页（接手落位动画时 offset>0），新页就是 centered；
-      // 否则新页是 centered 的下一页。
-      const destination = offset > 0 ? this.centered : this.centered + this.step;
-      const incomingStart = this.padding - this.centered + destination;
-      const width = `${shadowWidth}px`;
-      const left = `${incomingStart}px`;
-      // 同一段补间里只改 opacity；宽度/位置仅在跨过零点切换露出页时写一次。
-      if (shadows.forward.style.width !== width) shadows.forward.style.width = width;
-      if (shadows.forward.style.left !== left) shadows.forward.style.left = left;
-    } else {
-      const destination = offset < 0 ? this.centered : this.centered - this.step;
-      const incomingStart = this.padding - this.centered + destination;
-      const width = `${shadowWidth}px`;
-      const left = `${incomingStart + span - shadowWidth}px`;
-      if (shadows.backward.style.width !== width) shadows.backward.style.width = width;
-      if (shadows.backward.style.left !== left) shadows.backward.style.left = left;
-    }
+    if (!dir) return;
+    // 连续翻页接手时，露出的可能仍是中间屏。零位也要复位，供点击/按键直接起动画。
+    const active = dir > 0 ? shadows.forward : shadows.backward;
+    const shift = offset * dir > 0 ? this.slide(-dir * this.step) : "";
+    if (active.style.transform !== shift) active.style.transform = shift;
   }
 
   private currentOffset(): number {

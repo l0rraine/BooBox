@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { PageStrip } from "../src/lib/pageStrip.ts";
+import { setReaderVisible } from "../src/lib/android.ts";
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -77,7 +79,7 @@ test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热�
   const strip = read("src/lib/pageStrip.ts");
   const reader = read("src/pages/Reader.tsx");
 
-  // slide 模式：手指按下接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
+  // slide 模式：横拖时接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
   assert.match(strip, /private dragActive = false;/);
   assert.match(strip, /beginDrag\(\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
   assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);[\s\S]*?this\.paintShadow\(next\);/);
@@ -97,7 +99,6 @@ test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热�
   assert.match(strip, /linear-gradient\(to left, rgba\(0,0,0,0\.34\) 0%, rgba\(0,0,0,0\.12\) 42%, rgba\(0,0,0,0\) 100%\)/);
   assert.match(strip, /const strength = dir === 0 \|\| progress <= 0 \|\| progress >= 1 \? 0 : Math\.sin\(Math\.PI \* progress\);/);
   assert.match(strip, /Math\.min\(30 \/ \(window\.devicePixelRatio \|\| 1\), span \* 0\.08\)/);
-  assert.match(strip, /private paintShadow\(offset: number\) \{[\s\S]*?const destination = offset > 0 \? this\.centered : this\.centered \+ this\.step;[\s\S]*?const destination = offset < 0 \? this\.centered : this\.centered - this\.step;/);
   assert.match(strip, /private animateShadow\(startOffset: number, endOffset: number, duration: number\) \{[\s\S]*?if \(crossesZero\) \{\s*this\.startShadowLoop\(\);\s*return;\s*\}[\s\S]*?const parts = 12;[\s\S]*?this\.shadowAnim = active\.animate\(frames, \{ duration, easing: "linear", fill: "both" \}\);/);
   assert.match(strip, /private startShadowLoop\(\) \{[\s\S]*?this\.paintShadow\(this\.currentOffset\(\)\);[\s\S]*?requestAnimationFrame\(tick\);/);
   assert.match(strip, /destroy\(\) \{[\s\S]*?this\.shadows\?\.forward\.remove\(\);[\s\S]*?this\.shadows\?\.backward\.remove\(\);/);
@@ -115,17 +116,74 @@ test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热�
 
   // 阅读页手势接线：slide 走方向锁状态机，松手由 commit/cancel/boundary 决定；
   // curl / scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
-  assert.match(reader, /const base=paged && !selecting \? pageStrip\.current\?\.beginDrag\(\) : undefined;/);
-  assert.match(reader, /turnDragRef\.current=new ReaderTurnDrag\(\{startX:t\.clientX,width:stride\*colsPerView,initialOffset:base\}\);/);
-  assert.match(reader, /if \(drag && \(drag\.locked \|\| Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8\)\) \{\s*drag\.update\(t\.clientX\);/);
+  const gesture = reader.slice(reader.indexOf("onTouchStart="), reader.indexOf("onTouchCancel="));
+  assert.doesNotMatch(gesture.split("onTouchMove=")[0], /beginDrag/);
+  assert.match(gesture, /Math\.abs\(dx\)>=TURN_DIRECTION_SLOP && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8[\s\S]*?beginDrag\(\)/);
+  assert.match(gesture, /new ReaderTurnDrag\(\{startX:start\.x,width:stride\*colsPerView,initialOffset:base\}\)/);
   assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
   assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);
   assert.match(reader, /if \(action==="cancel"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*return;/);
   assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir\);\s*return;/);
-  assert.match(reader, /advancePage\(dir\);\s*return;\s*\}\s*const dir=pageSwipe\(dx,dy,e\.timeStamp-start\.at,paged\);/);
+  assert.match(reader, /const dir=pageSwipe\(dx,dy,e\.timeStamp-start\.at,paged\);[\s\S]*?Math\.abs\(dx\)<=EDGE_BOUNDARY_DISTANCE/);
   assert.match(reader, /advancePage\(-1, KEY_TURN_MS\);/);
   assert.match(reader, /advancePage\(1, KEY_TURN_MS\);/);
-  assert.match(reader, /const duration = turnDurationRef\.current;\s*turnDurationRef\.current = undefined;\s*pageStrip\.current\?\.moveTo\(pageIdx \* stride, duration\);/);
+  assert.match(reader, /pageStrip\.current\?\.moveTo\(next \* stride, durationMs\);[\s\S]*?setPageIdx\(next\);/);
   assert.match(reader, /onTouchCancel=\{\(\) => \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);/);
   assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
+});
+
+test("单页和双页接缝预先定位，拖动与动画接手不再同步读取宽度", t => {
+  globalThis.window = { devicePixelRatio: 2 };
+  globalThis.document = {
+    addEventListener() {}, removeEventListener() {},
+    createElement: () => ({
+      style: {}, dataset: {}, setAttribute() {}, remove() {},
+      animate: (_, options) => ({ ...options, cancel() {}, effect: { getComputedTiming: () => ({progress: 0.5}) } }),
+    }),
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  for (const cols of [1, 2]) {
+    const step = 400 * cols;
+    const host = {style: {}, get clientWidth() { assert.fail("拖动不能读取布局"); }};
+    const shadows = [];
+    const layer = Object.assign(document.createElement(), {
+      ownerDocument: document, parentElement: host, appendChild: el => shadows.push(el),
+    });
+    const strip = new PageStrip(layer, document.createElement(), step, "slide", 0, {pageWidth: 360, gap: 40, cols});
+    const [forward, backward] = shadows;
+    assert.equal(forward.style.width, "15px");
+    assert.equal(parseFloat(forward.style.left), 2 * step);
+    assert.equal(parseFloat(backward.style.left), step - 40 - 15);
+    assert.equal(strip.beginDrag(), 0);
+    strip.dragTo(-step / 2, 1);
+    assert.equal(forward.style.opacity, "1");
+    strip.moveTo(step);
+    const animation = strip.animation;
+    assert.equal(animation.duration, 150);
+    strip.moveTo(step);
+    assert.equal(strip.animation, animation, "React 同步页码不能重启动画");
+    assert.equal(strip.beginDrag(), step / 4);
+    assert.equal(forward.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
+    strip.dragTo(-10, 1);
+    assert.equal(forward.style.transform, "");
+    strip.cancelDrag();
+    strip.animation.onfinish();
+    assert.equal(layer.style.transform, "");
+    assert.equal(forward.style.opacity, "0");
+    strip.destroy();
+  }
+});
+
+test("阅读页通知 Android 进入和退出，兼容仅支持选词的旧桥和桌面端", t => {
+  const changes = [];
+  const ui = { setReaderVisible: active => changes.push(active), setReaderSelectionMode: () => changes.push("legacy") };
+  globalThis.window = { __BBAndroidUi: ui };
+  t.after(() => { delete globalThis.window; });
+  setReaderVisible(true);
+  setReaderVisible(false);
+  delete ui.setReaderVisible;
+  setReaderVisible(true);
+  delete window.__BBAndroidUi;
+  setReaderVisible(false);
+  assert.deepEqual(changes, [true, false, "legacy"]);
 });
