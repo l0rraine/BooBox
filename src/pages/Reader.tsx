@@ -312,6 +312,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // ---------- 分页 / 工具栏 ----------
   const [barsVisible, setBarsVisible] = useState(false);
+  const topBar = useRef<HTMLDivElement>(null);
+  const bottomBar = useRef<HTMLDivElement>(null);
   const [panel, setPanel] = useState<HTMLDivElement | null>(null);
   const [pageIdx, setPageIdx] = useState(0);
   const [pageCount, setPageCount] = useState(1);
@@ -328,10 +330,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   pageIdxRef.current = pageIdx;
   const scrollProgressRef = useRef(0);
   const scrollLines = useRef<LineBox[]>([]);
+  const scrollSpace = useRef<HTMLDivElement>(null);
+  const covered = useRef({ top: 0, bottom: 0 });
   const clipScrollLines = useCallback((el: HTMLElement, y: number, height: number) => {
-    const { top, bottom } = lineInsets(scrollLines.current, y, height);
-    // 裁剪不改变排版、滚动范围、选区及朗读的字符偏移。
-    el.style.clipPath = `inset(${top}px 0 ${bottom}px 0)`;
+    const { top, bottom } = covered.current;
+    const cut = lineInsets(scrollLines.current, y + top, Math.max(0, height - top - bottom));
+    // 原生滚动只提供惯性和位置。正文与整行裁切在同一帧更新，避免合成器先滚过半行。
+    if (pagerRef.current) pagerRef.current.style.transform = `translate3d(0,${-y}px,0)`;
+    el.style.clipPath = `inset(${top + cut.top}px 0 ${bottom + cut.bottom}px 0)`;
   }, []);
   const pagedRef = useRef(true);
   pagedRef.current = settings.pageTurn !== "scroll";
@@ -983,6 +989,51 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     persistProgress,
   ]);
 
+  // 工具栏与排版预览也只露出整行，切换面板不改变阅读进度。
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (paged || !el || !visible) return;
+    const above = barsVisible ? topBar.current : null;
+    const below = settingsOpen ? panel : barsVisible ? bottomBar.current : null;
+    const update = () => {
+      covered.current = {
+        top: Math.max(0, (above?.offsetHeight ?? 0) - (viewportRef.current?.offsetTop ?? 0) - pageMarginTop),
+        bottom: Math.max(0, (below?.offsetHeight ?? 0) - pageMarginBottom),
+      };
+      clipScrollLines(el, el.scrollTop, el.clientHeight);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    if (above) observer.observe(above);
+    if (below) observer.observe(below);
+    return () => observer.disconnect();
+  }, [paged, visible, barsVisible, settingsOpen, panel, pageMarginTop, pageMarginBottom, clipScrollLines]);
+
+  // 先建立滚动范围，再恢复进度。正文在 sticky 视口内，不参与外层滚动高度计算。
+  useLayoutEffect(() => {
+    const el = scrollRef.current, article = pagerRef.current, space = scrollSpace.current;
+    if (paged || !visible || !el || !article || !space) return;
+    const body = articleRef.current;
+    const measure = () => {
+      const height = el.clientHeight;
+      scrollLines.current = measureReaderLines(article, body);
+      const extra = Math.max(0, Math.ceil(article.getBoundingClientRect().height) - height);
+      space.style.height = extra + "px";
+      clipScrollLines(el, Math.min(extra, el.scrollTop), height);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    observer.observe(article);
+    return () => {
+      observer.disconnect();
+      if (body) body.style.lineHeight = "";
+      scrollLines.current = [];
+      article.style.transform = "";
+      el.style.clipPath = "";
+    };
+  }, [paged, visible, content, layoutPending, fontFamilyCss, settings, clipScrollLines]);
+
   // 滚动模式：恢复上次滚动位置 / 从下一章切回上一章时落到上一章底部
   useLayoutEffect(() => {
     if (paged || contentLoading || !content) return;
@@ -992,6 +1043,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const restore = restoreProgressRef.current;
     if (!landAtEnd && !restore) {
       el.scrollTop = 0;
+      clipScrollLines(el, 0, el.clientHeight);
       progressReadyRef.current = true;
       return;
     }
@@ -1000,30 +1052,23 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const targetPct = landAtEnd ? 1 : Math.max(0, Math.min(1, restore?.scrollPct ?? 0));
     const max = Math.max(0, el.scrollHeight - el.clientHeight);
     el.scrollTop = targetPct * max;
+    clipScrollLines(el, el.scrollTop, el.clientHeight);
     setWaitingForPosition(false);
     setScrollProgress(targetPct);
     scrollProgressRef.current = targetPct;
     progressReadyRef.current = true;
     persistProgress(0, targetPct);
-  }, [paged, contentLoading, content, persistProgress]);
+  }, [paged, contentLoading, content, persistProgress, clipScrollLines]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const article = pagerRef.current;
     if (paged || !visible || !el || !article || !content || layoutPending) return;
     const rect = anchorRect();
-    if (rect) el.scrollTop += rect.top - el.getBoundingClientRect().top - 2;
-    const observer = new ResizeObserver(() => {
-      scrollLines.current = measureReaderLines(el, article);
+    if (rect) {
+      el.scrollTop += rect.top - el.getBoundingClientRect().top - 2;
       clipScrollLines(el, el.scrollTop, el.clientHeight);
-    });
-    observer.observe(el);
-    observer.observe(article);
-    return () => {
-      observer.disconnect();
-      scrollLines.current = [];
-      el.style.clipPath = "";
-    };
+    }
   }, [paged, visible, content, layoutPending, fontFamilyCss, settings, clipScrollLines, anchorRect]);
 
   // 分页模式：页码变化后防抖写回（排版恢复期间跳过，恢复/落尾由 measure 显式写入）
@@ -1166,15 +1211,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       const tick = (now: number) => {
         const t = Math.min(1, (now - start) / 760);
         const delta = travel * Math.sin(Math.PI * t) ** 2;
-        article.style.transform = `translateY(${-delta}px)`;
         clipScrollLines(el, y + delta, h);
         if (t < 1) raf = requestAnimationFrame(tick);
-        else article.style.transform = "";
       };
       raf = requestAnimationFrame(tick);
       stop = () => {
         cancelAnimationFrame(raf);
-        article.style.transform = "";
         if (!pagedRef.current) clipScrollLines(el, el.scrollTop, el.clientHeight);
       };
     });
@@ -1889,6 +1931,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   return (
     <div className={`reader-shell ${readerThemeClass} relative h-full overflow-hidden`}>
       <motion.div
+        ref={topBar}
         className={`absolute inset-x-0 top-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
         inert={!barsVisible}
         initial={false}
@@ -2175,7 +2218,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               ref={old ? leavingHost : incomingHost}
               inert={!!old}
               aria-hidden={old ? true : undefined}
-              className={paged ? "absolute z-10 overflow-clip" : "contents"}
+              className={paged ? "absolute z-10 overflow-clip" : "sticky top-0 h-full overflow-clip"}
               style={
                 paged
                   ? {
@@ -2195,7 +2238,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               className={
                 paged
                   ? "absolute overflow-visible"
-                  : "relative mx-auto overflow-hidden"
+                  : "relative mx-auto overflow-hidden pt-[0.25em] pb-[0.15em] will-change-transform"
               }
               style={
                 paged
@@ -2245,7 +2288,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           ) : (
             <div style={{ visibility: waitingForPosition && !old ? "hidden" : "visible" }}>
               <header className="copyable mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
-                <h1 className="text-[1.55em] font-semibold leading-snug tracking-tight">
+                <h1 className={cn("text-[1.55em] font-semibold tracking-tight", paged ? "leading-snug" : "leading-[1.6]")}>
                   {old ? chapters[old.content.idx]?.title || old.content.title || `第 ${old.content.idx + 1} 章`
                     : currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
@@ -2288,11 +2331,13 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             </div>
             </div>
             ))}
+            {!paged && <div ref={scrollSpace} aria-hidden="true" />}
           </main>
         </div>
       </div>
 
       <motion.div
+        ref={bottomBar}
         className={`absolute inset-x-0 bottom-0 z-40 ${barsVisible ? "pointer-events-auto" : "pointer-events-none"}`}
         inert={!barsVisible}
         initial={false}
