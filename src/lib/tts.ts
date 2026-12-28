@@ -165,6 +165,7 @@ export type PlayerState = "idle" | "buffering" | "playing" | "paused";
  * Reader 只依赖这个接口，不关心背后是哪一种。
  */
 export interface TtsPlayerLike {
+  isPageTurning?: () => boolean;
   onIndex?: (item: SpeakItem, index: number) => void;
   onState?: (state: PlayerState) => void;
   onEnd?: () => void;
@@ -196,6 +197,7 @@ type QueuedBatch = Batch & { synthesis?: Promise<SynthOut>; request?: Promise<Sy
 
 /** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
+  isPageTurning?: () => boolean;
   readonly isSystem = false;
   get audioElement(): HTMLAudioElement | null {
     return this.audio;
@@ -209,6 +211,7 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private audio: HTMLAudioElement | null = null;
   private cache = new Map<string, Promise<SynthOut>>();
+  private sizes = new Map<string, number>();
   private preparing = new Set<string>();
   private policy: ReturnType<typeof profile>;
   private items: SpeakItem[] = [];
@@ -232,6 +235,7 @@ export class TtsPlayer implements TtsPlayerLike {
     const policy = profile(cfg);
     if (policy.signature !== this.policy.signature || JSON.stringify(cfg) !== JSON.stringify(this.cfg)) {
       this.cache.clear();
+      this.sizes.clear();
       this.preparing.clear();
       this.pace = new SpeechPace();
       for (const batch of this.queue.slice(1)) batch.request = batch.synthesis = undefined;
@@ -275,7 +279,22 @@ export class TtsPlayer implements TtsPlayerLike {
       if (!retained()) throw error;
       return ttsSynth(text, cfg, valid);
     }).then(out => {
-      if (this.cache.get(text) === request) this.pace.observe(text.length, out.synthMs, out.audioMs);
+      if (this.cache.get(text) === request) {
+        this.pace.observe(text.length, out.synthMs, out.audioMs);
+        // WAV 长度随语速、文本变化很大。按实际 base64 长度淘汰，播放队列独立持有待播请求。
+        this.sizes.set(text, out.dataUrl.length);
+        let total = 0;
+        for (const length of this.sizes.values()) total += length;
+        const limit = (online ? 10 : 4) * 1024 * 1024;
+        for (const key of this.cache.keys()) {
+          if (total <= limit && this.sizes.size <= (online ? 128 : 24)) break;
+          const length = this.sizes.get(key);
+          if (length === undefined) continue;
+          total -= length;
+          this.sizes.delete(key);
+          this.cache.delete(key);
+        }
+      }
       return out;
     }).catch(error => {
       if (this.cache.get(text) === request) {
@@ -285,7 +304,6 @@ export class TtsPlayer implements TtsPlayerLike {
       throw error;
     });
     this.cache.set(text, request);
-    if (this.cache.size > (online ? 128 : 24)) this.cache.delete(this.cache.keys().next().value!);
     return request;
   }
 
@@ -332,6 +350,12 @@ export class TtsPlayer implements TtsPlayerLike {
       const buffered = remaining + ready;
       if (ready >= target) return;
       const batch = this.queue[i] ??= planBatch(this.items, start, this.pace.budget(buffered));
+      // 留出下一段保底。缓冲充足时，等手势和回弹结束再启动额外推理。
+      if (!batch.request && i > 1 && buffered > 6000 && this.isPageTurning?.()) {
+        await new Promise(resolve => window.setTimeout(resolve, 120));
+        i--;
+        continue;
+      }
       try {
         const out = await this.render(batch);
         ready += out.audioMs || batch.text.length * 200;
@@ -419,6 +443,8 @@ export class TtsPlayer implements TtsPlayerLike {
     if (this.audio) {
       this.audio.onended = null;
       this.audio.ontimeupdate = null;
+      this.audio.onpause = null;
+      this.audio.onplaying = null;
       this.audio.pause();
       this.audio.removeAttribute("src");
     }

@@ -50,6 +50,52 @@ function setup(provider = "hojo40", synth = audioFor) {
 
 const {buildSpeakItems, planBatch, SpeechPace, openingText} = setup();
 
+for (const provider of ["hojo40", "mimo"]) {
+  test(provider + " 连播 200 段时缓存按音频体积受限，淘汰不影响待播队列", async () => {
+    const {player, calls, played, errors} = setup(provider, text => ({
+      data_url: text.padEnd(768 * 1024, "A"), audio_ms: 6000, synth_ms: 200,
+    }));
+    const lines = Array.from({length: 200}, (_, para) => ({para, text: "第" + para + "段。"}));
+    player.start(lines);
+    for (const line of lines) {
+      await tick();
+      assert.equal(played.shift()?.slice(0, line.text.length), line.text);
+      const cached = await Promise.all(player.cache.values());
+      const bytes = cached.reduce((n, entry) => n + entry.dataUrl.length, 0);
+      assert.ok(bytes <= (provider === "mimo" ? 10 : 4) * 1024 * 1024);
+      assert.equal(player.sizes.size, player.cache.size);
+      player.audioElement.finish();
+    }
+    await tick();
+    assert.equal(calls.length, lines.length);
+    assert.deepEqual(errors, []);
+    assert.equal(player.state, "idle");
+  });
+}
+
+test("拖动期间保留下一段，松手恢复预取，停止后不再请求", async () => {
+  const {player, calls, window} = setup("hojo40", text => ({data_url:text, audio_ms:8000, synth_ms:200}));
+  let turning = true;
+  let resume;
+  window.setTimeout = fn => { resume = fn; };
+  player.isPageTurning = () => turning;
+  const lines = Array.from({length: 6}, (_, para) => ({para, text: "第" + para + "段。"}));
+  player.start(lines);
+  await tick();
+  assert.equal(calls.length, 2);
+  turning = false;
+  resume();
+  await tick();
+  assert.equal(calls.length, 4);
+  turning = true;
+  player.audioElement.finish();
+  await tick();
+  player.stop();
+  resume();
+  await tick();
+  assert.equal(calls.length, 4);
+});
+
 test("从页首或点选处起读只回到最近停顿，长句回退过远时就地起读", () => {
   const {startAtPage} = setup();
   const raw = "前文，第二句，下午12:30才到。";

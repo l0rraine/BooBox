@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import type { Envelope } from "./wavEnvelope";
 
 interface BallBridge {
   isSpectrumForeground?(): boolean;
@@ -111,18 +110,12 @@ export function useNativeListeningBall(state: BallState, hidden: boolean, theme:
       if (previous === src) return;
       previous = src;
       bridge.listeningLevels("", 0);
-      worker.postMessage({ generation: ++generation, src });
+      worker.postMessage({ generation: ++generation, src, native: true });
     };
     worker.onerror = () => setFailed(true);
-    worker.onmessage = ({data}: MessageEvent<{ generation: number; envelope: Envelope | null }>) => {
-      if (data.generation !== generation || !data.envelope || !spectrumVisible()) return;
-      const bytes = new Uint8Array(data.envelope.levels.length * 6);
-      data.envelope.levels.forEach((levels, i) => {
-        for (let b = 0; b < 6; b++) bytes[i*6+b] = Math.round(255 * levels[b]);
-      });
-      let binary = "";
-      for (let i=0; i<bytes.length; i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));
-      bridge.listeningLevels(btoa(binary), audio.currentTime);
+    worker.onmessage = ({data}: MessageEvent<{ generation: number; levels: string }>) => {
+      if (data.generation !== generation || !spectrumVisible()) return;
+      bridge.listeningLevels(data.levels, audio.currentTime);
       sync();
     };
     const events = ["playing","pause","seeked","waiting","ended","timeupdate"];

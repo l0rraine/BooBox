@@ -216,18 +216,15 @@ export function computeEnvelope(samples: Float32Array, sampleRate: number, fps =
   };
 }
 
-const cache = new Map<string, Envelope | null>();
-const CACHE_LIMIT = 6;
+// 只复用当前段。整段 WAV 作为 Map 的键会在频谱线程额外保留多份音频。
+let last: { dataUrl: string; fps: number; envelope: Envelope } | undefined;
 
 /** 解析 WAV data URL 并计算包络；同一片段重复播放时复用缓存。 */
 export function analyzeWavDataUrl(dataUrl: string, fps = ENVELOPE_FPS): Envelope | null {
-  if (cache.has(dataUrl)) return cache.get(dataUrl) ?? null;
+  if (last?.dataUrl === dataUrl && last.fps === fps) return last.envelope;
+  last = undefined;
   const pcm = parseWavDataUrl(dataUrl);
   const envelope = pcm ? computeEnvelope(pcm.samples, pcm.sampleRate, fps) : null;
-  cache.set(dataUrl, envelope);
-  if (cache.size > CACHE_LIMIT) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
+  if (envelope) last = { dataUrl, fps, envelope };
   return envelope;
 }

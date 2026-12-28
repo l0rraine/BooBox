@@ -31,7 +31,8 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.doesNotMatch(spectrum, /requestAnimationFrame/);
   assert.equal(spectrum.split("startSpectrumClock(isPageTurning, tick)").length, 3);
   assert.match(worker, /import \{ analyzeWavDataUrl \} from "\.\/wavEnvelope";/);
-  assert.match(worker, /self\.postMessage\(\{ generation: data\.generation, envelope: analyzeWavDataUrl\(data\.src\) \}\)/);
+  assert.match(worker, /const envelope = analyzeWavDataUrl\(data.src\)/);
+  assert.match(worker, /if \(!data.native\) \{\s*self.postMessage\(\{ generation: data.generation, envelope \}\)/);
 
   // 系统 TTS：收片只存采样窗，绘制时才做一次 FFT；总帧数有上限。
   assert.match(spectrum, /const MAX_SYSTEM_TOTAL_FRAMES = 3600;/);
@@ -256,5 +257,7 @@ test("Android 悬浮球使用独立 Surface，翻页期间继续取音频帧", (
   assert.doesNotMatch(surface + ball, /isPageTurning|readerTurning|requestAnimationFrame/);
   assert.ok(bridge.indexOf("listeningSurface?.pcm") >= 0);
   assert.ok(bridge.indexOf("listeningSurface?.pcm") < bridge.indexOf("activity.readerTurning"));
-  assert.ok(ball.includes("bridge.listeningLevels(btoa(binary), audio.currentTime)"));
+  assert.ok(ball.includes("bridge.listeningLevels(data.levels, audio.currentTime)"));
+  assert.ok(read("src/lib/wavSpectrum.worker.ts").includes("levels: btoa(binary)"));
+  assert.doesNotMatch(ball, /btoa\(binary\)|envelope\.levels/);
 });

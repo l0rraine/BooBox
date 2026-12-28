@@ -1457,6 +1457,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     }
     if (!p) {
       p = createTtsPlayer(cfg);
+      p.isPageTurning = isPageTurning;
       p.onIndex = (_item, index) => onSentence.current(index);
       p.onState = (s) => {
         if (s === "playing" || s === "paused" || s === "idle") setStartingModel(false);
@@ -1485,7 +1486,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       p.setConfig(cfg);
     }
     return p;
-  }, [updateTrack]);
+  }, [updateTrack, isPageTurning]);
 
   const startSpeak = useCallback(
     (requested?: number | { fromPara: number; offset: number }, paused = false, source?: SpeechSource, applied?: TtsConfig) => {
