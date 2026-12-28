@@ -16,6 +16,12 @@ import {
   Headphones,
   Download,
   List,
+  Check,
+  ChevronsUpDown,
+  ArrowLeftRight,
+  BookOpen,
+  Zap,
+  SlidersHorizontal,
   Loader2,
   LogIn,
   Minus,
@@ -56,6 +62,8 @@ import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
+import { PaperFold } from "@/lib/paperFold";
+import { layoutPresets, selectedLayout } from "@/lib/readerLayout";
 import { lineInsets, measureReaderLines, type LineBox } from "@/lib/readerLines";
 import { EDGE_BOUNDARY_DISTANCE, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
@@ -69,7 +77,7 @@ import {
   customFontError,
   customFontIdOf,
   isCustomFontLoaded,
-  loadCustomFont, fontTitle, rememberTitle, systemFontLabel,
+  loadCustomFont, fontLabel, rememberTitle,
 } from "@/lib/customFonts";
 import type { AppSettings, Book, Chapter, ChapterContent, SearchItem, SourcePreview } from "@/lib/types";
 
@@ -91,7 +99,7 @@ const pageTurnOptions: {
   hint: string;
 }[] = [
   { value: "slide", label: "滑动", hint: "整页横向滑入，最顺滑" },
-  { value: "curl", label: "仿真", hint: "纸页沿书脊翻起，带受光与投影" },
+  { value: "curl", label: "仿真", hint: "拖动纸角卷页，回拖撤销" },
   { value: "scroll", label: "滚动", hint: "纵向连续滚动，不分页" },
   { value: "none", label: "无动画", hint: "瞬间切换，最省电" },
 ];
@@ -271,6 +279,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   const [tocOpen, setTocOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(() => searchParams.get("settings") === "1");
+  const [demoId, setDemoId] = useState(0);
   const [moreOpen, setMoreOpen] = useState(false);
   const [sourceSwitchOpen, setSourceSwitchOpen] = useState(false);
 
@@ -327,6 +336,18 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   pagedRef.current = settings.pageTurn !== "scroll";
   const viewportRef = useRef<HTMLDivElement>(null);
   const pagerRef = useRef<HTMLElement>(null);
+  const articleRef = useRef<HTMLDivElement>(null);
+  const layoutAnchor = useRef<{ content: ChapterContent; fromPara: number; offset?: number } | null>(null);
+  const anchorRect = useCallback(() => {
+    const anchor = layoutAnchor.current;
+    if (!anchor || anchor.content !== content || anchor.offset == null) return;
+    const node = articleRef.current?.children.item(anchor.fromPara)?.firstChild;
+    if (!node?.textContent || anchor.offset >= node.textContent.length) return;
+    const range = document.createRange();
+    range.setStart(node, anchor.offset);
+    range.setEnd(node, anchor.offset + 1);
+    return range.getBoundingClientRect();
+  }, [content]);
   const stripRef = useRef<HTMLDivElement>(null);
   const pageStrip = useRef<PageStrip | null>(null);
   const activeSheet = useRef<ChapterSheet | null>(null);
@@ -654,6 +675,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   // ---------- 设置持久化（防抖） ----------
   const patchSettings = useCallback(
     (patch: Partial<AppSettings>) => {
+      if (!patch.pageTurn) setDemoId(0);
       updateSettingsLocal(patch);
       if (persistTimerRef.current) window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = window.setTimeout(() => {
@@ -900,6 +922,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         }, 0);
         return;
       }
+      const rect = anchorRect();
+      if (rect) {
+        const aligned = Math.min(maxStart, cuePage(rect.left - el.getBoundingClientRect().left, stride, colsPerView));
+        restoreProgressRef.current = null;
+        pageIdxRef.current = aligned;
+        setPageIdx(aligned);
+        return;
+      }
       const restore = restoreProgressRef.current;
       if (restore) {
         // 重新打开书：回到上次读到的页（排版变化时按新页数夹取并落到整屏起始列）
@@ -948,6 +978,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     stride,
     pageH,
     colsPerView,
+    anchorRect,
     persistProgress,
   ]);
 
@@ -979,6 +1010,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const el = scrollRef.current;
     const article = pagerRef.current;
     if (paged || !visible || !el || !article || !content || layoutPending) return;
+    const rect = anchorRect();
+    if (rect) el.scrollTop += rect.top - el.getBoundingClientRect().top - 2;
     const observer = new ResizeObserver(() => {
       scrollLines.current = measureReaderLines(el, article);
       clipScrollLines(el, el.scrollTop, el.clientHeight);
@@ -990,7 +1023,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       scrollLines.current = [];
       el.style.clipPath = "";
     };
-  }, [paged, visible, content, layoutPending, fontFamilyCss, settings, clipScrollLines]);
+  }, [paged, visible, content, layoutPending, fontFamilyCss, settings, clipScrollLines, anchorRect]);
 
   // 分页模式：页码变化后防抖写回（排版恢复期间跳过，恢复/落尾由 measure 显式写入）
   useEffect(() => {
@@ -1042,6 +1075,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   // 单屏短章也可以与相邻章衔接。
   const turnMode = visible && (settings.pageTurn === "slide" || settings.pageTurn === "curl")
     ? settings.pageTurn : "none";
+  const curlStyle = turnMode === "curl" ? JSON.stringify([typographyStyle, readerArticleVars]) : "";
   useLayoutEffect(() => {
     activeSheet.current = content && turnMode !== "none" && !layoutPending && !waitingForPosition
       ? { content, paragraphs } : null;
@@ -1053,6 +1087,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     if (!layer || !article || !paged || !content || layoutPending || waitingForPosition) return;
     const strip = new PageStrip(layer, article, stride * colsPerView, turnMode, pageIdxRef.current * stride, {
       pageWidth: singleW,
+      height: pageH,
       gap: columnGap,
       cols: spread ? 2 : 1,
     });
@@ -1061,12 +1096,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       strip.destroy();
       pageStrip.current = null;
     };
-  }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode, singleW, columnGap, spread]);
+  }, [content, paged, layoutPending, waitingForPosition, stride, colsPerView, pageH, turnMode, singleW, columnGap, spread, curlStyle]);
 
   useLayoutEffect(() => {
     // 恢复进度、拖进度条和朗读定位也会改变页码。已启动的手动翻页在 moveTo 内去重。
-    pageStrip.current?.moveTo(pageIdx * stride);
-  }, [pageIdx, stride]);
+    if (pageIdx === pageIdxRef.current) pageStrip.current?.moveTo(pageIdx * stride, settingsOpen ? 0 : undefined);
+  }, [pageIdx, stride, settingsOpen]);
 
   useLayoutEffect(() => {
     if (!leaving) return;
@@ -1081,6 +1116,21 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     oldLayer.style.transform = `translate3d(${-leaving.page * stride}px, 0, 0)`;
     if (waitingForPosition || layoutPending) return;
     const distance = Math.sign(content.idx - leaving.content.idx) * stride * colsPerView;
+    if (turnMode === "curl") {
+      if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        setLeaving(null);
+        return;
+      }
+      const forward = distance > 0;
+      const fold = new PaperFold(forward ? from : to, contentW, pageH);
+      const animation = fold.play(forward ? 0 : 1, forward ? 1 : 0, SLIDE_TURN_MS);
+      chapterAnimation.current = animation;
+      animation.onfinish = () => setLeaving(prev => prev === leaving ? null : prev);
+      return () => {
+        chapterAnimation.current = null;
+        fold.destroy();
+      };
+    }
     const at = (x: number) => ({ transform: `translate3d(${x}px, 0, 0)` });
     const timing = { duration: SLIDE_TURN_MS, easing: "linear", fill: "both" } as const;
     const outgoing = from.animate([at(0), at(-distance)], timing);
@@ -1093,7 +1143,42 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       incoming.cancel();
       outgoing.cancel();
     };
-  }, [leaving, content, turnMode, waitingForPosition, layoutPending, stride, colsPerView]);
+  }, [leaving, content, turnMode, waitingForPosition, layoutPending, stride, colsPerView, contentW, pageH]);
+
+  // 切换模式前先撤掉演示位移，避免滚动预览的清理覆盖新分页的定位。
+  useLayoutEffect(() => {
+    if (!settingsOpen && demoId) setDemoId(0);
+    if (!settingsOpen || !demoId || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    let stop: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      if (paged) {
+        const dir = pageIdxRef.current + colsPerView >= pageCount && pageIdxRef.current > 0 ? -1 : 1;
+        stop = pageStrip.current?.preview(dir);
+        return;
+      }
+      const el = scrollRef.current, article = pagerRef.current;
+      if (!el || !article) return;
+      const y = el.scrollTop, h = el.clientHeight, max = el.scrollHeight - h;
+      const travel = Math.min(96, Math.max(max - y, y)) * (max - y >= y ? 1 : -1);
+      const start = performance.now();
+      let raf = 0;
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - start) / 760);
+        const delta = travel * Math.sin(Math.PI * t) ** 2;
+        article.style.transform = `translateY(${-delta}px)`;
+        clipScrollLines(el, y + delta, h);
+        if (t < 1) raf = requestAnimationFrame(tick);
+        else article.style.transform = "";
+      };
+      raf = requestAnimationFrame(tick);
+      stop = () => {
+        cancelAnimationFrame(raf);
+        article.style.transform = "";
+        if (!pagedRef.current) clipScrollLines(el, el.scrollTop, el.clientHeight);
+      };
+    });
+    return () => { cancelAnimationFrame(frame); stop?.(); };
+  }, [demoId, settingsOpen, paged, clipScrollLines]);
 
   const turnPage = useCallback(
     (dir: number, durationMs?: number) => {
@@ -1197,7 +1282,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   };
 
   // ---------- 朗读：分段 → 合成 → 播放 → 对齐翻页 ----------
-  const articleRef = useRef<HTMLDivElement>(null);
   const pageItems = useMemo(() => buildSpeakItems(paragraphs), [paragraphs]);
   const items = track?.items ?? pageItems;
   const audioIdx = track?.chapter ?? currentIdx;
@@ -1262,6 +1346,16 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     }
     return { fromPara: paragraphs.length };
   }, [paged, pageIdx, stride, paragraphs]);
+
+  // 同一次调排版始终以打开面板时的首个可见字为准，防止来回换预设越调越往前。
+  useLayoutEffect(() => {
+    if (!settingsOpen || !content) {
+      layoutAnchor.current = null;
+    } else if (!contentLoading && !layoutPending && !waitingForPosition && layoutAnchor.current?.content !== content) {
+      const atStart = paged ? pageIdxRef.current === 0 : !scrollRef.current?.scrollTop;
+      layoutAnchor.current = { content, ...(atStart ? { fromPara: 0 } : firstVisible()) };
+    }
+  }, [settingsOpen, content, contentLoading, layoutPending, waitingForPosition, paged, firstVisible]);
 
   const locateCue = useCallback((i: number, offset: number, reveal: boolean) => {
     const cached = measuredCue.current;
@@ -1737,7 +1831,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (e.key === "Escape") {
         if (moreOpen) setMoreOpen(false);
         if (tocOpen) setTocOpen(false);
-        if (settingsOpen) setSettingsOpen(false);
         return;
       }
       if (moreOpen || tocOpen || settingsOpen || sourceSwitchOpen) return;
@@ -1948,10 +2041,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           const dx=t.clientX-start.x, dy=t.clientY-start.y;
           if (Math.abs(dx)>10 || Math.abs(dy)>10) touchMovedRef.current=true;
           // 识别横拖后才接手，轻触或长按不会把尚未落位的合成动画冻住。
-          if (!turnDragRef.current && paged && turnMode==="slide" && !start.selecting &&
+          if (!turnDragRef.current && paged && turnMode!=="none" && !start.selecting &&
               Math.abs(dx)>=TURN_DIRECTION_SLOP && Math.abs(dx)>Math.abs(dy)*0.8) {
             if (chapterAnimation.current) setLeaving(null);
-            const base=pageStrip.current?.beginDrag();
+            const base=pageStrip.current?.beginDrag(start.y / Math.max(1, size.h));
             if (typeof base==="number") {
               turnDragRef.current=new ReaderTurnDrag({startX:start.x,width:stride*colsPerView,initialOffset:base});
             }
@@ -2055,7 +2148,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             className={
               paged
                 ? "relative z-10 h-full overflow-clip [overflow-anchor:none]"
-                : "scroll-area absolute inset-x-0 overflow-y-auto"
+                : "scroll-area absolute inset-x-0 overflow-y-auto [overflow-anchor:none]"
             }
             style={paged ? undefined : { top: pageMarginTop, bottom: pageMarginBottom }}
             onWheel={() => { if (!paged) detach(); }}
@@ -2258,7 +2351,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
       <ReaderSettingsSheet
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={() => { setDemoId(0); setSettingsOpen(false); }}
+        onDemo={() => setDemoId(v => v + 1)}
         settings={settings}
         themeClass={readerThemeClass}
         onPatch={patchSettings}
@@ -2965,6 +3059,7 @@ const marginControls = [
 const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
   open,
   onClose,
+  onDemo,
   settings,
   themeClass,
   onPatch,
@@ -2973,6 +3068,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
 }: {
   open: boolean;
   onClose: () => void;
+  onDemo: () => void;
   settings: AppSettings;
   themeClass: string;
   onPatch: (patch: Partial<AppSettings>) => void;
@@ -2981,6 +3077,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
   pageWidthMatters: boolean;
 }) {
   const [fontOpen, setFontOpen] = useState(false);
+  const [detail, setDetail] = useState<"文字" | "边距" | "书页" | null>(null);
   const [,refreshTitles] = useState(0);
   // 深色外观下阅读配色自动使用夜间；纸色按钮只代表浅色外观下的选择，不冒充当前生效项。
   const autoNight = themeClass === "reader-night";
@@ -2996,25 +3093,23 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
     })();
     return ()=>{alive=false;};
   },[open,settings.customFonts]);
-  // 关闭排版时同步关闭字体库。
   useEffect(() => {
-    if (!open) setFontOpen(false);
+    if (!open) { setFontOpen(false); setDetail(null); }
   }, [open]);
   useEffect(() => {
     if (!open || fontOpen) return;
-    return registerBackInterceptor(() => {
-      onClose();
+    const back = () => {
+      if (detail) setDetail(null);
+      else onClose();
       return true;
-    });
-  }, [open, fontOpen, onClose]);
-  const fonts = [
-    ...fontOptions,
-    ...(settings.fontFamily.startsWith("system:") ? [{value:settings.fontFamily,label:systemFontLabel(customFontIdOf(settings.fontFamily))}] : []),
-    ...(settings.customFonts ?? []).map((font) => ({
-      value: `custom:${font.id}` as const,
-      label: fontTitle(font),
-    })),
-  ];
+    };
+    const unregister = registerBackInterceptor(back);
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") back(); };
+    window.addEventListener("keydown", escape);
+    return () => { unregister(); window.removeEventListener("keydown", escape); };
+  }, [open, fontOpen, detail, onClose]);
+  const preset = selectedLayout(settings);
+  const externalFont = !fontOptions.some(opt => opt.value === settings.fontFamily);
 
   function renderControl([key, label, min, max, step]:
     (typeof readingControls)[number] | (typeof marginControls)[number]) {
@@ -3070,373 +3165,140 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
     );
   }
 
+  function choices<T extends string | number>(
+    label: string, options: readonly {value:T;label:string;hint?:string}[], current:T, change:(v:T)=>void,
+  ) {
+    return <div className="type-row" role="group" aria-label={label}>
+      <span>{label}</span>
+      <div className="type-options">
+        {options.map(opt => <button type="button" key={opt.value} title={opt.hint}
+          aria-pressed={current === opt.value} onClick={() => change(opt.value)}>{opt.label}</button>)}
+      </div>
+    </div>;
+  }
+
+  function toggle(key: "paragraphIndent" | "bookEdges", label: string) {
+    return <button type="button" role="switch" aria-checked={settings[key]} onClick={() => onPatch({[key]: !settings[key]})}
+      className="flex min-h-11 w-full items-center justify-between text-[13px]">
+      {label}
+      <span className={cn("flex h-6 w-10 rounded-full p-1", settings[key] ? "bg-[var(--rd-accent)]" : "bg-[var(--rd-muted)]")}>
+        <span className={cn("size-4 rounded-full bg-white transition-transform", settings[key] && "translate-x-4")}/>
+      </span>
+    </button>;
+  }
+
+  function resetLayout() {
+    const { fontSize, lineHeight, paragraphGap, fontWeight, letterSpacing, paragraphIndent, textAlign,
+      pageMarginTop, pageMarginBottom, pageMarginLeft, pageMarginRight, pageWidth, dualPage,
+      bookEdges, paperTexture, pageTurn } = defaultSettings;
+    onPatch({ fontSize, lineHeight, paragraphGap, fontWeight, letterSpacing, paragraphIndent, textAlign,
+      pageMarginTop, pageMarginBottom, pageMarginLeft, pageMarginRight, pageWidth, dualPage,
+      bookEdges, paperTexture, pageTurn });
+    toast.success("已恢复默认排版");
+  }
+
   return (
     <>
     <AnimatePresence>
       {open && (
-        <>
-        <motion.div
-          key="reader-settings-backdrop"
-          className="absolute inset-0 z-40 bg-black/25"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          onClick={onClose}
-          aria-hidden
-        />
-        <motion.div
-          key="reader-settings-panel"
-          className="absolute inset-x-0 bottom-0 z-50 mx-auto flex h-[min(62dvh,520px)] max-w-2xl flex-col overflow-hidden rounded-t-3xl border-t border-[var(--rd-line)] bg-[var(--rd-surface)] shadow-[0_-8px_30px_rgba(0,0,0,0.14)]"
-          initial={{ y: "100%" }}
-          animate={{ y: 0 }}
-          exit={{ y: "100%" }}
-          transition={{ duration: 0.2 }}
-        >
-          <header className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--rd-line)] pl-5 pr-2">
-            <h2 className="text-sm font-semibold">排版</h2>
-            <button type="button" aria-label="关闭排版" onClick={onClose} className={iconButtonClass()}>
-              <X className="h-4 w-4" />
-            </button>
-          </header>
-          <div className="scroll-area min-h-0 flex-1 overflow-y-auto overscroll-contain">
-            <div className="space-y-5 px-4 pb-[max(24px,env(safe-area-inset-bottom))] pt-4 md:px-6">
-        {/* 主题 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">背景主题</p>
-          <div className="grid grid-cols-3 gap-2">
-            {themeOptions.map((opt) => {
-              const active = !autoNight && settings.readerTheme === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  disabled={autoNight}
-                  onClick={() => onPatch({ readerTheme: opt.value })}
-                  className={`flex flex-col items-center gap-2 rounded-2xl border p-2.5 transition-all ${
-                    autoNight
-                      ? "cursor-not-allowed border-[var(--rd-line)] opacity-45"
-                      : active
-                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                  }`}
-                >
-                  <span
-                    className="grid h-9 w-9 place-items-center rounded-full border border-[var(--rd-line)] text-[11px] font-semibold"
-                    style={{
-                      background: opt.swatch,
-                      color: "#3A3228",
-                    }}
-                  >
-                    Aa
-                  </span>
-                  <span className="text-[11px] font-medium">{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          {autoNight && (
-            <p className="mt-2 text-[11px] leading-relaxed text-[var(--rd-muted)]">
-              深色外观下阅读配色自动跟随外观，切回浅色外观后恢复这里选择的纸色。
-            </p>
-          )}
-        </section>
-
-        {/* 字体：字体 / 字号 / 字重 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">字体与字号</p>
-          <div className="mb-3 flex items-center gap-2 text-xs">
-            <span className="w-12 shrink-0 text-[var(--rd-muted)]">字体</span>
-            <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto overscroll-x-contain rounded-xl bg-[rgb(var(--rd-ink-rgb)/0.07)] p-1 [scrollbar-width:none]">
-              {fonts.map(({ value, label }) => (
-                <button
-                  type="button"
-                  key={value}
-                  aria-pressed={settings.fontFamily === value}
-                  onClick={() => onPatch({ fontFamily: value })}
-                  style={{ fontFamily: cssFamilyOf(value, settings.customFonts) }}
-                  className="h-8 shrink-0 whitespace-nowrap rounded-lg px-3 text-[13px] aria-pressed:bg-[var(--rd-bg)] aria-pressed:text-[var(--rd-accent)] aria-pressed:shadow-sm"
-                >
-                  {label}
-                </button>
-              ))}
+        <motion.div key="reader-settings" className="absolute inset-0 z-50 flex items-end justify-center"
+          onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+          <motion.div role="dialog" aria-label="排版" className="reader-typeset"
+            initial={{ y: "100%" }} animate={{ y: 0 }} exit={{ y: "100%" }}
+            transition={{ duration: 0.2, ease: "easeOut" }}>
+            <header className="flex min-h-12 shrink-0 items-center gap-4">
+              {detail ? <button type="button" className="flex h-11 items-center gap-1 text-sm font-semibold"
+                onClick={() => setDetail(null)}><ChevronLeft size={18}/>常用</button> :
+                <h2 className="text-base font-semibold">排版</h2>}
+              {!detail && <button type="button" className="ml-auto flex h-11 items-center gap-1.5 text-[13px]"
+                aria-label="更多排版设置" onClick={() => setDetail("文字")}><SlidersHorizontal size={15}/>更多</button>}
+              <button type="button" className={cn("h-11 text-sm font-semibold text-[var(--rd-accent)]", detail && "ml-auto")}
+                onClick={onClose}>完成</button>
+            </header>
+            {detail && <div className="type-options mb-3 shrink-0" role="group" aria-label="更多排版设置">
+              {(["文字", "边距", "书页"] as const).map(tab =>
+                <button type="button" key={tab} aria-pressed={tab === detail} onClick={() => setDetail(tab)}>{tab}</button>)}
+            </div>}
+            <div key={detail ?? "main"} className="no-scrollbar min-h-0 space-y-2.5 overflow-y-auto overscroll-contain">
+              {!detail && <>
+                <div role="group" aria-label="翻页动画" className="type-row">
+                  <span>翻页动画</span>
+                  <div className="type-options type-turns">
+                    {pageTurnOptions.map(opt => {
+                      const Icon = { slide: ArrowLeftRight, curl: BookOpen, scroll: ChevronsUpDown, none: Zap }[opt.value];
+                      return <button type="button" key={opt.value} title={opt.hint} aria-pressed={settings.pageTurn === opt.value}
+                        onClick={() => {
+                          if (opt.value !== settings.pageTurn) onPatch({ pageTurn: opt.value });
+                          onDemo();
+                        }}>
+                        <Icon size={18} strokeWidth={1.8}/>{opt.label}
+                      </button>;
+                    })}
+                  </div>
+                </div>
+                <div className="type-row" role="group" aria-label="排版预设">
+                  <span>{preset ? "疏密" : "自定义"}</span>
+                  <div className="type-options">
+                    {layoutPresets.map(({ label, spacing }, index) =>
+                      <button type="button" key={label} aria-pressed={preset === label} onClick={() => onPatch(spacing)}>
+                        <span aria-hidden className="flex w-3.5 flex-col" style={{gap: 2 + index * 2}}>
+                          {[0,1,2].map(i => <span key={i} className="h-px bg-current"/>)}
+                        </span>{label}
+                      </button>)}
+                  </div>
+                </div>
+                {renderControl(readingControls[0])}
+                <div className="type-row" role="group" aria-label="字体">
+                  <span>字体</span>
+                  <div className="type-options">
+                    {fontOptions.map(opt => <button type="button" key={opt.value}
+                      style={{ fontFamily: cssFamilyOf(opt.value, settings.customFonts) }}
+                      aria-pressed={settings.fontFamily === opt.value}
+                      onClick={() => onPatch({ fontFamily: opt.value })}>{opt.label}</button>)}
+                    <button type="button" onClick={() => setFontOpen(true)} aria-label="字体库" aria-pressed={externalFont}>
+                      <span className="truncate">{externalFont ? fontLabel(settings.fontFamily, settings.customFonts) : "字体库"}</span>
+                      <ChevronRight className="size-3 shrink-0"/>
+                    </button>
+                  </div>
+                </div>
+                <div className="type-row" role="group" aria-label="纸色">
+                  <span>纸色</span>
+                  {autoNight ? <div className="flex min-h-10 items-center text-xs text-[var(--rd-muted)]">夜间配色跟随深色外观</div> :
+                    <div className="flex gap-2">
+                      {themeOptions.map(opt =>
+                        <button className="type-paper" key={opt.value} type="button"
+                          style={{backgroundColor: opt.swatch}} aria-pressed={settings.readerTheme === opt.value}
+                          onClick={() => onPatch({readerTheme: opt.value})}>
+                          {settings.readerTheme === opt.value && <Check size={14}/>} {opt.label}
+                        </button>)}
+                    </div>}
+                </div>
+              </>}
+              {detail === "文字" && <>
+                {renderWeightControl()}
+                {readingControls.slice(1).map(renderControl)}
+                {choices("对齐", textAlignOptions, settings.textAlign, textAlign => onPatch({ textAlign }))}
+                {toggle("paragraphIndent", "首行缩进 2 字")}
+              </>}
+              {detail === "边距" && <>
+                {marginControls.map(renderControl)}
+                {pageWidthMatters && choices("版心宽度", PAGE_WIDTH_OPTIONS, Math.min(settings.pageWidth, FULL_WIDTH),
+                  pageWidth => onPatch({pageWidth}))}
+              </>}
+              {detail === "书页" && <>
+                {choices("纸张质感", paperTextureOptions, settings.paperTexture, paperTexture => onPatch({paperTexture}))}
+                {settings.pageTurn !== "scroll" ? <>
+                  {choices("分页布局", dualPageOptions, settings.dualPage, dualPage => onPatch({dualPage}))}
+                  {toggle("bookEdges", "书边页叠")}
+                </> : <p className="text-xs text-[var(--rd-muted)]">分页布局与书边仅在分页模式下可用</p>}
+                <button type="button" className="flex h-11 w-full items-center gap-2 text-[13px]"
+                  onClick={() => { onClose(); onReload(); }}><RotateCw size={15}/>重新加载本章（忽略缓存）</button>
+                <button type="button" className="h-11 w-full border-t border-[var(--rd-line)] text-xs text-[var(--rd-muted)]"
+                  onClick={resetLayout}>恢复默认排版</button>
+              </>}
             </div>
-            <button type="button" aria-label="更多字体" onClick={() => setFontOpen(true)}
-              className="h-10 shrink-0 px-1 font-medium text-[var(--rd-accent)]">
-              更多
-            </button>
-          </div>
-          <div className="space-y-2">
-            {renderControl(readingControls[0])}
-            {renderWeightControl()}
-          </div>
-        </section>
-
-        {/* 间距：行距 / 段间距 / 字间距 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">行距与间距</p>
-          <div className="space-y-2">
-            {readingControls.slice(1).map(renderControl)}
-          </div>
-        </section>
-        <section className="space-y-2">
-          <h3 className="pb-1 text-xs font-semibold text-[var(--rd-muted)]">页面边距（像素）</h3>
-          {marginControls.map(renderControl)}
-        </section>
-
-        {/* 文字细节 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">文字排版</p>
-
-          <div className="mb-4">
-            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">段落对齐</span>
-            <div className="grid grid-cols-2 gap-2">
-              {textAlignOptions.map((opt) => {
-                const active = settings.textAlign === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    title={opt.hint}
-                    onClick={() => onPatch({ textAlign: opt.value })}
-                    className={`rounded-xl border px-3 py-2 text-left transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                    }`}
-                  >
-                    <span className="block text-xs font-medium">{opt.label}</span>
-                    <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
-                      {opt.hint}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onPatch({ paragraphIndent: !settings.paragraphIndent })}
-            className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
-              settings.paragraphIndent
-                ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-            }`}
-          >
-            <span>
-              <span className="block text-xs font-medium">段首缩进 2 字</span>
-              <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
-                关闭后段落顶格，段间距承担分段
-              </span>
-            </span>
-            <span
-              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                settings.paragraphIndent ? "bg-[var(--rd-accent)]" : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
-              }`}
-            >
-              <span
-                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
-                  settings.paragraphIndent ? "left-[18px]" : "left-0.5"
-                }`}
-              />
-            </span>
-          </button>
-        </section>
-
-        {/* TaleTin 第三批：双页、书边与纸张质感 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">书页与双页</p>
-
-          <div className="mb-4">
-            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">分页布局</span>
-            <div className="grid grid-cols-3 gap-2">
-              {dualPageOptions.map((opt) => {
-                const active = settings.dualPage === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    title={opt.hint}
-                    onClick={() => onPatch({ dualPage: opt.value })}
-                    className={`rounded-xl border px-3 py-2 text-left transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                    }`}
-                  >
-                    <span className="block text-xs font-medium">{opt.label}</span>
-                    <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
-                      {opt.hint}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {settings.pageTurn === "scroll" && (
-              <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--rd-muted)]">
-                当前为滚动模式，双页分栏仅在分页翻页模式下生效。
-              </p>
-            )}
-          </div>
-
-          <div className="mb-4">
-            <span className="mb-2 block text-[11px] text-[var(--rd-muted)]">纸张质感</span>
-            <div className="grid grid-cols-4 gap-2">
-              {paperTextureOptions.map((opt) => {
-                const active = settings.paperTexture === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    title={opt.hint}
-                    onClick={() => onPatch({ paperTexture: opt.value })}
-                    className={`rounded-xl border py-2 text-center text-xs font-medium transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-1.5 text-[10px] leading-relaxed text-[var(--rd-muted)]">
-              {paperTextureOptions.find((o) => o.value === settings.paperTexture)?.hint}
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onPatch({ bookEdges: !settings.bookEdges })}
-            className={`flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left transition-all ${
-              settings.bookEdges
-                ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)]"
-                : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-            }`}
-          >
-            <span>
-              <span className="block text-xs font-medium">书边页叠</span>
-              <span className="mt-0.5 block text-[10px] text-[var(--rd-muted)]">
-                左右书口显示六层纸页叠放，双页中间带书脊阴影
-              </span>
-            </span>
-            <span
-              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                settings.bookEdges ? "bg-[var(--rd-accent)]" : "bg-[rgb(var(--rd-ink-rgb)_/_0.18)]"
-              }`}
-            >
-              <span
-                className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${
-                  settings.bookEdges ? "left-[18px]" : "left-0.5"
-                }`}
-              />
-            </span>
-          </button>
-        </section>
-
-        {/* 翻页动画 */}
-        <section>
-          <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">翻页动画</p>
-          <div className="grid grid-cols-2 gap-2">
-            {pageTurnOptions.map((opt) => {
-              const active = settings.pageTurn === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => onPatch({ pageTurn: opt.value })}
-                  title={opt.hint}
-                  className={`rounded-xl border px-3 py-2 text-left transition-all ${
-                    active
-                      ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                      : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                  }`}
-                >
-                  <span className="block text-xs font-medium">{opt.label}</span>
-                  <span className="mt-0.5 block text-[10px] leading-tight opacity-70">
-                    {opt.hint}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* 版心宽度：只在各档位真能拉开差距的屏幕上显示（手机竖屏全部被裁到同一值，隐藏） */}
-        {pageWidthMatters && (
-          <section>
-            <p className="mb-3 text-xs font-semibold tracking-wide text-[var(--rd-muted)]">版心宽度</p>
-            <div className="grid grid-cols-2 gap-2">
-              {PAGE_WIDTH_OPTIONS.map((opt) => {
-                const active = Math.min(settings.pageWidth, FULL_WIDTH) === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => onPatch({ pageWidth: opt.value })}
-                    className={`rounded-xl border px-3 py-2 text-xs font-medium transition-all ${
-                      active
-                        ? "border-[var(--rd-accent)] bg-[rgb(var(--rd-accent-rgb)_/_0.12)] text-[var(--rd-accent)]"
-                        : "border-[var(--rd-line)] hover:border-[var(--rd-accent)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        <section className="space-y-2 border-t border-[var(--rd-line)] pt-5">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onReload();
-            }}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--rd-line)] px-4 py-2.5 text-xs font-medium transition-colors hover:border-[var(--rd-accent)]"
-          >
-            <RotateCw className="h-3.5 w-3.5" />
-            重新解析当前章节（忽略缓存）
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onPatch({
-                fontSize: defaultSettings.fontSize,
-                lineHeight: defaultSettings.lineHeight,
-                paragraphGap: defaultSettings.paragraphGap,
-                fontWeight: defaultSettings.fontWeight,
-                letterSpacing: defaultSettings.letterSpacing,
-                paragraphIndent: defaultSettings.paragraphIndent,
-                textAlign: defaultSettings.textAlign,
-                pageMarginTop: defaultSettings.pageMarginTop,
-                pageMarginBottom: defaultSettings.pageMarginBottom,
-                pageMarginLeft: defaultSettings.pageMarginLeft,
-                pageMarginRight: defaultSettings.pageMarginRight,
-                pageWidth: defaultSettings.pageWidth,
-                dualPage: defaultSettings.dualPage,
-                bookEdges: defaultSettings.bookEdges,
-                paperTexture: defaultSettings.paperTexture,
-                pageTurn: defaultSettings.pageTurn,
-              });
-              toast.success("已恢复默认排版");
-            }}
-            className="inline-flex w-full items-center justify-center rounded-xl px-4 py-2 text-xs font-medium text-[var(--rd-muted)] transition-colors hover:text-[var(--rd-ink)]"
-          >
-            恢复默认排版
-          </button>
-          <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--rd-muted)]">
-            设置会自动保存 · 键盘 ← / → 翻页 · Esc 关闭弹层
-          </p>
-        </section>
-            </div>
-          </div>
+          </motion.div>
         </motion.div>
-        </>
       )}
     </AnimatePresence>
     <FontPickerDialog
@@ -3444,7 +3306,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
       settings={settings}
       themeClass={themeClass}
       onClose={() => setFontOpen(false)}
-      onApply={(fontFamily) => onPatch({ fontFamily })}
+      onApply={fontFamily => { onPatch({ fontFamily }); setFontOpen(false); }}
       onFontsChange={(fonts) => {
         onPatch({ customFonts: fonts });
       }}

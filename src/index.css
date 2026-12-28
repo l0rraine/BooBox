@@ -594,105 +594,116 @@ button {
   scrollbar-width: none;
 }
 
+/* 上方保留未遮暗的真实书页。窄屏先保留动画与预设，超出高度时仅滚动控件。 */
+.reader-typeset {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 600px);
+  max-height: 58dvh;
+  padding: 4px clamp(12px, 4vw, 22px) max(18px, env(safe-area-inset-bottom));
+  color: var(--rd-ink);
+  background: var(--rd-surface);
+  border: 1px solid var(--rd-line);
+  border-bottom: 0;
+  border-radius: 22px 22px 0 0;
+  box-shadow: 0 -6px 26px rgb(0 0 0 / .11);
+}
+.type-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+.type-row > span {
+  font-size: 12px;
+  color: var(--rd-muted);
+  white-space: nowrap;
+}
+.type-options {
+  display: flex;
+  align-items: stretch;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgb(var(--rd-ink-rgb) / .065);
+}
+.type-options > button, .type-paper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 36px;
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  border-radius: 9px;
+}
+.type-options > button[aria-pressed=true] {
+  color: var(--rd-accent);
+  background: var(--rd-surface);
+  box-shadow: 0 1px 4px rgb(0 0 0 / .09);
+  font-weight: 600;
+}
+.type-turns > button {
+  min-height: 54px;
+  flex-direction: column;
+  font-size: 12px;
+}
+.type-turns > button[aria-pressed=true] {
+  background: var(--rd-accent);
+  color: var(--rd-surface);
+}
+.type-paper {
+  min-height: 40px;
+  color: #3a3228;
+  border: 1px solid rgb(0 0 0 / .09);
+}
+.type-paper[aria-pressed=true] {
+  box-shadow: inset 0 0 0 1.5px var(--rd-accent);
+  color: var(--rd-accent);
+}
+@media (max-width: 360px) {
+  .type-options > button, .type-paper { font-size: 12px; gap: 2px; }
+}
+
 /* ---------- 仿真翻页 ---------- */
-.page-curl-stage {
-  position: absolute;
-  inset: 0;
-  z-index: 30;
+.paper-fold-front {
+  z-index: 26;
+  background: var(--rd-paper);
+  will-change: clip-path;
   pointer-events: none;
 }
-
-.page-curl-shadow {
+.paper-fold-stage {
   position: absolute;
-  inset: 0;
-  z-index: 28;
+  overflow: clip;
   pointer-events: none;
-  opacity: 0;
-  will-change: opacity;
-  background: linear-gradient(
-    90deg,
-    rgba(0, 0, 0, 0.34) 0%,
-    rgba(0, 0, 0, 0.12) 34%,
-    transparent 68%
-  );
+  z-index: 27;
+  contain: paint;
 }
-
-.page-curl-leaf {
-  position: absolute;
-  top: 0;
-  transform-origin: left center;
-  transform-style: preserve-3d;
-  will-change: transform;
-}
-
-.page-curl-face {
+.paper-fold-flap {
   position: absolute;
   inset: 0;
-  overflow: hidden;
-  background-color: var(--rd-paper);
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
+  transform-origin: 0 0;
+  will-change: transform, clip-path;
+  background: linear-gradient(90deg, transparent 35%, rgb(0 0 0 / .09) 97%, rgb(0 0 0 / .16)), var(--rd-paper);
+  box-shadow: inset -1px 0 rgb(255 255 255 / .6);
 }
-
-.page-curl-static {
-  right: auto;
-  bottom: auto;
-  transform: none;
-}
-
-.page-curl-content {
+.paper-fold-back {
   position: absolute;
   inset: 0;
-  z-index: 1;
-  overflow: hidden;
+  transform-origin: right center;
+  will-change: transform, opacity;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .32) 54%,
+    transparent 77%, rgb(0 0 0 / .15) 97%, rgb(0 0 0 / .25));
+  box-shadow: 85px 0 125px rgb(0 0 0 / .38);
 }
-
-.page-curl-shade {
+.paper-fold-flap::after, .paper-fold-front::before {
+  content: "";
   position: absolute;
   inset: 0;
-  z-index: 2;
-  pointer-events: none;
-  opacity: 0;
-  will-change: opacity;
-  background: linear-gradient(
-    90deg,
-    rgba(0, 0, 0, 0.26) 0%,
-    rgba(0, 0, 0, 0.08) 18%,
-    rgba(255, 255, 255, 0.12) 42%,
-    rgba(255, 255, 255, 0.02) 62%,
-    rgba(0, 0, 0, 0.12) 100%
-  );
-}
-
-.page-curl-back .page-curl-shade,
-.page-curl-static-left .page-curl-shade {
-  background: linear-gradient(
-    270deg,
-    rgba(0, 0, 0, 0.26) 0%,
-    rgba(0, 0, 0, 0.08) 18%,
-    rgba(255, 255, 255, 0.12) 42%,
-    rgba(255, 255, 255, 0.02) 62%,
-    rgba(0, 0, 0, 0.12) 100%
-  );
-}
-
-/* 静止半页上的投影：靠近书脊一侧最深 */
-.page-curl-static .page-curl-shade {
-  background: linear-gradient(
-    90deg,
-    rgba(0, 0, 0, 0.34) 0%,
-    rgba(0, 0, 0, 0.14) 30%,
-    transparent 72%
-  );
-}
-
-.page-curl-static-left .page-curl-shade {
-  background: linear-gradient(
-    270deg,
-    rgba(0, 0, 0, 0.34) 0%,
-    rgba(0, 0, 0, 0.14) 30%,
-    transparent 72%
-  );
+  background-image: var(--paper-grain);
+  opacity: .28;
 }
 
 /* ---------- 动画 ---------- */

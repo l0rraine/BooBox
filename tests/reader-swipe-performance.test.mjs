@@ -81,7 +81,7 @@ test("滑动翻页：线性剩余补间、接缝光影与稳定的正文图层",
 
   // slide 模式：横拖时接管画面，移动直接改图层 transform，松手从手指位置补齐剩余位移。
   assert.match(strip, /private dragActive = false;/);
-  assert.match(strip, /beginDrag\(\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
+  assert.match(strip, /beginDrag\(touchY = 0\.85\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
   assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);[\s\S]*?this\.paintShadow\(next\);/);
   assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
   assert.match(strip, /from = previous - this\.dragOffset;/);
@@ -106,11 +106,11 @@ test("滑动翻页：线性剩余补间、接缝光影与稳定的正文图层",
   assert.match(reader, /turnMode === "slide" \|\| old \? "absolute top-0 h-full w-full overflow-visible"/);
   assert.doesNotMatch(strip, /host\.style\.(opacity|overflow) =/);
 
-  // 阅读页手势接线：slide 走方向锁状态机，松手由 commit/cancel/boundary 决定；
-  // curl / scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
+  // 阅读页手势接线：slide 和 curl 走方向锁状态机，松手由 commit/cancel/boundary 决定；
+  // scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
   const gesture = reader.slice(reader.indexOf("onTouchStart="), reader.indexOf("onTouchCancel="));
   assert.doesNotMatch(gesture.split("onTouchMove=")[0], /beginDrag/);
-  assert.match(gesture, /Math\.abs\(dx\)>=TURN_DIRECTION_SLOP && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8[\s\S]*?beginDrag\(\)/);
+  assert.match(gesture, /Math\.abs\(dx\)>=TURN_DIRECTION_SLOP && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8[\s\S]*?beginDrag\(start\.y \/ Math\.max\(1, size\.h\)\)/);
   assert.match(gesture, /new ReaderTurnDrag\(\{startX:start\.x,width:stride\*colsPerView,initialOffset:base\}\)/);
   assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
   assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);

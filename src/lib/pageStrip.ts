@@ -2,14 +2,15 @@
  * 正文保留一份多栏排版。平移模式一直使用同一层和同一套绝对坐标，
  * 拖动、补间和静止之间不重置正文位置，让 WebView 复用已绘制的文字。
  *
- * 仿真模式在位移之外再叠一张 3D 翻页纸：把当前页克隆到独立纸叶上，
- * 绕左侧书脊（双页模式为中间书脊）旋转，并配合纸面受光与底层投影。
+ * 仿真模式只在排版时准备一次第二份纸面，拖动时直接裁剪，翻页不再重复克隆正文。
  */
 import { SLIDE_TURN_MS, settleMs } from "./pageTurnMotion.ts";
+import { PaperFold } from "./paperFold.ts";
 
 export interface PageStripGeometry {
   /** 单栏宽度 */
   pageWidth: number;
+  height?: number;
   /** 栏间距（双页模式下的中缝宽度） */
   gap: number;
   /** 1 = 单页，2 = 双页 */
@@ -25,11 +26,9 @@ export class PageStrip {
   private target = 0;
   private origin = 0;
   private padding = 0;
-  /** 仿真翻页期间插入的临时节点（投影、舞台） */
-  private curlNodes: HTMLElement[] = [];
-  /** 仿真翻页的附加动画（纸面受光、底层投影） */
-  private extras: Animation[] = [];
-  /** 滑动翻页时手指拖动的图层偏移；仅 slide 模式使用 */
+  private sheet: HTMLElement | null = null;
+  private fold: PaperFold | null = null;
+  private touchY = 0.85;
   private dragActive = false;
   private dragOffset = 0;
   /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
@@ -195,10 +194,9 @@ export class PageStrip {
   }
 
   private clearCurl() {
-    for (const a of this.extras) a.cancel();
-    this.extras = [];
-    for (const n of this.curlNodes) n.remove();
-    this.curlNodes = [];
+    this.fold?.destroy();
+    this.fold = null;
+    if (this.sheet) this.sheet.style.visibility = "hidden";
   }
 
   private cancel() {
@@ -226,6 +224,7 @@ export class PageStrip {
     this.layer.style.willChange = enabled ? "transform" : "auto";
     if (this.mode === "slide") this.ensureShadows();
     else this.layer.style.transform = "";
+    if (this.mode === "curl" && enabled) this.prepareSheet();
     this.center(this.target);
     this.paintShadow(0);
   };
@@ -236,16 +235,19 @@ export class PageStrip {
     const previous = this.target;
 
     if (this.mode === "curl") {
-      const canAnimate = !!this.padding && Math.abs(x - previous) === this.step;
-      this.cancel();
-      // 上一段转场若被中断，先落位到当前目标页，再从这一页开始翻。
-      this.center(previous);
+      const dir = x > previous ? 1 : -1;
+      if (!this.dragActive) {
+        this.cancel();
+        this.touchY = 0.85;
+      }
       this.target = x;
-      if (!canAnimate) {
+      if (!this.padding || !this.sheet || Math.abs(x - previous) !== this.step) {
+        this.cancel();
         this.center(x);
         return;
       }
-      this.startCurl(previous, x);
+      if (!this.fold) this.beginFold(previous, dir);
+      this.settleFold(true, durationMs);
       return;
     }
 
@@ -302,10 +304,18 @@ export class PageStrip {
 
   /**
    * 横拖接管进行中的补间，在绝对坐标不变的情况下换算手势相对偏移。
-   * 返回接手的初始有符号偏移（静止起手为 0）；curl / none 不跟手，返回 null。
+   * 返回接手的初始有符号偏移（静止起手为 0），无动画时返回 null。
    */
-  beginDrag(): number | null {
-    if (this.mode !== "slide" || !this.padding) return null;
+  beginDrag(touchY = 0.85): number | null {
+    if (this.mode === "none" || !this.padding) return null;
+    if (this.mode === "curl") {
+      if (!this.sheet) return null;
+      this.cancel();
+      this.center(this.target);
+      this.touchY = touchY;
+      this.dragActive = true;
+      return 0;
+    }
     const animation = this.animation;
     let offset = 0;
     let centered = this.target;
@@ -337,6 +347,12 @@ export class PageStrip {
     if (direction) this.transitionDir = direction;
     const next = Math.max(-this.step, Math.min(this.step, offset));
     this.dragOffset = next;
+    if (this.mode === "curl" && direction) {
+      if (!this.fold) this.beginFold(this.target, direction);
+      const p = Math.abs(next) / this.step;
+      this.fold?.seek(direction > 0 ? p : 1 - p);
+      return;
+    }
     this.layer.style.transform = this.slide(next);
     this.paintShadow(next);
   }
@@ -344,6 +360,10 @@ export class PageStrip {
   /** 手势未翻页或无法翻页：从当前跟手位置回弹到原页。 */
   cancelDrag() {
     if (!this.dragActive) return;
+    if (this.mode === "curl") {
+      this.settleFold(false, SLIDE_TURN_MS);
+      return;
+    }
     const from = this.dragOffset;
     this.dragActive = false;
     this.dragOffset = 0;
@@ -374,222 +394,86 @@ export class PageStrip {
     };
   }
 
-  /** 仿真翻页：单页绕左书脊翻动，双页绕中缝翻动（正反两面都有内容）。 */
-  private startCurl(from: number, to: number) {
+  private prepareSheet() {
     const host = this.layer.parentElement;
-    if (!host) {
-      this.center(to);
-      return;
-    }
-    const w = host.clientWidth;
-    const h = host.clientHeight;
-    if (!w || !h) {
-      this.center(to);
-      return;
-    }
-    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      this.center(to);
-      return;
-    }
+    if (!host || this.sheet || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const sheet = this.layer.ownerDocument.createElement("div");
+    sheet.className = "absolute inset-0 overflow-clip pointer-events-none";
+    sheet.setAttribute("aria-hidden", "true");
+    sheet.inert = true;
+    sheet.style.visibility = "hidden";
+    // 复用同一份多栏排版。纸面不参与辅助功能、选区及朗读定位。
+    const copy = this.article.cloneNode(true) as HTMLElement;
+    copy.removeAttribute("id");
+    // 允许隐藏的纸面提前完成分栏，首个 touchmove 不再触发整章排版。
+    if (copy.firstElementChild instanceof HTMLElement) copy.firstElementChild.style.visibility = "";
+    sheet.appendChild(copy);
+    host.appendChild(sheet);
+    this.sheet = sheet;
+  }
 
-    const { pageWidth, gap, cols } = this.geometry;
-    const spread = cols === 2 && pageWidth > 0;
-    if (!spread && pageWidth < w * 0.98) {
-      // 与正文排版几何不一致时不做克隆翻页，退回直接落位。
-      this.center(to);
-      return;
-    }
-    const forward = to > from;
-    const spine = pageWidth + gap / 2;
-    const leafWidth = spread ? w - spine : w;
-    if (leafWidth <= 0) {
-      this.center(to);
-      return;
-    }
+  private beginFold(from: number, dir: 1 | -1) {
+    const sheet = this.sheet!;
+    const next = from + dir * this.step;
+    const { pageWidth, gap, cols, height } = this.geometry;
+    const width = pageWidth * cols + gap * (cols - 1);
+    this.transitionDir = dir;
+    this.center(dir > 0 ? next : from);
+    const face = sheet.firstElementChild as HTMLElement;
+    face.style.transform = `translate3d(${-(dir > 0 ? from : next)}px, 0, 0)`;
+    sheet.style.visibility = "visible";
+    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY);
+  }
 
-    // 单页向后翻时，旧页需要在纸叶下面保留到翻完；其余情况底层直接铺新页。
-    if (spread || forward) this.center(to);
-
-    const surface = host.closest(".reader-shell")?.querySelector<HTMLElement>(".reader-paper-surface");
-    const texClass = surface
-      ? Array.from(surface.classList).find((c) => c.startsWith("paper-tex-")) ?? ""
-      : "";
-
-    const makeFace = (contentOffset: number, back = false) => {
-      const face = document.createElement("div");
-      face.className = `page-curl-face${back ? " page-curl-back" : ""}${texClass ? ` ${texClass}` : ""}`;
-      if (back) face.style.transform = "rotateY(180deg)";
-      const tex = document.createElement("div");
-      tex.className = "reader-paper-texture";
-      face.appendChild(tex);
-      const holder = document.createElement("div");
-      holder.className = "page-curl-content";
-      // 克隆整篇正文，只保留当前页露出的那一栏。
-      const clone = this.article.cloneNode(true) as HTMLElement;
-      clone.setAttribute("aria-hidden", "true");
-      clone.removeAttribute("id");
-      clone.style.position = "absolute";
-      clone.style.left = "0px";
-      clone.style.top = "0px";
-      clone.style.margin = "0px";
-      clone.style.pointerEvents = "none";
-      clone.style.userSelect = "none";
-      clone.style.transform = `translate3d(${-contentOffset}px, 0, 0)`;
-      holder.appendChild(clone);
-      face.appendChild(holder);
-      const shade = document.createElement("div");
-      shade.className = "page-curl-shade";
-      face.appendChild(shade);
-      return { face, shade };
-    };
-
-    const shadow = document.createElement("div");
-    shadow.className = "page-curl-shadow";
-
-    const stage = document.createElement("div");
-    stage.className = "page-curl-stage";
-    stage.setAttribute("aria-hidden", "true");
-    stage.setAttribute("inert", "");
-    stage.style.perspective = `${Math.max(1100, Math.round(w * 3))}px`;
-    stage.style.perspectiveOrigin = "50% 45%";
-
-    const leaf = document.createElement("div");
-    leaf.className = "page-curl-leaf";
-    leaf.style.left = `${spread ? spine : 0}px`;
-    leaf.style.width = `${leafWidth}px`;
-    leaf.style.height = `${h}px`;
-
-    const shades: { el: HTMLElement; lift: boolean }[] = [];
-    let staticShade: HTMLElement | null = null;
-
-    if (spread) {
-      // 正向：正面是旧右页，背面翻过来成为新左页；反向相反。
-      const frontBase = forward ? from : to;
-      const front = makeFace(frontBase + spine);
-      const back = makeFace(forward ? to : from, true);
-      leaf.append(front.face, back.face);
-      // 抬起的一面先亮后暗，落下的一面由暗转亮并在落地前收干净。
-      shades.push(
-        { el: front.shade, lift: forward },
-        { el: back.shade, lift: !forward },
-      );
-
-      // 静止的那半页仍是旧内容：正向固定旧左页，反向固定旧右页。
-      const fixed = makeFace(forward ? from : from + spine);
-      fixed.face.classList.add("page-curl-static");
-      if (forward) fixed.face.classList.add("page-curl-static-left");
-      fixed.face.style.left = `${forward ? 0 : spine}px`;
-      fixed.face.style.top = "0px";
-      fixed.face.style.width = `${spine}px`;
-      fixed.face.style.height = "100%";
-      staticShade = fixed.shade;
-      stage.appendChild(fixed.face);
-    } else {
-      const front = makeFace(forward ? from : to);
-      leaf.appendChild(front.face);
-      shades.push({ el: front.shade, lift: forward });
-    }
-
-    stage.appendChild(leaf);
-    host.append(shadow, stage);
-    this.curlNodes = [shadow, stage];
-
-    const duration = spread ? 520 : 440;
-    const startAngle = spread ? (forward ? 0 : -180) : forward ? 0 : -90;
-    const endAngle = spread ? (forward ? -180 : 0) : forward ? -90 : 0;
-
-    const rotation = leaf.animate(
-      [
-        { transform: `rotateY(${startAngle}deg)` },
-        { transform: `rotateY(${endAngle}deg)` },
-      ],
-      {
-        duration,
-        easing: "cubic-bezier(.24,.72,.24,1)",
-        fill: "both",
-      },
-    );
-    this.animation = rotation;
-
-    const extras: Animation[] = [];
-    for (const { el, lift } of shades) {
-      if (lift) {
-        // 抬起的纸面：由平放时的明亮逐渐转入侧立时的阴影，结束时已贴到书脊，
-        // 保持较高阴影也不会露出接缝。
-        extras.push(
-          el.animate(
-            [
-              { opacity: 0, offset: 0 },
-              { opacity: 0.5, offset: 0.28 },
-              { opacity: 0.9, offset: 0.6 },
-              { opacity: 0.72, offset: 1 },
-            ],
-            { duration, easing: "linear", fill: "both" },
-          ),
-        );
-      } else {
-        // 落下的纸面：从斜侧阴影过渡到平放，落地瞬间阴影归零，与底层页面无缝衔接。
-        extras.push(
-          el.animate(
-            [
-              { opacity: 0, offset: 0 },
-              { opacity: 0.7, offset: 0.5 },
-              { opacity: 0.55, offset: 0.65 },
-              { opacity: 0.25, offset: 0.86 },
-              { opacity: 0, offset: 1 },
-            ],
-            { duration, easing: "linear", fill: "both" },
-          ),
-        );
-      }
-    }
-    if (staticShade) {
-      // 翻起的纸叶在静止半页上的投影：越靠近覆盖越深，覆盖完成后随静止页一起被遮住。
-      extras.push(
-        staticShade.animate(
-          forward
-            ? [
-                { opacity: 0, offset: 0 },
-                { opacity: 0.35, offset: 0.26 },
-                { opacity: 0.85, offset: 0.5 },
-                { opacity: 0.9, offset: 1 },
-              ]
-            : [
-                { opacity: 0, offset: 0 },
-                { opacity: 0.15, offset: 0.5 },
-                { opacity: 0.75, offset: 0.82 },
-                { opacity: 0.9, offset: 1 },
-              ],
-          { duration, easing: "linear", fill: "both" },
-        ),
-      );
-    }
-    extras.push(
-      shadow.animate(
-        [
-          { opacity: 0, offset: 0 },
-          { opacity: 0.85, offset: 0.34 },
-          { opacity: 0.42, offset: 0.72 },
-          { opacity: 0, offset: 1 },
-        ],
-        { duration, easing: "linear", fill: "both" },
-      ),
-    );
-    this.extras = extras;
-
-    rotation.onfinish = () => {
-      if (this.animation !== rotation) return;
-      // 单页向后翻：纸叶已经完整盖住视口，再切到底层的新页。
-      if (!spread && !forward) this.center(to);
+  private settleFold(commit: boolean, total: number) {
+    const p = Math.abs(this.dragOffset) / this.step;
+    const forward = this.transitionDir > 0;
+    const from = forward ? p : 1 - p;
+    const to = forward === commit ? 1 : 0;
+    const duration = settleMs(from, to, total);
+    this.dragActive = false;
+    this.dragOffset = 0;
+    const finish = () => {
+      this.center(this.target);
       this.animation = null;
-      rotation.cancel();
       this.clearCurl();
     };
+    if (!this.fold || !duration) return finish();
+    this.animation = this.fold.play(from, to, duration);
+    this.animation.onfinish = finish;
+  }
+
+  /** 排版面板的短演示只移动图层，不提交页码、朗读位置或阅读进度。 */
+  preview(direction: 1 | -1) {
+    if (!this.padding || this.mode === "none") return;
+    this.cancel();
+    this.center(this.target);
+    if (this.mode === "curl" && this.sheet) {
+      this.touchY = 0.18;
+      this.beginFold(this.target, direction);
+      this.animation = this.fold!.play(direction > 0 ? 0 : 1, direction > 0 ? 0.61 : 0.39, 850, true);
+    } else if (this.mode === "slide") {
+      this.origin = this.target;
+      this.animation = this.layer.animate(
+        [0, -direction * this.step * 0.39, 0].map(x => ({ transform: this.slide(x) })),
+        { duration: 720, easing: "ease-in-out" },
+      );
+    }
+    const demo = this.animation;
+    const stop = () => {
+      if (!demo || this.animation !== demo) return;
+      this.cancel();
+      this.center(this.target);
+    };
+    if (demo) demo.onfinish = stop;
+    return stop;
   }
 
   destroy() {
     document.removeEventListener("visibilitychange", this.prepare);
     this.cancel();
+    this.sheet?.remove();
+    this.sheet = null;
     this.layer.style.transform = "";
     this.article.style.transform = "";
     this.layer.style.left = "";
