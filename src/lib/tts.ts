@@ -315,21 +315,38 @@ export class TtsPlayer implements TtsPlayerLike {
   private render(batch: QueuedBatch): Promise<SynthOut> {
     if (batch.request) return batch.request;
     batch.synthesis = this.synth(batch.text, batch);
-    const request = batch.synthesis.catch(async error => {
+    const { provider, speed } = this.cfg;
+    const split = (hints: {offset:number; boundary:number}[] = []) => {
+      const index = this.queue.indexOf(batch);
+      if (index < 0 || batch.request !== request) return;
+      const parts = splitRejectedBatch(this.items, batch, hints);
+      if (!parts) return;
+      batch.request = undefined;
+      Object.assign(batch, parts[0]);
+      this.queue.splice(index + 1, 0, parts[1]);
+      return this.render(batch);
+    };
+    const request: Promise<SynthOut> = batch.synthesis.then(out => {
+      // Hojo 有时在正常结束前回读。按原速估算，只对足够长的中文尝试拆分，
+      // 数字、外文展开后时长不可预测。无法安全拆分时保留完整音频。
+      if (supportsPronunciationAnnotation(provider) && batch.text.length >= 24
+          && out.audioMs * (speed || 1) > batch.text.length * 360 + 600
+          && /^[\p{Script=Han}\p{P}\s]+$/u.test(batch.text)) {
+        return split() ?? out;
+      }
+      return out;
+    }, async error => {
       const index = this.queue.indexOf(batch);
       if (index < 0 || batch.request !== request) throw error;
-      if (!supportsPronunciationAnnotation(this.cfg.provider) || !String(error).includes("生成达到上限")) {
+      if (!supportsPronunciationAnnotation(provider) || !String(error).includes("生成达到上限")) {
         batch.request = undefined;
         throw error;
       }
       const hints = this.policy.semantic ? (await prepareReading(batch.text, this.cfg)).hints : [];
-      if (this.queue.indexOf(batch) < 0 || batch.request !== request) throw error;
-      batch.request = undefined;
-      const parts = splitRejectedBatch(this.items, batch, hints);
-      if (!parts) throw error;
-      Object.assign(batch, parts[0]);
-      this.queue.splice(this.queue.indexOf(batch) + 1, 0, parts[1]);
-      return this.render(batch);
+      const retry = split(hints);
+      if (retry) return retry;
+      if (batch.request === request) batch.request = undefined;
+      throw error;
     });
     batch.request = request;
     return request;
@@ -349,7 +366,7 @@ export class TtsPlayer implements TtsPlayerLike {
       const remaining = Math.max(0, this.durationMs - (this.audio?.currentTime || 0) * 1000);
       const buffered = remaining + ready;
       if (ready >= target) return;
-      const batch = this.queue[i] ??= planBatch(this.items, start, this.pace.budget(buffered));
+      const batch = this.queue[i] ??= planBatch(this.items, start, this.pace.budget(buffered), this.items.length, this.cfg.provider);
       // 留出下一段保底。缓冲充足时，等手势和回弹结束再启动额外推理。
       if (!batch.request && i > 1 && buffered > 6000 && this.isPageTurning?.()) {
         await new Promise(resolve => window.setTimeout(resolve, 120));
@@ -367,7 +384,7 @@ export class TtsPlayer implements TtsPlayerLike {
 
   private async prime(current: Batch) {
     if (!this.queue[1] && current.end >= this.items.length) return;
-    const next = this.queue[1] ??= planBatch(this.items, current.end, this.pace.budget(this.durationMs));
+    const next = this.queue[1] ??= planBatch(this.items, current.end, this.pace.budget(this.durationMs), this.items.length, this.cfg.provider);
     const pending = this.render(next).catch(() => {});
     const delay = this.pace.leadMs(next.text.length, this.durationMs);
     if (delay > 0) {
@@ -474,7 +491,7 @@ export class TtsPlayer implements TtsPlayerLike {
     }
     this.phase("buffering");
     try {
-      const batch = this.queue[0] ??= planBatch(this.items, this.idx, START_BUDGET);
+      const batch = this.queue[0] ??= planBatch(this.items, this.idx, START_BUDGET, this.items.length, this.cfg.provider);
       const out = await this.render(batch);
       if (token !== this.token || this.state === "paused") return;
       this.durationMs = out.audioMs || batch.text.length * 200;

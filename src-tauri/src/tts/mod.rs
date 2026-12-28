@@ -674,10 +674,14 @@ fn has_speakable(text: &str) -> bool {
 /// 实测结论：切碎句子会让单字碎片失去上下文而乱编音；原始省略号 token 也会让模型串话。
 /// 因此整句一次合成，句中省略号→逗号、句尾省略号→句号，不做任何波形后处理。
 fn hojo_synth_text(raw: &str) -> String {
+    raw.lines().map(hojo_line).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("")
+}
+
+fn hojo_line(raw: &str) -> String {
     static ELLIPSIS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?:[…⋯]+|(?:\.|．|。){3,})+").unwrap()
     });
-    let cleaned = text_normalize::clean_symbols(raw);
+    let cleaned = text_normalize::clean_symbols(&text_normalize::hojo_panel(raw));
     let text = text_normalize::normalize_zh(&cleaned);
     if !has_speakable(&text) {
         return String::new();
@@ -725,6 +729,11 @@ fn hojo40_reading_batches() {
     let mut model = hojo40::Hojo::new(&dir).unwrap();
     let voice = model.voices()[0].clone();
     for raw in [
+        "其实这节目按理来说它是不会轻易表演的，不过嘛，为了刷刷任务，不孬！",
+        "随着一名名学生撸完大白猫走出人群，江月也时刻注意着系统任务的上涨。",
+        "[出来卖的（2）]",
+        "[让1976/2000人摸摸你]",
+        "[倒计时：00h：10m：35s]",
         "“走。”\n“嗯。”\n“好！”\n三小只挤在门口，等着他回来。",
         "他推开门，看见三小只正趴在窗台上晒太阳。听见脚步声，它们一齐转过头来，抢着往他怀里钻。",
         "小猫在院子里追着落叶跑了好几圈才发现三小只里面最小的那只已经躲到树下睡着了。",
@@ -739,6 +748,12 @@ fn hojo40_reading_batches() {
 
 #[test]
 fn hojo_synth_text_cases() {
+    assert_eq!(
+        hojo_synth_text("[出来卖的（2）]\n[让1976/2000人摸摸你]\n[倒计时：00h：10m：35s]"),
+        "出来卖的，二。让一千九百七十六人摸摸你，目标二千人。倒计时：十分三十五秒。"
+    );
+    assert_eq!(hojo_synth_text("【倒计时：00h:00m:00s】"), "倒计时：零秒。");
+    assert_eq!(hojo_synth_text("跑了10m\n休息"), "跑了十米。休息。");
     assert_eq!(hojo_synth_text("但…"), "但。");
     assert_eq!(hojo_synth_text("……"), "");
     assert_eq!(hojo_synth_text("【山泽血祀‧送殡纸仙】"), "山泽血祀、送殡纸仙。");

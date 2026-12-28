@@ -50,6 +50,64 @@ function setup(provider = "hojo40", synth = audioFor) {
 
 const {buildSpeakItems, planBatch, SpeechPace, openingText} = setup();
 
+const taskLines = [
+  "其实这节目按理来说它是不会轻易表演的，不过嘛，为了刷刷任务，不孬！",
+  "随着一名名学生撸完大白猫走出人群，江月也时刻注意着系统任务的上涨。",
+  "[出来卖的（2）]",
+  "[让1976/2000人摸摸你]",
+  "[倒计时：00h：10m：35s]",
+];
+
+for (const provider of ["hojo40", "hojo80"]) {
+  test(provider + " 旁白和任务各自成批，预热和重复结束通知不导致回读", async () => {
+    const {player, calls, played, errors, window} = setup(provider);
+    player.setConfig({provider, readingMode:"raw"});
+    const items = buildSpeakItems(taskLines);
+    for (const i of items.keys()) {
+      assert.equal(planBatch(items, i, 72, items.length, provider).text, taskLines[i]);
+      assert.equal(openingText(taskLines.slice(i), provider), taskLines[i]);
+    }
+    await player.warm([openingText(taskLines, provider)]);
+    player.start(items);
+    await tick();
+    for (const line of taskLines) {
+      assert.equal(played.at(-1), line);
+      const audio = player.audioElement;
+      const ended = audio.onended;
+      audio.ended = true;
+      window.dispatchEvent(new Event("boobox-playback-check"));
+      ended();
+      await tick();
+    }
+    assert.deepEqual(played, taskLines);
+    assert.deepEqual(calls, taskLines);
+    assert.deepEqual(errors, []);
+    assert.equal(player.state, "idle");
+  });
+}
+
+test("MiMo 仍按原预算合并任务行", () => {
+  assert.equal(openingText(taskLines.slice(2), "mimo"), taskLines.slice(2, 4).join("\n"));
+});
+
+for (const provider of ["hojo40", "hojo80", "mimo"]) {
+  test(provider + " 异常长音频仅在 Hojo 拆分重合成，原文连续两句相同仍读两次", async () => {
+    const line = "小猫在窗台上晒着太阳睡着了。";
+    const raw = line + line;
+    const {player, played, errors} = setup(provider, text =>
+      text === raw ? {...audioFor(text), audio_ms: 13000} : audioFor(text));
+    player.start(buildSpeakItems([raw]));
+    await tick();
+    for (let i = 0; i < 2 && player.state === "playing"; i++) {
+      player.audioElement.finish();
+      await tick();
+    }
+    assert.deepEqual(played, provider === "mimo" ? [raw] : [line, line]);
+    assert.deepEqual(errors, []);
+    assert.equal(player.state, "idle");
+  });
+}
+
 for (const provider of ["hojo40", "mimo"]) {
   test(provider + " 连播 200 段时缓存按音频体积受限，淘汰不影响待播队列", async () => {
     const {player, calls, played, errors} = setup(provider, text => ({

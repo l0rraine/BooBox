@@ -1649,7 +1649,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         }
         warmContent.current = res;
         if (Math.abs(currentIdxRef.current - nextIdx) <= 1) chapterWindow.current.set(nextIdx, res);
-        const opening = openingText(paras);
+        const opening = openingText(paras, trackRef.current.config.provider);
         if (opening) await p.warm([opening]);
       } catch {
         // 预取失败就允许下次再试，不影响当前朗读

@@ -38,6 +38,38 @@ const DIGITS: [&str; 10] = ["零", "一", "二", "三", "四", "五", "六", "�
 const SECTION_UNITS: [&str; 4] = ["", "十", "百", "千"];
 const BIG_UNITS: [&str; 5] = ["", "万", "亿", "万亿", "亿亿"];
 
+/// 只在 Hojo 清理符号前处理面板，避免把倒计时的 m 当作米。
+pub fn hojo_panel(text: &str) -> String {
+    static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([0-9０-９]+)h\s*[:：]\s*([0-9０-９]+)m\s*[:：]\s*([0-9０-９]+)s").unwrap()
+    });
+    static PEOPLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([0-9０-９]+)\s*[/／]\s*([0-9０-９]+)人([^，。！？；]*)").unwrap()
+    });
+    static INDEX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[（(]([0-9０-９]+)[）)]$").unwrap()
+    });
+    let line = text.trim();
+    let body = [('[', ']'), ('［', '］'), ('【', '】')].into_iter()
+        .find_map(|(l, r)| line.strip_prefix(l)?.strip_suffix(r));
+    let expanded = CLOCK.replace_all(body.unwrap_or(line), |c: &regex::Captures| {
+        let mut duration = String::new();
+        for (i, unit) in [(1, "小时"), (2, "分"), (3, "秒")] {
+            let n = int_reading(&halfwidth_digits(&c[i]));
+            if n != "零" || (i == 3 && duration.is_empty()) {
+                duration.push_str(&n);
+                duration.push_str(unit);
+            }
+        }
+        duration
+    });
+    if body.is_none() {
+        return expanded.into_owned();
+    }
+    let numbered = INDEX.replace(expanded.trim(), "，$1");
+    PEOPLE.replace_all(&numbered, "${1}人${3}，目标${2}人").into_owned()
+}
+
 /// 把全文规范化为适合 HOJO 中文模型朗读的文本。
 pub fn normalize_zh(text: &str) -> String {
     if !text.chars().any(|c| {
