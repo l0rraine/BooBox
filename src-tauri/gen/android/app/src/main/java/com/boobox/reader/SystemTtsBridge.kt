@@ -76,7 +76,9 @@ class SystemTtsBridge(private val activity: MainActivity) {
     @Volatile private var startedId: String? = null
     private val progressListener = object : UtteranceProgressListener() {
         override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
-            if (!spectrumEnabled || activity.readerTurning || utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+            if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
+            activity.listeningSurface?.pcm(utteranceId, audio)
+            if (!spectrumEnabled || activity.readerTurning) return
             val obj = JSONObject()
             obj.put("id", utteranceId)
             obj.put("type", "audio")
@@ -661,6 +663,7 @@ class SystemTtsBridge(private val activity: MainActivity) {
     }
 
     private fun emitEvent(type: String, id: String, message: String?) {
+        if (type == "start") activity.listeningSurface?.startSpeech(id)
         val obj = JSONObject()
         obj.put("id", id)
         obj.put("type", type)

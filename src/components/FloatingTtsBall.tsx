@@ -6,6 +6,7 @@ import { BookCover } from "./BookCover";
 import { WaveCanvas } from "./WaveStylePicker";
 import { styles } from "@/lib/wavePainter";
 import { useAppStore } from "@/store/app";
+import { useNativeListeningBall } from "@/lib/nativeListeningBall";
 import { useAudioSpectrum } from "@/lib/useAudioSpectrum";
 import type { PlayerState } from "@/lib/tts";
 import {
@@ -36,6 +37,7 @@ function translateBox(left: number, top: number) {
 }
 
 export type FloatingTtsBallProps = {
+  system: boolean;
   visible: boolean;
   isPageTurning: () => boolean;
   hidden: boolean;
@@ -76,7 +78,7 @@ export const FloatingTtsBall = memo(function FloatingTtsBall(props: FloatingTtsB
 });
 
 const BallSurface = memo(function BallSurface({
-  visible, isPageTurning, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
+  system, visible, isPageTurning, hidden, hostPathname, themeClass, bookName, cover, chapterPct,
   ttsPhase, loadingModel, reserveBottom, audioElement, engineLabel, speedLabel,
   onToggleSpeak, onStopSpeak, onOpenTtsSetup,
 }: FloatingTtsBallProps) {
@@ -125,7 +127,6 @@ const BallSurface = memo(function BallSurface({
 
   // 停在自由区时完整形态也要留在视口内：优先从空间更足的一侧展开，窄屏放不下才水平平移。
   const showFull = mode === "full" && !drag;
-  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter, !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning);
   const side = ballSide(effectivePos, vp);
   const isRight = side === "left";
   const fullWidth = expandedBallWidth(vp.width);
@@ -144,6 +145,13 @@ const BallSurface = memo(function BallSurface({
       : { left: effectivePos.left, top: effectivePos.top, width: BALL_SIZE, height: BALL_SIZE };
   const boxTransition = drag ? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";
 
+  const native = useNativeListeningBall({
+    left: box.left, top: box.top, width: box.width, right: isRight, dragging: !!drag,
+    phase: ttsPhase, style, label: engineLabel + " · " + speedLabel, progress: chapterPct, system,
+  }, hidden, themeClass, cover, audioElement);
+  const spectrumEnabled = useAudioSpectrum(audioElement, ttsPhase, painter,
+    !native.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning);
+
   function clearTimer() {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = null;
@@ -158,7 +166,7 @@ const BallSurface = memo(function BallSurface({
     setMode("full");
     if (autoCollapse) {
       timerRef.current = window.setTimeout(function shrink() {
-        if (isPageTurning()) {
+        if (!native.supported && isPageTurning()) {
           timerRef.current = window.setTimeout(shrink, 180);
           return;
         }
@@ -302,6 +310,7 @@ const BallSurface = memo(function BallSurface({
       <Loader2 size={15} className="animate-spin"/>正在加载模型
     </div>}
     <div
+    ref={native.root}
     role={showFull ? "region" : "button"}
     tabIndex={showFull ? -1 : 0}
     aria-label={showFull ? `朗读控制 · ${bookName}` : `展开朗读控制 · ${bookName}`}
@@ -316,7 +325,8 @@ const BallSurface = memo(function BallSurface({
       paddingInline: BALL_PADDING,
       contain: "layout paint",
       willChange: "transform",
-      transition: boxTransition,
+      opacity: native.active ? 0 : 1,
+      transition: native.active ? "none" : boxTransition,
     }}
     className={cn(
       "fixed z-50 flex touch-none select-none items-center overflow-hidden rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-[var(--ux-shadow-float)] cursor-grab active:cursor-grabbing",

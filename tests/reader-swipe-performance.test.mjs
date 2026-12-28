@@ -48,7 +48,7 @@ test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂�
   assert.match(ball, /const savedPos = useMemo\(\(\) => pos \?\? loadBallPosition\(vp, BALL_SIZE, BALL_SIZE\),/);
   assert.match(ball, /function translateBox\(left: number, top: number\) \{\s*return \{ left: 0, top: 0, transform: `translate3d\(\$\{left\}px, \$\{top\}px, 0\)` \};\s*\}/);
   assert.match(ball, /const boxTransition = drag \? "none" : "transform 180ms ease, width 180ms ease, height 180ms ease";/);
-  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter, !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning\)/);
+  assert.match(ball, /useAudioSpectrum\(audioElement, ttsPhase, painter,\s*!native\.supported && !hidden && !showFull && style !== "off" && ttsPhase !== "paused", isPageTurning\)/);
 
   // 阅读页：翻页 / 滚动动画期间暂停频谱，同句定位复用页码避免 Range 强制布局。
   assert.match(reader, /const isPageTurning = useCallback\(\(\) => !!pageStrip\.current\?\.animation \|\|/);
@@ -220,4 +220,19 @@ test("频谱在翻页时休眠，回到前台只恢复一个时钟，卸载取�
   run(0);
   stop();
   assert.equal(timers.size, 0);
+});
+
+test("Android 悬浮球使用独立 Surface，翻页期间继续取音频帧", () => {
+  const dir = "src-tauri/gen/android/app/src/main/java/com/boobox/reader/";
+  const surface = read(dir + "ListeningSurface.kt");
+  const bridge = read(dir + "SystemTtsBridge.kt");
+  const ball = read("src/lib/nativeListeningBall.ts");
+  assert.ok(surface.includes("SurfaceView(host), SurfaceHolder.Callback"));
+  assert.ok(surface.includes('HandlerThread("ListeningBall")'));
+  assert.ok(surface.includes("worker.postAtTime(frame"));
+  assert.ok(surface.includes("thread.quitSafely()"));
+  assert.doesNotMatch(surface + ball, /isPageTurning|readerTurning|requestAnimationFrame/);
+  assert.ok(bridge.indexOf("listeningSurface?.pcm") >= 0);
+  assert.ok(bridge.indexOf("listeningSurface?.pcm") < bridge.indexOf("activity.readerTurning"));
+  assert.ok(ball.includes("bridge.listeningLevels(btoa(binary), audio.currentTime)"));
 });

@@ -2470,6 +2470,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
       {ttsOn && (
         <FloatingTtsBall
+          system={provider === "system"}
           visible={visible}
           isPageTurning={isPageTurning}
           loadingModel={startingModel || loadingModel === provider}

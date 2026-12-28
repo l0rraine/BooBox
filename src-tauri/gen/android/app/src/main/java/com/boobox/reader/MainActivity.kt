@@ -21,6 +21,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 class MainActivity : TauriActivity() {
   private var browserBridge: AndroidBrowserBridge? = null
   private var ttsBridge: SystemTtsBridge? = null
+  @Volatile internal var listeningSurface: ListeningSurface? = null
+    private set
   private var mainWebView: WebView? = null
   /** 朗读进行中：切后台/熄屏时不能让 WebView 暂停 JS（否则当前段播完就没人续下一段） */
   private var activityPaused = false
@@ -265,6 +267,7 @@ class MainActivity : TauriActivity() {
    */
   override fun onPause() {
     activityPaused = true
+    listeningSurface?.foreground(false)
     readerTurning = false
     updateReaderRefreshRate()
     schedulePlaybackCheck()
@@ -282,6 +285,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     activityPaused = false
+    listeningSurface?.foreground(true)
     updateReaderRefreshRate()
     schedulePlaybackCheck()
     releaseBackgroundTaskWakeLock()
@@ -433,7 +437,50 @@ class MainActivity : TauriActivity() {
     }.start()
   }
 
+  private fun removeListeningSurface() {
+    val view = listeningSurface ?: return
+    listeningSurface = null
+    (view.parent as? android.view.ViewGroup)?.removeView(view)
+    view.close()
+  }
+
   private inner class UiJsInterface {
+    @JavascriptInterface
+    fun listeningBall(state: String) {
+      runOnUiThread {
+        if (state.isEmpty()) { removeListeningSurface(); return@runOnUiThread }
+        val web = mainWebView ?: return@runOnUiThread
+        if (android.net.Uri.parse(web.url ?: return@runOnUiThread).host != "tauri.localhost") return@runOnUiThread
+        try {
+          val parent = findViewById<android.view.ViewGroup>(android.R.id.content)
+          val view = listeningSurface ?: ListeningSurface(this@MainActivity).also {
+            listeningSurface = it
+            parent.addView(it, 1, 1)
+          }
+          view.update(org.json.JSONObject(state), parent, web)
+        } catch (error: Exception) {
+          Log.w("BooBox", "悬浮球回退到网页绘制", error)
+          removeListeningSurface()
+          runJs("window.dispatchEvent(new Event('boobox-ball-error'))")
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun listeningCover(data: String) {
+      if (data.length <= 200000) runOnUiThread { listeningSurface?.cover(data) }
+    }
+
+    @JavascriptInterface
+    fun listeningLevels(data: String, seconds: Double) {
+      if (data.length <= 2000000) runOnUiThread { listeningSurface?.levels(data, seconds) }
+    }
+
+    @JavascriptInterface
+    fun listeningTime(seconds: Double, playing: Boolean) {
+      runOnUiThread { listeningSurface?.sync(seconds, playing) }
+    }
+
     @JavascriptInterface
     fun setUpdateActive(active: Boolean) {
       runOnUiThread {
@@ -629,6 +676,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    removeListeningSurface()
     unregisterWifiTrigger()
     setTtsKeepAlive(false)
     setBackgroundTaskKeepAlive(false)
