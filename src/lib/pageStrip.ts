@@ -1,6 +1,6 @@
 /**
- * 正文只保留一份多栏排版。固定宽度的裁剪层包含相邻两屏，
- * 动画只平移这一层，到位后再移动裁剪范围，正文坐标保持不变。
+ * 正文保留一份多栏排版。平移模式一直使用同一层和同一套绝对坐标，
+ * 拖动、补间和静止之间不重置正文位置，让 WebView 复用已绘制的文字。
  *
  * 仿真模式在位移之外再叠一张 3D 翻页纸：把当前页克隆到独立纸叶上，
  * 绕左侧书脊（双页模式为中间书脊）旋转，并配合纸面受光与底层投影。
@@ -23,7 +23,7 @@ export class PageStrip {
   private readonly mode: "slide" | "curl" | "none";
   private readonly geometry: PageStripGeometry;
   private target = 0;
-  private start = 0;
+  private origin = 0;
   private padding = 0;
   /** 仿真翻页期间插入的临时节点（投影、舞台） */
   private curlNodes: HTMLElement[] = [];
@@ -63,6 +63,11 @@ export class PageStrip {
   }
 
   private center(x: number) {
+    if (this.mode === "slide") {
+      this.origin = x;
+      this.layer.style.transform = this.slide(0);
+      return;
+    }
     this.article.style.transform = `translateX(${this.padding - x}px)`;
   }
 
@@ -103,8 +108,8 @@ export class PageStrip {
     // 与 novel-sound _RevealedPage 一致：只在被露出的新页接缝一侧压一道
     // 由深到透的接触阴影，宽约 30 物理像素，随纸页抬起再落下而淡入淡出。
     this.shadows = {
-      forward: make(2 * this.step, "linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
-      backward: make(span - shadowWidth, "linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+      forward: make(this.step, "linear-gradient(to right, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
+      backward: make(span - this.step - shadowWidth, "linear-gradient(to left, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.12) 42%, rgba(0,0,0,0) 100%)"),
     };
   }
 
@@ -122,7 +127,8 @@ export class PageStrip {
     if (!dir) return;
     // 连续翻页接手时，露出的可能仍是中间屏。零位也要复位，供点击/按键直接起动画。
     const active = dir > 0 ? shadows.forward : shadows.backward;
-    const shift = offset * dir > 0 ? this.slide(-dir * this.step) : "";
+    const x = this.origin - (offset * dir > 0 ? dir * this.step : 0);
+    const shift = x ? `translate3d(${x}px, 0, 0)` : "";
     if (active.style.transform !== shift) active.style.transform = shift;
   }
 
@@ -204,50 +210,23 @@ export class PageStrip {
     }
     this.dragActive = false;
     this.dragOffset = 0;
-    this.layer.style.transform = "";
     this.clearShadow();
     this.clearCurl();
   }
 
-  private slide = (px: number) => `translate3d(${px}px, 0, 0)`;
-
-  /** 滑动模式专属：清除预热用的宿主层样式。 */
-  private restoreHost() {
-    if (this.mode !== "slide") return;
-    const host = this.layer.parentElement;
-    if (!host) return;
-    host.style.overflow = "";
-    host.style.opacity = "";
-  }
-
-  /**
-   * 预热相邻页：让裁剪宿主保持近不透明合成组并放开 overflow，
-   * 合成器会把左侧上一页、右侧下一页一起栅格化到本层（两页安静时都在屏幕外，画面不变）。
-   * 注意不能在 touchstart 或动画开始才切回 overflow:clip：切换宿主裁剪会让刚预热的 tile
-   * 失效并在手指刚落下时触发重栅格，真机实测反而更卡；保持同一合成状态才能复用 tile。
-   */
-  private syncWarm() {
-    if (this.mode !== "slide") return;
-    const host = this.layer.parentElement;
-    if (!host) return;
-    if (document.hidden || !this.padding) {
-      this.restoreHost();
-      return;
-    }
-    host.style.opacity = "0.999";
-    host.style.overflow = "visible";
-  }
+  private slide = (px: number) => `translate3d(${px - this.origin}px, 0, 0)`;
 
   private prepare = () => {
     this.cancel();
     const enabled = !document.hidden && this.mode !== "none";
     this.padding = enabled ? this.step : 0;
-    this.layer.style.left = -this.padding + "px";
-    this.layer.style.width = `calc(100% + ${2 * this.padding}px)`;
+    const inset = this.mode === "slide" ? 0 : this.padding;
+    this.layer.style.left = -inset + "px";
+    this.layer.style.width = `calc(100% + ${2 * inset}px)`;
     this.layer.style.willChange = enabled ? "transform" : "auto";
     if (this.mode === "slide") this.ensureShadows();
+    else this.layer.style.transform = "";
     this.center(this.target);
-    this.syncWarm();
     this.paintShadow(0);
   };
 
@@ -284,23 +263,21 @@ export class PageStrip {
     // 首次定位、跨多屏跳转、后台朗读均直接落位。
     if (!this.padding || Math.abs(x - previous) !== this.step || Math.abs(x - from) < 0.5) {
       this.center(x);
-      this.syncWarm();
       return;
     }
 
     // 连续快速翻页或松手时，从当前视觉位置续动，最多保留一屏未完成的位移。
-    // 正文始终对齐上一目标页；上一页已光栅化的区域不重新坐标化，只让新页从旁边露出。
-    this.center(previous);
-    this.start = Math.max(previous - this.step, Math.min(previous + this.step, from));
-    const startOffset = previous - this.start;
+    this.origin = previous;
+    const startOffset = Math.max(-this.step, Math.min(this.step, previous - from));
     const endOffset = previous - x;
     const distance = Math.abs(endOffset - startOffset);
     const duration = settleMs(0, Math.min(1, distance / this.step), Math.max(0, durationMs));
     if (duration === 0) {
       this.center(x);
-      this.syncWarm();
       return;
     }
+    // 先写入静止态。动画结束后撤销覆盖，合成层的最终矩阵完全不变。
+    this.layer.style.transform = `translate3d(${-x}px, 0, 0)`;
     const frames: Keyframe[] = [{ transform: this.slide(startOffset) }, { transform: this.slide(endOffset) }];
     const animation = this.layer.animate(frames, {
       duration,
@@ -316,14 +293,15 @@ export class PageStrip {
     this.animateShadow(startOffset, endOffset, duration);
     animation.onfinish = () => {
       if (this.animation !== animation) return;
-      this.center(x);
-      this.cancel();
-      this.syncWarm();
+      this.origin = x;
+      this.animation = null;
+      animation.cancel();
+      this.clearShadow();
     };
   }
 
   /**
-   * 手指按下：接管正在进行的平移动画，把正文对齐到目标页并用图层偏移保留当前画面。
+   * 横拖接管进行中的补间，在绝对坐标不变的情况下换算手势相对偏移。
    * 返回接手的初始有符号偏移（静止起手为 0）；curl / none 不跟手，返回 null。
    */
   beginDrag(): number | null {
@@ -341,9 +319,8 @@ export class PageStrip {
     }
     this.stopShadowLoop();
     this.cancelShadowAnim();
-    this.center(this.target);
+    this.origin = this.target;
     const held = this.target - centered + offset;
-    this.syncWarm();
     this.dragActive = true;
     this.dragOffset = held;
     this.layer.style.transform = this.slide(held);
@@ -371,20 +348,16 @@ export class PageStrip {
     this.dragActive = false;
     this.dragOffset = 0;
     if (Math.abs(from) < 0.5) {
-      this.layer.style.transform = "";
+      this.layer.style.transform = this.slide(0);
       this.clearShadow();
-      this.syncWarm();
       return;
     }
     this.center(this.target);
     const duration = settleMs(Math.min(1, Math.abs(from) / this.step), 0);
     if (duration === 0) {
-      this.layer.style.transform = "";
       this.clearShadow();
-      this.syncWarm();
       return;
     }
-    this.syncWarm();
     const animation = this.layer.animate(
       [{ transform: this.slide(from) }, { transform: this.slide(0) }],
       { duration, easing: "linear", fill: "both" },
@@ -397,9 +370,7 @@ export class PageStrip {
     this.animateShadow(from, 0, duration);
     animation.onfinish = () => {
       if (this.animation !== animation) return;
-      this.center(this.target);
       this.cancel();
-      this.syncWarm();
     };
   }
 
@@ -619,7 +590,7 @@ export class PageStrip {
   destroy() {
     document.removeEventListener("visibilitychange", this.prepare);
     this.cancel();
-    this.restoreHost();
+    this.layer.style.transform = "";
     this.article.style.transform = "";
     this.layer.style.left = "";
     this.layer.style.width = "";

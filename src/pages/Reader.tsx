@@ -56,7 +56,8 @@ import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { pageSwipe } from "@/lib/pageSwipe";
 import { PageStrip } from "@/lib/pageStrip";
-import { EDGE_BOUNDARY_DISTANCE, KEY_TURN_MS, ReaderTurnDrag, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
+import { lineInsets, measureReaderLines, type LineBox } from "@/lib/readerLines";
+import { EDGE_BOUNDARY_DISTANCE, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { prefetchForMode } from "@/lib/storageSteps";
@@ -206,6 +207,8 @@ type SpeechSource = {
   items: ReturnType<typeof buildSpeakItems>;
 };
 type SpeechTrack = SpeechSource & { config: TtsConfig };
+type ChapterSheet = { content: ChapterContent; paragraphs: string[] };
+type LeavingSheet = ChapterSheet & { page: number; destination: ChapterContent };
 let keepAliveUsers = 0;
 
 export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
@@ -314,16 +317,27 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const pageIdxRef = useRef(0);
   pageIdxRef.current = pageIdx;
   const scrollProgressRef = useRef(0);
+  const scrollLines = useRef<LineBox[]>([]);
+  const clipScrollLines = useCallback((el: HTMLElement, y: number, height: number) => {
+    const { top, bottom } = lineInsets(scrollLines.current, y, height);
+    // 裁剪不改变排版、滚动范围、选区及朗读的字符偏移。
+    el.style.clipPath = `inset(${top}px 0 ${bottom}px 0)`;
+  }, []);
   const pagedRef = useRef(true);
   pagedRef.current = settings.pageTurn !== "scroll";
   const viewportRef = useRef<HTMLDivElement>(null);
-  const pagerRef = useRef<HTMLDivElement>(null);
+  const pagerRef = useRef<HTMLElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const pageStrip = useRef<PageStrip | null>(null);
+  const activeSheet = useRef<ChapterSheet | null>(null);
+  const [leaving, setLeaving] = useState<LeavingSheet | null>(null);
+  const incomingHost = useRef<HTMLDivElement>(null);
+  const leavingHost = useRef<HTMLDivElement>(null);
+  const chapterAnimation = useRef<Animation | null>(null);
   // 分页用实际句首所在栏，滚动等手势结束再检查，防止拖动途中抢回页面。
   const scrollSettled = useRef<number | undefined>(undefined);
   // 翻页/滚动动画期间暂停频谱绘制，避免抢占手势主线程；动画结束后自然续上。
-  const isPageTurning = useCallback(() => !!pageStrip.current?.animation ||
+  const isPageTurning = useCallback(() => !!pageStrip.current?.animation || !!chapterAnimation.current ||
     (pagedRef.current && !!touchStartRef.current && touchMovedRef.current) ||
     (!pagedRef.current && scrollSettled.current !== undefined), []);
   const measuredCue = useRef<{ para: number; offset: number; page: number } | null>(null);
@@ -492,7 +506,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           if (Math.abs(idx - target) > 1) chapterWindow.current.delete(idx);
         }
         chapterWindow.current.set(target, res);
-        // 正文、页码和章节标题同一帧替换；请求期间保持旧页可见。
+        // 请求成功才交接。按章节 key 保留旧页的 DOM，直到新章完成排版并滑入。
+        const old = activeSheet.current;
+        setLeaving(old && !restore && !force && old.content.bookId === bookId && Math.abs(old.content.idx - target) === 1
+          ? { ...old, page: pageIdxRef.current, destination: res } : null);
         setWaitingForPosition(landAtEnd || !!restore);
         landAtEndRef.current = landAtEnd;
         restoreProgressRef.current = restore;
@@ -958,6 +975,23 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     persistProgress(0, targetPct);
   }, [paged, contentLoading, content, persistProgress]);
 
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const article = pagerRef.current;
+    if (paged || !visible || !el || !article || !content || layoutPending) return;
+    const observer = new ResizeObserver(() => {
+      scrollLines.current = measureReaderLines(el, article);
+      clipScrollLines(el, el.scrollTop, el.clientHeight);
+    });
+    observer.observe(el);
+    observer.observe(article);
+    return () => {
+      observer.disconnect();
+      scrollLines.current = [];
+      el.style.clipPath = "";
+    };
+  }, [paged, visible, content, layoutPending, fontFamilyCss, settings, clipScrollLines]);
+
   // 分页模式：页码变化后防抖写回（排版恢复期间跳过，恢复/落尾由 measure 显式写入）
   useEffect(() => {
     if (!paged || !bookId || contentLoading || !content) return;
@@ -1005,9 +1039,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     };
   }, [bookId]);
 
-  // 中间屏始终与视口对齐。整章只排版一次，滑动时不复制正文和选区。
-  const turnMode = visible && viewCount > 1 && (settings.pageTurn === "slide" || settings.pageTurn === "curl")
+  // 单屏短章也可以与相邻章衔接。
+  const turnMode = visible && (settings.pageTurn === "slide" || settings.pageTurn === "curl")
     ? settings.pageTurn : "none";
+  useLayoutEffect(() => {
+    activeSheet.current = content && turnMode !== "none" && !layoutPending && !waitingForPosition
+      ? { content, paragraphs } : null;
+  }, [content, paragraphs, turnMode, layoutPending, waitingForPosition]);
+
   useLayoutEffect(() => {
     const layer = stripRef.current;
     const article = pagerRef.current;
@@ -1029,10 +1068,38 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     pageStrip.current?.moveTo(pageIdx * stride);
   }, [pageIdx, stride]);
 
+  useLayoutEffect(() => {
+    if (!leaving) return;
+    const from = leavingHost.current;
+    const to = incomingHost.current;
+    if (!from || !to || !content || leaving.destination !== content || turnMode === "none" || document.hidden) {
+      setLeaving(null);
+      return;
+    }
+    // 旧 PageStrip 已卸载。保留末屏的绝对位置，反向翻章则等待上章末屏定位。
+    const oldLayer = from.firstElementChild as HTMLElement;
+    oldLayer.style.transform = `translate3d(${-leaving.page * stride}px, 0, 0)`;
+    if (waitingForPosition || layoutPending) return;
+    const distance = Math.sign(content.idx - leaving.content.idx) * stride * colsPerView;
+    const at = (x: number) => ({ transform: `translate3d(${x}px, 0, 0)` });
+    const timing = { duration: SLIDE_TURN_MS, easing: "linear", fill: "both" } as const;
+    const outgoing = from.animate([at(0), at(-distance)], timing);
+    const incoming = to.animate([at(distance), at(0)], timing);
+    chapterAnimation.current = incoming;
+    incoming.onfinish = () => setLeaving(prev => prev === leaving ? null : prev);
+    return () => {
+      chapterAnimation.current = null;
+      incoming.onfinish = null;
+      incoming.cancel();
+      outgoing.cancel();
+    };
+  }, [leaving, content, turnMode, waitingForPosition, layoutPending, stride, colsPerView]);
+
   const turnPage = useCallback(
     (dir: number, durationMs?: number) => {
       if (contentLoading) return;
       if (!paged) return;
+      if (chapterAnimation.current) setLeaving(null);
       const next = pageIdxRef.current + dir * colsPerView;
       if (next < 0) {
         if (hasPrev) goRelative(-1, true);
@@ -1166,7 +1233,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const sc = scrollRef.current;
     if (!pager || !sc) return { fromPara: 0 };
     const edge = paged ? pager.getBoundingClientRect().left + pageIdx * stride - 2
-      : sc.getBoundingClientRect().top + 2;
+      : sc.getBoundingClientRect().top + lineInsets(scrollLines.current, sc.scrollTop, sc.clientHeight).top + 2;
     const before = (r: DOMRect) => paged ? r.left < edge : r.bottom <= edge;
     const range = document.createRange();
     const rows = articleRef.current?.children;
@@ -1215,7 +1282,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       return alignCuePage(target);
     }
     const view = sc.getBoundingClientRect();
-    const inView = r.top >= view.top - 2 && r.bottom <= view.bottom + 2;
+    const inset = lineInsets(scrollLines.current, sc.scrollTop, sc.clientHeight);
+    const inView = r.top >= view.top + inset.top && r.bottom <= view.bottom - inset.bottom;
     if (reveal && !inView) sc.scrollBy({ top: r.top - view.top - 12, behavior: "smooth" });
     return inView;
 
@@ -1879,11 +1947,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           if (!start || !t) return;
           const dx=t.clientX-start.x, dy=t.clientY-start.y;
           if (Math.abs(dx)>10 || Math.abs(dy)>10) touchMovedRef.current=true;
-          // 只让横向意图明确的拖动带走页面；纵向手势不动图层，松手会回弹。
-          // 方向一旦锁定不再被小幅度回摆改写；到章界时纸页保持静止，只累计推进距离。
           // 识别横拖后才接手，轻触或长按不会把尚未落位的合成动画冻住。
           if (!turnDragRef.current && paged && turnMode==="slide" && !start.selecting &&
               Math.abs(dx)>=TURN_DIRECTION_SLOP && Math.abs(dx)>Math.abs(dy)*0.8) {
+            if (chapterAnimation.current) setLeaving(null);
             const base=pageStrip.current?.beginDrag();
             if (typeof base==="number") {
               turnDragRef.current=new ReaderTurnDrag({startX:start.x,width:stride*colsPerView,initialOffset:base});
@@ -1987,7 +2054,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             ref={scrollRef}
             className={
               paged
-                ? "relative z-10 h-full overflow-hidden"
+                ? "relative z-10 h-full overflow-clip [overflow-anchor:none]"
                 : "scroll-area absolute inset-x-0 overflow-y-auto"
             }
             style={paged ? undefined : { top: pageMarginTop, bottom: pageMarginBottom }}
@@ -1999,9 +2066,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 : () => {
                     const el = scrollRef.current;
                     if (!el) return;
-                    const max = el.scrollHeight - el.clientHeight;
+                    const height = el.clientHeight, y = el.scrollTop;
+                    const max = el.scrollHeight - height;
+                    clipScrollLines(el, y, height);
                     if (!followingRef.current) checkAfterScroll();
-                    const pct = max > 0 ? el.scrollTop / max : 0;
+                    const pct = max > 0 ? y / max : 0;
 
                     // 隐藏工具栏时仅记录精确进度，呼出时再同步百分比。
                     if (barsVisible && Math.round(pct * 100) !== Math.round(scrollProgressRef.current * 100)) {
@@ -2019,7 +2088,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                   }
             }
           >
+            {(leaving && leaving.destination === content && turnMode !== "none" ? [null, leaving] : [null]).map(old => (
             <div
+              key={old ? old.content.idx : currentIdx}
+              ref={old ? leavingHost : incomingHost}
+              inert={!!old}
+              aria-hidden={old ? true : undefined}
               className={paged ? "absolute z-10 overflow-clip" : "contents"}
               style={
                 paged
@@ -2032,9 +2106,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                   : undefined
               }
             >
-            <div ref={stripRef} className={paged ? "absolute top-0 h-full w-full overflow-clip [contain:paint]" : "contents"}>
+            <div ref={old ? undefined : stripRef} className={!paged ? "contents" :
+              turnMode === "slide" || old ? "absolute top-0 h-full w-full overflow-visible" :
+              "absolute top-0 h-full w-full overflow-clip [contain:paint]"}>
             <article
-              ref={pagerRef as React.RefObject<HTMLElement>}
+              ref={old ? undefined : pagerRef}
               className={
                 paged
                   ? "absolute overflow-visible"
@@ -2062,7 +2138,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                     }
               }
             >
-          {!content || layoutPending ? (
+          {!content || (layoutPending && !old) ? (
             contentLoading ? null : contentError ? (
               <ChapterErrorPanel
                 chapterTitle={currentChapter?.title}
@@ -2086,14 +2162,17 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               </div>
             )
           ) : (
-            <div style={{ visibility: waitingForPosition ? "hidden" : "visible" }}>
+            <div style={{ visibility: waitingForPosition && !old ? "hidden" : "visible" }}>
               <header className="copyable mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
                 <h1 className="text-[1.55em] font-semibold leading-snug tracking-tight">
-                  {currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
+                  {old ? chapters[old.content.idx]?.title || old.content.title || `第 ${old.content.idx + 1} 章`
+                    : currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
               </header>
 
-              <ChapterText paragraphs={paragraphs} articleRef={articleRef} />
+              <div ref={old ? undefined : articleRef} className="reader-article copyable">
+                <ChapterText paragraphs={old?.paragraphs ?? paragraphs} />
+              </div>
 
               {!paged && (
                 <footer className="mt-12 border-t border-[var(--rd-line)] pt-7">
@@ -2127,6 +2206,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         </article>
             </div>
             </div>
+            ))}
           </main>
         </div>
       </div>
@@ -2249,14 +2329,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   );
 }
 
-const ChapterText = memo(function ChapterText({ paragraphs, articleRef }: {
-  paragraphs: string[];
-  articleRef: React.RefObject<HTMLDivElement | null>;
-}) {
-  return <div ref={articleRef} className="reader-article copyable">
-    {paragraphs.length ? paragraphs.map((p, i) => <p key={i} data-para={i}>{p}</p>)
-      : <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>}
-  </div>;
+const ChapterText = memo(function ChapterText({ paragraphs }: { paragraphs: string[] }) {
+  return paragraphs.length ? paragraphs.map((p, i) => <p key={i} data-para={i}>{p}</p>)
+    : <p className="text-[var(--rd-muted)]">本章没有可显示的正文内容。</p>;
 });
 
 function ChapterErrorPanel({
@@ -2641,7 +2716,8 @@ function ReaderDrawer({
 
 const TOC_ROW_HEIGHT = 52;
 
-function TocDrawer({
+// 关闭时保留退出动画，但翻页无需重新构建隐藏的目录和设置。
+const TocDrawer = memo(function TocDrawer({
   open,
   onClose,
   bookName,
@@ -2845,7 +2921,7 @@ function TocDrawer({
       </div>
     </ReaderDrawer>
   );
-}
+}, (prev, next) => !prev.open && !next.open);
 
 function BookEdge({ side, width }: { side: "left" | "right"; width: number }) {
   if (width <= 0) return null;
@@ -2886,7 +2962,7 @@ const marginControls = [
   ["pageMarginRight", "右边距", 0, 64, 2],
 ] as const;
 
-function ReaderSettingsSheet({
+const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
   open,
   onClose,
   settings,
@@ -3375,4 +3451,4 @@ function ReaderSettingsSheet({
     />
     </>
   );
-}
+}, (prev, next) => !prev.open && !next.open);

@@ -75,7 +75,7 @@ test("播放态频谱画布提升为独立合成层，设置页模拟预览不�
   assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
   assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
 });
-test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热相邻页", () => {
+test("滑动翻页：线性剩余补间、接缝光影与稳定的正文图层", () => {
   const strip = read("src/lib/pageStrip.ts");
   const reader = read("src/pages/Reader.tsx");
 
@@ -87,7 +87,6 @@ test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热�
   assert.match(strip, /from = previous - this\.dragOffset;/);
   assert.match(strip, /const duration = settleMs\(0, Math\.min\(1, distance \/ this\.step\), Math\.max\(0, durationMs\)\);[\s\S]*?easing: "linear"/);
   assert.doesNotMatch(strip, /interrupted \? 155|Math\.max\(110, Math\.round\(220|cubic-bezier\(\.22,1,\.36,1\)", fill: "both" \},\s*\);\s*this\.animation = animation;\s*this\.animTo = 0/);
-  assert.equal((strip.match(/this\.syncWarm\(\);/g) ?? []).length, 9);
 
   // 接缝光影：两个 pointer-events:none 的绝对定位层跟随图层，只压在新页露出侧；
   // 强度用 sin(pi*p)，0/1 严格归零；rAF 只更新两个光影节点，不触发 React state。
@@ -103,16 +102,9 @@ test("滑动翻页对标什锦铺：线性剩余补间、接缝光影与预热�
   assert.match(strip, /private startShadowLoop\(\) \{[\s\S]*?this\.paintShadow\(this\.currentOffset\(\)\);[\s\S]*?requestAnimationFrame\(tick\);/);
   assert.match(strip, /destroy\(\) \{[\s\S]*?this\.shadows\?\.forward\.remove\(\);[\s\S]*?this\.shadows\?\.backward\.remove\(\);/);
 
-  // 预热：静止时宿主成为近不透明合成组并放开 overflow，让相邻页进入同一层的栅格缓存；
-  // 不能在 touchstart 切回裁剪，否则 tile 失效会重新引入掉帧。
-  assert.match(strip, /host\.style\.opacity = "0\.999";/);
-  assert.match(strip, /host\.style\.overflow = "visible";/);
-  assert.match(strip, /host\.style\.overflow = "";\s*host\.style\.opacity = "";/);
-  assert.match(strip, /private syncWarm\(\) \{[\s\S]*?if \(document\.hidden \|\| !this\.padding\) \{[\s\S]*?this\.restoreHost\(\);/);
-  assert.doesNotMatch(strip, /syncWarm\(true\)|overflow = active/);
-
-  // 离开阅读页 / 切换翻页模式 / 页面隐藏时必须撤销预热宿主样式。
-  assert.match(strip, /destroy\(\) \{[\s\S]*?this\.restoreHost\(\);/);
+  // 仅视口裁剪正文，固定的三屏裁剪层会截掉后续页面。
+  assert.match(reader, /turnMode === "slide" \|\| old \? "absolute top-0 h-full w-full overflow-visible"/);
+  assert.doesNotMatch(strip, /host\.style\.(opacity|overflow) =/);
 
   // 阅读页手势接线：slide 走方向锁状态机，松手由 commit/cancel/boundary 决定；
   // curl / scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
@@ -138,7 +130,7 @@ test("单页和双页接缝预先定位，拖动与动画接手不再同步读�
     addEventListener() {}, removeEventListener() {},
     createElement: () => ({
       style: {}, dataset: {}, setAttribute() {}, remove() {},
-      animate: (_, options) => ({ ...options, cancel() {}, effect: { getComputedTiming: () => ({progress: 0.5}) } }),
+      animate: (frames, options) => ({ frames, ...options, cancel() {}, effect: { getComputedTiming: () => ({progress: 0.5}) } }),
     }),
   };
   t.after(() => { delete globalThis.window; delete globalThis.document; });
@@ -149,11 +141,12 @@ test("单页和双页接缝预先定位，拖动与动画接手不再同步读�
     const layer = Object.assign(document.createElement(), {
       ownerDocument: document, parentElement: host, appendChild: el => shadows.push(el),
     });
-    const strip = new PageStrip(layer, document.createElement(), step, "slide", 0, {pageWidth: 360, gap: 40, cols});
+    const article = document.createElement();
+    const strip = new PageStrip(layer, article, step, "slide", 0, {pageWidth: 360, gap: 40, cols});
     const [forward, backward] = shadows;
     assert.equal(forward.style.width, "15px");
-    assert.equal(parseFloat(forward.style.left), 2 * step);
-    assert.equal(parseFloat(backward.style.left), step - 40 - 15);
+    assert.equal(parseFloat(forward.style.left), step);
+    assert.equal(parseFloat(backward.style.left), -40 - 15);
     assert.equal(strip.beginDrag(), 0);
     strip.dragTo(-step / 2, 1);
     assert.equal(forward.style.opacity, "1");
@@ -163,14 +156,27 @@ test("单页和双页接缝预先定位，拖动与动画接手不再同步读�
     strip.moveTo(step);
     assert.equal(strip.animation, animation, "React 同步页码不能重启动画");
     assert.equal(strip.beginDrag(), step / 4);
-    assert.equal(forward.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
-    strip.dragTo(-10, 1);
     assert.equal(forward.style.transform, "");
+    assert.equal(layer.style.transform, "translate3d(" + (-step * 0.75) + "px, 0, 0)");
+    strip.dragTo(-10, 1);
+    assert.equal(forward.style.transform, "translate3d(" + step + "px, 0, 0)");
     strip.cancelDrag();
     strip.animation.onfinish();
-    assert.equal(layer.style.transform, "");
+    assert.equal(layer.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
     assert.equal(forward.style.opacity, "0");
+    for (const page of [2, 3, 4, 5, 4, 3, 2, 1, 0]) {
+      const before = layer.style.transform;
+      strip.moveTo(page * step);
+      const { frames } = strip.animation;
+      assert.equal(frames[0].transform, before);
+      const final = frames[1].transform;
+      assert.equal(layer.style.transform, final);
+      strip.animation.onfinish();
+      assert.equal(layer.style.transform, final, "落位后不能把变换从合成层移回正文");
+      assert.equal(article.style.transform, undefined);
+    }
     strip.destroy();
+    assert.equal(layer.style.transform, "");
   }
 });
 
