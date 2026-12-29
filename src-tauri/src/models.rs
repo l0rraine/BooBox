@@ -717,6 +717,9 @@ pub struct AppSettings {
     pub webdav_user: String,
     #[serde(default)]
     pub webdav_pass: String,
+    /// 兼容垫片（legado-compat）更新地址：转换服务站点根地址或完整 `/runtime` 地址；留空只用内置/已缓存垫片
+    #[serde(default)]
+    pub runtime_shim_base: String,
 }
 
 fn default_guard_mode() -> String {
@@ -830,6 +833,7 @@ impl Default for AppSettings {
             webdav_url: String::new(),
             webdav_user: String::new(),
             webdav_pass: String::new(),
+            runtime_shim_base: String::new(),
         }
     }
 }

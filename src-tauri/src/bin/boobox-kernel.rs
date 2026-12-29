@@ -4,6 +4,13 @@
 use std::io::{Read, Write};
 
 fn main() {
+    // 可选：从目录加载已下载缓存的兼容垫片（与客户端 runtime/ 目录结构一致），默认使用内置垫片
+    if let Ok(dir) = std::env::var("BOOBOX_RUNTIME_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            boobox_lib::kernel::init_runtime_shim(std::path::Path::new(dir));
+        }
+    }
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
         eprintln!("读取 stdin 失败: {e}");

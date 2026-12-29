@@ -17,12 +17,17 @@ use crate::rules::engine::{self, EngineContext};
 use crate::rules::front_guard::GuardState;
 use crate::rules::primitives::{check_runtime, RuntimeSpec, ABI_VERSION, SUPPORTED_PRIMITIVES};
 use crate::rules::scheduler::HostScheduler;
-use crate::rules::script::COMPAT_VERSION;
+use crate::rules::shim;
 use reqwest::cookie::Jar;
 use serde::Deserialize;
 use std::sync::Arc;
 
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 从目录加载已校验的兼容垫片缓存（boobox-kernel CLI 用；未调用时默认内置垫片）。
+pub fn init_runtime_shim(dir: &std::path::Path) {
+    crate::rules::shim::init_from_dir(dir);
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +56,7 @@ fn error_json(code: &str, message: &str) -> String {
         "error": message,
         "kernel": KERNEL_VERSION,
         "abi": ABI_VERSION,
-        "compat": COMPAT_VERSION,
+        "compat": shim::active_version(),
     })
     .to_string()
 }
@@ -79,7 +84,7 @@ pub async fn handle_request(input: &str) -> String {
             "ok": true,
             "kernel": KERNEL_VERSION,
             "abi": ABI_VERSION,
-            "compat": COMPAT_VERSION,
+            "compat": shim::active_version(),
             "primitives": SUPPORTED_PRIMITIVES,
         })
         .to_string(),
@@ -104,8 +109,8 @@ fn runtime_check(req: &KernelRequest) -> String {
         Err(e) => return error_json("BAD_RULE", &e),
     };
     let spec = source.runtime.clone().unwrap_or_else(RuntimeSpec::default);
-    let compat = req.compat.as_deref().unwrap_or(COMPAT_VERSION);
-    match check_runtime(&spec, compat) {
+    let compat = req.compat.clone().unwrap_or_else(shim::active_version);
+    match check_runtime(&spec, &compat) {
         Ok(()) => serde_json::json!({
             "ok": true,
             "kernel": KERNEL_VERSION,
@@ -128,9 +133,9 @@ async fn verify(req: KernelRequest) -> String {
         Ok(s) => s,
         Err(e) => return error_json("BAD_RULE", &e),
     };
-    let compat = req.compat.as_deref().unwrap_or(COMPAT_VERSION);
+    let compat = req.compat.clone().unwrap_or_else(shim::active_version);
     if let Some(spec) = source.runtime.as_ref() {
-        if let Err(e) = check_runtime(spec, compat) {
+        if let Err(e) = check_runtime(spec, &compat) {
             let msg = e.to_string();
             return error_json(runtime_error_code(&msg), &msg);
         }
@@ -178,7 +183,7 @@ mod tests {
             serde_json::from_str(&handle_request("{\"op\":\"version\"}").await).unwrap();
         assert_eq!(out["ok"], true);
         assert_eq!(out["abi"], "1.0");
-        assert_eq!(out["compat"], COMPAT_VERSION);
+        assert_eq!(out["compat"], shim::active_version());
         assert_eq!(out["primitives"].as_array().unwrap().len(), 8);
     }
 

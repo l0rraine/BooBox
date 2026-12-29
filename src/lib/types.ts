@@ -518,6 +518,17 @@ export interface AppSettings {
   webdavUrl: string;
   webdavUser: string;
   webdavPass: string;
+  /** 兼容垫片更新地址（转换服务站点根地址或完整 /runtime 地址） */
+  runtimeShimBase?: string;
+}
+
+export interface RuntimeShimStatus {
+  version: string;
+  origin: "embedded" | "cached" | string;
+  sha256: string;
+  minAbi: string;
+  abi: string;
+  lastError?: string | null;
 }
 
 /** 整本批量缓存任务 */

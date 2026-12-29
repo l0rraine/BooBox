@@ -4401,6 +4401,35 @@ fn read_text_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&clean).map_err(|e| format!("读取文件失败: {}", e))
 }
 
+/// 当前生效的兼容垫片信息（版本、来源、sha256、最近一次加载/更新错误）
+#[tauri::command]
+fn runtime_shim_status() -> crate::rules::shim::ShimStatus {
+    crate::rules::shim::status()
+}
+
+/// 拉取并热切换兼容垫片；不传 base_url 时使用设置中的更新地址
+#[tauri::command]
+async fn refresh_runtime_shim(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    base_url: Option<String>,
+) -> Result<crate::rules::shim::ShimStatus, String> {
+    use tauri::Manager;
+    let base = match base_url {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => state.settings().runtime_shim_base,
+    };
+    let base = base.trim().to_string();
+    if base.is_empty() {
+        return Err("RUNTIME_BAD_BASE:请先填写兼容垫片更新地址".into());
+    }
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("RUNTIME_CACHE_FAILED:{e}"))?;
+    crate::rules::shim::refresh_and_activate(&base, &crate::rules::shim::cache_dir(&data_dir)).await
+}
+
 /// 从网址拉取书源 JSON（远程书源列表），返回原始文本交给导入流程清洗解析
 #[tauri::command]
 async fn fetch_source_text(url: String) -> Result<String, String> {
@@ -4773,6 +4802,7 @@ pub fn run() {
             let _ = db.recover_cache_jobs();
             let site_guard = Arc::new(siteguard::GuardRuntime::new());
             siteguard::install_bridge(app.handle().clone(), site_guard.clone());
+            let shim_base = settings.runtime_shim_base.trim().to_string();
             app.manage(AppState {
                 db,
                 client,
@@ -4788,6 +4818,17 @@ pub fn run() {
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
             app.manage(tts::wetts::State::default());
+            // 兼容垫片：先加载已校验的下载缓存（失败回落内置），配置了更新地址时后台刷新
+            let shim_dir = crate::rules::shim::cache_dir(&data_dir);
+            crate::rules::shim::init_from_dir(&shim_dir);
+            if !shim_base.is_empty() {
+                let dir = shim_dir.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::rules::shim::refresh_and_activate(&shim_base, &dir).await {
+                        eprintln!("兼容垫片后台更新失败：{err}");
+                    }
+                });
+            }
             Ok(())
         })
         .plugin(
@@ -4808,6 +4849,8 @@ pub fn run() {
             import_legado_source,
             import_legado_backup,
             rename_source,
+            runtime_shim_status,
+            refresh_runtime_shim,
             fetch_source_text,
             delete_source,
             set_source_enabled,

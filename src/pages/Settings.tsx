@@ -54,7 +54,7 @@ import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo } from "@/lib/systemTts";
 import { buildSpeakItems, createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams } from "@/lib/types";
+import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type RuntimeShimStatus, type TtsModelParams } from "@/lib/types";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -878,10 +878,36 @@ function StorageSection() {
   const refreshOverview = useAppStore((s) => s.refreshOverview);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<null | "text" | "covers" | "all">(null);
+  const [shim, setShim] = useState<RuntimeShimStatus | null>(null);
+  const [shimBase, setShimBase] = useState(settings.runtimeShimBase ?? "");
+  const [shimBusy, setShimBusy] = useState(false);
 
   useEffect(() => {
     void refreshOverview();
   }, [refreshOverview]);
+
+  useEffect(() => {
+    let alive = true;
+    void api.runtimeShimStatus().then((s) => { if (alive) setShim(s); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const refreshShim = async () => {
+    const base = shimBase.trim();
+    if (!base) { toast.error("请先填写兼容垫片更新地址"); return; }
+    setShimBusy(true);
+    try {
+      if (base !== (settings.runtimeShimBase ?? "")) await persistSettings({ runtimeShimBase: base });
+      const next = await api.refreshRuntimeShim(base);
+      setShim(next);
+      toast.success("兼容垫片已更新", `legado-compat@${next.version} · ${next.origin === "cached" ? "已缓存" : "内置"}`);
+    } catch (e) {
+      toast.error("兼容垫片更新失败", cleanError(e));
+      void api.runtimeShimStatus().then(setShim).catch(() => {});
+    } finally {
+      setShimBusy(false);
+    }
+  };
 
   const run = async (kind: "text" | "covers" | "all") => {
     setBusy(kind);
@@ -942,6 +968,42 @@ function StorageSection() {
           仅 Wi-Fi 自动预取
           <Switch checked={settings.prefetchWifiOnly ?? true} onCheckedChange={prefetchWifiOnly=>save({prefetchWifiOnly})}/>
         </div>}
+      </section>
+
+      {/* 兼容垫片 */}
+      <section className="paper-card mb-5 px-5 py-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-sm font-medium text-[var(--ux-ink)]">兼容垫片</h3>
+          <span className="text-xs text-[var(--ux-ink-2)]">
+            {shim ? `legado-compat@${shim.version} · ${shim.origin === "cached" ? "已缓存" : "内置"}` : "读取中…"}
+          </span>
+        </div>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          Legado 脚本兼容层（java.* / Packages.* 等由它提供）。填写转换服务站点地址后可在线更新，无需重装 APP；离线或校验失败时使用内置版本。
+        </p>
+        {shim?.lastError && (
+          <p className="mt-1 text-[11px] text-[var(--ux-ink-3)]">最近一次加载/更新问题：{shim.lastError}</p>
+        )}
+        <div className="mt-3 flex items-center gap-2">
+          <input
+            value={shimBase}
+            onChange={(e) => setShimBase(e.target.value)}
+            placeholder="https://你的转换服务域名"
+            className="h-10 min-w-0 flex-1 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none placeholder:text-[var(--ux-ink-3)] focus:border-[var(--ux-accent)]"
+          />
+          <button
+            type="button"
+            disabled={shimBusy}
+            onClick={() => void refreshShim()}
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full bg-[var(--ux-accent)] px-4 text-xs font-medium text-[var(--ux-on-accent)] disabled:opacity-60"
+          >
+            {shimBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+            {shimBusy ? "更新中" : "保存并更新"}
+          </button>
+        </div>
+        {shim?.sha256 && (
+          <p className="mt-2 truncate text-[11px] text-[var(--ux-ink-3)]">sha256 {shim.sha256.slice(0, 16)}… · ABI {shim.abi}</p>
+        )}
       </section>
 
       {/* 请求策略 */}

@@ -94,7 +94,7 @@ pub fn check_runtime(spec: &RuntimeSpec, available_compat: &str) -> Result<(), R
     Ok(())
 }
 
-fn parse_version(raw: &str) -> Option<[u32; 3]> {
+pub fn parse_version(raw: &str) -> Option<[u32; 3]> {
     let s = raw.trim().strip_prefix("legado-compat@").unwrap_or(raw.trim());
     let mut parts = s.split('.');
     let mut out = [0u32; 3];
@@ -111,7 +111,7 @@ fn parse_version(raw: &str) -> Option<[u32; 3]> {
     Some(out)
 }
 
-fn abi_compatible(required: &str, current: &str) -> bool {
+pub fn abi_compatible(required: &str, current: &str) -> bool {
     match (parse_version(required), parse_version(current)) {
         (Some(req), Some(cur)) => req[0] == cur[0] && req[1] <= cur[1],
         _ => false,

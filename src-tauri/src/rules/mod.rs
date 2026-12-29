@@ -12,5 +12,6 @@ pub mod script;
 mod script_get;
 mod template;
 pub mod scheduler;
+pub mod shim;
 pub mod siteguard;
 pub mod verify;

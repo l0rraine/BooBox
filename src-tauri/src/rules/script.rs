@@ -19,9 +19,8 @@ const MAX_LIBRARY: usize = 512 * 1024;
 const MAX_STORE_KEY: usize = 256;
 const MAX_STORE_VALUE: usize = 64 * 1024;
 const MAX_STORE_ENTRIES: usize = 512;
-/// 内置兼容垫片版本，与 `runtime/legado-compat.js` 文件头及 converter 的 runtime/manifest.json 一致。
-pub const COMPAT_VERSION: &str = "1.0.0";
-const COMPAT_SHIM: &str = include_str!("runtime/legado-compat.js");
+/// 内置兼容垫片版本（= `shim::BUILTIN_VERSION`）；运行时实际生效版本见 `shim::active_version`。
+pub const COMPAT_VERSION: &str = super::shim::BUILTIN_VERSION;
 
 pub(super) struct Session<'a> {
     plan: Option<&'a ScriptPlan>,
@@ -282,8 +281,10 @@ impl<'a> Session<'a> {
             remaining: std::cell::Cell::new(16 * 1024 * 1024),
         };
         // 规则声明的 runtime 依赖不满足时明确拒绝，不静默降级。
+        // 兼容垫片取当前生效版本（下载缓存或内置），种子脚本也随之切换。
+        let shim = crate::rules::shim::active();
         if let Some(spec) = source.runtime.as_ref() {
-            check_runtime(spec, COMPAT_VERSION).map_err(|e| e.to_string())?;
+            check_runtime(spec, &shim.version).map_err(|e| e.to_string())?;
         }
         let Some(plan) = source.scripts.as_ref().filter(|_| active) else {
             return Ok(session);
@@ -532,7 +533,7 @@ impl<'a> Session<'a> {
                 g.set("__bb", bb)?;
 
                 // ---------- 装载顺序：兼容垫片 → 单源补丁 → jsLib → 字段脚本（按需 __bbRun） ----------
-                eval_legacy(&ctx, COMPAT_SHIM.as_bytes(), Some(&eval_error))?;
+                eval_legacy(&ctx, shim.code.as_bytes(), Some(&eval_error))?;
                 if let Some(spec) = source.runtime.as_ref() {
                     for patch in &spec.patches {
                         eval_legacy(&ctx, patch.code.as_bytes(), Some(&eval_error))?;
