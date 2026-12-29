@@ -344,8 +344,16 @@
 
   var source = {
     getKey: function () { return asText(global.sourceUrl); },
-    getVariable: function (key) { return storeGet('source', key); },
-    setVariable: function (key, value) { return storeSet('source', key, value); },
+    // 兼容两种用法：Legado 原版单字符串变量 source.getVariable()/setVariable(value)，
+    // 以及部分书源使用的键值形式 getVariable(key)/setVariable(key, value)。
+    getVariable: function (key) {
+      if (key === undefined || key === null || key === '') return storeGet('source', '');
+      return storeGet('source', key);
+    },
+    setVariable: function (key, value) {
+      if (arguments.length <= 1) return storeSet('source', '', toStr(key));
+      return storeSet('source', key, value);
+    },
     getLoginInfo: function (key) {
       var raw = storeGet('loginInfo', '');
       if (key === undefined || key === null || key === '') return raw;

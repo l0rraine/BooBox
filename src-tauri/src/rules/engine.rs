@@ -760,6 +760,56 @@ pub async fn request_html_with_priority(
     request_page(ctx, source, method, url, body, priority, interactive).await
 }
 
+/// 请求头：静态 `header` 与动态 `header` 脚本合并。Legado 书源可用 `header: @js: ...`
+/// 在每次请求前计算请求头（如按时间戳签名、附带登录 Token），脚本返回 JSON 对象。
+async fn request_headers(
+    ctx: &EngineContext<'_>,
+    source: &BookSource,
+    url: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut headers = source.header.clone();
+    let has_script = source
+        .scripts
+        .as_ref()
+        .is_some_and(|plan| plan.fields.contains_key("header"));
+    if !has_script {
+        return Ok(headers);
+    }
+    let page = FetchedPage {
+        final_url: url.to_string(),
+        text: String::new(),
+        status: 0,
+        attempts: 0,
+        ms: 0,
+        headers: Default::default(),
+    };
+    let (_, raw) = script::parse(ctx.scheduler, source, "header", page, "", |_, _, js| {
+        js.field("header", String::new())
+    })
+    .await?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(headers);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "header JS 输出不是 JSON 对象".to_string())?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "header JS 输出不是 JSON 对象".to_string())?;
+    for (k, v) in obj {
+        let text = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => continue,
+            other => other.to_string(),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        headers.insert(k.clone(), text);
+    }
+    Ok(headers)
+}
+
 async fn request_page(
     ctx: &EngineContext<'_>,
     source: &BookSource,
@@ -772,6 +822,7 @@ async fn request_page(
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 300000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
+    let source_headers = request_headers(ctx, source, url).await?;
     let host = bucket_host(url);
     let mut last_err = String::new();
     let started = Instant::now();
@@ -801,15 +852,20 @@ async fn request_page(
         } else {
             ctx.client.get(url)
         };
+        let ua = source_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| source_ua(source));
         builder = builder
             .timeout(Duration::from_millis(timeout_ms))
-            .header("User-Agent", source_ua(source))
+            .header("User-Agent", ua)
             .header(
                 "Accept",
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             )
             .header("Accept-Language", "zh-CN,zh;q=0.9");
-        for (k, v) in &source.header {
+        for (k, v) in &source_headers {
             if k.eq_ignore_ascii_case("user-agent")
                 || k.eq_ignore_ascii_case("cookie")
                 || (is_post && k.eq_ignore_ascii_case("content-type"))
@@ -863,7 +919,7 @@ async fn request_page(
                     // 非浏览器 TLS/HTTP2 指纹会被 Bot 防护拦截（如 69shuba 即使带合法 cf_clearance 仍返回 403），
                     // 统一改走 WebView 浏览器数据通道：复用浏览器 Cookie、真实指纹，并处理站点 Turnstile 门禁页。
                     let nav_url = guard_nav_url(url, method, body);
-                    match siteguard::browser_fetch(url, method, &source.header, body, timeout_ms).await {
+                    match siteguard::browser_fetch(url, method, &source_headers, body, timeout_ms).await {
                         Ok(b) => {
                             let mut bheaders = reqwest::header::HeaderMap::new();
                             if !b.server.is_empty() {
@@ -2067,6 +2123,37 @@ impl Drop for VerificationWait {
     }
 }
 
+/// 正文有效内容判断：聚合源匿名配额耗尽或未登录时，正文常返回「今日次数已用完」「请登录后阅读」
+/// 这类很短的提示而不是章节正文。识别这类提示并判为正文失败，避免把错误提示当正文通过验证。
+fn content_blocked_hint(paragraphs: &[String]) -> Option<String> {
+    let text: String = paragraphs
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let len = compact.chars().count();
+    if len == 0 || len > 200 {
+        return None;
+    }
+    let lower = compact.to_lowercase();
+    const DIRECT: &[&str] = &[
+        "请登录", "请先登录", "未登录", "登录后", "登录即可", "开通会员", "会员专享", "vip专享",
+        "访问频繁", "请求过于频繁", "请稍后重试", "稍后再试", "稍后重试", "missing_token",
+        "无权访问", "权限不足", "token无效", "token失效", "章节不存在", "获取失败", "加载失败",
+        "资源失效", "已下架", "内容不存在",
+    ];
+    let subject = ["次数", "上限", "限额", "额度", "配额", "limit", "quota"];
+    let exhausted = ["用完", "耗尽", "已达", "达到", "超过", "超出", "不足", "受限", "限制", "exceeded", "exhausted", "reached", "rate"];
+    let blocked = DIRECT.iter().any(|k| lower.contains(k))
+        || (subject.iter().any(|k| lower.contains(k)) && exhausted.iter().any(|k| lower.contains(k)));
+    if !blocked {
+        return None;
+    }
+    Some(compact.chars().take(80).collect())
+}
+
 fn report_stage(stage: &str) {
     let _ = TEST_PROGRESS.try_with(|channel| channel.send(TestProgress::Stage { stage: stage.to_owned() }));
 }
@@ -2293,12 +2380,22 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 details.push("已使用原生 FrontGuard 适配（浏览器证明 / 签名 / 滑块验证码）".into());
             }
             chapter_sample = Some(preview);
+            let blocked = content_blocked_hint(&c.paragraphs);
+            if let Some(hint) = &blocked {
+                details.push(format!("正文疑似限额/错误提示：{}", hint));
+            }
             record_step(&mut steps, TestStep {
                 key: "content".into(),
                 label: "正文".into(),
-                ok: c.paragraphs.iter().any(|p| !p.trim().is_empty()),
+                ok: blocked.is_none() && c.paragraphs.iter().any(|p| !p.trim().is_empty()),
                 ms: t.elapsed().as_millis() as u64,
-                message: if c.paragraphs.iter().all(|p| p.trim().is_empty()) { "正文为空".into() } else { format!("正文解析成功，共 {} 字", char_count) },
+                message: if let Some(hint) = &blocked {
+                    format!("正文是限额/错误提示而非章节内容：{}", hint)
+                } else if c.paragraphs.iter().all(|p| p.trim().is_empty()) {
+                    "正文为空".into()
+                } else {
+                    format!("正文解析成功，共 {} 字", char_count)
+                },
                 details,
             });
         }
@@ -2422,6 +2519,46 @@ mod tests {
             ms: 0,
             headers: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_header_script_merges_into_request_headers() {
+        let raw = serde_json::json!({
+            "bookSourceName": "header-sample",
+            "bookSourceUrl": "https://example.org",
+            "header": "<js>JSON.stringify({'X-Token': 't-' + baseUrl.length, 'X-Static-Override': 'dyn', 'Empty': ''})</js>",
+            "searchUrl": "/s"
+        });
+        let (mut source, _) = crate::rules::legado::convert_legado(&raw).unwrap();
+        source.header.insert("X-Static".into(), "s".into());
+        source.header.insert("X-Static-Override".into(), "static".into());
+        let jar = Arc::new(Jar::default());
+        let client = make_http_client(jar.clone()).unwrap();
+        let guard = GuardState::new(jar);
+        let settings = AppSettings::default();
+        let scheduler = HostScheduler::new(None);
+        let ctx = EngineContext {
+            client: &client,
+            guard: &guard,
+            settings: &settings,
+            scheduler: &scheduler,
+        };
+        let headers = request_headers(&ctx, &source, "https://example.org/search").await.unwrap();
+        assert_eq!(headers.get("X-Static").map(String::as_str), Some("s"));
+        assert_eq!(headers.get("X-Token").map(String::as_str), Some("t-26"));
+        assert_eq!(headers.get("X-Static-Override").map(String::as_str), Some("dyn"));
+        assert!(!headers.contains_key("Empty"));
+    }
+
+    #[test]
+    fn detects_content_quota_and_error_hints() {
+        assert!(content_blocked_hint(&["今日免费阅读次数已用完，请明天再来".into()]).is_some());
+        assert!(content_blocked_hint(&["请登录后阅读".into()]).is_some());
+        assert!(content_blocked_hint(&["HTTP 401 missing_token".into()]).is_some());
+        assert!(content_blocked_hint(&["本章剩余额度不足，开通会员可继续阅读".into()]).is_some());
+        assert!(content_blocked_hint(&["他望着远方的山，陷入了沉思。".into()]).is_none());
+        assert!(content_blocked_hint(&["他的力量没有上限".into()]).is_none());
+        assert!(content_blocked_hint(&["少年站在山巅。".repeat(40)]).is_none());
     }
 
     #[tokio::test]

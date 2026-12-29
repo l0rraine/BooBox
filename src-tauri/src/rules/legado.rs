@@ -891,6 +891,10 @@ fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPl
     if let Some(step) = split_script(&req_str(source, "searchUrl")) {
         plan.fields.insert("searchUrl".into(), step);
     }
+    // 动态请求头：每次请求前由内核执行脚本并合并返回的 JSON 对象
+    if let Some(step) = split_script(&req_str(source, "header")) {
+        plan.fields.insert("header".into(), step);
+    }
     for (section, keys) in [
         (
             "ruleSearch",

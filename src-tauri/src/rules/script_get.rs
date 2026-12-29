@@ -229,17 +229,10 @@ pub(super) async fn request(
     let status = response.status().as_u16();
     let latency_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
-        let retry_after_ms = response
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|s| s.min(3600) * 1000);
-        permit.finish(RequestOutcome::HttpError {
-            status,
-            retry_after_ms,
-            latency_ms,
-        });
+        // 脚本补充请求（如书源探测可选接口 /get_avatar）失败不记入站点风控冷却：
+        // 调度器按可注册域名聚合，单条补充请求的 4xx/5xx 不应冷却主请求路径。
+        // 这里直接释放许可，仅保留基础请求间隔。
+        drop(permit);
         return Err(format!("脚本请求 HTTP {status}"));
     }
     let mut bytes = Vec::new();
