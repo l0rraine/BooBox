@@ -22,7 +22,7 @@ type Props = {
   themeClass?: string;
 };
 
-const rowHeight=50;
+const rowHeight=52;
 const active="text-[var(--ux-accent)]";
 const muted="text-[var(--ux-ink-3)]";
 const pill="inline-flex items-center justify-center gap-1 rounded-full px-3 py-2 text-xs font-medium disabled:opacity-40";
@@ -145,7 +145,8 @@ export function SourcePreviewSheet({book,item,bookmarks,onConfirmed,backLabel,on
   return createPortal(<div role="presentation" className={cn("fixed inset-0 z-[76] flex items-end justify-center bg-black/40 md:items-center",themeClass&&`${themeClass} reader-speech`)} onClick={e=>{if(e.target===e.currentTarget)back();}}>
     <motion.section initial={{opacity:0,y:26}} animate={{opacity:1,y:0}} transition={{duration:0.18}} role="dialog" aria-modal="true" aria-label="换源预览"
       className="flex h-[90dvh] max-h-[850px] w-full max-w-[600px] flex-col overflow-hidden rounded-t-[28px] border border-[var(--ux-line)] bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-2xl md:rounded-[26px]">
-      <header className="shrink-0 border-b border-[var(--ux-line)] px-5 pb-3 pt-4">
+      <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-[var(--ux-line-2)] md:hidden" />
+      <header className="shrink-0 border-b border-[var(--ux-line)] px-5 pb-3 pt-3 md:pt-4">
         <div className="flex items-center justify-between text-xs">
           <button className={cn(active,"flex min-h-8 items-center gap-1 font-semibold")} disabled={saving} onClick={back}><ArrowLeft className="size-4"/>{trial===null?backLabel:"返回目录"}</button>
         </div>

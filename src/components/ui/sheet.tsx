@@ -1,9 +1,12 @@
-import { useEffect } from "react";
+import { useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { registerBackInterceptor } from "@/lib/backNavigation";
+
+// 嵌套 Sheet 时，Escape 只关闭最顶层打开的弹层。
+const openSheetIds: string[] = [];
 
 /**
  * 统一弹层：移动端从底部升起（圆角顶部），桌面端居中卡片。
@@ -25,14 +28,33 @@ export function Sheet({
   footer?: React.ReactNode;
   className?: string;
 }) {
+  const sheetId = useId();
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   // 非全屏底部弹层统一消费一次返回：只关闭弹层，不退到上一级页面。
   useEffect(() => {
     if (!open) return;
-    return registerBackInterceptor(() => {
-      onClose();
+    openSheetIds.push(sheetId);
+    const removeBack = registerBackInterceptor(() => {
+      onCloseRef.current();
       return true;
     });
-  }, [open, onClose]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (openSheetIds[openSheetIds.length - 1] !== sheetId) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      removeBack();
+      window.removeEventListener("keydown", onKeyDown);
+      const index = openSheetIds.lastIndexOf(sheetId);
+      if (index >= 0) openSheetIds.splice(index, 1);
+    };
+  }, [open, sheetId]);
 
   return createPortal(
     <AnimatePresence>
@@ -52,6 +74,7 @@ export function Sheet({
           <motion.div
             role="dialog"
             aria-modal="true"
+            aria-labelledby={title ? titleId : undefined}
             initial={{ y: 40, opacity: 0, scale: 0.98 }}
             animate={{ y: 0, opacity: 1, scale: 1 }}
             exit={{ y: 30, opacity: 0, scale: 0.98 }}
@@ -66,7 +89,10 @@ export function Sheet({
               <div className="flex shrink-0 items-start gap-3 px-5 pb-2 pt-3 md:px-6 md:pt-5">
                 <div className="min-w-0 flex-1">
                   {title && (
-                    <h3 className="text-[17px] font-semibold tracking-tight text-[var(--ux-ink)]">
+                    <h3
+                      id={titleId}
+                      className="text-[17px] font-semibold tracking-tight text-[var(--ux-ink)]"
+                    >
                       {title}
                     </h3>
                   )}

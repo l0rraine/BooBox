@@ -123,9 +123,13 @@ function ToastCard({ toast: t, dismiss }: { toast: ToastItem; dismiss: (id: numb
 export function ToastViewport() {
   const { toasts, dismiss } = useToastStore();
   const { pathname } = useLocation();
-  // 搜索预览页第一行是「返回搜索」和书架操作按钮；提示从这一行下方出现，
-  // 否则成功提示会整行盖住返回入口（窄屏下尤其明显），看起来像这一行消失了。
-  const clearBackBar = pathname === "/preview";
+  // 搜索预览、书籍详情、书源详情和设置子页顶部都有返回栏；提示从返回栏下方出现，
+  // 避免成功/错误提示整行盖住返回入口（窄屏下尤其明显）。
+  const clearBackBar =
+    pathname === "/preview" ||
+    pathname.startsWith("/book/") ||
+    /^\/sources\/.+/.test(pathname) ||
+    pathname.startsWith("/settings/");
   return (
     <div className={cn(
       "pointer-events-none fixed inset-x-0 z-[10000] flex flex-col items-center gap-2 px-4 md:inset-x-auto md:right-6 md:items-end",

@@ -49,6 +49,11 @@ export function createSearchSession(prefix = "search") {
   }
 
   function editSearch(keyword: string) {
+    const { lastQuery } = useSession.getState();
+    if (lastQuery && keyword.trim() === lastQuery) {
+      setDraftKeyword(keyword);
+      return;
+    }
     ++generation;
     cancelActiveRequest();
     if (prefix === "search") searchScroll.top = 0;
@@ -177,7 +182,6 @@ export function createSearchSession(prefix = "search") {
 export const searchScroll = { top: 0 };
 const mainSearch = createSearchSession("search");
 export const useSearchSession = mainSearch.useSession;
-export const setDraftSearchKeyword = mainSearch.setDraftKeyword;
 export const editSearch = mainSearch.editSearch;
 export const searchAll = mainSearch.searchAll;
 export const retrySource = mainSearch.retrySource;

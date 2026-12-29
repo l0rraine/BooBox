@@ -72,8 +72,10 @@ export const api = {
     call<number>("batch_change_book_source", { bookIds, sourceId }),
   previewSource: (token:string,bookId:string,sourceId:string,bookUrl:string,bookmarks:number[],force?:boolean) =>
     call<import("./types").SourcePreview>("preview_source",{token,bookId,sourceId,bookUrl,bookmarks,force}),
-  previewCatalog: (token:string,sourceId:string,bookUrl:string,force?:boolean) =>
-    call<import("./types").SourcePreview>("preview_catalog",{token,sourceId,bookUrl,force}),
+  previewCatalog: (token:string,sourceId:string,bookUrl:string,force?:boolean,bookName?:string,author?:string) =>
+    call<import("./types").SourcePreview>("preview_catalog",{token,sourceId,bookUrl,force,bookName,author}),
+  selectPreviewStart: (token: string, idx: number, shelfId?: string) =>
+    call<void>("select_preview_start", { token, idx, shelfId }),
   previewLocalCatalog: (token:string,bookId:string) =>
     call<import("./types").SourcePreview>("preview_local_catalog",{token,bookId}),
   previewContent: (token:string,idx:number) => call<string[]>("preview_content",{token,idx}),

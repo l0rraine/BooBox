@@ -88,3 +88,58 @@ export const Slider = React.forwardRef<
   </SliderPrimitive.Root>
 ));
 Slider.displayName = "Slider";
+
+export interface SegmentedOption<T extends string> {
+  value: T;
+  label: React.ReactNode;
+  title?: string;
+  disabled?: boolean;
+}
+
+/** 轻量互斥单选分段条：统一胶囊轨道与选中态，不承担业务逻辑。 */
+export function SegmentedControl<T extends string>({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+  disabled = false,
+  className,
+}: {
+  options: readonly SegmentedOption<T>[];
+  value: T;
+  onChange: (value: T) => void;
+  ariaLabel?: string;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+      className={cn("grid gap-1 rounded-full bg-[var(--ux-surface-2)] p-1", className)}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            title={opt.title}
+            aria-pressed={active}
+            disabled={disabled || opt.disabled}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              "inline-flex h-9 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ux-accent)] disabled:pointer-events-none disabled:opacity-50",
+              active
+                ? "bg-[var(--ux-surface)] font-semibold text-[var(--ux-accent)] shadow-sm"
+                : "text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
+            )}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}

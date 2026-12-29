@@ -72,7 +72,7 @@ function loadStore() {
       if (id === "zustand") {
         return {
           create(init) {
-            const state = init();
+            const state = { ...init() };
             return {
               getState: () => state,
               setState(change) {
@@ -126,6 +126,38 @@ test("全量搜索逐个书源返回时即时写入结果，不必等全部书�
   assert.deepEqual(Array.from(state.items, (t) => t.sourceId), ["src-0", "src-1"]);
   assert.equal(saved.length, 1);
   assert.equal(saved[0].keyword, "示例书");
+});
+
+test("忽略首尾空格，清空输入后退出搜索结果并重置滚动位置", async () => {
+  const { store, release } = loadStore();
+  const pending = store.searchAll("示例书", 2);
+  release();
+  await pending;
+  store.searchScroll.top = 120;
+  store.editSearch(" 示例书 ");
+  assert.equal(store.useSearchSession.getState().items.length, 2);
+  assert.equal(store.searchScroll.top, 120);
+  store.editSearch("");
+  const state = store.useSearchSession.getState();
+  assert.equal(state.keyword, "");
+  assert.equal(state.lastQuery, "");
+  assert.equal(state.items.length, 0);
+  assert.equal(store.searchScroll.top, 0);
+});
+
+test("修改关键词后立即恢复本地匹配，忽略旧搜索迟到的结果", async () => {
+  const { store, saved, release } = loadStore();
+  const pending = store.searchAll("示例书", 2);
+  store.editSearch("新书");
+  assert.equal(store.useSearchSession.getState().loading, false);
+  assert.equal(store.useSearchSession.getState().lastQuery, "");
+  release();
+  await pending;
+  const state = store.useSearchSession.getState();
+  assert.equal(state.keyword, "新书");
+  assert.equal(state.items.length, 0);
+  assert.equal(state.timings.length, 0);
+  assert.equal(saved.length, 0);
 });
 
 test("同一书源重复上报时替换旧结果，不会产生重复条目", async () => {

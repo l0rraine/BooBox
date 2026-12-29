@@ -359,7 +359,7 @@ export function SourcesPage() {
           {menuOpen && (
             <div
               role="menu"
-              className="absolute right-0 top-full z-40 mt-2 w-44 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
+              className="absolute right-0 top-full z-[55] mt-2 w-44 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
             >
               {(
                 [

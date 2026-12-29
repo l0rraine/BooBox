@@ -40,3 +40,8 @@ src-tauri/gen/android/buildSrc/.gradle/
 *.swp
 Thumbs.db
 desktop.ini
+
+
+# 本地临时工作目录与项目记忆（不提交）
+.tmp-*/
+.workbuddy/

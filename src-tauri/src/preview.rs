@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CATALOG_CACHE_TTL: Duration = Duration::from_secs(120);
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 use tauri::{AppHandle, State};
 
 struct Pending {
@@ -30,11 +30,12 @@ fn metadata_mismatch(old_name: &str, old_author: &str, new_name: &str, new_autho
 struct CachedRemote {
     source_revision: i64,
     at: Instant,
+    start: Option<(Instant, usize)>,
     detail: engine::BookInfoData,
     chapters: Vec<Chapter>,
 }
 
-/// 换源与搜索中「查看章节列表」的短期目录缓存（2 分钟）。
+/// 搜索与换源共享远程目录，起读章随目录一起过期。
 /// 只缓存远端目录数据，每次预览仍会为当前 token 建立独立的 Pending 会话，
 /// 因此确认换源/试读的流程与鉴权校验都不受影响。
 #[derive(Default)]
@@ -44,7 +45,7 @@ impl CatalogCache {
     fn get(&self, key: &str, revision: i64) -> Option<(engine::BookInfoData, engine::TocData)> {
         let guard = self.0.lock().ok()?;
         let hit = guard.get(key)?;
-        if hit.source_revision != revision || hit.at.elapsed() > CATALOG_CACHE_TTL {
+        if hit.source_revision != revision || hit.at.elapsed() >= CATALOG_CACHE_TTL {
             return None;
         }
         let chapters = hit.chapters.clone();
@@ -62,11 +63,34 @@ impl CatalogCache {
                 CachedRemote {
                     source_revision: revision,
                     at: Instant::now(),
+                    start: None,
                     detail: detail.clone(),
                     chapters: chapters.to_vec(),
                 },
             );
         }
+    }
+
+    fn start(&self, key: &str, revision: i64) -> Option<usize> {
+        let entries = self.0.lock().ok()?;
+        let target = entries.get(key)?;
+        if target.source_revision != revision || target.at.elapsed() >= CATALOG_CACHE_TTL {
+            return None;
+        }
+        if let Some((_, idx)) = target.start {
+            return Some(idx);
+        }
+        if target.detail.name.trim().is_empty() {
+            return None;
+        }
+        let (_, idx, old) = entries.values().filter_map(|entry| {
+            let (at, idx) = entry.start?;
+            (entry.at.elapsed() < CATALOG_CACHE_TTL && !metadata_mismatch(
+                &entry.detail.name, &entry.detail.author, &target.detail.name, &target.detail.author,
+            )).then_some((at, idx, entry))
+        }).max_by_key(|v| v.0)?;
+        chapters::Alignment::new(&old.chapters, &target.chapters).locate(idx)
+            .or_else(|| fallback_by_index(true, idx as i64, target.chapters.len()))
     }
 
     fn invalidate(&self, key: &str) {
@@ -131,6 +155,8 @@ async fn load_remote_catalog(
     }
     let (detail, toc) = remote_catalog(app, state, book).await?;
     if !toc.chapters.is_empty() {
+        // 站点验证可能更新了书源 cookie。
+        let source_revision = state.db.get_source(&book.source_id)?.ok_or("书源不存在")?.updated_at;
         store.catalogs.put(&key, source_revision, &detail, &toc.chapters);
     }
     Ok((detail, toc))
@@ -290,8 +316,7 @@ pub async fn preview_source(
 }
 
 /// Load an arbitrary search candidate's full catalog into the same temporary
-/// preview store. It is deliberately read-only: there is no bookshelf row to
-/// update and confirm_source refuses this session.
+/// preview store. Only an explicit start selection may change reading progress.
 #[tauri::command]
 pub async fn preview_catalog(
     app: AppHandle,
@@ -300,6 +325,8 @@ pub async fn preview_catalog(
     token: String,
     source_id: String,
     book_url: String,
+    book_name: Option<String>,
+    author: Option<String>,
     force: Option<bool>,
 ) -> Result<Catalog, String> {
     *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
@@ -317,8 +344,8 @@ pub async fn preview_catalog(
         source_id: source_id.clone(),
         source_name: source.name,
         url: book_url,
-        name: String::new(),
-        author: String::new(),
+        name: book_name.unwrap_or_default(),
+        author: author.unwrap_or_default(),
         cover: String::new(),
         intro: String::new(),
         kind: String::new(),
@@ -359,7 +386,7 @@ pub async fn preview_catalog(
         titles: toc.chapters.iter().map(|c| c.title.clone()).collect(),
         aligned: None,
         index_fallback: None,
-        previous: None,
+        previous: store.catalogs.start(&cache_key(&source_id, &book.url), source_revision),
         bookmarks: Vec::new(),
     };
     book.name = detail.name;
@@ -387,6 +414,64 @@ pub async fn preview_catalog(
     Ok(result)
 }
 
+#[tauri::command]
+pub fn select_preview_start(
+    state: State<'_, AppState>,
+    store: State<'_, Store>,
+    token: String,
+    idx: usize,
+    shelf_id: Option<String>,
+) -> Result<(), String> {
+    let pending = store.get(&token)?;
+    let book = &pending.book;
+    if pending.allow_confirm || !book.id.is_empty() || idx >= pending.chapters.len() {
+        return Err("无效的试读章节".into());
+    }
+    let key = cache_key(&book.source_id, &book.url);
+    let revision = state.db.get_source(&book.source_id)?.ok_or("书源不存在")?.updated_at;
+    {
+        let mut entries = store.catalogs.0.lock().map_err(|_| "目录忙")?;
+        let entry = entries.get_mut(&key).filter(|e| {
+            e.source_revision == revision && revision == pending.source_revision
+                && e.at.elapsed() < CATALOG_CACHE_TTL
+                && e.chapters.get(idx).is_some_and(|c| c.url == pending.chapters[idx].url)
+        }).ok_or("目录已失效，请重新打开目录")?;
+        entry.start = Some((Instant::now(), idx));
+    }
+    if let Some(id) = shelf_id {
+        let saved = state.db.get_book(&id)?.ok_or("书籍不存在")?;
+        if saved.source_id != book.source_id || saved.url != book.url {
+            return Err("书源已变化，请重新打开目录".into());
+        }
+        let local = shelf_chapters(&state, &store, &id, false)?;
+        let pos = local.iter().position(|c| c.url == pending.chapters[idx].url)
+            .or_else(|| chapters::Alignment::new(&pending.chapters, &local).locate(idx))
+            .ok_or("书架目录中找不到该章，请刷新目录")?;
+        state.db.update_progress(&id, pos as i64, &local[pos].title, Some(0), Some(0.0))?;
+    }
+    Ok(())
+}
+
+pub fn shelf_chapters(state: &AppState, store: &Store, id: &str, adding: bool) -> Result<Vec<Chapter>, String> {
+    let local = state.db.get_chapters(id)?;
+    if !local.is_empty() {
+        return Ok(local);
+    }
+    let book = state.db.get_book(id)?.ok_or("书籍不存在")?;
+    let key = cache_key(&book.source_id, &crate::rules::legado::clean_request_url(&book.url));
+    let Some(source) = state.db.get_source(&book.source_id)? else { return Ok(local) };
+    let Some((detail, toc)) = store.catalogs.get(&key, source.updated_at) else { return Ok(local) };
+    state.db.save_chapters(id, &detail.toc_url, &toc.chapters)?;
+    if adding && book.current_chapter_idx < 0 {
+        if let Some(idx) = store.catalogs.start(&key, source.updated_at) {
+            if let Some(ch) = toc.chapters.get(idx) {
+                state.db.update_progress(id, idx as i64, &ch.title, Some(0), Some(0.0))?;
+            }
+        }
+    }
+    Ok(toc.chapters)
+}
+
 /// Preview the catalog already saved for a shelf book. Reading a chapter from
 /// this session still fetches into memory only and never writes progress.
 #[tauri::command]
@@ -398,7 +483,7 @@ pub fn preview_local_catalog(
 ) -> Result<Catalog, String> {
     *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let book = state.db.get_book(&book_id)?.ok_or("书籍不存在")?;
-    let chapters = state.db.get_chapters(&book_id)?;
+    let chapters = shelf_chapters(&state, &store, &book_id, false)?;
     if chapters.is_empty() {
         return Err("这本书还没有目录，请先刷新目录".into());
     }
@@ -604,14 +689,34 @@ mod tests {
     }
 
     #[test]
-    fn preview_catalog_cache_expires_after_two_minutes() {
+    fn search_start_aligns_only_matching_books_and_expires_with_catalog() {
         let key = cache_key("s1", "/book/1");
-        let fresh = cached_entry(&key, 7, Duration::from_secs(10));
+        let other = cache_key("s2", "/book/2");
+        let cache = cached_entry(&key, 7, Duration::ZERO);
+        let (mut detail, mut toc) = cache.get(&key, 7).unwrap();
+        cache.0.lock().unwrap().get_mut(&key).unwrap().start = Some((Instant::now(), 0));
+        assert_eq!(cache.start(&key, 7), Some(0));
+        assert_eq!(cache.start(&key, 8), None);
+        toc.chapters.insert(0, Chapter { idx: 0, title: "序言".into(), url: "/0".into() });
+        toc.chapters[1].idx = 1;
+        cache.put(&other, 9, &detail, &toc.chapters);
+        assert_eq!(cache.start(&other, 9), Some(1));
+        detail.name = "另一本书".into();
+        cache.put(&other, 9, &detail, &toc.chapters);
+        assert_eq!(cache.start(&other, 9), None);
+        cache.0.lock().unwrap().get_mut(&key).unwrap().at = Instant::now() - CATALOG_CACHE_TTL;
+        assert_eq!(cache.start(&key, 7), None);
+    }
+
+    #[test]
+    fn preview_catalog_cache_expires_after_thirty_minutes() {
+        let key = cache_key("s1", "/book/1");
+        let fresh = cached_entry(&key, 7, Duration::from_secs(1799));
         assert_eq!(fresh.get(&key, 7).map(|(_, toc)| toc.chapters.len()), Some(1));
         assert_eq!(fresh.get(&key, 8).map(|(_, toc)| toc.chapters.len()), None, "书源更新后缓存失效");
 
-        let stale = cached_entry(&key, 7, Duration::from_secs(121));
-        assert_eq!(stale.get(&key, 7).map(|(_, toc)| toc.chapters.len()), None, "超过 2 分钟失效");
+        let stale = cached_entry(&key, 7, Duration::from_secs(1801));
+        assert_eq!(stale.get(&key, 7).map(|(_, toc)| toc.chapters.len()), None, "超过 30 分钟失效");
 
         stale.invalidate(&key);
         assert!(stale.get(&key, 7).is_none());

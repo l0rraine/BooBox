@@ -25,6 +25,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { SourceStatusIcon, UnverifiedCoverMark } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
+import { copyText } from "@/lib/copyText";
 import { cleanError, cn, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { useRecentAdds } from "@/store/recentAdds";
@@ -150,7 +151,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     const title = book?.name || previewItem?.name || "";
     if (!title) return;
     try {
-      await navigator.clipboard.writeText(title);
+      await copyText(title);
       toast.success("已复制书名", title);
     } catch {
       toast.error("复制失败", "请手动长按选择文字");
@@ -371,94 +372,90 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               : existing ? <Trash2 className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
           </button>
         </div>
-        <div className="paper-card overflow-hidden p-5 md:p-7">
-          <div className="flex gap-5">
-            <BookCover cover={it.cover} name={it.name} className="cover-frame h-[144px] w-[108px] shrink-0" />
+        <div className="paper-card p-4 md:p-6">
+          {/* 紧凑头部：小封面 + 书名 / 作者 / 书源网站同行 */}
+          <div className="flex items-start gap-3.5 md:gap-4">
+            <BookCover
+              cover={it.cover}
+              name={it.name}
+              className="h-[104px] w-[78px] shrink-0 rounded-[10px] shadow-[0_8px_20px_-10px_rgba(0,0,0,0.28)] md:h-[120px] md:w-[90px]"
+            />
             <div className="min-w-0 flex-1">
-              <div className="flex items-start gap-1.5">
-                <h1 className="min-w-0 text-[22px] font-semibold leading-snug tracking-tight text-[var(--ux-ink)]">{it.name}</h1>
-                <button
-                  type="button"
-                  aria-label="复制书名"
-                  title="复制书名"
-                  onClick={async () => {
-                    try {
-                      if (navigator.clipboard?.writeText) {
-                        await navigator.clipboard.writeText(it.name);
-                      } else {
-                        const ta = document.createElement("textarea");
-                        ta.value = it.name;
-                        ta.style.position = "fixed";
-                        ta.style.opacity = "0";
-                        document.body.appendChild(ta);
-                        ta.select();
-                        document.execCommand("copy");
-                        document.body.removeChild(ta);
-                      }
-                      toast.success("已复制书名", it.name);
-                    } catch {
-                      toast.error("复制失败", "请手动长按选择文字");
-                    }
-                  }}
-                  className="mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
-                >
-                  <Copy className="h-4 w-4" />
-                </button>
+              <h1 className="line-clamp-2 [overflow-wrap:anywhere] text-[18px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[21px]">
+                {it.name}
+              </h1>
+              <p className="mt-1.5 truncate text-[13px] font-medium text-[var(--ux-ink-2)]">
+                {it.author || "未知作者"}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="max-w-full truncate rounded-full bg-[var(--ux-accent-soft)] px-2.5 py-0.5 text-[11.5px] font-semibold text-[var(--ux-accent)]">
+                  {it.sourceName}
+                </span>
+                {it.kind && (
+                  <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-2)]">
+                    {it.kind}
+                  </span>
+                )}
+                {it.wordCount && (
+                  <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-2)]">
+                    {it.wordCount}
+                  </span>
+                )}
               </div>
-              <p className="mt-1.5 text-sm text-[var(--ux-ink-2)]">{it.author || "未知作者"}</p>
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                <span className="rounded-full bg-[var(--ux-accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--ux-accent)]">{it.sourceName}</span>
-                {it.kind && <span className="rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]">{it.kind}</span>}
-                {it.wordCount && <span className="rounded-full bg-[var(--ux-surface-2)] px-2.5 py-1 text-[11px] text-[var(--ux-ink-2)]">{it.wordCount}</span>}
-              </div>
-              {it.lastChapter && <p className="mt-3 truncate text-xs text-[var(--ux-ink-3)]">最新：{it.lastChapter}</p>}
             </div>
           </div>
-          {it.intro && (
-            <div className="mt-5 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
-              <p className="mb-1.5 text-xs font-semibold text-[var(--ux-ink-2)]">简介</p>
-              <p className="whitespace-pre-wrap text-[13px] leading-6 text-[var(--ux-ink)]">{it.intro}</p>
-            </div>
+
+          {/* 最新章节：高权重信息独立一行 */}
+          {it.lastChapter && (
+            <button
+              type="button"
+              onClick={() => setCatalogOpen(true)}
+              className="mt-3.5 flex w-full items-center gap-2 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--ux-surface-3)]"
+            >
+              <span className="shrink-0 text-[11px] font-semibold text-[var(--ux-accent)]">最新</span>
+              <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--ux-ink)]">
+                {it.lastChapter}
+              </span>
+            </button>
           )}
-          <div className="mt-6 flex gap-2.5">
+
+          {/* 主操作置于简介之上，打开即点 */}
+          <div className="mt-3.5 flex gap-2.5">
             {existing ? (
-              <>
-                <button
-                  type="button"
-                  disabled={removing}
-                  onClick={() => setRemoveOpen(true)}
-                  className="inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-line-2)] bg-[var(--ux-surface)] px-4 text-sm font-medium text-[var(--ux-ink-2)] disabled:opacity-60"
-                >
-                  <Trash2 className="h-4 w-4" />
-                  移出书架
-                </button>
-                <button
-                  type="button"
-                  onClick={() => navigate(`/read/${existing.id}`)}
-                  className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)]"
-                >
-                  去阅读
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => navigate(`/read/${existing.id}`)}
+                className="h-11 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
+              >
+                去阅读
+              </button>
             ) : (
               <button
                 type="button"
                 disabled={adding}
                 onClick={() => void addToShelf()}
-                className="h-12 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-medium text-[var(--ux-on-accent)] disabled:opacity-60"
+                className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-sm font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98] disabled:opacity-60"
               >
+                {adding && <Loader2 className="h-4 w-4 animate-spin" />}
                 {adding ? "正在加入…" : "加入书架"}
               </button>
             )}
             <button
               type="button"
               onClick={() => setCatalogOpen(true)}
-              className="inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] px-5 text-sm font-medium text-[var(--ux-accent)] transition-transform active:scale-95"
+              className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] px-5 text-sm font-semibold text-[var(--ux-accent)] transition-transform active:scale-95"
             >
               <List className="h-4 w-4" />
               目录
             </button>
           </div>
+
+          {it.intro && (
+            <div className="mt-4 rounded-[16px] bg-[var(--ux-surface-2)] p-3.5 md:p-4">
+              <p className="mb-1.5 text-xs font-semibold text-[var(--ux-ink-2)]">简介</p>
+              <p className="whitespace-pre-wrap text-[13px] leading-6 text-[var(--ux-ink)]">{it.intro}</p>
+            </div>
+          )}
         </div>
 
         <Sheet
@@ -518,7 +515,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
           bookName={it.name}
           sourceName={it.sourceName}
           author={it.author}
-          bookId={undefined}
+          shelfId={existing?.id}
           sourceId={it.sourceId}
           bookUrl={it.bookUrl}
           currentIdx={existing?.currentChapterIdx}
@@ -593,8 +590,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </button>
       </div>
 
-      {/* 书籍信息 Hero（移动端居中，桌面端左右排） */}
-      <section className="flex flex-col items-center py-3 text-center md:paper-card md:flex-row md:items-start md:gap-6 md:p-7 md:text-left">
+      {/* 书籍信息 Hero（移动端居中，桌面端左右排；双端统一纸面卡片） */}
+      <section className="paper-card flex flex-col items-center p-4 text-center md:flex-row md:items-start md:gap-6 md:p-7 md:text-left">
         <div className="relative h-[190px] w-[142px] shrink-0 md:h-[180px] md:w-[135px]">
           <BookCover
             cover={book.cover}
@@ -899,7 +896,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
 
       {/* 浮动操作按钮：听书 + 继续阅读 */}
       <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(18px,env(safe-area-inset-bottom))] md:left-[236px]">
-        <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.94)] p-1.5 shadow-[var(--ux-shadow-float)] backdrop-blur-md">
+        <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]">
           <button
             type="button"
             onClick={() => navigate(`/read/${book.id}?tts=1`, readerFrom(location.pathname))}

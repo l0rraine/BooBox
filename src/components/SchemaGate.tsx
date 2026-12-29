@@ -77,7 +77,7 @@ export function SchemaGate({ onSettled }: { onSettled?: () => void }) {
   if (!blocked) return null;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-0 z-[100] flex justify-center p-3">
+    <div className="pointer-events-none fixed inset-x-0 top-0 z-[110] flex justify-center p-3">
       <div className="glass pointer-events-auto flex w-full max-w-2xl items-start gap-3 rounded-2xl border border-[rgb(var(--ux-danger-rgb)_/_0.35)] p-4">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ux-danger)]" />
         <div className="min-w-0 text-sm">

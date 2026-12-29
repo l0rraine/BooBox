@@ -48,7 +48,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { notify, syncWithCloud } from "@/lib/cloudSync";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
-import { Switch } from "@/components/ui/controls";
+import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
@@ -206,34 +206,16 @@ function SettingsHome() {
             </div>
           </div>
           <div className="mt-3">
-            <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
-              {(
-                [
-                  ["system", "跟随系统", Monitor],
-                  ["light", "浅色", Sun],
-                  ["dark", "深色", Moon],
-                ] as const
-              ).map(([v, label, Icon]) => {
-                const active = (settings.theme ?? "light") === v;
-              
-  return (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => void setTheme(v)}
-                    className={cn(
-                      "inline-flex h-9 items-center justify-center gap-1.5 rounded-full text-xs font-medium transition-colors",
-                      active
-                        ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm"
-                        : "text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
-                    )}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              ariaLabel="外观模式"
+              value={settings.theme ?? "light"}
+              onChange={(v) => void setTheme(v)}
+              options={[
+                { value: "system", label: <><Monitor className="h-3.5 w-3.5" />跟随系统</> },
+                { value: "light", label: <><Sun className="h-3.5 w-3.5" />浅色</> },
+                { value: "dark", label: <><Moon className="h-3.5 w-3.5" />深色</> },
+              ]}
+            />
           </div>
         </div>
 
@@ -935,13 +917,17 @@ function StorageSection() {
 
       <section className="paper-card mb-5 px-5 py-4">
         <h3 className="text-sm font-medium text-[var(--ux-ink)]">书源运行模式</h3>
-        <div className="mt-3 flex gap-2" role="group" aria-label="书源运行模式">
-          {([["saver", "省电"], ["balanced", "均衡"], ["performance", "高性能"]] as const).map(([mode,label]) =>
-            <button key={mode} type="button" aria-pressed={engineMode === mode}
-              className={"flex-1 rounded-xl py-2 text-sm " + (engineMode === mode
-                ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
-                : "bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]")}
-              onClick={() => save({ engineMode: mode, prefetchChapters: prefetch ? engineLimits[mode][2] : 0 })}>{label}</button>)}
+        <div className="mt-3">
+          <SegmentedControl
+            ariaLabel="书源运行模式"
+            value={engineMode}
+            onChange={(mode) => save({ engineMode: mode, prefetchChapters: prefetch ? engineLimits[mode][2] : 0 })}
+            options={[
+              { value: "saver", label: "省电" },
+              { value: "balanced", label: "均衡" },
+              { value: "performance", label: "高性能" },
+            ]}
+          />
         </div>
         <p className="mt-3 text-xs leading-relaxed text-[var(--ux-ink-2)]">
           最多同时处理 {http} 个请求、{js} 个脚本任务。同一网站仍按顺序请求。
@@ -1288,21 +1274,16 @@ function GuardSection() {
             />
             <div>
               <p className="mb-1.5 text-xs font-medium text-[var(--ux-ink-2)]">匹配方式</p>
-              <div className="grid grid-cols-3 gap-2">
-                {(["body", "header", "status"] as const).map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => setDKind(k)}
-                    className={cn(
-                      "h-9 rounded-[12px] text-xs font-medium",
-                      dKind === k ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]",
-                    )}
-                  >
-                    {k === "body" ? "页面关键词" : k === "header" ? "响应头" : "HTTP 状态码"}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                ariaLabel="匹配方式"
+                value={dKind}
+                onChange={setDKind}
+                options={[
+                  { value: "body", label: "页面关键词" },
+                  { value: "header", label: "响应头" },
+                  { value: "status", label: "HTTP 状态码" },
+                ]}
+              />
             </div>
             <input
               value={dValue}
@@ -1382,26 +1363,12 @@ function GuardSection() {
         <p className="text-[14px] font-medium text-[var(--ux-ink)]">未单独配置时的默认行为</p>
         <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">新导入书源或选择「跟随全局」的书源均适用</p>
         <div className="mt-3">
-          <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
-            {GUARD_OPTIONS.map((o) => {
-              const active = (settings.globalGuardMode ?? "auto") === o.value;
-            
-  return (
-                <button
-                  key={o.value}
-                  type="button"
-                  title={o.desc}
-                  onClick={() => void setMode(o.value)}
-                  className={cn(
-                    "h-9 rounded-full text-xs font-medium transition-colors",
-                    active ? "bg-[var(--ux-surface)] text-[var(--ux-ink)] shadow-sm" : "text-[var(--ux-ink-2)] hover:text-[var(--ux-ink)]",
-                  )}
-                >
-                  {o.label}
-                </button>
-              );
-            })}
-          </div>
+          <SegmentedControl
+            ariaLabel="全局默认策略"
+            value={settings.globalGuardMode ?? "auto"}
+            onChange={(v) => void setMode(v)}
+            options={GUARD_OPTIONS.map((o) => ({ value: o.value, label: o.label, title: o.desc }))}
+          />
         </div>
       </section>
 

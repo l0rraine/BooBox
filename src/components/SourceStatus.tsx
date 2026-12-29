@@ -26,7 +26,7 @@ export function UnverifiedCoverMark({ compact = false, className }: { compact?: 
     >
       <span
         className={cn(
-          "grid place-items-center rounded-full border border-white/25 bg-black/50 text-white shadow-[0_2px_10px_rgba(0,0,0,0.28)] backdrop-blur-[2px]",
+          "grid place-items-center rounded-full border border-white/25 bg-black/60 text-white shadow-[0_2px_10px_rgba(0,0,0,0.28)]",
           compact ? "h-7 w-7" : "h-10 w-10",
         )}
       >

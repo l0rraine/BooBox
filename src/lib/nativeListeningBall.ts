@@ -102,30 +102,76 @@ export function useNativeListeningBall(state: BallState, hidden: boolean, theme:
     try { worker = new Worker(new URL("./wavSpectrum.worker.ts", import.meta.url), { type: "module" }); }
     catch { setFailed(true); return; }
     let generation = 0;
-    let previous = "";
+    let requested = "";
+    let delivered = "";
+    let pending: { src: string; levels: string } | null = null;
     const sync = () => bridge.listeningTime(audio.currentTime, !audio.paused && !audio.ended);
+    const deliver = (src: string, levels: string) => {
+      pending = null;
+      delivered = src;
+      bridge.listeningLevels(levels, audio.currentTime);
+      sync();
+    };
     const load = () => {
-      if (!spectrumVisible()) return;
       const src = audio.getAttribute("src") || "";
-      if (previous === src) return;
-      previous = src;
+      if (!src) {
+        generation++;
+        requested = "";
+        delivered = "";
+        pending = null;
+        bridge.listeningLevels("", 0);
+        return;
+      }
+      if (src !== requested) {
+        generation++;
+        requested = "";
+        delivered = "";
+        pending = null;
+      }
+      if (!spectrumVisible()) return;
+      if (delivered === src) return;
+      if (pending && pending.src === src) {
+        deliver(src, pending.levels);
+        return;
+      }
+      if (requested === src) return;
+      requested = src;
       bridge.listeningLevels("", 0);
       worker.postMessage({ generation: ++generation, src, native: true });
     };
+    const resume = () => {
+      if (!spectrumVisible()) return;
+      if (pending || !delivered) load();
+    };
+    const onSync = () => {
+      sync();
+      if (pending || !delivered) resume();
+    };
     worker.onerror = () => setFailed(true);
     worker.onmessage = ({data}: MessageEvent<{ generation: number; levels: string }>) => {
-      if (data.generation !== generation || !spectrumVisible()) return;
+      if (data.generation !== generation) return;
+      if (!spectrumVisible()) {
+        // 解锁瞬间的焦点/可见性抖动不能把结果丢掉：先暂存，恢复前台后直接补发给原生。
+        pending = { src: requested, levels: data.levels };
+        return;
+      }
+      pending = null;
+      delivered = requested;
       bridge.listeningLevels(data.levels, audio.currentTime);
       sync();
     };
     const events = ["playing","pause","seeked","waiting","ended","timeupdate"];
-    for (const name of events) audio.addEventListener(name, sync);
+    for (const name of events) audio.addEventListener(name, onSync);
     audio.addEventListener("loadstart", load);
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("boobox-foreground", resume);
     load();
     return () => {
       worker.terminate();
       audio.removeEventListener("loadstart", load);
-      for (const name of events) audio.removeEventListener(name, sync);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("boobox-foreground", resume);
+      for (const name of events) audio.removeEventListener(name, onSync);
     };
   }, [bridge, analyze, audio]);
 

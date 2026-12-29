@@ -6,7 +6,7 @@ import { BookCover } from "@/components/BookCover";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
-import { cancelSearch, editSearch, retrySource, searchAll, setDraftSearchKeyword, useSearchSession } from "@/store/search";
+import { cancelSearch, editSearch, retrySource, searchAll, useSearchSession } from "@/store/search";
 import { useAppStore } from "@/store/app";
 import { useRecentAdds } from "@/store/recentAdds";
 import { toast } from "@/store/toast";
@@ -257,8 +257,7 @@ export function SearchPage() {
 
   const clearInput = () => {
     setDismissedQuery(null);
-    if (forced) setDraftSearchKeyword("");
-    else editSearch("");
+    editSearch("");
     inputRef.current?.focus();
   };
 
@@ -293,8 +292,7 @@ export function SearchPage() {
               }}
               onChange={(e) => {
                 setDismissedQuery(null);
-                if (forced) setDraftSearchKeyword(e.target.value);
-                else editSearch(e.target.value);
+                editSearch(e.target.value);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Escape" && lookupOpen) {

@@ -15,7 +15,7 @@ interface InlineTaskTipProps {
 }
 
 const TIP_BASE =
-  "tip-caret absolute z-50 w-[248px] rounded-[16px] border p-3 shadow-[var(--ux-shadow-float)]";
+  "tip-caret absolute z-[56] w-[248px] rounded-[16px] border p-3 shadow-[var(--ux-shadow-float)]";
 
 /**
  * 挂在发起按钮上的连续 tip：

@@ -44,7 +44,7 @@ import { FloatingTtsBall } from "@/components/FloatingTtsBall";
 import { EmptyState } from "@/components/PageHeader";
 import { Slider } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible, requestPageRefresh, statusBarHeightCss } from "@/lib/android";
+import { setStatusBarHidden, setStatusBarBackground, setTtsKeepAlive, isAndroid, setReaderVisible, requestPageRefresh } from "@/lib/android";
 import { systemTtsAvailable } from "@/lib/systemTts";
 import { cleanError, cn, loginRequiredMessage, resolveChapterUrl, webPreviewMessage } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
@@ -631,17 +631,20 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
     void (async () => {
       try {
-        const [b, chs] = await Promise.all([api.getBook(bookId), api.getChapters(bookId)]);
+        let [b, chs] = await Promise.all([api.getBook(bookId), api.getChapters(bookId)]);
+        if (cancelled) return;
+        if (!chs.length) {
+          const refreshed = await api.refreshBook(bookId);
+          if (!refreshed.chapters.length) throw new Error("书源返回的目录为空，请稍后重试或更换书源。");
+          b = refreshed.book;
+          chs = refreshed.chapters;
+          void useAppStore.getState().refreshBookshelf();
+        }
         if (cancelled) return;
         bookRef.current = b;
         setBook(b);
         chaptersRef.current = chs;
         setChapters(chs);
-        if (chs.length === 0) {
-          setFatal("这本书还没有目录。请返回详情页点击“刷新目录”，同步完成后再开始阅读。");
-          setBooted(true);
-          return;
-        }
         const paramNum = chapterParam !== null ? Number(chapterParam) : NaN;
         const saved = autoTtsParam && chapterParam === null ? loadListening(b, chs) : undefined;
         resumeMark.current = saved;
@@ -680,7 +683,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     }
     const timer = window.setTimeout(() => setShowLoading(true), 320);
     return () => window.clearTimeout(timer);
-  }, [opening, currentIdx]);
+  }, [opening, currentIdx, booted, fetchingChapter]);
 
   // ---------- 设置持久化（防抖） ----------
   const patchSettings = useLayoutPatch(setDemoId);
@@ -716,7 +719,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           .getComputedStyle(document.documentElement)
           .getPropertyValue("--ux-page")
           .trim();
-        setStatusBarBackground(page || "#07080D");
+        setStatusBarBackground(page || "#0F1012");
       }
     };
   }, [visible]);
@@ -3134,12 +3137,36 @@ export function LayoutSettingsPage() {
   const family = useReadingFont(loaded, settings);
   const [demo, setDemo] = useState(0);
   const patch = useLayoutPatch(setDemo);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(window.innerWidth);
   useEffect(() => {
     const resize = () => setWidth(window.innerWidth);
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
+  useLayoutEffect(() => {
+    const hadReaderActive = document.body.classList.contains("reader-active");
+    document.body.classList.add("reader-active");
+    return () => {
+      if (!hadReaderActive) {
+        document.body.classList.remove("reader-active");
+        if (isAndroid()) {
+          const page = window.getComputedStyle(document.documentElement).getPropertyValue("--ux-page").trim();
+          setStatusBarBackground(page || "#0F1012");
+        }
+      }
+    };
+  }, []);
+  useEffect(() => {
+    if (!isAndroid()) return;
+    const id = window.requestAnimationFrame(() => {
+      const shell = shellRef.current;
+      if (!shell) return;
+      const paper = window.getComputedStyle(shell).getPropertyValue("--rd-paper").trim();
+      if (paper) setStatusBarBackground(paper);
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [theme]);
   const close = useCallback(() => {
     if (window.history.state?.idx > 0) navigate(-1);
     else navigate("/settings", { replace: true });
@@ -3147,9 +3174,9 @@ export function LayoutSettingsPage() {
   const {pageMarginLeft, pageMarginRight, pageMarginTop, pageMarginBottom, pageTurn} = settings;
   const animate = demo && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   return createPortal(
-    <div className={`reader-shell ${theme} fixed inset-0 z-[100] overflow-hidden`}>
+    <div ref={shellRef} className={`reader-shell ${theme} fixed inset-0 z-[100] overflow-hidden`}>
       <div className={`paper-tex-${settings.paperTexture} relative h-full overflow-hidden bg-[var(--rd-paper)]`}
-        style={{padding: `${statusBarHeightCss() + pageMarginTop}px ${pageMarginRight}px ${pageMarginBottom}px ${pageMarginLeft}px`}}>
+        style={{padding: `calc(var(--android-status-bar, 0px) + ${pageMarginTop}px) ${pageMarginRight}px ${pageMarginBottom}px ${pageMarginLeft}px`}}>
         <div className="reader-paper-texture" aria-hidden />
         <motion.article key={demo} aria-label="排版预览" className="reader-article relative mx-auto"
           initial={!animate || pageTurn === "none" ? false : pageTurn === "scroll" ? {y: 80} :
@@ -3326,7 +3353,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
         <motion.div key="reader-settings" className="absolute inset-0 z-50 flex items-end justify-center"
           inert={fontOpen} style={{ visibility: fontOpen ? "hidden" : "visible" }}
           onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-          <motion.div ref={fontOpen ? undefined : panelRef} role="dialog" aria-label="排版" className="reader-typeset"
+          <motion.div ref={fontOpen ? undefined : panelRef} role="dialog" aria-modal="true" aria-label="排版" className="reader-typeset"
             initial={{ y: "100%" }} animate={{ y: 0 }} exit={{ y: "100%" }}
             transition={{ duration: 0.2, ease: "easeOut" }}>
             <header className="flex min-h-12 shrink-0 items-center gap-4">

@@ -21,7 +21,7 @@ import { copyText } from "@/lib/copyText";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { LoginDialog, isGuangyuSource } from "@/components/LoginDialog";
-import { Switch } from "@/components/ui/controls";
+import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { Sheet, PromptSheet } from "@/components/ui/sheet";
 import { SourceStatusIcon } from "@/components/SourceStatus";
 import { api } from "@/lib/api";
@@ -739,25 +739,14 @@ export function SourceDetailPage() {
                 遇到验证码或滑块时的处理方式 ·
                 {mode === "inherit" ? `跟随全局（${globalLabel}）` : GUARD_MODES.find((m) => m.value === mode)?.label}
               </p>
-              <div className="mt-4 grid grid-cols-4 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
-                {GUARD_MODES.map((m) => {
-                  const active = mode === m.value;
-                  return (
-                    <button
-                      key={m.value}
-                      type="button"
-                      disabled={guardBusy}
-                      onClick={() => void changeGuard(m.value)}
-                      className={cn(
-                        "h-9 rounded-full text-xs font-medium transition-colors",
-                        active ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]" : "text-[var(--ux-ink-2)]",
-                      )}
-                    >
-                      {m.label}
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl
+                className="mt-4"
+                ariaLabel="网站人机验证"
+                value={mode}
+                disabled={guardBusy}
+                onChange={(v) => void changeGuard(v)}
+                options={GUARD_MODES}
+              />
             </div>
             <SourceLoginNotice raw={source.raw} resolvedLoginUrl={source.rule.loginUrl} />
             <button
@@ -849,28 +838,16 @@ export function SourceDetailPage() {
           <p className="py-6 text-center text-sm text-[var(--ux-ink-2)]">该书源下暂无书架书籍</p>
         ) : (
           <div className="flex flex-col gap-3">
-            <div className="grid grid-cols-2 gap-1 rounded-full bg-[var(--ux-surface-2)] p-1">
-              {([
-                ["toc", "更新目录"],
-                ["source", "更换书源"],
-              ] as const).map(([value, label]) => (
-                <button
-                  key={value}
-                  type="button"
-                  disabled={batchBusy}
-                  aria-pressed={batchMode === value}
-                  onClick={() => setBatchMode(value)}
-                  className={cn(
-                    "h-9 rounded-full text-xs font-medium transition-colors disabled:opacity-60",
-                    batchMode === value
-                      ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)]"
-                      : "text-[var(--ux-ink-2)]",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              ariaLabel="批量操作模式"
+              value={batchMode}
+              disabled={batchBusy}
+              onChange={setBatchMode}
+              options={[
+                { value: "toc", label: "更新目录" },
+                { value: "source", label: "更换书源" },
+              ]}
+            />
             <div className="flex items-center justify-between">
               <span className="text-xs text-[var(--ux-ink-2)]">已选 {selectedBookIds.size} / {shelfBooks.length} 本</span>
               <button

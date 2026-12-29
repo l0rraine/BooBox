@@ -184,7 +184,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* ---------- 移动端底部胶囊导航 ---------- */}
       {!hideMobileNav && (
         <nav className="fixed inset-x-0 bottom-0 z-40 flex justify-center px-4 pb-[max(16px,env(safe-area-inset-bottom))] md:hidden">
-          <div className="flex w-full max-w-[380px] items-center justify-between gap-1 rounded-full border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.94)] p-[5px] shadow-[var(--ux-shadow-float)] backdrop-blur-md">
+          <div className="flex w-full max-w-[380px] items-center justify-between gap-1 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-[5px] shadow-[var(--ux-shadow-float)]">
             {navItems.map((item) => {
               const active = item.match(p);
               const Icon = item.icon;

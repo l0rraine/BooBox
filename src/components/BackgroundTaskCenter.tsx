@@ -123,7 +123,7 @@ export function BackgroundTaskCenter() {
     <div className="pointer-events-none fixed inset-x-3 bottom-[calc(86px+env(safe-area-inset-bottom))] z-50 md:inset-x-auto md:right-5 md:bottom-5 md:w-[380px]">
       <section
         aria-label="后台任务队列"
-        className="pointer-events-auto overflow-hidden rounded-[20px] border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-rgb)/0.97)] shadow-[var(--ux-shadow-float)] backdrop-blur-md"
+        className="pointer-events-auto overflow-hidden rounded-[20px] border border-[var(--ux-line)] bg-[var(--ux-surface)] shadow-[var(--ux-shadow-float)]"
       >
         <div className="flex items-center gap-2.5 px-3.5 py-3">
           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-[12px] bg-[var(--ux-accent-soft)] text-[var(--ux-accent)]">

@@ -20,7 +20,7 @@ import { BookCover } from "@/components/BookCover";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { InlineTaskTip } from "@/components/InlineTaskTip";
 import { UnverifiedCoverMark } from "@/components/SourceStatus";
-import { Switch } from "@/components/ui/controls";
+import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import { cleanError, cn, unreadBadgeText } from "@/lib/utils";
@@ -511,7 +511,7 @@ export function BookshelfPage() {
               <div
                 role="menu"
                 aria-label="选择更新范围"
-                className="absolute right-0 top-full z-50 mt-2 w-56 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
+                className="absolute right-0 top-full z-[55] mt-2 w-56 overflow-hidden rounded-[18px] border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]"
               >
                 <button
                   type="button"
@@ -847,22 +847,24 @@ export function BookshelfPage() {
           ] as const).map(([title, key, options]) => (
             <fieldset key={key}>
               <legend className="mb-2 text-sm text-[var(--ux-ink-2)]">{title}</legend>
-              <div className="grid grid-cols-2 gap-1 rounded-2xl bg-[var(--ux-surface-2)] p-1">
-                {options.map((name, i) => {
+              <SegmentedControl
+                ariaLabel={title}
+                value={settings[key] ? "alt" : "default"}
+                onChange={(next) => {
+                  const flag = next === "alt";
+                  if (!!settings[key] !== flag) {
+                    void persistSettings({ [key]: flag }).catch(e => toast.error("保存失败", cleanError(e)));
+                  }
+                }}
+                options={options.map((name, i) => {
                   const selected = !!settings[key] === (i === 1);
                   const Icon = key === "shelfListView" ? (i ? List : LayoutGrid) : selected ? Check : null;
-                  return (
-                    <button key={name} type="button" aria-pressed={selected}
-                      onClick={() => !selected && void persistSettings({ [key]: i === 1 })
-                        .catch(e => toast.error("保存失败", cleanError(e)))}
-                      className={cn("flex h-11 items-center justify-center gap-1 rounded-xl text-sm",
-                        selected ? "bg-[var(--ux-surface)] font-medium text-[var(--ux-accent)] shadow-sm" : "text-[var(--ux-ink-2)]")}>
-                      {Icon && <Icon className="h-4 w-4" />}
-                      {name}
-                    </button>
-                  );
+                  return {
+                    value: i === 1 ? "alt" : "default",
+                    label: <>{Icon && <Icon className="h-4 w-4" />}{name}</>,
+                  };
                 })}
-              </div>
+              />
             </fieldset>
           ))}
           {view === "grid" && <div className="flex items-center justify-between gap-2 text-sm">

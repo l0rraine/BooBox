@@ -44,6 +44,16 @@ html[data-theme="light"] {
   --ux-line-2-rgb: 214 208 197;
   --ux-accent-rgb: 184 93 59;
   --ux-accent-2-rgb: 138 74 51;
+
+  /* 统一层级表：下拉菜单压过悬浮球，模态层压过底部弹层，提示条永远置顶 */
+  --z-sticky: 30;
+  --z-nav: 40;
+  --z-ball: 50;
+  --z-dropdown: 55;
+  --z-sheet: 70;
+  --z-modal: 100;
+  --z-status-bar: 9999;
+  --z-toast: 10000;
 }
 
 html[data-theme="dark"] {
