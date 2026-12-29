@@ -2311,6 +2311,44 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "run npm run check:boobox from legado-rule-converter"]
+    async fn converter_static_contract() {
+        let bytes = std::fs::read(std::env::var_os("BOOBOX_CONTRACT").unwrap()).unwrap();
+        let sources: Vec<BookSource> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sources.len(), 2);
+        let scheduler = HostScheduler::new(None);
+        for (idx, source) in sources.iter().enumerate() {
+            let json = idx == 1;
+            assert!(source.scripts.is_none());
+            assert_eq!(source.format, "boobox/v1");
+            let key = if json { "https://test.invalid" } else { "https://test.invalid/" };
+            assert_eq!(source.id, super::super::legado::make_source_id(&source.name, key));
+            assert_eq!(source.search.method.as_deref().unwrap_or("GET"), if json { "POST" } else { "GET" });
+            let template = source.search.body.as_ref().unwrap_or(&source.search.url);
+            assert_eq!(render_template(template, "A&B", Some("1")),
+                if json { "q=A%26B" } else { "/r?x7=A%26B" });
+            let page = |html, data| js_test_page(if json { data } else { html });
+            let search = page("<li><b>星河</b><a href='/b'></a></li>",
+                r#"{"items":[{"title":"星河","url":"/b"}]}"#);
+            let (_, books) = script::parse(&scheduler, source, "ruleSearch", search, "A&B", parse_search).await.unwrap();
+            assert_eq!(books[0].name, "星河");
+            assert_eq!(books[0].book_url, "https://test.invalid/b");
+            let detail = page("<a href='/toc'>目录</a>", r#"{"catalog":"/toc"}"#);
+            let toc_url = page_field(source.book_info.toc_url.as_ref().unwrap(), &Html::parse_document(&detail.text),
+                page_json(&detail).as_ref(), &books[0].book_url);
+            assert_eq!(resolve_url(&books[0].book_url, &toc_url), "https://test.invalid/toc");
+            let toc = page("<a href='/c'>第一章</a>", r#"{"chapters":[{"title":"第一章","url":"/c"}]}"#);
+            let (_, (rows, _)) = script::parse(&scheduler, source, "ruleToc", toc, "", parse_toc_page).await.unwrap();
+            assert_eq!(rows[0].0, "第一章");
+            assert_eq!(resolve_url(&detail.final_url, &rows[0].1), "https://test.invalid/c");
+            let chapter = page("<div id='body'>完整正文</div>", r#"{"text":"完整正文"}"#);
+            let (_, part) = script::parse(&scheduler, source, "ruleContent", chapter, "",
+                |s, p, js| parse_content_page(s, p, "", js)).await.unwrap();
+            assert_eq!(part.paragraphs, ["完整正文"]);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "BOOBOX_REPLAY points to a local sanitized HTML fixture folder"]
     async fn replay_static_source() {
         let dir = std::path::PathBuf::from(std::env::var_os("BOOBOX_REPLAY").unwrap());
