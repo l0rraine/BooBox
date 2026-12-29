@@ -4,6 +4,7 @@ mod render;
 pub mod extract;
 pub mod front_guard;
 pub mod legado;
+pub mod primitives;
 mod script;
 mod script_get;
 mod template;
