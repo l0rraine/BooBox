@@ -9,6 +9,15 @@ edition = "2021"
 name = "boobox_lib"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# 无头内核命令行（src/bin/boobox-kernel.rs）；桌面/Android 默认不构建
+kernel-cli = []
+
+[[bin]]
+name = "boobox-kernel"
+path = "src/bin/boobox-kernel.rs"
+required-features = ["kernel-cli"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -35,7 +44,7 @@ rand = "0.8"
 url = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ego-tree = "0.9"
-tokio = { version = "1", features = ["sync", "time", "macros", "net"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "net", "rt", "rt-multi-thread"] }
 futures = "0.3"
 
 # 本地朗读（Hojo 40M / 80M）用的 ONNX 推理栈

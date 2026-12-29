@@ -7,6 +7,7 @@ mod fanqie_app;
 mod models;
 mod online_fonts;
 mod rules;
+pub mod kernel;
 mod system_fonts;
 mod tts;
 mod updates;

@@ -159,6 +159,35 @@ fn device_value(name: &str) -> String {
     }
 }
 
+
+/// 从 JS 异常消息中提取稳定错误码（保持 `CODE:detail` 形式），供引擎与转换端判定。
+fn stable_code(message: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "SCRIPT_AJAX_DISABLED",
+        "SCRIPT_AJAX_BLOCKED",
+        "SCRIPT_AJAX_FAILED",
+        "LEGADO_API_UNSUPPORTED:",
+        "KERNEL_TOO_OLD:",
+        "INTERACTION_REQUIRED:",
+        "COMPAT_MISSING:",
+    ];
+    for prefix in PREFIXES {
+        if let Some(start) = message.find(prefix) {
+            let rest = &message[start..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || c == '\n' || c == '\r')
+                .unwrap_or(rest.len());
+            let code = &rest[..end];
+            // 不带 detail 的通配前缀（以冒号结尾）必须命中实际 detail
+            if prefix.ends_with(':') && code.len() <= prefix.len() {
+                continue;
+            }
+            return Some(code);
+        }
+    }
+    None
+}
+
 impl<'a> Session<'a> {
     fn new(
         source: &'a BookSource,
@@ -435,28 +464,51 @@ impl<'a> Session<'a> {
         } else {
             value
         };
-        let output = ctx
-            .with(|ctx| {
-                let run: Function = ctx.globals().get("__bbRun")?;
-                run.call::<_, String>((path, step.code.as_str(), input.as_str()))
-            })
-            .map_err(|_| {
+        let outcome = ctx.with(|ctx| -> Result<String, String> {
+            let run: Function = ctx
+                .globals()
+                .get("__bbRun")
+                .map_err(|_| "JS 上下文未就绪".to_string())?;
+            match run.call::<_, String>((path, step.code.as_str(), input.as_str())) {
+                Ok(value) => Ok(value),
+                Err(_) => {
+                    let caught = ctx.catch();
+                    let message = if caught.is_object() {
+                        caught
+                            .get::<Object>()
+                            .ok()
+                            .and_then(|obj| rquickjs::Exception::from_object(obj))
+                            .and_then(|ex| ex.message())
+                            .unwrap_or_default()
+                    } else {
+                        caught.get::<String>().unwrap_or_default()
+                    };
+                    Err(message)
+                }
+            }
+        });
+        let output = match outcome {
+            Ok(output) => output,
+            Err(message) => {
                 let reason = if self.started.elapsed().saturating_sub(self.waited.get())
                     >= Duration::from_secs(2)
                 {
-                    "超时"
+                    "超时".to_string()
+                } else if let Some(code) = stable_code(&message) {
+                    code.to_string()
                 } else if step.code.contains("java.ajax") {
-                    "补充请求需在书源详情开启，仅支持本站匿名 HTTPS GET"
+                    "补充请求需在书源详情开启，仅支持本站匿名 HTTPS GET".to_string()
                 } else if ["java.post", "java.connect", "java.webView"]
                     .iter()
                     .any(|v| step.code.contains(v))
                 {
-                    "需要未开放的脚本网络或网页接口"
+                    "需要未开放的脚本网络或网页接口".to_string()
                 } else {
-                    "执行失败，请检查语法、接口或内存上限"
+                    "执行失败，请检查语法、接口或内存上限".to_string()
                 };
-                format!("{path} JS {reason}")
-            })?;
+                return Err(format!("{path} JS {reason}"));
+            }
+        };
         if output.len() > MAX_TEXT || output.len() > self.remaining.get() {
             return Err(format!("{path} JS 输出过大"));
         }
@@ -585,7 +637,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert!(err.contains("开启"), "{err}");
+        assert!(err.contains("SCRIPT_AJAX_DISABLED"), "{err}");
         let mut settings = AppSettings::default();
         settings.script_get_sources.push(source.id.clone());
         scheduler.apply_settings(&settings);
@@ -594,7 +646,11 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert!(err.contains("本站"), "{err}");
+        // 未授权来源 / 跨站地址：script_get 拒绝并保留稳定错误码
+        assert!(
+            err.contains("SCRIPT_AJAX_FAILED") || err.contains("SCRIPT_AJAX_DISABLED"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -719,7 +775,13 @@ mod tests {
 
         let (source, page) = sample("Packages.io.legato.internal.Thing.work()");
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
-        assert!(js.field("searchUrl", String::new()).is_err());
+        let err = js.field("searchUrl", String::new()).unwrap_err();
+        assert!(err.contains("LEGADO_API_UNSUPPORTED:io.legato.internal.Thing.work"), "{err}");
+
+        let (source, page) = sample("java.startBrowserAwait('https://example.org/x', 't')");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        let err = js.field("searchUrl", String::new()).unwrap_err();
+        assert!(err.contains("INTERACTION_REQUIRED:startBrowserAwait"), "{err}");
 
         let (source, page) = sample("java.toast('hi') + 'ok'");
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
