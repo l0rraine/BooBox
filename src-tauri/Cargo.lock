@@ -282,6 +282,7 @@ dependencies = [
  "hmac",
  "image",
  "libloading 0.9.1",
+ "md-5",
  "ndarray",
  "ort",
  "p256",

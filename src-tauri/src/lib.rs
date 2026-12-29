@@ -608,6 +608,7 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
         toc: Default::default(),
         content: Default::default(),
         scripts: None, front_guard: None,
+        runtime: None,
         login_url: None,
         cookies: Vec::new(),
         needs_guard: false, guard_mode: None,

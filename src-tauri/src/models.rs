@@ -231,6 +231,9 @@ pub struct SavedCookie {
 pub struct BookSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scripts: Option<ScriptPlan>,
+    /// 运行时声明：内核原语、兼容垫片范围与单源补丁（见 rules::primitives）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<crate::rules::primitives::RuntimeSpec>,
     #[serde(default = "default_format")]
     pub format: String,
     pub id: String,

@@ -1,15 +1,27 @@
 //! One isolated QuickJS context per phase and page. No filesystem or WebView handles.
+//! 内核只提供 `__bb` 原语；Legado 兼容接口由 `runtime/legado-compat.js` 垫片实现。
+use super::primitives::check_runtime;
 use super::{engine::FetchedPage, extract, legado, scheduler::HostScheduler};
 use crate::models::*;
-use rquickjs::{function::Func, Context, Function, Runtime};
+use rquickjs::{function::Func, Context, Function, Object, Runtime};
 use std::{
     cell::RefCell,
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 const MAX_TEXT: usize = 4 * 1024 * 1024;
+/// 字段脚本上限
 const MAX_SCRIPT: usize = 128 * 1024;
+/// jsLib 单独上限（与字段脚本分开计算）
+const MAX_LIBRARY: usize = 512 * 1024;
+const MAX_STORE_KEY: usize = 256;
+const MAX_STORE_VALUE: usize = 64 * 1024;
+const MAX_STORE_ENTRIES: usize = 512;
+/// 内置兼容垫片版本，与 `runtime/legado-compat.js` 文件头及 converter 的 runtime/manifest.json 一致。
+pub const COMPAT_VERSION: &str = "1.0.0";
+const COMPAT_SHIM: &str = include_str!("runtime/legado-compat.js");
 
 pub(super) struct Session<'a> {
     plan: Option<&'a ScriptPlan>,
@@ -17,7 +29,6 @@ pub(super) struct Session<'a> {
     row: Rc<RefCell<String>>,
     started: Instant,
     waited: Rc<std::cell::Cell<Duration>>,
-    network_error: Rc<RefCell<Option<String>>>,
     remaining: std::cell::Cell<usize>,
 }
 
@@ -57,6 +68,97 @@ fn lookup(input: &str, selector: &str, kind: &str) -> String {
     extract::extract_from_doc(&rule, &doc, "")
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// `__bb.codec` 原语实现：摘要与 HMAC；对称加密（cipher）待补。
+fn codec_op(op: &str, payload: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    use hmac::{Hmac, Mac};
+    use md5::Digest as _;
+    let p: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.payload".to_string())?;
+    let encode = |bytes: &[u8]| -> String {
+        if p["encoding"].as_str() == Some("base64") {
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        } else {
+            hex_encode(bytes)
+        }
+    };
+    match op {
+        "digest" => {
+            let data = p["data"].as_str().unwrap_or("");
+            let algo = p["algorithm"]
+                .as_str()
+                .unwrap_or("md5")
+                .to_ascii_lowercase()
+                .replace(['-', '_'], "");
+            let out = match algo.as_str() {
+                "md5" => md5::Md5::digest(data.as_bytes()).to_vec(),
+                "sha256" => sha2::Sha256::digest(data.as_bytes()).to_vec(),
+                "sha512" => sha2::Sha512::digest(data.as_bytes()).to_vec(),
+                _ => return Err(format!("LEGADO_API_UNSUPPORTED:codec.digest.{algo}")),
+            };
+            Ok(encode(&out))
+        }
+        "hmac" => {
+            let data = p["data"].as_str().unwrap_or("");
+            let key = p["key"].as_str().unwrap_or("");
+            let algo = p["algorithm"]
+                .as_str()
+                .unwrap_or("HmacMD5")
+                .to_ascii_lowercase()
+                .replace(['-', '_'], "");
+            let algo = algo.strip_prefix("hmac").unwrap_or(&algo);
+            let out: Vec<u8> = match algo {
+                "md5" => {
+                    let mut m = Hmac::<md5::Md5>::new_from_slice(key.as_bytes())
+                        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.hmac.key".to_string())?;
+                    m.update(data.as_bytes());
+                    m.finalize().into_bytes().to_vec()
+                }
+                "sha256" => {
+                    let mut m = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
+                        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.hmac.key".to_string())?;
+                    m.update(data.as_bytes());
+                    m.finalize().into_bytes().to_vec()
+                }
+                "sha512" => {
+                    let mut m = Hmac::<sha2::Sha512>::new_from_slice(key.as_bytes())
+                        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.hmac.key".to_string())?;
+                    m.update(data.as_bytes());
+                    m.finalize().into_bytes().to_vec()
+                }
+                _ => return Err(format!("LEGADO_API_UNSUPPORTED:codec.hmac.{algo}")),
+            };
+            Ok(encode(&out))
+        }
+        "cipher" => Err("LEGADO_API_UNSUPPORTED:codec.cipher".into()),
+        "unzip" => Err("LEGADO_API_UNSUPPORTED:codec.unzip".into()),
+        other => Err(format!("LEGADO_API_UNSUPPORTED:codec.{other}")),
+    }
+}
+
+/// `__bb.device` 原语：服务端/验证环境的稳定设备值。
+fn device_value(name: &str) -> String {
+    match name {
+        "androidId" => "boobox0000000000".into(),
+        "deviceID" => "boobox-kernel".into(),
+        "getWebViewUA" => super::front_guard::DEFAULT_UA.into(),
+        "getAppVariant" => "boobox".into(),
+        "lang" => "zh".into(),
+        "platform" => "boobox".into(),
+        "qread" => "false".into(),
+        _ => String::new(),
+    }
+}
+
 impl<'a> Session<'a> {
     fn new(
         source: &'a BookSource,
@@ -69,9 +171,7 @@ impl<'a> Session<'a> {
         let started = Instant::now();
         let row = Rc::new(RefCell::new(String::new()));
         let waited = Rc::new(std::cell::Cell::new(Duration::ZERO));
-        let network_error = Rc::new(RefCell::new(None));
         let mut session = Self {
-            network_error: network_error.clone(),
             waited: waited.clone(),
             plan: None,
             context: None,
@@ -79,13 +179,18 @@ impl<'a> Session<'a> {
             started,
             remaining: std::cell::Cell::new(16 * 1024 * 1024),
         };
+        // 规则声明的 runtime 依赖不满足时明确拒绝，不静默降级。
+        if let Some(spec) = source.runtime.as_ref() {
+            check_runtime(spec, COMPAT_VERSION).map_err(|e| e.to_string())?;
+        }
         let Some(plan) = source.scripts.as_ref().filter(|_| active) else {
             return Ok(session);
         };
-        if plan.library.len() > MAX_SCRIPT
-            || plan.fields.values().any(|s| s.code.len() > MAX_SCRIPT)
-        {
-            return Err("书源脚本超过 128 KiB".into());
+        if plan.library.len() > MAX_LIBRARY {
+            return Err("书源 jsLib 超过 512 KiB".into());
+        }
+        if plan.fields.values().any(|s| s.code.len() > MAX_SCRIPT) {
+            return Err("书源字段脚本超过 128 KiB".into());
         }
         if page.text.len() > MAX_TEXT {
             return Err("JS 页面超过 4 MiB".into());
@@ -105,6 +210,7 @@ impl<'a> Session<'a> {
         row.replace(page.text.clone());
         let select_wait = waited.clone();
         let calls = Rc::new(std::cell::Cell::new(0usize));
+        let store: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(HashMap::new()));
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 let g = ctx.globals();
@@ -124,47 +230,171 @@ impl<'a> Session<'a> {
                     "chapterTitle",
                     if phase == "ruleContent" { hint } else { "" },
                 )?;
-                g.set(
-                    "__select",
-                    Func::from(
-                        move |selector: String, kind: String| -> rquickjs::Result<String> {
-                            if calls.get() >= 4096 || started.elapsed().saturating_sub(select_wait.get()) > Duration::from_secs(2) {
-                                return Err(rquickjs::Error::new_from_js_message(
-                                    "selector", "text", "limit",
-                                ));
-                            }
-                            calls.set(calls.get() + 1);
-                            Ok(lookup(&row.borrow(), &selector, &kind))
-                        },
-                    ),
-                )?;
-                if let Some((scheduler,mut stop))=network.filter(|(s,_)|s.allows_script_get(&source.id)){
-                    let site=source.url.clone();
-                    let id=source.id.clone();
-                    let base=page.final_url.clone();
-                    let mut requests=0u8;
-                    let callback=rquickjs::function::MutFn::from(move |url:String|->rquickjs::Result<String>{
-                        if requests>=2 || network_error.borrow().is_some(){
-                            return Err(rquickjs::Error::new_from_js_message("GET","text","request limit"));
+                // 内核引导（只定义 __bbRun，不含 Legado API）
+                ctx.eval::<(), _>(include_str!("script.js"))?;
+
+                // ---------- __bb 原语桥 ----------
+                let bb = Object::new(ctx.clone())?;
+                bb.set("abi", "1.0")?;
+
+                // net.request：当前只支持 opt-in 的本站匿名 GET（沿用 script_get 的出站约束）
+                let net = Object::new(ctx.clone())?;
+                {
+                    let network = network.clone();
+                    let id = source.id.clone();
+                    let site = source.url.clone();
+                    let base = page.final_url.clone();
+                    let waited = waited.clone();
+                    let callback = rquickjs::function::MutFn::from(move |opts_json: String| -> rquickjs::Result<String> {
+                        let fail = |code: &str, error: String| -> String {
+                            serde_json::json!({"ok": false, "status": 0, "code": code, "error": error}).to_string()
+                        };
+                        let opts: serde_json::Value = serde_json::from_str(&opts_json).unwrap_or_default();
+                        let url = opts["url"].as_str().unwrap_or("").to_string();
+                        let method = opts["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
+                        if method != "GET" && method != "HEAD" {
+                            return Ok(fail("SCRIPT_AJAX_BLOCKED", "内核原语 net.request 当前仅支持匿名 GET/HEAD".into()));
                         }
-                        requests+=1;
-                        let before=Instant::now();
-                        let read=tokio::runtime::Handle::current().block_on(async{
-                            tokio::select!{
+                        if opts.get("body").is_some_and(|v| !v.is_null())
+                            || opts.get("headers").is_some_and(|v| !v.is_null())
+                        {
+                            return Ok(fail("SCRIPT_AJAX_BLOCKED", "请求选项（headers/body）暂未开放".into()));
+                        }
+                        let Some((scheduler, mut stop)) = network.clone() else {
+                            return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
+                        };
+                        if !scheduler.allows_script_get(&id) {
+                            return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
+                        }
+                        let before = Instant::now();
+                        let read = tokio::runtime::Handle::current().block_on(async {
+                            tokio::select! {
                                 biased;
-                                _=stop.changed()=>Err("已取消".into()),
-                                result=tokio::time::timeout(Duration::from_secs(8),super::script_get::read(&scheduler,&id,&site,&base,&url))=>result.unwrap_or_else(|_|Err("脚本补充请求超时".into())),
+                                _ = stop.changed() => Err("已取消".to_string()),
+                                result = tokio::time::timeout(Duration::from_secs(8), super::script_get::read(&scheduler, &id, &site, &base, &url)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
                             }
                         });
-                        waited.set(waited.get()+before.elapsed());
-                        read.map_err(|msg|{
-                            network_error.replace(Some(msg));
-                            rquickjs::Error::new_from_js_message("GET","text","request failed")
+                        waited.set(waited.get() + before.elapsed());
+                        Ok(match read {
+                            Ok(body) => serde_json::json!({"ok": true, "status": 200, "url": url, "headers": {}, "body": body}).to_string(),
+                            Err(err) => fail("SCRIPT_AJAX_FAILED", err),
                         })
                     });
-                    g.set("__getPublic",Func::from(callback))?;
+                    net.set("request", Func::from(callback))?;
                 }
-                ctx.eval::<(), _>(include_str!("script.js"))?;
+                bb.set("net", net)?;
+
+                // store：按 (scope, key) 的会话内状态，配额受限
+                let store_obj = Object::new(ctx.clone())?;
+                {
+                    let store = store.clone();
+                    store_obj.set("get", Func::from(move |scope: String, key: String| -> String {
+                        store.borrow().get(&format!("{scope}\u{0}{key}")).cloned().unwrap_or_default()
+                    }))?;
+                }
+                {
+                    let store = store.clone();
+                    store_obj.set("set", Func::from(move |scope: String, key: String, value: String| -> rquickjs::Result<String> {
+                        if key.len() > MAX_STORE_KEY || value.len() > MAX_STORE_VALUE {
+                            return Err(rquickjs::Error::new_from_js_message("store", "value", "store limit"));
+                        }
+                        let full = format!("{scope}\u{0}{key}");
+                        let mut map = store.borrow_mut();
+                        if !map.contains_key(&full) && map.len() >= MAX_STORE_ENTRIES {
+                            return Err(rquickjs::Error::new_from_js_message("store", "entries", "store limit"));
+                        }
+                        map.insert(full, value);
+                        Ok(String::new())
+                    }))?;
+                }
+                {
+                    let store = store.clone();
+                    store_obj.set("del", Func::from(move |scope: String, key: String| -> String {
+                        store.borrow_mut().remove(&format!("{scope}\u{0}{key}"));
+                        String::new()
+                    }))?;
+                }
+                bb.set("store", store_obj)?;
+
+                // codec：digest / hmac；cipher 待补
+                bb.set(
+                    "codec",
+                    Func::from(|op: String, payload: String| -> rquickjs::Result<String> {
+                        codec_op(&op, &payload)
+                            .map_err(|msg| rquickjs::Error::new_from_js_message("codec", "string", msg))
+                    }),
+                )?;
+                bb.set("device", Func::from(|name: String| device_value(&name)))?;
+                // text：s2t/t2s 目前为恒等占位（简繁数据表待补）
+                bb.set("text", Func::from(|_op: String, input: String| input))?;
+                bb.set(
+                    "ui",
+                    Func::from(|name: String, _args: String| -> rquickjs::Result<String> {
+                        if name == "toast" || name == "longToast" {
+                            Ok(String::new())
+                        } else {
+                            Err(rquickjs::Error::new_from_js_message(
+                                "ui",
+                                "string",
+                                format!("INTERACTION_REQUIRED:{name}"),
+                            ))
+                        }
+                    }),
+                )?;
+                bb.set("log", Func::from(|_msg: String| String::new()))?;
+                {
+                    let waited = waited.clone();
+                    bb.set(
+                        "sleep",
+                        Func::from(move |ms: f64| -> String {
+                            let ms = ms.clamp(0.0, 2000.0);
+                            let d = Duration::from_millis(ms as u64);
+                            std::thread::sleep(d);
+                            waited.set(waited.get() + d);
+                            String::new()
+                        }),
+                    )?;
+                }
+                {
+                    let row = row.clone();
+                    let select_wait = select_wait.clone();
+                    let calls = calls.clone();
+                    bb.set(
+                        "extract",
+                        Func::from(move |rule: String, kind: String| -> rquickjs::Result<String> {
+                            if calls.get() >= 4096
+                                || started.elapsed().saturating_sub(select_wait.get()) > Duration::from_secs(2)
+                            {
+                                return Err(rquickjs::Error::new_from_js_message("selector", "text", "limit"));
+                            }
+                            calls.set(calls.get() + 1);
+                            Ok(lookup(&row.borrow(), &rule, &kind))
+                        }),
+                    )?;
+                }
+                {
+                    let row_get = row.clone();
+                    let row_set = row.clone();
+                    let content = Object::new(ctx.clone())?;
+                    content.set("get", Func::from(move || row_get.borrow().clone()))?;
+                    content.set(
+                        "set",
+                        Func::from(move |text: String| -> String {
+                            row_set.replace(text);
+                            String::new()
+                        }),
+                    )?;
+                    bb.set("content", content)?;
+                }
+                g.set("__bb", bb)?;
+
+                // ---------- 装载顺序：兼容垫片 → 单源补丁 → jsLib → 字段脚本（按需 __bbRun） ----------
+                ctx.eval::<(), _>(COMPAT_SHIM)?;
+                if let Some(spec) = source.runtime.as_ref() {
+                    for patch in &spec.patches {
+                        ctx.eval::<(), _>(patch.code.as_bytes())?;
+                    }
+                }
                 if !plan.library.trim().is_empty() {
                     ctx.eval::<(), _>(plan.library.as_bytes())?;
                 }
@@ -175,6 +405,7 @@ impl<'a> Session<'a> {
         session.context = Some(context);
         Ok(session)
     }
+
     pub fn raw_input(&self, path: &str) -> bool {
         self.plan
             .and_then(|p| p.fields.get(path))
@@ -210,9 +441,6 @@ impl<'a> Session<'a> {
                 run.call::<_, String>((path, step.code.as_str(), input.as_str()))
             })
             .map_err(|_| {
-                if let Some(reason) = self.network_error.borrow().as_ref() {
-                    return format!("{path} {reason}");
-                }
                 let reason = if self.started.elapsed().saturating_sub(self.waited.get())
                     >= Duration::from_secs(2)
                 {
@@ -323,7 +551,7 @@ mod tests {
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
         assert_eq!(
             js.field("searchUrl", String::new()).unwrap(),
-            "undefined,undefined,undefined,undefined,hello"
+            "undefined,undefined,undefined,function,hello"
         );
         let (second, page) = sample("java.get('k')");
         let other = Session::new(&second, &page, "searchUrl", "abc", true, None).unwrap();
@@ -377,5 +605,124 @@ mod tests {
             .field("searchUrl", String::new())
             .unwrap_err()
             .contains("超时"));
+    }
+
+    #[test]
+    fn compat_shim_provides_legado_api_on_top_of_primitives() {
+        let (source, page) = sample("java.base64Encode('hello') + '|' + java.digestHex('abc','sha256').slice(0,8)");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(
+            js.field("searchUrl", String::new()).unwrap(),
+            "aGVsbG8=|ba7816bf"
+        );
+
+        let (source, page) = sample(
+            "var l = new Packages.java.util.ArrayList(); l.add('a'); l.add('b'); \
+             source.setVariable('k', 'v'); \
+             [l.size(), l.get(1), source.getVariable('k'), 'ab'.equals('ab')].join(',')",
+        );
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(
+            js.field("searchUrl", String::new()).unwrap(),
+            "2,b,v,true"
+        );
+    }
+
+    #[test]
+    fn compat_shim_hmac_matches_known_vector() {
+        // RFC 4231 Test Case 2: key "secret", data "hello" -> 88aab3ede8d3adf94d26ab90d3bafd4a...
+        let (source, page) = sample("java.HMacHex('hello', 'secret', 'HmacSHA256')");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        let out = js.field("searchUrl", String::new()).unwrap();
+        assert_eq!(
+            out,
+            "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b"
+        );
+    }
+
+    #[test]
+    fn runtime_requirements_are_enforced_before_loading() {
+        use crate::rules::primitives::{RuntimeSpec, RuntimePatch};
+        let (mut source, page) = sample("result");
+        source.runtime = Some(RuntimeSpec {
+            abi: "1.0".into(),
+            compat: ">=1.0 <2".into(),
+            primitives: vec!["net.request".into(), "native.java".into()],
+            patches: vec![],
+        });
+        let err = Session::new(&source, &page, "searchUrl", "abc", true, None)
+            .err()
+            .unwrap();
+        assert!(err.contains("KERNEL_TOO_OLD:native.java"), "{err}");
+
+        source.runtime = Some(RuntimeSpec {
+            compat: ">=2.0".into(),
+            ..Default::default()
+        });
+        let err = Session::new(&source, &page, "searchUrl", "abc", true, None)
+            .err()
+            .unwrap();
+        assert!(err.contains("COMPAT_MISSING"), "{err}");
+
+        // 单源补丁在垫片之后、jsLib 之前执行
+        let (mut source, page) = sample("java.customApi()");
+        source.runtime = Some(RuntimeSpec {
+            patches: vec![RuntimePatch {
+                id: "p1".into(),
+                code: "java.customApi = function(){ return 'patched'; };".into(),
+            }],
+            ..Default::default()
+        });
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "patched");
+    }
+
+    #[test]
+    fn library_limit_is_separate_from_field_scripts() {
+        let (mut source, page) = sample("libHelper()");
+        // 200 KiB > 旧统一的 128 KiB 上限，但在新的 jsLib 512 KiB 上限内
+        source.scripts.as_mut().unwrap().library =
+            format!("function libHelper() {{ return 'ok'; }}\n{}", "// pad\n".repeat(30_000));
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "ok");
+
+        source.scripts.as_mut().unwrap().library = "// pad\n".repeat(40_000); // 280_000 B 仍在 512 KiB 内
+        assert!(Session::new(&source, &page, "searchUrl", "abc", true, None).is_ok());
+
+        source.scripts.as_mut().unwrap().library = "// pad\n".repeat(80_000); // 560_000 B 超 512 KiB
+        let err = Session::new(&source, &page, "searchUrl", "abc", true, None)
+            .err()
+            .unwrap();
+        assert!(err.contains("jsLib"), "{err}");
+
+        let (mut source, page) = sample("result");
+        source.scripts.as_mut().unwrap().library.clear();
+        source
+            .scripts
+            .as_mut()
+            .unwrap()
+            .fields
+            .get_mut("searchUrl")
+            .unwrap()
+            .code = format!("'{}'", "x".repeat(130 * 1024));
+        let err = Session::new(&source, &page, "searchUrl", "abc", true, None)
+            .err()
+            .unwrap();
+        assert!(err.contains("字段脚本"), "{err}");
+    }
+
+    #[test]
+    fn interactions_and_unknown_apis_fail_without_crashing_the_session() {
+        let (source, page) = sample("java.startBrowserAwait('https://example.org/x', 't')");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert!(js.field("searchUrl", String::new()).is_err());
+
+        let (source, page) = sample("Packages.io.legato.internal.Thing.work()");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert!(js.field("searchUrl", String::new()).is_err());
+
+        let (source, page) = sample("java.toast('hi') + 'ok'");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "ok");
     }
 }

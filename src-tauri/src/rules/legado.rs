@@ -1447,6 +1447,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     report.engine = CONVERTER_VERSION.into();
     let source = BookSource {
         scripts,
+        runtime: None,
         format: "boobox/v1".into(),
         id,
         name,
