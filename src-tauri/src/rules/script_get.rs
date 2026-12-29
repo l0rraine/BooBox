@@ -1,82 +1,231 @@
-//! Opt-in, anonymous, same-origin GET. Never reuse the reader's authenticated HTTP client.
+//! Opt-in, anonymous script HTTP requests (`java.ajax` / `__bb.net.request`).
+//! Never reuses the reader's authenticated HTTP client or cookie jar: no cookies are attached,
+//! no redirects followed, every connection pinned to one public address.
 use super::scheduler::{HostScheduler, Priority, RequestOutcome};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
-fn target(site: &str, base: &str, raw: &str) -> Result<Url, String> {
-    let origin = Url::parse(site).map_err(|_| "需要有效书源地址")?;
-    let url = Url::parse(base)
-        .and_then(|b| b.join(raw))
-        .map_err(|_| "脚本请求地址无效")?;
-    if url.scheme() != "https"
-        || url.origin() != origin.origin()
+const MAX_URL: usize = 4096;
+const MAX_BODY: usize = 256 * 1024;
+const MAX_HEADER_VALUE: usize = 2048;
+
+#[derive(Debug, Default)]
+pub(super) struct ScriptRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_documentation()
+                && !ip.is_multicast()
+                && !matches!(
+                    ip.octets(),
+                    [0, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [198, 18..=19, ..]
+                        | [224..=255, ..]
+                )
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.segments()[0] & 0xe000 == 0x2000 && ip.segments()[0] != 0x2001 && ip.segments()[0] != 0x2002
+        }
+    }
+}
+
+/// 代理占位地址（fake-IP）：系统 DNS 被 TUN 接管时常见，此时改用 DoH 查询真实公网地址。
+async fn doh_lookup(host: &str) -> Vec<std::net::IpAddr> {
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let urls = [
+        format!("https://dns.google/resolve?type=A&name={host}"),
+        format!("https://cloudflare-dns.com/dns-query?name={host}&type=A"),
+    ];
+    for url in urls {
+        let response = match client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/dns-json")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let Ok(data) = response.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let mut ips = Vec::new();
+        if let Some(answers) = data["Answer"].as_array() {
+            for answer in answers {
+                if let Some(ip) = answer["data"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                {
+                    ips.push(ip);
+                }
+            }
+        }
+        if !ips.is_empty() {
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
+async fn resolve_public_ip(host: &str, port: u16) -> Result<std::net::IpAddr, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if is_public_ip(ip) {
+            Ok(ip)
+        } else {
+            Err("仅支持公网地址".into())
+        };
+    }
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        if let Some(ip) = addrs.map(|a| a.ip()).find(|ip| is_public_ip(*ip)) {
+            return Ok(ip);
+        }
+    }
+    // DoH 结果缓存 5 分钟，避免每次脚本请求都重新解析（TUN/fake-IP 环境下 System DNS 不可用）
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::net::IpAddr, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ip, at)) = guard.get(host) {
+            if at.elapsed() < Duration::from_secs(300) && is_public_ip(*ip) {
+                return Ok(*ip);
+            }
+        }
+    }
+    let mut resolved = Vec::new();
+    for ip in doh_lookup(host).await {
+        if is_public_ip(ip) {
+            resolved.push(ip);
+        }
+    }
+    if let Some(ip) = resolved.first().copied() {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(host.to_string(), (ip, Instant::now()));
+        }
+        return Ok(ip);
+    }
+    Err("仅支持公网书源".into())
+}
+
+fn resolve_target(base: &str, raw: &str) -> Result<Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_URL || raw.contains(",{") || raw.chars().any(char::is_control) {
+        return Err("脚本请求地址无效".into());
+    }
+    let url = if raw.starts_with("http://") || raw.starts_with("https://") {
+        Url::parse(raw)
+    } else {
+        Url::parse(base).and_then(|b| b.join(raw))
+    }
+    .map_err(|_| "脚本请求地址无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
         || url.password().is_some()
         || !url.username().is_empty()
-        || url.domain().is_none()
-        || url.as_str().len() > 4096
-        || raw.contains(",{")
+        || url.host_str().is_none()
+        || url.as_str().len() > MAX_URL
     {
-        return Err("仅支持本站匿名 HTTPS GET，不能包含请求选项".into());
+        return Err("脚本请求仅支持匿名 HTTP(S) 地址".into());
+    }
+    if let Some(host) = url.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if !is_public_ip(ip) {
+                return Err("脚本请求仅支持公网地址".into());
+            }
+        }
     }
     Ok(url)
 }
 
-pub(super) async fn read(
+fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap, String> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let lower = name.to_ascii_lowercase();
+        let forbidden = matches!(
+            lower.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding" | "te" | "upgrade" | "accept-encoding"
+        ) || lower.starts_with("proxy-");
+        if forbidden || name.is_empty() || name.len() > 64 || value.len() > MAX_HEADER_VALUE || value.contains(['\r', '\n']) {
+            return Err(format!("脚本请求头不允许或非法: {name}"));
+        }
+        let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("脚本请求头名称无效: {name}"))?;
+        let header_value = reqwest::header::HeaderValue::from_str(value)
+            .map_err(|_| format!("脚本请求头值无效: {name}"))?;
+        map.append(header_name, header_value);
+    }
+    Ok(map)
+}
+
+/// 执行一次脚本补充请求，返回解码后的响应正文。
+pub(super) async fn request(
     scheduler: &HostScheduler,
     id: &str,
-    site: &str,
     base: &str,
-    raw: &str,
+    req: &ScriptRequest,
 ) -> Result<String, String> {
     if !scheduler.allows_script_get(id) {
         return Err("脚本补充请求未开启".into());
     }
-    let url = target(site, base, raw)?;
-    let domain = url.domain().ok_or("需要公开域名")?;
+    let url = resolve_target(base, &req.url)?;
+    let method = if req.method.trim().is_empty() {
+        "GET".to_string()
+    } else {
+        req.method.trim().to_ascii_uppercase()
+    };
+    if !matches!(method.as_str(), "GET" | "POST" | "HEAD") {
+        return Err(format!("脚本请求方法不支持: {method}"));
+    }
+    if req.body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
+        return Err("脚本请求正文超过 256 KiB".into());
+    }
+    let headers = header_map(&req.headers)?;
+    let host = url.host_str().ok_or("脚本请求地址缺少主机")?.to_string();
+    let host_bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
     let permit = scheduler.acquire(url.as_str(), Priority::Prefetch).await?;
     if !scheduler.allows_script_get(id) {
         return Err("脚本补充请求已关闭".into());
     }
-    // Pin this request to one public address; no redirects, cookies, proxy or custom headers.
-    let address = tokio::net::lookup_host((domain, url.port_or_known_default().unwrap_or(443)))
-        .await
-        .map_err(|_| "书源域名解析失败")?
-        .find(|a| match a.ip() {
-            std::net::IpAddr::V4(ip) => {
-                !ip.is_private()
-                    && !ip.is_loopback()
-                    && !ip.is_link_local()
-                    && !ip.is_documentation()
-                    && !ip.is_multicast()
-                    && !matches!(
-                        ip.octets(),
-                        [0, ..]
-                            | [100, 64..=127, ..]
-                            | [192, 0, 0, _]
-                            | [198, 18..=19, ..]
-                            | [224..=255, ..]
-                    )
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.segments()[0] & 0xe000 == 0x2000
-                    && ip.segments()[0] != 0x2001
-                    && ip.segments()[0] != 0x2002
-            }
-        })
-        .ok_or("仅支持公网书源")?;
-    let client = reqwest::Client::builder()
+    let address = resolve_public_ip(&host_bare, port).await.map_err(|e| e.to_string())?;
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .resolve(domain, address)
-        .build()
-        .map_err(|_| "无法建立匿名请求")?;
+        .timeout(Duration::from_secs(8));
+    if host_bare.parse::<std::net::IpAddr>().is_err() {
+        builder = builder.resolve(&host_bare, std::net::SocketAddr::new(address, port));
+    }
+    let client = builder.build().map_err(|_| "无法建立匿名请求")?;
     let started = Instant::now();
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| "脚本补充请求失败")?;
+    let mut request = match method.as_str() {
+        "POST" => client.post(url.clone()),
+        "HEAD" => client.head(url.clone()),
+        _ => client.get(url.clone()),
+    };
+    request = request.headers(headers);
+    if let Some(body) = &req.body {
+        request = request.body(body.clone());
+    }
+    let mut response = request.send().await.map_err(|_| "脚本补充请求失败")?;
     let status = response.status().as_u16();
     let latency_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
@@ -107,14 +256,24 @@ pub(super) async fn read(
 #[test]
 fn anonymous_only() {
     let site = "https://example.org";
-    assert!(target(site, site, "/list").is_ok());
+    assert!(resolve_target(site, "/list").is_ok());
+    assert!(resolve_target(site, "https://api.example.net/v1/search").is_ok());
     for bad in [
-        "https://other.invalid",
-        "http://example.org/",
+        "http://127.0.0.1/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
         "https://x@example.org",
-        "//example.org:444",
         "/a,{}",
+        "https://example.org/\r\nX: y",
     ] {
-        assert!(target(site, site, bad).is_err());
+        assert!(resolve_target(site, bad).is_err(), "{bad}");
+    }
+    assert!(header_map(&[("User-Agent".into(), "ua".into())]).is_ok());
+    for bad in [
+        ("Host".to_string(), "x".to_string()),
+        ("X-Evil".to_string(), "a\r\nb".to_string()),
+        ("Proxy-Authorization".to_string(), "x".to_string()),
+    ] {
+        assert!(header_map(&[bad]).is_err());
     }
 }

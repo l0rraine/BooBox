@@ -353,6 +353,10 @@ pub fn resolve_url(base_url: &str, raw: &str) -> String {
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return raw.to_string();
     }
+    // 本地 data: JSON 交接地址原样保留，不参与相对地址解析
+    if super::local_data::is_local_data(raw) {
+        return raw.to_string();
+    }
     if raw.starts_with("//") {
         return format!("https:{}", raw);
     }

@@ -27,6 +27,8 @@ pub(super) struct Session<'a> {
     plan: Option<&'a ScriptPlan>,
     context: Option<Context>,
     row: Rc<RefCell<String>>,
+    /// 当前 row 是否为 JSON 对象/数组（搜索/目录行、详情容器），此时脚本里的 result 是对象
+    row_json: Rc<std::cell::Cell<bool>>,
     started: Instant,
     waited: Rc<std::cell::Cell<Duration>>,
     remaining: std::cell::Cell<usize>,
@@ -223,6 +225,40 @@ fn stable_code(message: &str) -> Option<&str> {
     None
 }
 
+/// 从 rquickjs 捕获值中提取错误文本（异常对象取 message）。
+fn caught_message(caught: rquickjs::Value<'_>) -> String {
+    if caught.is_object() {
+        caught
+            .get::<Object>()
+            .ok()
+            .and_then(rquickjs::Exception::from_object)
+            .and_then(|ex| ex.message())
+            .unwrap_or_default()
+    } else {
+        caught.get::<String>().unwrap_or_default()
+    }
+}
+
+/// QuickJS 里 Legado 脚本按非严格模式执行（Rhino 默认宽松：裸函数调用 this 指向全局对象）。
+fn eval_legacy(
+    ctx: &rquickjs::Ctx<'_>,
+    source: &[u8],
+    err_out: Option<&Rc<RefCell<Option<String>>>>,
+) -> rquickjs::Result<()> {
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.strict = false;
+    match ctx.eval_with_options::<(), _>(source, options) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let message = caught_message(ctx.catch());
+            if let Some(cell) = err_out {
+                cell.replace(Some(message.clone()));
+            }
+            Err(rquickjs::Error::new_from_js_message("eval", "string", message))
+        }
+    }
+}
+
 impl<'a> Session<'a> {
     fn new(
         source: &'a BookSource,
@@ -234,12 +270,14 @@ impl<'a> Session<'a> {
     ) -> Result<Self, String> {
         let started = Instant::now();
         let row = Rc::new(RefCell::new(String::new()));
+        let row_json = Rc::new(std::cell::Cell::new(false));
         let waited = Rc::new(std::cell::Cell::new(Duration::ZERO));
         let mut session = Self {
             waited: waited.clone(),
             plan: None,
             context: None,
             row: row.clone(),
+            row_json: row_json.clone(),
             started,
             remaining: std::cell::Cell::new(16 * 1024 * 1024),
         };
@@ -271,6 +309,8 @@ impl<'a> Session<'a> {
                 || started.elapsed().saturating_sub(wait_clock.get()) > Duration::from_secs(2)
         })));
         let context = Context::full(&rt).map_err(|_| "无法初始化 JS 上下文")?;
+        let init_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let eval_error = init_error.clone();
         row.replace(page.text.clone());
         let select_wait = waited.clone();
         let calls = Rc::new(std::cell::Cell::new(0usize));
@@ -295,7 +335,7 @@ impl<'a> Session<'a> {
                     if phase == "ruleContent" { hint } else { "" },
                 )?;
                 // 内核引导（只定义 __bbRun，不含 Legado API）
-                ctx.eval::<(), _>(include_str!("script.js"))?;
+                eval_legacy(&ctx, include_str!("script.js").as_bytes(), Some(&eval_error))?;
 
                 // ---------- __bb 原语桥 ----------
                 let bb = Object::new(ctx.clone())?;
@@ -306,7 +346,6 @@ impl<'a> Session<'a> {
                 {
                     let network = network.clone();
                     let id = source.id.clone();
-                    let site = source.url.clone();
                     let base = page.final_url.clone();
                     let waited = waited.clone();
                     let callback = rquickjs::function::MutFn::from(move |opts_json: String| -> rquickjs::Result<String> {
@@ -314,15 +353,19 @@ impl<'a> Session<'a> {
                             serde_json::json!({"ok": false, "status": 0, "code": code, "error": error}).to_string()
                         };
                         let opts: serde_json::Value = serde_json::from_str(&opts_json).unwrap_or_default();
-                        let url = opts["url"].as_str().unwrap_or("").to_string();
-                        let method = opts["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
-                        if method != "GET" && method != "HEAD" {
-                            return Ok(fail("SCRIPT_AJAX_BLOCKED", "内核原语 net.request 当前仅支持匿名 GET/HEAD".into()));
+                        let mut req = super::script_get::ScriptRequest::default();
+                        req.url = opts["url"].as_str().unwrap_or("").trim().to_string();
+                        req.method = opts["method"].as_str().unwrap_or("GET").trim().to_string();
+                        if let Some(obj) = opts["headers"].as_object() {
+                            for (k, v) in obj {
+                                let value = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                                req.headers.push((k.clone(), value));
+                            }
                         }
-                        if opts.get("body").is_some_and(|v| !v.is_null())
-                            || opts.get("headers").is_some_and(|v| !v.is_null())
-                        {
-                            return Ok(fail("SCRIPT_AJAX_BLOCKED", "请求选项（headers/body）暂未开放".into()));
+                        if let Some(body) = opts["body"].as_str() {
+                            if !body.is_empty() {
+                                req.body = Some(body.to_string());
+                            }
                         }
                         let Some((scheduler, mut stop)) = network.clone() else {
                             return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
@@ -335,13 +378,22 @@ impl<'a> Session<'a> {
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => Err("已取消".to_string()),
-                                result = tokio::time::timeout(Duration::from_secs(8), super::script_get::read(&scheduler, &id, &site, &base, &url)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
+                                result = tokio::time::timeout(Duration::from_secs(12), super::script_get::request(&scheduler, &id, &base, &req)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
                             }
                         });
                         waited.set(waited.get() + before.elapsed());
                         Ok(match read {
-                            Ok(body) => serde_json::json!({"ok": true, "status": 200, "url": url, "headers": {}, "body": body}).to_string(),
-                            Err(err) => fail("SCRIPT_AJAX_FAILED", err),
+                            Ok(body) => serde_json::json!({"ok": true, "status": 200, "url": req.url, "headers": {}, "body": body}).to_string(),
+                            Err(err) => {
+                                let code = if err.contains("未开启") || err.contains("已关闭") {
+                                    "SCRIPT_AJAX_DISABLED"
+                                } else if err.contains("不允许") || err.contains("仅支持") || err.contains("无效") || err.contains("超过") || err.contains("不支持") || err.contains("缺少主机") {
+                                    "SCRIPT_AJAX_BLOCKED"
+                                } else {
+                                    "SCRIPT_AJAX_FAILED"
+                                };
+                                fail(code, err)
+                            }
                         })
                     });
                     net.set("request", Func::from(callback))?;
@@ -480,18 +532,26 @@ impl<'a> Session<'a> {
                 g.set("__bb", bb)?;
 
                 // ---------- 装载顺序：兼容垫片 → 单源补丁 → jsLib → 字段脚本（按需 __bbRun） ----------
-                ctx.eval::<(), _>(COMPAT_SHIM)?;
+                eval_legacy(&ctx, COMPAT_SHIM.as_bytes(), Some(&eval_error))?;
                 if let Some(spec) = source.runtime.as_ref() {
                     for patch in &spec.patches {
-                        ctx.eval::<(), _>(patch.code.as_bytes())?;
+                        eval_legacy(&ctx, patch.code.as_bytes(), Some(&eval_error))?;
                     }
                 }
                 if !plan.library.trim().is_empty() {
-                    ctx.eval::<(), _>(plan.library.as_bytes())?;
+                    eval_legacy(&ctx, plan.library.as_bytes(), Some(&eval_error))?;
                 }
                 Ok(())
             })
-            .map_err(|_| format!("{phase} 初始化失败，请检查 jsLib、资源上限和所需接口"))?;
+            .map_err(|_| {
+                let detail = init_error.borrow().clone().unwrap_or_default();
+                let detail: String = detail.chars().take(200).collect();
+                if detail.is_empty() {
+                    format!("{phase} 初始化失败，请检查 jsLib、资源上限和所需接口")
+                } else {
+                    format!("{phase} 初始化失败：{detail}")
+                }
+            })?;
         session.plan = Some(plan);
         session.context = Some(context);
         Ok(session)
@@ -510,6 +570,14 @@ impl<'a> Session<'a> {
     }
     pub fn set_row(&self, input: String) {
         if self.active() {
+            self.row_json.set(false);
+            self.row.replace(input);
+        }
+    }
+    /// 把 JSON 对象行设为当前 row；脚本里 `result` 会解析为对象而不是字符串
+    pub fn set_row_json(&self, input: String) {
+        if self.active() {
+            self.row_json.set(true);
             self.row.replace(input);
         }
     }
@@ -526,27 +594,15 @@ impl<'a> Session<'a> {
         } else {
             value
         };
+        let as_json = step.use_raw && self.row_json.get();
         let outcome = ctx.with(|ctx| -> Result<String, String> {
             let run: Function = ctx
                 .globals()
                 .get("__bbRun")
                 .map_err(|_| "JS 上下文未就绪".to_string())?;
-            match run.call::<_, String>((path, step.code.as_str(), input.as_str())) {
+            match run.call::<_, String>((path, step.code.as_str(), input.as_str(), as_json)) {
                 Ok(value) => Ok(value),
-                Err(_) => {
-                    let caught = ctx.catch();
-                    let message = if caught.is_object() {
-                        caught
-                            .get::<Object>()
-                            .ok()
-                            .and_then(|obj| rquickjs::Exception::from_object(obj))
-                            .and_then(|ex| ex.message())
-                            .unwrap_or_default()
-                    } else {
-                        caught.get::<String>().unwrap_or_default()
-                    };
-                    Err(message)
-                }
+                Err(_) => Err(caught_message(ctx.catch())),
             }
         });
         let output = match outcome {
@@ -558,18 +614,36 @@ impl<'a> Session<'a> {
                     "超时".to_string()
                 } else if let Some(code) = stable_code(&message) {
                     code.to_string()
-                } else if step.code.contains("java.ajax") {
-                    "补充请求需在书源详情开启，仅支持本站匿名 HTTPS GET".to_string()
-                } else if ["java.post", "java.connect", "java.webView"]
-                    .iter()
-                    .any(|v| step.code.contains(v))
-                {
-                    "需要未开放的脚本网络或网页接口".to_string()
                 } else {
-                    "执行失败，请检查语法、接口或内存上限".to_string()
+                    let detail = message.lines().next().unwrap_or("").trim();
+                    let detail: String = detail.chars().take(200).collect();
+                    if !detail.is_empty() {
+                        format!("执行失败：{detail}")
+                    } else if step.code.contains("java.ajax") {
+                        "补充请求需在书源详情开启，仅支持本站匿名 HTTPS GET".to_string()
+                    } else if ["java.post", "java.connect", "java.webView"]
+                        .iter()
+                        .any(|v| step.code.contains(v))
+                    {
+                        "需要未开放的脚本网络或网页接口".to_string()
+                    } else {
+                        "执行失败，请检查语法、接口或内存上限".to_string()
+                    }
                 };
                 return Err(format!("{path} JS {reason}"));
             }
+        };
+        // 脚本输出后的 JSONPath 抽取（Legado 的 `</js>$.xxx` 写法）
+        let output = if let Some(sel) = step.path.as_deref() {
+            let value: serde_json::Value = serde_json::from_str(&output)
+                .map_err(|_| format!("{path} 脚本输出不是 JSON，无法应用 {sel}"))?;
+            match super::extract::json_path_get(&value, sel) {
+                Some(serde_json::Value::String(text)) => text.clone(),
+                Some(other) => serde_json::to_string(other).unwrap_or_default(),
+                None => return Err(format!("{path} 脚本输出未匹配 {sel}")),
+            }
+        } else {
+            output
         };
         if output.len() > MAX_TEXT || output.len() > self.remaining.get() {
             return Err(format!("{path} JS 输出过大"));
@@ -588,12 +662,20 @@ impl<'a> Session<'a> {
         if !self.has(path) || result.is_empty() {
             return Ok(result);
         }
-        let site = url::Url::parse(&source.url).map_err(|_| "脚本需要有效的书源地址")?;
+        // data: 本地 JSON 交接地址（阶段间传递参数/目录/正文）直接放行
+        if super::local_data::is_local_data(&result) {
+            return Ok(result);
+        }
+        // 部分聚合源以名称作为 bookSourceUrl（不是 URL），此时无法做同源校验，只限制 HTTP(S)
+        let site = url::Url::parse(&source.url).ok();
         let target = url::Url::parse(base)
             .and_then(|u| u.join(&result))
             .map_err(|_| format!("{path} 未返回有效地址"))?;
+        let same_origin = site
+            .as_ref()
+            .is_none_or(|site| site.origin() == target.origin());
         if !matches!(target.scheme(), "http" | "https")
-            || site.origin() != target.origin()
+            || !same_origin
             || !target.username().is_empty()
             || target.password().is_some()
         {
@@ -710,7 +792,9 @@ mod tests {
             .unwrap();
         // 未授权来源 / 跨站地址：script_get 拒绝并保留稳定错误码
         assert!(
-            err.contains("SCRIPT_AJAX_FAILED") || err.contains("SCRIPT_AJAX_DISABLED"),
+            err.contains("SCRIPT_AJAX_FAILED")
+                || err.contains("SCRIPT_AJAX_DISABLED")
+                || err.contains("SCRIPT_AJAX_BLOCKED"),
             "{err}"
         );
     }
@@ -882,6 +966,40 @@ mod tests {
         let (source, page) = sample("java.s2t('头发') + '|' + java.s2t('汉字') + '|' + java.t2s('電腦')");
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
         assert_eq!(js.field("searchUrl", String::new()).unwrap(), "頭髮|漢字|电脑");
+    }
+
+    #[test]
+    fn field_scripts_receive_json_rows_as_objects_and_apply_path_suffix() {
+        let (mut source, page) = sample("result");
+        let mut plan = source.scripts.take().unwrap();
+        plan.fields.insert(
+            "ruleSearch.name".into(),
+            ScriptStep {
+                code: "result.book_name + '|' + typeof result".into(),
+                use_raw: true,
+                path: None,
+            },
+        );
+        plan.fields.insert(
+            "ruleContent.content".into(),
+            ScriptStep {
+                code: "JSON.stringify({ content: 'ok-' + result })".into(),
+                use_raw: true,
+                path: Some("$.content".into()),
+            },
+        );
+        source.scripts = Some(plan);
+        let js = Session::new(&source, &page, "ruleSearch", "", true, None).unwrap();
+        js.set_row_json(r#"{"book_name":"逆旅"}"#.into());
+        assert_eq!(
+            js.field("ruleSearch.name", String::new()).unwrap(),
+            "逆旅|object"
+        );
+        js.set_row("正文".into());
+        assert_eq!(
+            js.field("ruleContent.content", String::new()).unwrap(),
+            "ok-正文"
+        );
     }
 
     #[tokio::test]

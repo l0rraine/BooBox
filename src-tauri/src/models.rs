@@ -281,6 +281,9 @@ pub struct ScriptPlan {
 pub struct ScriptStep {
     pub code: String,
     pub use_raw: bool,
+    /// 脚本输出后继续抽取的 JSONPath（Legado 规则中脚本后接 `$.xxx` 的写法）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

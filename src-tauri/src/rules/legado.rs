@@ -882,6 +882,7 @@ fn split_script(raw: &str) -> Option<ScriptStep> {
     Some(ScriptStep {
         code: code.to_owned(),
         use_raw: at == 0,
+        path: None,
     })
 }
 

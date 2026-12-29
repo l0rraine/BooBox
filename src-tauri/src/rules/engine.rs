@@ -126,6 +126,16 @@ fn list_input(
         .as_array()
         .ok_or_else(|| format!("{path} JS 需要返回数组"))?;
     if array.iter().all(Value::is_string) {
+        let has_json_objects = array.iter().any(|v| v.as_str().is_some_and(|x| x.trim_start().starts_with('{')));
+        if has_json_objects && array.iter().all(|v| v.as_str().is_some_and(|x| x.trim_start().starts_with('{'))) {
+            let parsed: Vec<Value> = array
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|x| serde_json::from_str::<Value>(x))
+                .collect::<Result<_, _>>()
+                .map_err(|_| format!("{path} JS 需要返回对象数组或 HTML 数组"))?;
+            return Ok((doc, Some(Value::Array(parsed)), "json:$".into()));
+        }
         let html = array.iter().filter_map(Value::as_str).collect::<String>();
         return Ok((Html::parse_document(&html), None, "body > *".into()));
     }
@@ -1053,16 +1063,17 @@ async fn search_run(
     interactive: bool,
     diagnostics: Option<&mut Option<SearchFailure>>,
 ) -> Result<Vec<SearchItem>, String> {
-    if source.search.url.is_empty() {
+    let has_search_script = source
+        .scripts
+        .as_ref()
+        .is_some_and(|p| p.fields.contains_key("searchUrl"));
+    if source.search.url.is_empty() && !has_search_script {
         return Err("书源未配置 searchUrl".into());
     }
     let charset = source.search.charset.as_deref().unwrap_or("utf-8");
     let encoded_key = encode_key(keyword, charset);
-    let rendered = if source
-        .scripts
-        .as_ref()
-        .is_some_and(|p| p.fields.contains_key("searchUrl"))
-    {
+    let mut search_method_override: Option<String> = None;
+    let rendered = if has_search_script {
         let input = FetchedPage {
             final_url: source.url.clone(),
             text: keyword.to_owned(),
@@ -1071,7 +1082,7 @@ async fn search_run(
             ms: 0,
             headers: Default::default(),
         };
-        let (_, target) = script::parse(
+        let (_, raw) = script::parse(
             ctx.scheduler,
             source,
             "searchUrl",
@@ -1088,30 +1099,65 @@ async fn search_run(
                     &page.text,
                     Some("1"),
                 );
-                js.url("searchUrl", input, source, &page.final_url)
+                js.field("searchUrl", input)
             },
         )
         .await?;
-        if target.is_empty() {
+        let raw = raw.trim();
+        if raw.is_empty() {
             return Err("搜索脚本返回空地址".into());
         }
-        target
+        // 动态搜索地址可带 Legado 请求选项后缀 `,{method,headers,body}`；地址里允许 {{page}} 等模板占位
+        let mut url_part = raw.to_string();
+        if let Some(idx) = raw.rfind(",{") {
+            if let Ok(opts) = serde_json::from_str::<serde_json::Value>(&raw[idx + 1..]) {
+                if opts.is_object() {
+                    url_part = raw[..idx].trim().to_string();
+                    if let Some(m) = opts["method"].as_str() {
+                        search_method_override = Some(m.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        let expanded = url_part
+            .replace("{{page}}", "1")
+            .replace("{{searchPage}}", "1")
+            .replace("{{key}}", &encoded_key)
+            .replace("{{searchKey}}", &encoded_key);
+        if expanded.starts_with("http://")
+            || expanded.starts_with("https://")
+            || super::local_data::is_local_data(&expanded)
+        {
+            expanded
+        } else {
+            resolve_url(&source.url, &expanded)
+        }
     } else {
         render_template_with_key(&source.search.url, &encoded_key, keyword, Some("1"))
     };
-    check_search_template(&rendered)?;
-    let url = if rendered.starts_with("http://") || rendered.starts_with("https://") {
+    let local = super::local_data::is_local_data(&rendered);
+    if !local {
+        check_search_template(&rendered)?;
+        if !(rendered.starts_with("http://") || rendered.starts_with("https://")) && !has_search_script {
+            return Err("搜索地址无效".into());
+        }
+    }
+    let url = if rendered.starts_with("http://") || rendered.starts_with("https://") || local {
         rendered
     } else {
         resolve_url(&source.url, &rendered)
     };
-    let method = source
-        .search
-        .method
-        .as_deref()
-        .unwrap_or("GET")
-        .to_ascii_uppercase();
-    let page = if let Some(options) = &source.search.render {
+    let method = search_method_override.unwrap_or_else(|| {
+        source
+            .search
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .to_ascii_uppercase()
+    });
+    let page = if local {
+        super::local_data::local_page(&url)?
+    } else if let Some(options) = &source.search.render {
         if method != "GET" {
             return Err("搜索 WebView 渲染仅支持 GET 请求".into());
         }
@@ -1191,7 +1237,10 @@ fn parse_search_rows(
     let mut seen = HashSet::new();
     for el in list {
         if js.active() {
-            js.set_row(el.raw());
+            match &el {
+                Row::Json(_) => js.set_row_json(el.raw()),
+                Row::Html(_) => js.set_row(el.raw()),
+            }
         }
         let name = js.field(
             "ruleSearch.name",
@@ -1259,9 +1308,15 @@ pub async fn fetch_detail_with_priority(
     book_url: &str,
     priority: Priority,
 ) -> Result<BookInfoData, String> {
-    let cleaned_url = super::legado::clean_request_url(book_url);
+    let cleaned_url = if super::local_data::is_local_data(book_url) {
+        book_url.trim().to_string()
+    } else {
+        super::legado::clean_request_url(book_url)
+    };
     let book_url = cleaned_url.as_str();
-    let page = if let Some(options) = &source.book_info.render {
+    let page = if super::local_data::is_local_data(book_url) {
+        super::local_data::local_page(book_url)?
+    } else if let Some(options) = &source.book_info.render {
         render_stage_page(
             ctx,
             source,
@@ -1289,10 +1344,30 @@ pub async fn fetch_detail_with_priority(
             |source, page, js| {
                 let doc = Html::parse_document(&page.text);
                 let json = page_json(&page);
-                let context = detail_context(source.book_info.init.as_deref(), &doc, json.as_ref())?;
+                // ruleBookInfo.init 支持 JS 初始化：返回 JSON 对象（可带 JSONPath 后缀）作为详情容器
+                let init_value = if js.active() && js.has("ruleBookInfo.init") {
+                    js.set_row(page.text.clone());
+                    let raw = js.field("ruleBookInfo.init", page.text.clone())?;
+                    let v: Value = serde_json::from_str(&raw)
+                        .map_err(|_| "ruleBookInfo.init 脚本需返回 JSON 对象".to_string())?;
+                    Some(v)
+                } else {
+                    None
+                };
+                let context: Option<Row> = if let Some(v) = init_value.as_ref() {
+                    if !v.is_object() {
+                        return Err("ruleBookInfo.init 脚本需返回 JSON 对象".into());
+                    }
+                    Some(Row::Json(v))
+                } else {
+                    detail_context(source.book_info.init.as_deref(), &doc, json.as_ref())?
+                };
                 if let Some(row) = &context {
                     if js.active() {
-                        js.set_row(row.raw());
+                        match row {
+                            Row::Json(_) => js.set_row_json(row.raw()),
+                            Row::Html(_) => js.set_row(row.raw()),
+                        }
                     }
                 }
                 let f = |path: &str, rule: &Option<FieldRule>| -> Result<String, String> {
@@ -1385,7 +1460,10 @@ fn parse_toc_page(
     let mut entries = Vec::with_capacity(list.len());
     for el in list {
         if js.active() {
-            js.set_row(el.raw());
+            match &el {
+                Row::Json(_) => js.set_row_json(el.raw()),
+                Row::Html(_) => js.set_row(el.raw()),
+            }
         }
         let title = js.field(
             "ruleToc.chapterName",
@@ -1420,7 +1498,11 @@ pub async fn fetch_toc_with_priority(
     toc_url: &str,
     priority: Priority,
 ) -> Result<TocData, String> {
-    let cleaned_url = super::legado::clean_request_url(toc_url);
+    let cleaned_url = if super::local_data::is_local_data(toc_url) {
+        toc_url.trim().to_string()
+    } else {
+        super::legado::clean_request_url(toc_url)
+    };
     let toc_url = cleaned_url.as_str();
     let started = Instant::now();
     let mut current = toc_url.to_string();
@@ -1449,7 +1531,9 @@ pub async fn fetch_toc_with_priority(
         } else if !visited.insert(current.clone()) {
             break;
         }
-        let page = if use_toc_api {
+        let page = if super::local_data::is_local_data(&current) {
+            super::local_data::local_page(&current)?
+        } else if use_toc_api {
             match front_guard_toc_page(ctx, source, &current, priority, api_curr).await {
                 Ok((page, total, count)) => {
                     api_curr += 1;
@@ -1753,6 +1837,9 @@ async fn chapter_page(
     url: &str,
     priority: Priority,
 ) -> Result<FetchedPage, String> {
+    if super::local_data::is_local_data(url) {
+        return super::local_data::local_page(url);
+    }
     let Some(options) = &source.content.render else {
         let page = match get_html_with_priority(ctx, source, url, priority).await {
             Ok(page) => page,

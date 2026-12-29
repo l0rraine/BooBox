@@ -378,7 +378,19 @@
   });
 
   var cookie = {
-    getKey: function () { return asText(global.sourceUrl); },
+    // Legado: cookie.getKey(url, key) 取指定 URL 下某个 Cookie 的值；只传一个参数时返回 URL 键
+    getKey: function (url, key) {
+      if (url === undefined || url === null || url === '') return asText(global.sourceUrl);
+      if (key === undefined || key === null) return asText(url);
+      var raw = storeGet('cookie', asText(url));
+      var parts = String(raw).split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i].trim();
+        var eq = p.indexOf('=');
+        if (eq > 0 && p.slice(0, eq).trim() === asText(key)) return p.slice(eq + 1).trim();
+      }
+      return '';
+    },
     getCookie: function (url) {
       return storeGet('cookie', url === undefined || url === null || url === '' ? asText(global.sourceUrl) : url);
     },
@@ -401,11 +413,29 @@
 
   var bookState = {};
   var book = {
+    name: '',
+    author: '',
+    abstract: '',
+    coverUrl: '',
+    tocUrl: '',
+    type: 0,
+    durChapterIndex: 0,
+    durChapterTitle: '',
+    order: 0,
+    imageStyle: 'TEXT',
+    readConfig: {},
     getVariable: function (key) { return storeGet('book', key); },
     putVariable: function (key, value) { return storeSet('book', key, value); },
     setUseReplaceRule: function (v) { bookState.useReplaceRule = !!v; return ''; },
     setReverseToc: function (v) { bookState.reverseToc = !!v; return ''; },
     upCustomIntro: function () { bookState.customIntroUpdated = true; return ''; },
+  };
+  // 当前章节上下文：无头验证只有首章标题（chapterTitle），索引按 0 计
+  var chapter = {
+    index: 0,
+    title: asText(global.chapterTitle),
+    url: '',
+    bookUrl: '',
   };
 
   // ----------------------------------------------------------- UI / device
@@ -904,7 +934,64 @@
 
   // ---------------------------------------------------- Packages registry
 
+  // java.net.URL（Rhino 里可直接 URL(str) 或 new URL(str)）
+  function JavaURL(input, maybeBase) {
+    if (!(this instanceof JavaURL)) return new JavaURL(input, maybeBase);
+    var raw = asText(input);
+    if (maybeBase !== undefined) {
+      var base = asText(maybeBase);
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(raw) && /^[a-z][a-z0-9+.-]*:\/\//i.test(base)) {
+        var origin = base.replace(/^([a-z][a-z0-9+.-]*:\/\/[^\/?#]+).*$/i, '$1');
+        raw = raw.charAt(0) === '/' ? origin + raw : origin + '/' + raw;
+      }
+    }
+    var m = /^([a-z][a-z0-9+.-]*):\/\/(?:([^:@\/]*)(?::([^@\/]*))?@)?([^\/?#:]+)(?::(\d+))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/i.exec(raw);
+    this._raw = raw;
+    this.protocol = m ? m[1].toLowerCase() + ':' : '';
+    this.host = m ? m[4] : '';
+    this.port = m && m[5] ? Number(m[5]) : -1;
+    this.path = m ? (m[6] || '/') : raw;
+    this.file = this.path + (m && m[7] !== undefined ? '?' + m[7] : '');
+    this.query = m && m[7] !== undefined ? m[7] : null;
+    this.ref = m && m[8] !== undefined ? m[8] : null;
+  }
+  JavaURL.prototype.getProtocol = function () { return this.protocol; };
+  JavaURL.prototype.getHost = function () { return this.host; };
+  JavaURL.prototype.getPort = function () { return this.port; };
+  JavaURL.prototype.getPath = function () { return this.path; };
+  JavaURL.prototype.getFile = function () { return this.file; };
+  JavaURL.prototype.getQuery = function () { return this.query; };
+  JavaURL.prototype.getRef = function () { return this.ref; };
+  JavaURL.prototype.toString = function () { return this._raw; };
+  JavaURL.prototype.toExternalForm = function () { return this._raw; };
+
+  // Rhino JavaImporter：配合 with (javaImport) 按短类名访问已导入的类
+  function JavaImporter() {
+    if (!(this instanceof JavaImporter)) return new JavaImporter();
+    var self = this;
+    var pkgPrefix = function (pkg) {
+      if (pkg && typeof pkg === 'object' && typeof pkg.__path === 'string') return String(pkg.__path);
+      return '';
+    };
+    self.importClass = function (cls) {
+      var name = '';
+      if (cls && typeof cls.__path === 'string') {
+        name = cls.__path.split('.').pop();
+      }
+      if (!name && typeof cls === 'function' && cls.name) name = cls.name;
+      if (name) self[name] = cls;
+      return self;
+    };
+    self.importPackage = function (pkg) {
+      var p = pkgPrefix(pkg);
+      if (p) self[p.split('.').pop()] = pkg;
+      return self;
+    };
+    return self;
+  }
+
   var PACKAGES = {
+    'java.net.URL': JavaURL,
     'java.util.ArrayList': ArrayList,
     'java.util.List': ArrayList,
     'java.util.HashMap': HashMap,
@@ -946,6 +1033,13 @@
     'okhttp3', 'com.android', 'cn.hutool', 'java.lang.reflect', 'java.lang.invoke',
   ];
   var PACKAGE_KEYS = Object.keys(PACKAGES);
+  // 给登记的类挂上全限定名，供 JavaImporter.importClass 取短类名（URL / String / Base64 ...）
+  PACKAGE_KEYS.forEach(function (path) {
+    var cls = PACKAGES[path];
+    if (cls && (typeof cls === 'function' || typeof cls === 'object')) {
+      try { if (!cls.__path) cls.__path = path; } catch (e) {}
+    }
+  });
   function makeStub(path) {
     var fn = function () { throw unsupported(path); };
     return new Proxy(fn, {
@@ -1159,7 +1253,13 @@
     base64DecodeToByteArray: function (str) { return new ByteArray(b64Decode(asText(str))); },
     md5Encode: function (str) { return md5Hex(str); },
     md5Encode16: function (str) { return md5Hex(str).slice(8, 24); },
-    hexDecodeToString: function (hex) { return utf8String(hexDecode(hex)); },
+    hexDecodeToString: function (value) {
+      var text = asText(value).trim();
+      // 与 Legado/服务端运行时一致：本地 JSON 页面传递的是已解码的 JSON 文本，原样返回
+      if (/^[[{]/.test(text)) return text;
+      if (text.length % 2 || !/^[0-9a-fA-F]*$/.test(text)) throw new Error('无效的十六进制文本');
+      return utf8String(hexDecode(text));
+    },
     hexEncodeToString: function (str) { return hexEncode(utf8Bytes(toStr(str))); },
     strToBytes: function (str, charset) {
       var cs = asText(charset || 'UTF-8').toUpperCase().replace(/_/g, '-');
@@ -1301,9 +1401,11 @@
   defineGlobal('javax', makeNamespace('javax'));
   defineGlobal('org', makeNamespace('org'));
   defineGlobal('Java', { type: javaType });
+  defineGlobal('JavaImporter', JavaImporter);
   defineGlobal('importPackage', function () { return ''; });
   defineGlobal('importClass', function (cls) { return cls; });
   defineGlobal('source', source);
+  defineGlobal('chapter', chapter);
   defineGlobal('cookie', cookie);
   defineGlobal('cache', cache);
   defineGlobal('book', book);
