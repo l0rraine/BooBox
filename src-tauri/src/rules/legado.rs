@@ -986,7 +986,7 @@ fn rule_object(value: &Value, key: &str) -> Value {
     }
 }
 
-pub const CONVERTER_VERSION: &str = "boobox/v1-js4";
+pub const CONVERTER_VERSION: &str = "boobox/v1-js5";
 
 pub fn old_chapter_render(url: &str, cfg: &RenderOptions) -> bool {
     url.trim_end_matches('/') == "https://www.deqixss.com"
@@ -1031,7 +1031,8 @@ pub fn needs_selector_upgrade(raw: &Value) -> bool {
     if raw.get("bookSourceName").is_none() || raw.get("bookSourceUrl").is_none() {
         return false;
     }
-    legacy_layout(raw).is_some() || ["ruleSearch","ruleBookInfo","ruleToc","ruleContent"].iter().any(|key| {
+    legacy_layout(raw).is_some() || !req_str(&rule_object(raw, "ruleBookInfo"), "init").is_empty()
+        || ["ruleSearch","ruleBookInfo","ruleToc","ruleContent"].iter().any(|key| {
         let object = rule_object(raw, key);
         object.as_object().is_some_and(|fields| fields.values().any(|v| {
             v.as_str().is_some_and(|s| {
@@ -1170,11 +1171,24 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
 
     // 详情
     let info_val = rule_object(value, "ruleBookInfo");
+    let raw_init = req_str(&info_val, "init");
+    let selector = raw_init.trim();
+    let init = if selector.is_empty() {
+        None
+    } else if looks_like_js(selector) || ["@js:", "<js", "@put:", "@get:", "{{", "##", "||", "&&", "%%", "[*]"]
+        .iter().any(|token| selector.to_ascii_lowercase().contains(token))
+    {
+        report.warnings.push("ruleBookInfo.init 暂不支持动态或组合规则，详情需人工核对".into());
+        None
+    } else {
+        Some(parse_list_selector(selector, "ruleBookInfo.init", &mut report))
+    };
     let book_info_render = webview_enabled(
         &strip_legado_options(&req_str(&search_rule_val, "bookUrl")).1,
     )
     .then(RenderOptions::webview);
     let book_info = BookInfoRule {
+        init,
         render: book_info_render,
         name: parse_field_rule(&req_str(&info_val, "name"), "ruleBookInfo.name", &mut report),
         author: parse_field_rule(&req_str(&info_val, "author"), "ruleBookInfo.author", &mut report),

@@ -27,6 +27,7 @@ export interface SearchRule {
 }
 
 export interface BookInfoRule {
+  init?: string;
   render?: RenderOptions;
   name?: FieldRule;
   author?: FieldRule;

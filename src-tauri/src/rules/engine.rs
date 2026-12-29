@@ -132,6 +132,23 @@ fn list_input(
     Ok((doc, Some(data), "json:$".into()))
 }
 
+fn detail_context<'a>(
+    init: Option<&str>, doc: &'a Html, json: Option<&'a Value>,
+) -> Result<Option<Row<'a>>, String> {
+    let Some(sel) = init.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let row = if let Some(data) = json {
+        super::extract::json_path_get(data, sel.strip_prefix("json:").unwrap_or(sel))
+            .filter(|v| v.is_object()).map(Row::Json)
+    } else if sel.starts_with("json:") {
+        None
+    } else {
+        select_list(doc, sel).into_iter().next().map(Row::Html)
+    };
+    row.map(Some).ok_or_else(|| "ruleBookInfo.init 未匹配详情容器或 JSON 对象".into())
+}
+
 fn page_field(rule: &FieldRule, doc: &Html, json: Option<&Value>, url: &str) -> String {
     if let Some(data) = json {
         if rule.kind.is_group() || matches!(rule.kind, ExtractKind::Template | ExtractKind::Json | ExtractKind::Css) {
@@ -1272,10 +1289,19 @@ pub async fn fetch_detail_with_priority(
             |source, page, js| {
                 let doc = Html::parse_document(&page.text);
                 let json = page_json(&page);
+                let context = detail_context(source.book_info.init.as_deref(), &doc, json.as_ref())?;
+                if let Some(row) = &context {
+                    if js.active() {
+                        js.set_row(row.raw());
+                    }
+                }
                 let f = |path: &str, rule: &Option<FieldRule>| -> Result<String, String> {
                     let value = rule
                         .as_ref()
-                        .map(|r| page_field(r, &doc, json.as_ref(), &page.final_url))
+                        .map(|r| match &context {
+                            Some(row) => row.field(r, &doc, &page.final_url),
+                            None => page_field(r, &doc, json.as_ref(), &page.final_url),
+                        })
                         .unwrap_or_default();
                     if path.ends_with("Url") {
                         js.url(path, value, source, &page.final_url)
@@ -2316,11 +2342,11 @@ mod tests {
     async fn converter_static_contract() {
         let bytes = std::fs::read(std::env::var_os("BOOBOX_CONTRACT").unwrap()).unwrap();
         let sources: Vec<BookSource> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(sources.len(), 4);
+        assert_eq!(sources.len(), 6);
         let scheduler = HostScheduler::new(None);
         for (idx, source) in sources.iter().enumerate() {
             let json = idx % 2 == 1;
-            let grouped = idx >= 2;
+            let grouped = (2..4).contains(&idx);
             assert!(source.scripts.is_none());
             assert_eq!(source.format, "boobox/v1");
             let key = if json { "https://test.invalid" } else { "https://test.invalid/" };
@@ -2338,9 +2364,20 @@ mod tests {
                 assert_eq!(books[0].intro, "甲\n乙");
             }
             assert_eq!(books[0].book_url, "https://test.invalid/b");
-            let detail = page("<a href='/toc'>目录</a>", r#"{"catalog":"/toc"}"#);
-            let toc_url = page_field(source.book_info.toc_url.as_ref().unwrap(), &Html::parse_document(&detail.text),
-                page_json(&detail).as_ref(), &books[0].book_url);
+            let detail = if idx >= 4 {
+                page("<a href='/wrong'></a><section id='info'><a href='/toc'></a></section>",
+                    r#"{"catalog":"/wrong","data":{"book":{"catalog":"/toc"}}}"#)
+            } else {
+                page("<a href='/toc'>目录</a>", r#"{"catalog":"/toc"}"#)
+            };
+            let doc = Html::parse_document(&detail.text);
+            let data = page_json(&detail);
+            let context = detail_context(source.book_info.init.as_deref(), &doc, data.as_ref()).unwrap();
+            let rule = source.book_info.toc_url.as_ref().unwrap();
+            let toc_url = match context {
+                Some(row) => row.field(rule, &doc, &books[0].book_url),
+                None => page_field(rule, &doc, data.as_ref(), &books[0].book_url),
+            };
             assert_eq!(resolve_url(&books[0].book_url, &toc_url), "https://test.invalid/toc");
             let toc = page("<a href='/c'>第一章</a>", r#"{"chapters":[{"title":"第一章","url":"/c"}]}"#);
             let (_, (rows, _)) = script::parse(&scheduler, source, "ruleToc", toc, "", parse_toc_page).await.unwrap();
@@ -2356,6 +2393,19 @@ mod tests {
                 assert_eq!(part.paragraphs, ["完整正文"]);
             }
         }
+    }
+
+    #[test]
+    fn detail_init_requires_one_container_or_object() {
+        let doc = Html::parse_document("<main>first</main><main>second</main>");
+        assert!(detail_context(None, &doc, None).unwrap().is_none());
+        assert!(detail_context(Some("main"), &doc, None).unwrap().unwrap().raw().contains("first"));
+        assert!(detail_context(Some("#missing"), &doc, None).is_err());
+        let json = serde_json::json!({"items":[{"name":"book"}]});
+        for path in ["items", "items[0].name", "missing"] {
+            assert!(detail_context(Some(path), &doc, Some(&json)).is_err());
+        }
+        assert!(detail_context(Some("items[0]"), &doc, Some(&json)).unwrap().is_some());
     }
 
     #[tokio::test]

@@ -79,6 +79,8 @@ pub struct SearchRule {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BookInfoRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<String>,
     /// Optional WebView transport for a JavaScript-rendered detail page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderOptions>,
