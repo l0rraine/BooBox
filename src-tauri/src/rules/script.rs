@@ -101,6 +101,7 @@ fn codec_op(op: &str, payload: &str) -> Result<String, String> {
                 .replace(['-', '_'], "");
             let out = match algo.as_str() {
                 "md5" => md5::Md5::digest(data.as_bytes()).to_vec(),
+                "sha1" => sha1::Sha1::digest(data.as_bytes()).to_vec(),
                 "sha256" => sha2::Sha256::digest(data.as_bytes()).to_vec(),
                 "sha512" => sha2::Sha512::digest(data.as_bytes()).to_vec(),
                 _ => return Err(format!("LEGADO_API_UNSUPPORTED:codec.digest.{algo}")),
@@ -123,6 +124,12 @@ fn codec_op(op: &str, payload: &str) -> Result<String, String> {
                     m.update(data.as_bytes());
                     m.finalize().into_bytes().to_vec()
                 }
+                "sha1" => {
+                    let mut m = Hmac::<sha1::Sha1>::new_from_slice(key.as_bytes())
+                        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.hmac.key".to_string())?;
+                    m.update(data.as_bytes());
+                    m.finalize().into_bytes().to_vec()
+                }
                 "sha256" => {
                     let mut m = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes())
                         .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.hmac.key".to_string())?;
@@ -139,8 +146,36 @@ fn codec_op(op: &str, payload: &str) -> Result<String, String> {
             };
             Ok(encode(&out))
         }
-        "cipher" => Err("LEGADO_API_UNSUPPORTED:codec.cipher".into()),
-        "unzip" => Err("LEGADO_API_UNSUPPORTED:codec.unzip".into()),
+        "cipher" => {
+            let transformation = p["transformation"].as_str().unwrap_or("");
+            let op = p["op"].as_str().unwrap_or("encrypt");
+            let key = crate::rules::crypto::parse_codec_bytes(p.get("key"));
+            let iv = crate::rules::crypto::parse_codec_bytes(p.get("iv"));
+            let input = crate::rules::crypto::parse_codec_input(&p["input"])?;
+            let out = crate::rules::crypto::cipher(op, transformation, &key, &iv, &input)?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(out))
+        }
+        "decode" => {
+            let bytes = crate::rules::crypto::parse_codec_input(&p)?;
+            let charset = p["charset"].as_str().unwrap_or("UTF-8");
+            crate::rules::crypto::decode_charset(&bytes, charset)
+        }
+        "unzip" => {
+            let data: Vec<u8> = match p.get("data") {
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| (v.as_i64().unwrap_or(0) & 0xff) as u8)
+                    .collect(),
+                Some(serde_json::Value::String(text)) => {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(text.trim())
+                        .map_err(|_| "LEGADO_API_UNSUPPORTED:codec.unzip.data".to_string())?
+                }
+                _ => Vec::new(),
+            };
+            let entry = p["entry"].as_str().unwrap_or("");
+            crate::rules::crypto::unzip_entry(&data, entry)
+        }
         other => Err(format!("LEGADO_API_UNSUPPORTED:codec.{other}")),
     }
 }
@@ -313,19 +348,35 @@ impl<'a> Session<'a> {
                 }
                 bb.set("net", net)?;
 
-                // store：按 (scope, key) 的会话内状态，配额受限
+                // store：优先用调度器的共享状态（跨阶段/页面持久化、按书源隔离）；
+                // 无调度器（单元测试）时退化为会话内状态。
+                let shared_store = network.as_ref().map(|(scheduler, _)| scheduler.clone());
+                let store_id = source.id.clone();
                 let store_obj = Object::new(ctx.clone())?;
                 {
                     let store = store.clone();
+                    let shared = shared_store.clone();
+                    let id = store_id.clone();
                     store_obj.set("get", Func::from(move |scope: String, key: String| -> String {
+                        if let Some(scheduler) = &shared {
+                            return scheduler.store_get(&id, &scope, &key);
+                        }
                         store.borrow().get(&format!("{scope}\u{0}{key}")).cloned().unwrap_or_default()
                     }))?;
                 }
                 {
                     let store = store.clone();
+                    let shared = shared_store.clone();
+                    let id = store_id.clone();
                     store_obj.set("set", Func::from(move |scope: String, key: String, value: String| -> rquickjs::Result<String> {
                         if key.len() > MAX_STORE_KEY || value.len() > MAX_STORE_VALUE {
                             return Err(rquickjs::Error::new_from_js_message("store", "value", "store limit"));
+                        }
+                        if let Some(scheduler) = &shared {
+                            scheduler
+                                .store_set(&id, &scope, &key, &value)
+                                .map_err(|e| rquickjs::Error::new_from_js_message("store", "value", e))?;
+                            return Ok(String::new());
                         }
                         let full = format!("{scope}\u{0}{key}");
                         let mut map = store.borrow_mut();
@@ -338,7 +389,13 @@ impl<'a> Session<'a> {
                 }
                 {
                     let store = store.clone();
+                    let shared = shared_store.clone();
+                    let id = store_id.clone();
                     store_obj.set("del", Func::from(move |scope: String, key: String| -> String {
+                        if let Some(scheduler) = &shared {
+                            scheduler.store_del(&id, &scope, &key);
+                            return String::new();
+                        }
                         store.borrow_mut().remove(&format!("{scope}\u{0}{key}"));
                         String::new()
                     }))?;
@@ -354,8 +411,13 @@ impl<'a> Session<'a> {
                     }),
                 )?;
                 bb.set("device", Func::from(|name: String| device_value(&name)))?;
-                // text：s2t/t2s 目前为恒等占位（简繁数据表待补）
-                bb.set("text", Func::from(|_op: String, input: String| input))?;
+                // text：s2t/t2s 基于内置 OpenCC 词表
+                bb.set(
+                    "text",
+                    Func::from(|op: String, input: String| -> String {
+                        crate::rules::cjk::convert(&op, &input)
+                    }),
+                )?;
                 bb.set(
                     "ui",
                     Func::from(|name: String, _args: String| -> rquickjs::Result<String> {
@@ -786,5 +848,80 @@ mod tests {
         let (source, page) = sample("java.toast('hi') + 'ok'");
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
         assert_eq!(js.field("searchUrl", String::new()).unwrap(), "ok");
+    }
+    #[test]
+    fn compat_crypto_and_text_run_through_kernel_primitives() {
+        let (source, page) = sample(
+            "var c = java.createSymmetricCrypto('AES/CBC/PKCS5Padding', '0123456789abcdef', 'fedcba9876543210'); \
+             var x = c.encryptBase64('hello'); \
+             var Cipher = Packages.javax.crypto.Cipher; \
+             var ks = new Packages.javax.crypto.spec.SecretKeySpec(java.strToBytes('0123456789abcdef'), 'AES'); \
+             var c2 = Cipher.getInstance('AES/CBC/PKCS5Padding'); \
+             c2.init(Cipher.ENCRYPT_MODE, ks, new Packages.javax.crypto.spec.IvParameterSpec('fedcba9876543210')); \
+             [x, c.decryptStr(x), java.aesBase64DecodeToString(x, '0123456789abcdef', 'AES/CBC/PKCS5Padding', 'fedcba9876543210'), \
+              Packages.android.util.Base64.encodeToString(c2.doFinal('hello'), 2)].join('|')",
+        );
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(
+            js.field("searchUrl", String::new()).unwrap(),
+            "e+3OsGVfOJQQaXifNkYgkQ==|hello|hello|e+3OsGVfOJQQaXifNkYgkQ=="
+        );
+
+        // AES/GCM 与 Node/OpenSSL 结果一致
+        let (source, page) = sample(
+            "var g = java.createSymmetricCrypto('AES/GCM/NoPadding', '0123456789abcdef', '123456789012'); \
+             var gx = g.encryptBase64('hello'); gx + '|' + g.decryptStr(gx)",
+        );
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(
+            js.field("searchUrl", String::new()).unwrap(),
+            "rjQumYQ5QKqwWJbGIWCAbWpW0qyx|hello"
+        );
+
+        // 简繁转换走内置 OpenCC 词表
+        let (source, page) = sample("java.s2t('头发') + '|' + java.s2t('汉字') + '|' + java.t2s('電腦')");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "頭髮|漢字|电脑");
+    }
+
+    #[tokio::test]
+    async fn shared_store_spans_sessions_and_persists_with_db() {
+        use crate::db::Db;
+        let db = Db::open_memory().unwrap();
+        let scheduler = HostScheduler::new(Some(db.clone()));
+        let (source, page) = sample(
+            "source.setVariable('token', 't1'); cookie.setCookie('', 'sid=abc'); \
+             cache.put('k', 'v'); cache.putMemory('m', 'mem'); book.putVariable('b', '1'); \
+             source.getVariable('token')",
+        );
+        let (_tx, rx) = tokio::sync::watch::channel(());
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, Some((scheduler.clone(), rx))).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "t1");
+        drop(js);
+
+        // 新会话（新阶段/页面）能读回上一阶段写入的状态
+        let read_code = "[source.getVariable('token'), cookie.getCookie(''), cache.get('k'), book.getVariable('b'), cache.getFromMemory('m')].join('|')";
+        let (reader, page2) = sample(read_code);
+        // 同源（同 id）：新会话能读回上一阶段写入的状态
+        let mut reader = reader;
+        reader.id = source.id.clone();
+        let (_tx2, rx2) = tokio::sync::watch::channel(());
+        let js2 = Session::new(&reader, &page2, "ruleContent", "", true, Some((scheduler.clone(), rx2))).unwrap();
+        assert_eq!(js2.field("searchUrl", String::new()).unwrap(), "t1|sid=abc|v|1|mem");
+
+        // 换一个调度器（等价于重启进程）后，持久化 scope 仍在，cacheMem 不在
+        let scheduler2 = HostScheduler::new(Some(db));
+        let (_tx3, rx3) = tokio::sync::watch::channel(());
+        let js3 = Session::new(&reader, &page2, "ruleContent", "", true, Some((scheduler2.clone(), rx3))).unwrap();
+        assert_eq!(js3.field("searchUrl", String::new()).unwrap(), "t1|sid=abc|v|1|");
+
+        // 按书源隔离
+        let (other, _) = legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "other", "bookSourceUrl": "https://other.example", "searchUrl": "@js:source.getVariable('token')"
+        }))
+        .unwrap();
+        let (_tx4, rx4) = tokio::sync::watch::channel(());
+        let js4 = Session::new(&other, &page, "searchUrl", "x", true, Some((scheduler.clone(), rx4))).unwrap();
+        assert_eq!(js4.field("searchUrl", String::new()).unwrap(), "");
     }
 }

@@ -195,8 +195,13 @@ struct Inner {
     js: Arc<Limit>,
     web: Arc<Limit>,
     script_get_sources: Mutex<Vec<String>>,
+    /// 书源脚本运行时状态的内存镜像（键：source\0scope\0key），跨阶段/页面共享
+    kv_mem: Mutex<HashMap<String, String>>,
     db: Option<Db>,
 }
+
+/// 调度器内存镜像的条目上限（cacheMem 只存在内存里，防止脚本无限写入）
+const MAX_KV_MEM: usize = 4096;
 
 #[derive(Clone)]
 pub struct HostScheduler {
@@ -283,6 +288,7 @@ impl HostScheduler {
             js: Limit::new(2),
             web: Limit::new(1),
             script_get_sources:Mutex::new(Vec::new()),
+            kv_mem: Mutex::new(HashMap::new()),
             db,
         });
         let scheduler = Self { inner };
@@ -345,6 +351,63 @@ impl HostScheduler {
         self.apply_mode(settings.engine_mode);
         *lock(&self.inner.script_get_sources) = settings.script_get_sources.clone();
     }
+    // ---------- 书源脚本运行时状态（跨阶段共享，按书源隔离） ----------
+    /// 读取脚本状态。`source`/`cookie`/`loginInfo`/`loginHeader`/`book`/`cache` 落在内存镜像与数据库；
+    /// `cacheMem` 只存在于当前进程的调度器里。
+    pub fn store_get(&self, source_id: &str, scope: &str, key: &str) -> String {
+        let full = format!("{source_id}\u{0}{scope}\u{0}{key}");
+        {
+            let mem = lock(&self.inner.kv_mem);
+            if let Some(v) = mem.get(&full) {
+                return v.clone();
+            }
+        }
+        if scope == "cacheMem" {
+            return String::new();
+        }
+        let Some(db) = &self.inner.db else {
+            return String::new();
+        };
+        let value = db.runtime_kv_get(source_id, scope, key).unwrap_or_default();
+        if !value.is_empty() {
+            lock(&self.inner.kv_mem).insert(full, value.clone());
+        }
+        value
+    }
+
+    pub fn store_set(
+        &self,
+        source_id: &str,
+        scope: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let full = format!("{source_id}\u{0}{scope}\u{0}{key}");
+        {
+            let mut mem = lock(&self.inner.kv_mem);
+            if !mem.contains_key(&full) && mem.len() >= MAX_KV_MEM {
+                return Err("脚本状态条目过多".into());
+            }
+            mem.insert(full, value.to_string());
+        }
+        if scope != "cacheMem" {
+            if let Some(db) = &self.inner.db {
+                db.runtime_kv_set(source_id, scope, key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn store_del(&self, source_id: &str, scope: &str, key: &str) {
+        let full = format!("{source_id}\u{0}{scope}\u{0}{key}");
+        lock(&self.inner.kv_mem).remove(&full);
+        if scope != "cacheMem" {
+            if let Some(db) = &self.inner.db {
+                let _ = db.runtime_kv_del(source_id, scope, key);
+            }
+        }
+    }
+
     pub(super) fn allows_script_get(&self, id: &str) -> bool {
         lock(&self.inner.script_get_sources).iter().any(|s| s == id)
     }

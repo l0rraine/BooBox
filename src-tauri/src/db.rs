@@ -651,6 +651,14 @@ impl Db {
                 last_error TEXT,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS runtime_kv (
+                source_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (source_id, scope, key)
+            );
             "#,
         )
         .map_err(|e| format!("初始化数据库表失败: {}", e))?;
@@ -1000,6 +1008,8 @@ impl Db {
         let removed = tx
             .execute("DELETE FROM sources WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM runtime_kv WHERE source_id = ?1", params![id])
+            .map_err(|e| format!("清理书源运行时状态失败: {e}"))?;
         if removed > 0 {
             let old_updated = old_updated.unwrap_or(0);
             tx.execute(
@@ -1662,6 +1672,57 @@ impl Db {
         Ok(())
     }
 
+    // ---------- 书源脚本运行时状态（source/cookie/loginInfo/book/cache） ----------
+    const RUNTIME_KV_LIMIT: i64 = 2048;
+
+    pub fn runtime_kv_get(&self, source_id: &str, scope: &str, key: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT value FROM runtime_kv WHERE source_id = ?1 AND scope = ?2 AND key = ?3",
+            params![source_id, scope, key],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn runtime_kv_set(
+        &self,
+        source_id: &str,
+        scope: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            "INSERT INTO runtime_kv (source_id, scope, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source_id, scope, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![source_id, scope, key, value, now_ms()],
+        )
+        .map_err(|e| format!("保存书源运行时状态失败: {e}"))?;
+        // 超出上限时只淘汰最久未更新的条目，保持写入路径开销可控
+        let _ = conn.execute(
+            "DELETE FROM runtime_kv WHERE source_id = ?1 AND (scope, key) NOT IN (
+                 SELECT scope, key FROM runtime_kv WHERE source_id = ?1
+                 ORDER BY updated_at DESC LIMIT ?2
+             )",
+            params![source_id, Self::RUNTIME_KV_LIMIT],
+        );
+        Ok(())
+    }
+
+    pub fn runtime_kv_del(&self, source_id: &str, scope: &str, key: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
+        conn.execute(
+            "DELETE FROM runtime_kv WHERE source_id = ?1 AND scope = ?2 AND key = ?3",
+            params![source_id, scope, key],
+        )
+        .map_err(|e| format!("删除书源运行时状态失败: {e}"))?;
+        Ok(())
+    }
+
     // ---------- 设置 ----------
     /// 读取设置。库里没有设置行时返回默认值；**有行但解析失败时报错**，
     /// 避免调用方把默认值写回数据库，静默覆盖用户配置。
@@ -1716,6 +1777,8 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute("DELETE FROM chapter_cache", [])
             .map_err(|e| format!("清理缓存失败: {}", e))?;
+        conn.execute("DELETE FROM runtime_kv WHERE scope = 'cache'", [])
+            .map_err(|e| format!("清理脚本缓存失败: {}", e))?;
         conn.execute(
             "UPDATE cache_jobs SET status = 'cancelled', wait_reason = NULL, last_error = '缓存已清空', updated_at = ?1
              WHERE status IN ('running', 'paused', 'error')",
@@ -1794,6 +1857,7 @@ impl Db {
                 "DELETE FROM chapter_lists;
                  DELETE FROM chapter_cache;
                  DELETE FROM cache_jobs;
+                 DELETE FROM runtime_kv;
                  DELETE FROM backup_state;
                  VACUUM;",
             )
