@@ -1,7 +1,8 @@
-export type ExtractKind = "css" | "json" | "template" | "const" | "regex";
+export type ExtractKind = "css" | "json" | "template" | "const" | "regex" | "concat" | "interleave" | "fallback";
 
 export interface FieldRule {
   kind: ExtractKind;
+  parts?: FieldRule[];
   expr: string;
   attr?: string;
   regex?: string;

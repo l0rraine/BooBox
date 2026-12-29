@@ -9,6 +9,15 @@ pub enum ExtractKind {
     Template,
     Const,
     Regex,
+    Concat,
+    Interleave,
+    Fallback,
+}
+
+impl ExtractKind {
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Concat | Self::Interleave | Self::Fallback)
+    }
 }
 
 impl Default for ExtractKind {
@@ -22,6 +31,8 @@ impl Default for ExtractKind {
 pub struct FieldRule {
     #[serde(default)]
     pub kind: ExtractKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<FieldRule>,
     #[serde(default)]
     pub expr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

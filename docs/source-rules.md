@@ -18,6 +18,12 @@
 
 常用 XPath 可转换为本地选择器，包括 `//*[contains(@class, 'bookbox')]`、`//dd[a]`、`@XPath:.//a/@href` 和字段末尾的 `contains(text(), '下一页')`。文本筛选会读取匹配元素的后代文本。复杂谓词、位置和组合仍需按页面核对。
 
+## 原生静态标准 1.1 的组合字段
+
+导入转换服务生成的 boobox/v1 规则时，字段可用 `fallback`（首个非空值）、`concat`（去空后换行合并）和 `interleave`（逐行交错）。例如 `{"kind":"fallback","expr":"","parts":[{"kind":"css","expr":"a","attr":"title"},{"kind":"css","expr":"a"}]}` 先读 title，缺失或清洗后为空时再读链接文字。每个分支读取同一行或文档，正文按各分支全部匹配项提取。每组 2 至 32 项，可嵌套。组合后可再做一次父级正则清洗。
+
+这项能力针对原生字段，列表仍沿用现有语法。直接导入 Legado 的本地转换器尚未生成这些组合字段。只在目标客户端已支持静态标准 1.1 时使用，旧版遇到未知 kind 会无法导入。跨仓库验证在转换器目录执行 `npm run check:boobox -- ../BooBox`。
+
 ## 字段模板
 
 搜索结果或章节列表为 JSON 时，可以用 `data.list[*]` 选择记录，按行拼接网址。连续的 `[*]` 会逐层展开嵌套数组，例如 `$.data.chapterListWithVolume[*][*]` 和 `$.volumes[*].items[*]`。例如 `/book/{{$.bookId}}/{{$.chapterId||$.id}}` 在 chapterId 为空时改用 id。支持 `{{baseUrl}}`（当前响应网址）、`{{@json:id}}` 和 `{{$.items[0].id}}`。仅替换标量字段，缺少必要字段会返回空值。模板内不执行表达式，暂不支持跨页面变量和带 POST 参数的章节模板。

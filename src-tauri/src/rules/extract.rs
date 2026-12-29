@@ -185,6 +185,31 @@ fn text_nodes(el: &ElementRef) -> String {
     out.trim().to_string()
 }
 
+// Evaluate every branch against the same row. Fallback tests extracted values,
+// not just node presence. Branch cleanups precede the parent cleanup.
+fn group_value(rule: &FieldRule, read: impl Fn(&FieldRule) -> String) -> String {
+    let mut values = rule.parts.iter().map(read).filter(|v| !v.trim().is_empty());
+    match rule.kind {
+        ExtractKind::Fallback => values.next().unwrap_or_default(),
+        ExtractKind::Concat => values.collect::<Vec<_>>().join("\n"),
+        ExtractKind::Interleave => {
+            let groups = values.collect::<Vec<_>>();
+            let mut lines: Vec<_> = groups.iter()
+                .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()))
+                .collect();
+            let mut merged = Vec::new();
+            while !lines.is_empty() {
+                lines.retain_mut(|part| match part.next() {
+                    Some(line) => { merged.push(line); true }
+                    None => false,
+                });
+            }
+            merged.join("\n")
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// 从某个列表项元素中提取字段。
 pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>, base_url: &str) -> String {
     let raw = match rule.kind {
@@ -219,6 +244,9 @@ pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>
             }
         }
         ExtractKind::Json => String::new(),
+        ExtractKind::Concat | ExtractKind::Interleave | ExtractKind::Fallback => {
+            group_value(rule, |part| extract_from_element(part, doc, el, base_url))
+        }
     };
     let mut value = apply_regex(&raw, rule);
     if value.starts_with("//") {
@@ -229,6 +257,17 @@ pub fn extract_from_element(rule: &FieldRule, doc: &Html, el: Option<ElementRef>
 
 // A chapter selector may refer to one container or to all paragraph nodes.
 pub(super) fn chapter_text(rule: &FieldRule, doc: &Html) -> String {
+    chapter_text_at(rule, doc, "")
+}
+
+pub(super) fn chapter_text_at(rule: &FieldRule, doc: &Html, base_url: &str) -> String {
+    if rule.kind.is_group() {
+        let raw = group_value(rule, |part| chapter_text_at(part, doc, base_url));
+        return apply_regex(&raw, rule).trim().to_owned();
+    }
+    if rule.kind != ExtractKind::Css {
+        return extract_from_doc(rule, doc, base_url);
+    }
     let attr = rule.attr.as_deref().unwrap_or("text");
     let raw = select_doc_elements(doc, &rule.expr).iter()
         .map(|el| extract_attr(el, attr)).collect::<Vec<_>>().join("\n");
@@ -263,6 +302,9 @@ pub fn extract_from_json(rule: &FieldRule, json: &Value, base_url: &str) -> Stri
             })
             .unwrap_or_default(),
         ExtractKind::Const => rule.expr.clone(),
+        ExtractKind::Concat | ExtractKind::Interleave | ExtractKind::Fallback => {
+            group_value(rule, |part| extract_from_json(part, json, base_url))
+        }
         _ => String::new(),
     };
     apply_regex(&raw, rule).trim().to_string()
@@ -402,6 +444,7 @@ mod tests {
         let list = select_list(&doc, "#bookList > article");
         assert_eq!(list.len(), 1);
         let rule = FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Css,
             expr: "h3.classBookTitle > a".into(),
             attr: Some("href".into()),
@@ -413,6 +456,7 @@ mod tests {
             "https://book.washai.net/book/123.html"
         );
         let name_rule = FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Css,
             expr: "h3.classBookTitle > a".into(),
             attr: Some("text".into()),
@@ -431,6 +475,7 @@ mod tests {
             r#"<div id="indexPager"><a class="pgBtn" href="/prev">上一页</a><a class="pgBtn" href="/next">下一页</a></div>"#,
         );
         let rule = FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Css,
             expr: "#indexPager a.pgBtn:contains(下一页)".into(),
             attr: Some("href".into()),
@@ -447,12 +492,32 @@ mod tests {
     }
 
     #[test]
+    fn fallback_runs_after_branch_cleanup_before_group_cleanup() {
+        let field: FieldRule = serde_json::from_value(serde_json::json!({
+            "kind": "fallback", "expr": "", "regex": "^甲", "replacement": "首",
+            "parts": [
+                {"kind": "css", "expr": "i", "regex": "广告"},
+                {"kind": "concat", "expr": "", "parts": [
+                    {"kind": "css", "expr": "b"},
+                    {"kind": "css", "expr": ".missing"},
+                    {"kind": "css", "expr": "em"}
+                ]}
+            ]
+        })).unwrap();
+        let doc = Html::parse_document("<i>广告</i><b>甲</b><em>乙</em>");
+        assert_eq!(extract_from_doc(&field, &doc, ""), "首\n乙");
+        let doc = Html::parse_document("<i>首选</i><b>甲</b>");
+        assert_eq!(extract_from_doc(&field, &doc, ""), "首选");
+    }
+
+    #[test]
     fn extracts_json_path() {
         let json: Value = serde_json::from_str(
             r#"{"code":200,"data":{"bookIndex":{"indexName":"第1章"},"contentHtml":"<p>正文</p>"}}"#,
         )
         .unwrap();
         let rule = FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Json,
             expr: "data.contentHtml".into(),
             attr: None,

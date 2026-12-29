@@ -134,7 +134,7 @@ fn list_input(
 
 fn page_field(rule: &FieldRule, doc: &Html, json: Option<&Value>, url: &str) -> String {
     if let Some(data) = json {
-        if matches!(rule.kind, ExtractKind::Template | ExtractKind::Json | ExtractKind::Css) {
+        if rule.kind.is_group() || matches!(rule.kind, ExtractKind::Template | ExtractKind::Json | ExtractKind::Css) {
             return extract_from_json(rule, data, url);
         }
     }
@@ -1354,7 +1354,7 @@ fn parse_toc_page(
         .toc
         .url
         .as_ref()
-        .filter(|r| !r.expr.is_empty() || r.attr.is_some())
+        .filter(|r| r.kind.is_group() || !r.expr.is_empty() || r.attr.is_some())
         .unwrap_or(&fallback);
     let mut entries = Vec::with_capacity(list.len());
     for el in list {
@@ -1645,8 +1645,8 @@ fn parse_content_page(
     let doc = Html::parse_document(&page.text);
 
     let json = page_json(page);
-    let content_value = if json.is_none() && source.content.content.kind == ExtractKind::Css {
-        super::extract::chapter_text(&source.content.content, &doc)
+    let content_value = if json.is_none() && (source.content.content.kind == ExtractKind::Css || source.content.content.kind.is_group()) {
+        super::extract::chapter_text_at(&source.content.content, &doc, &page.final_url)
     } else {
         page_field(
             &source.content.content,
@@ -1668,6 +1668,7 @@ fn parse_content_page(
     title = js.field("ruleContent.title", title)?;
     if title.trim().is_empty() {
         let fallback = FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Css,
             expr: "h1".into(),
             attr: Some("text".into()),
@@ -2315,10 +2316,11 @@ mod tests {
     async fn converter_static_contract() {
         let bytes = std::fs::read(std::env::var_os("BOOBOX_CONTRACT").unwrap()).unwrap();
         let sources: Vec<BookSource> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 4);
         let scheduler = HostScheduler::new(None);
         for (idx, source) in sources.iter().enumerate() {
-            let json = idx == 1;
+            let json = idx % 2 == 1;
+            let grouped = idx >= 2;
             assert!(source.scripts.is_none());
             assert_eq!(source.format, "boobox/v1");
             let key = if json { "https://test.invalid" } else { "https://test.invalid/" };
@@ -2328,10 +2330,13 @@ mod tests {
             assert_eq!(render_template(template, "A&B", Some("1")),
                 if json { "q=A%26B" } else { "/r?x7=A%26B" });
             let page = |html, data| js_test_page(if json { data } else { html });
-            let search = page("<li><b>星河</b><a href='/b'></a></li>",
-                r#"{"items":[{"title":"星河","url":"/b"}]}"#);
+            let search = page("<li><b>星河</b><i>甲</i><em>乙</em><a href='/b'></a></li>",
+                r#"{"items":[{"title":"星河","url":"/b","a":"甲","b":"乙"}]}"#);
             let (_, books) = script::parse(&scheduler, source, "ruleSearch", search, "A&B", parse_search).await.unwrap();
             assert_eq!(books[0].name, "星河");
+            if grouped {
+                assert_eq!(books[0].intro, "甲\n乙");
+            }
             assert_eq!(books[0].book_url, "https://test.invalid/b");
             let detail = page("<a href='/toc'>目录</a>", r#"{"catalog":"/toc"}"#);
             let toc_url = page_field(source.book_info.toc_url.as_ref().unwrap(), &Html::parse_document(&detail.text),
@@ -2341,10 +2346,15 @@ mod tests {
             let (_, (rows, _)) = script::parse(&scheduler, source, "ruleToc", toc, "", parse_toc_page).await.unwrap();
             assert_eq!(rows[0].0, "第一章");
             assert_eq!(resolve_url(&detail.final_url, &rows[0].1), "https://test.invalid/c");
-            let chapter = page("<div id='body'>完整正文</div>", r#"{"text":"完整正文"}"#);
+            let chapter = page("<div id='body'>完整正文</div><b>甲</b><b>丙</b><i>乙</i>",
+                r#"{"text":"完整正文","a":"甲\n丙","b":"乙"}"#);
             let (_, part) = script::parse(&scheduler, source, "ruleContent", chapter, "",
                 |s, p, js| parse_content_page(s, p, "", js)).await.unwrap();
-            assert_eq!(part.paragraphs, ["完整正文"]);
+            if grouped {
+                assert_eq!(part.paragraphs, ["甲", "乙", "丙"]);
+            } else {
+                assert_eq!(part.paragraphs, ["完整正文"]);
+            }
         }
     }
 

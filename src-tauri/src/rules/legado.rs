@@ -383,6 +383,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
         let lower_path = field_path.to_ascii_lowercase();
         if lower_path.ends_with(".intro") && trimmed.contains("navtxt") && trimmed.contains("@tag.p") {
             let rule = FieldRule {
+                parts: Vec::new(),
                 kind: ExtractKind::Css,
                 expr: ".navtxt p".into(),
                 attr: Some("textNodes".into()),
@@ -410,6 +411,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             note: "由独立 JS 运行时处理".into(),
         });
         return Some(FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Const,
             expr: String::new(),
             attr: None,
@@ -451,6 +453,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             note: "XPath 暂不支持".into(),
         });
         return Some(FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Const,
             expr: String::new(),
             attr: None,
@@ -470,6 +473,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             note: "XPath 暂不支持".into(),
         });
         return Some(FieldRule {
+            parts: Vec::new(),
             kind: ExtractKind::Const,
             expr: String::new(),
             attr: None,
@@ -509,6 +513,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
     }
     let mut field = match kind {
         ExtractKind::Template => FieldRule {
+            parts: Vec::new(),
             kind, expr: selector_part_raw.to_owned(), attr: None, regex, replacement,
         },
         ExtractKind::Json => {
@@ -520,6 +525,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
                 return None;
             }
             FieldRule {
+                parts: Vec::new(),
                 kind: ExtractKind::Json,
                 expr,
                 attr: None,
@@ -557,6 +563,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
                 let selector = css_parts.join("||");
                 notes.extend(selector_warnings(&selector));
                 FieldRule {
+                    parts: Vec::new(),
                     kind: ExtractKind::Css,
                     expr: selector,
                     attr: attr.or_else(|| Some("text".into())),
@@ -601,6 +608,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
                 }
                 notes.extend(selector_warnings(&selector));
                 FieldRule {
+                    parts: Vec::new(),
                     kind: ExtractKind::Css,
                     expr: selector,
                     attr: attr.or_else(|| Some("text".into())),
@@ -648,6 +656,14 @@ pub fn describe_rule(rule: &FieldRule) -> String {
         ExtractKind::Json => format!("json: {}", rule.expr),
         ExtractKind::Const => format!("const: {}", rule.expr),
         ExtractKind::Regex => format!("regex: {}", rule.expr),
+        ExtractKind::Concat | ExtractKind::Interleave | ExtractKind::Fallback => {
+            let sep = match rule.kind {
+                ExtractKind::Concat => " && ",
+                ExtractKind::Interleave => " %% ",
+                _ => " || ",
+            };
+            rule.parts.iter().map(describe_rule).collect::<Vec<_>>().join(sep)
+        }
     };
     if let Some(rx) = &rule.regex {
         s.push_str(" ##");
@@ -1362,6 +1378,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         content = ContentRule {
             render: None,
             title: Some(FieldRule {
+                parts: Vec::new(),
                 kind: ExtractKind::Json,
                 expr: "data.bookIndex.indexName".into(),
                 attr: None,
@@ -1369,6 +1386,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 replacement: None,
             }),
             content: FieldRule {
+                parts: Vec::new(),
                 kind: ExtractKind::Json,
                 expr: "data.contentHtml".into(),
                 attr: None,
