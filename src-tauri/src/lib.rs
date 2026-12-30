@@ -1401,14 +1401,7 @@ async fn search_books(
 
 #[tauri::command]
 fn add_book(state: State<'_, AppState>, store: State<'_, preview::Store>, input: AddBookInput) -> Result<Book, String> {
-    let mut input = input;
-    input.book_url = legado::clean_request_url(&input.book_url);
-    if !legado::is_http_book_url(&input.book_url) {
-        return Err("该书源给出的是 Legado 专有地址（含 base64 或特殊选项），当前无法使用；请换用其他书源".into());
-    }
-    let book = state.db.add_book(&input)?;
-    preview::shelf_chapters(&state, &store, &book.id, true)?;
-    state.db.get_book(&book.id)?.ok_or_else(|| "书籍不存在".into())
+    preview::add_to_shelf(&state.db, &store, input)
 }
 
 #[tauri::command]
@@ -1547,7 +1540,7 @@ async fn refresh_book(
 
 #[tauri::command]
 async fn get_chapters(state: State<'_, AppState>, store: State<'_, preview::Store>, book_id: String) -> Result<Vec<Chapter>, String> {
-    preview::shelf_chapters(&state, &store, &book_id, false)
+    preview::shelf_chapters(&state.db, &store, &book_id, false)
 }
 
 #[tauri::command]
@@ -1779,7 +1772,7 @@ async fn refresh_single_book(
         .db
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
-    let mut toc_url = legado::clean_request_url(&book.toc_url);
+    let mut toc_url = book.toc_url.clone();
     if toc_url.trim().is_empty() {
         // 还没同步过详情页：先取详情拿到目录地址
         let mut detail_retry = true;
@@ -1823,7 +1816,7 @@ async fn refresh_single_book(
         };
         state.db.update_book_detail(&book.id, &detail_for_db)?;
         toc_url = if detail.toc_url.trim().is_empty() {
-            legado::clean_request_url(&book.url)
+            book.url.clone()
         } else {
             detail.toc_url.clone()
         };

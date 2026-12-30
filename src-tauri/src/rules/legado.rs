@@ -157,7 +157,22 @@ pub fn clean_request_url(raw: &str) -> String {
     strip_legado_options(raw).0
 }
 
-/// 原生引擎只能访问 http/https 地址；data:、base64、javascript: 等 Legado 专有地址一律不支持。
+/// 阅读器内部书址。外部链接、旧版 ZIP 导入仍只接受 HTTP(S)。
+pub fn reader_book_url(raw: &str) -> Result<String, String> {
+    if super::local_data::is_local_data(raw) {
+        let header = raw.trim().split(',').next().unwrap_or_default();
+        if header.eq_ignore_ascii_case("data:catalogUrl;base64") || header.eq_ignore_ascii_case("data:contentUrl;base64") {
+            return Err("目录或正文章节地址不能用作书籍地址".into());
+        }
+        return super::local_data::storage_url(raw.to_owned());
+    }
+    let url = clean_request_url(raw);
+    if !is_http_book_url(&url) {
+        return Err("该书源地址不受支持".into());
+    }
+    Ok(url)
+}
+
 pub fn is_http_book_url(url: &str) -> bool {
     let u = url.trim();
     let rest = if u.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {

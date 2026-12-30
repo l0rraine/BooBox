@@ -1,5 +1,6 @@
 use crate::models::*;
 use super::script::{self,Session};
+use super::local_data::{diagnostic_url, storage_url};
 use crate::rules::extract::{
     extract_from_doc, extract_from_element, extract_from_json, html_to_paragraphs, resolve_url,
     select_list,
@@ -617,7 +618,7 @@ fn diagnostic_search_url(source: &BookSource, keyword: &str) -> String {
     {
         return "JS 动态计算（不展示脚本和运行参数）".into();
     }
-    render_template(&source.search.url, keyword, Some("1"))
+    diagnostic_url(&render_template(&source.search.url, keyword, Some("1"))).to_owned()
 }
 
 fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
@@ -1198,7 +1199,7 @@ async fn search_run(
         }
         // 动态搜索地址可带 Legado 请求选项后缀 `,{method,headers,body}`；地址里允许 {{page}} 等模板占位
         let mut url_part = raw.to_string();
-        if let Some(idx) = raw.rfind(",{") {
+        if let Some(idx) = raw.rfind(",{").filter(|_| !super::local_data::is_local_data(raw)) {
             if let Ok(opts) = serde_json::from_str::<serde_json::Value>(&raw[idx + 1..]) {
                 if opts.is_object() {
                     url_part = raw[..idx].trim().to_string();
@@ -1346,7 +1347,7 @@ fn parse_search_rows(
             source,
             &page.final_url,
         )?;
-        let book_url = resolve_url(&page.final_url, &raw_url);
+        let book_url = storage_url(resolve_url(&page.final_url, &raw_url))?;
         if book_url.is_empty() {
             result.missing_url += 1;
             continue;
@@ -1516,7 +1517,7 @@ pub async fn fetch_detail_with_priority(
         kind,
         word_count,
         last_chapter,
-        toc_url,
+        toc_url: storage_url(toc_url)?,
     })
 }
 
@@ -1674,7 +1675,7 @@ pub async fn fetch_toc_with_priority(
             ));
         }
         for (title,raw_url) in list {
-            let url=resolve_url(&page.final_url,&raw_url);
+            let url = storage_url(resolve_url(&page.final_url, &raw_url))?;
             if url.is_empty() || url.starts_with("javascript") || url=="#" || !seen_urls.insert(url.clone()){continue;}
             let title=if title.is_empty(){format!("第 {} 章",chapters.len()+1)}else{title};
             chapters.push(Chapter{idx:chapters.len() as i64,title,url});
@@ -2234,7 +2235,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 ));
             }
             let first = items[0].clone();
-            details.push(format!("书籍地址：{}", first.book_url));
+            details.push(format!("书籍地址：{}", diagnostic_url(&first.book_url)));
             sample_cover = if first.cover.is_empty() { None } else { Some(first.cover.clone()) };
             sample_author = if first.author.is_empty() { None } else { Some(first.author.clone()) };
             sample_intro = if first.intro.is_empty() { None } else { Some(first.intro.clone()) };
@@ -2310,7 +2311,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             if !d.last_chapter.is_empty() {
                 details.push(format!("最新章节：{}", d.last_chapter));
             }
-            details.push(format!("目录地址：{}", d.toc_url));
+            details.push(format!("目录地址：{}", diagnostic_url(&d.toc_url)));
             record_step(&mut steps, TestStep {
                 key: "detail".into(),
                 label: "详情".into(),
@@ -2331,7 +2332,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 ok: false,
                 ms: t.elapsed().as_millis() as u64,
                 message: e,
-                details: vec![format!("详情地址：{}", item.book_url)],
+                details: vec![format!("详情地址：{}", diagnostic_url(&item.book_url))],
             });
             None
         }
@@ -2362,7 +2363,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 format!("目录耗时 {} ms", t_data.ms),
             ];
             for ch in t_data.chapters.iter().take(3) {
-                details.push(format!("{} · {}", ch.title, ch.url));
+                details.push(format!("{} · {}", ch.title, diagnostic_url(&ch.url)));
             }
             if let Some(last) = t_data.chapters.last() {
                 details.push(format!("最后一章：{}", last.title));
@@ -2384,7 +2385,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 ok: false,
                 ms: t.elapsed().as_millis() as u64,
                 message: e,
-                details: vec![format!("目录地址：{}", detail.toc_url)],
+                details: vec![format!("目录地址：{}", diagnostic_url(&detail.toc_url))],
             });
             None
         }
@@ -2416,7 +2417,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             let mut details = vec![
                 format!("章节标题：{}", c.title),
                 format!("段落数：{}，总字数：{}", c.paragraphs.len(), char_count),
-                format!("正文地址：{}", first_chapter.url),
+                format!("正文地址：{}", diagnostic_url(&first_chapter.url)),
                 format!("预览：{}…", preview),
             ];
             if source.content.render.is_some() && source.front_guard.is_none() {
@@ -2452,7 +2453,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
                 ok: false,
                 ms: t.elapsed().as_millis() as u64,
                 message: e,
-                details: vec![format!("正文地址：{}", first_chapter.url)],
+                details: vec![format!("正文地址：{}", diagnostic_url(&first_chapter.url))],
             });
         }
     }

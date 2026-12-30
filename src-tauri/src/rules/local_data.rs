@@ -6,7 +6,7 @@ use base64::Engine as _;
 
 pub fn is_local_data(url: &str) -> bool {
     let t = url.trim_start();
-    t.len() >= 5 && t[..5].eq_ignore_ascii_case("data:")
+    t.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
 }
 
 const INVALID: &str = "LOCAL_DATA_INVALID 本地地址需要有效的 Base64 UTF-8 JSON 对象或数组";
@@ -17,7 +17,18 @@ fn invalid() -> String {
 
 /// 解析 `data:[<type>];base64,<payload>[,{"type":"hint"}]` 为本地页面（status 200，final_url 保留原地址）。
 pub fn local_page(url: &str) -> Result<FetchedPage, String> {
-    let input = url.trim();
+    let (text, _, _) = decode(url.trim())?;
+    Ok(FetchedPage {
+        final_url: url.trim().to_owned(),
+        text,
+        status: 200,
+        attempts: 0,
+        ms: 0,
+        headers: Default::default(),
+    })
+}
+
+fn decode(input: &str) -> Result<(String, serde_json::Value, Option<String>), String> {
     if input.len() > 360_000 {
         return Err("LOCAL_DATA_LIMIT 本地数据超过大小限制".into());
     }
@@ -38,6 +49,7 @@ pub fn local_page(url: &str) -> Result<FetchedPage, String> {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
     };
+    let mut hint = None;
     if let Some(opts) = opts {
         // 尾部对象只是路由/脚本提示（如 {"type":"gycontent","js":"..."}），不执行、不参与网络请求
         if opts.len() > 4096 {
@@ -49,8 +61,10 @@ pub fn local_page(url: &str) -> Result<FetchedPage, String> {
             let ok_type = t.as_str().is_some_and(|t| {
                 !t.is_empty()
                     && t.len() <= 64
-                    && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             });
+            hint = t.as_str().map(str::to_owned);
             if !ok_type {
                 return Err("LOCAL_DATA_UNSUPPORTED 本地地址 type 标记非法".into());
             }
@@ -70,14 +84,62 @@ pub fn local_page(url: &str) -> Result<FetchedPage, String> {
     if !(json.is_object() || json.is_array()) {
         return Err(invalid());
     }
-    Ok(FetchedPage {
-        final_url: input.to_string(),
-        text,
-        status: 200,
-        attempts: 0,
-        ms: 0,
-        headers: Default::default(),
-    })
+    Ok((text, json, hint))
+}
+
+// 只拦截已知凭据字段。书源不得把会话值嵌入可备份的书址或章节地址。
+fn credential_key(name: &str) -> bool {
+    let key = name.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "cookie",
+        "token",
+        "password",
+        "authorization",
+        "sessionid",
+        "logininfo",
+        "loginheader",
+        "apikey",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+fn has_credentials(data: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match data {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, val)| credential_key(key) || has_credentials(val)),
+        Value::Array(rows) => rows.iter().any(has_credentials),
+        Value::String(s) if s.contains('?') => url::Url::parse(s)
+            .is_ok_and(|url| url.query_pairs().any(|(key, _)| credential_key(&key))),
+        _ => false,
+    }
+}
+
+/// 本地路由进入搜索缓存或书架前验证。保留 type，其余选项（包括 js）不落盘。
+pub fn storage_url(raw: String) -> Result<String, String> {
+    if !is_local_data(&raw) {
+        return Ok(raw);
+    }
+    let input = raw.trim();
+    let (_, json, hint) = decode(input)?;
+    if has_credentials(&json) {
+        return Err("LOCAL_DATA_UNSUPPORTED 本地地址含登录字段，请改用书源登录存储".into());
+    }
+    let mut address = input.splitn(3, ',').take(2).collect::<Vec<_>>().join(",");
+    if let Some(t) = hint {
+        address.push_str(&format!(r#",{{"type":"{t}"}}"#));
+    }
+    Ok(address)
+}
+
+pub fn diagnostic_url(url: &str) -> &str {
+    if is_local_data(url) {
+        "本地 JSON（内容已隐藏）"
+    } else {
+        url
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +158,46 @@ mod tests {
 
         let url = format!("data:detailsUrl;base64,{payload}");
         assert_eq!(local_page(&url).unwrap().text, r#"{"key":"k"}"#);
+    }
+
+    #[test]
+    fn reader_addresses_preserve_only_valid_route_hints() {
+        use crate::rules::legado::reader_book_url;
+        let address = |text: &str| {
+            format!(
+                "data:detailsUrl;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(text)
+            )
+        };
+        let base = address(r#"{"book_id":"22","source":"甲"}"#);
+        let url = format!(r#"{base},{{"type":"detail","js":"ignored"}}"#);
+        let expected = format!(r#"{base},{{"type":"detail"}}"#);
+        assert_eq!(reader_book_url(&url).unwrap(), expected);
+        assert_eq!(reader_book_url(&expected).unwrap(), expected);
+        assert!(!diagnostic_url(&url).contains(&base));
+        for input in [
+            "中文书名",
+            "javascript:1",
+            "data:text/html;base64,e30=",
+            "data:;base64,!!!",
+            "data:contentUrl;base64,e30=",
+            "data:catalogUrl;base64,e30=",
+        ] {
+            assert!(reader_book_url(input).is_err());
+        }
+        for data in [
+            r#"{"a":[{"Cookie":"dummy"}]}"#,
+            r#"{"access_token":"dummy"}"#,
+            r#"{"url":"https://example.org/?session_id=dummy"}"#,
+        ] {
+            assert!(!reader_book_url(&address(data))
+                .unwrap_err()
+                .contains("dummy"));
+        }
+        assert_eq!(
+            reader_book_url(r#"https://example.org/b,{"webView":true}"#).unwrap(),
+            "https://example.org/b"
+        );
     }
 
     #[test]

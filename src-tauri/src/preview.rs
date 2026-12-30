@@ -1,6 +1,9 @@
 //! Temporary catalog for a source switch. No content, progress or book is
 //! written until the user confirms an index from this exact catalog.
-use crate::{cache, chapters, engine, models::*, remote_catalog, AppState, EngineContext};
+#[cfg(test)]
+mod aggregate_contract;
+
+use crate::{cache, chapters, db::Db, engine, models::*, remote_catalog, AppState, EngineContext};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -226,10 +229,7 @@ pub async fn preview_source(
         .get_source(&source_id)?
         .ok_or("目标书源不存在")?
         .updated_at;
-    let book_url = crate::rules::legado::clean_request_url(&book_url);
-    if !crate::rules::legado::is_http_book_url(&book_url) {
-        return Err("目标书源地址不受支持".into());
-    }
+    let book_url = crate::rules::legado::reader_book_url(&book_url)?;
     let saved = state.db.source_position(&book_id, &source_id, &book_url)?;
     book.source_id = source_id.clone();
     book.url = book_url;
@@ -335,10 +335,7 @@ pub async fn preview_catalog(
         .get_source(&source_id)?
         .ok_or("书源不存在")?;
     let source_revision = source.updated_at;
-    let book_url = crate::rules::legado::clean_request_url(&book_url);
-    if !crate::rules::legado::is_http_book_url(&book_url) {
-        return Err("该书源地址不受支持".into());
-    }
+    let book_url = crate::rules::legado::reader_book_url(&book_url)?;
     let mut book = Book {
         id: String::new(),
         source_id: source_id.clone(),
@@ -443,7 +440,7 @@ pub fn select_preview_start(
         if saved.source_id != book.source_id || saved.url != book.url {
             return Err("书源已变化，请重新打开目录".into());
         }
-        let local = shelf_chapters(&state, &store, &id, false)?;
+        let local = shelf_chapters(&state.db, &store, &id, false)?;
         let pos = local.iter().position(|c| c.url == pending.chapters[idx].url)
             .or_else(|| chapters::Alignment::new(&pending.chapters, &local).locate(idx))
             .ok_or("书架目录中找不到该章，请刷新目录")?;
@@ -452,20 +449,27 @@ pub fn select_preview_start(
     Ok(())
 }
 
-pub fn shelf_chapters(state: &AppState, store: &Store, id: &str, adding: bool) -> Result<Vec<Chapter>, String> {
-    let local = state.db.get_chapters(id)?;
+pub fn add_to_shelf(db: &Db, store: &Store, mut input: AddBookInput) -> Result<Book, String> {
+    input.book_url = crate::rules::legado::reader_book_url(&input.book_url)?;
+    let book = db.add_book(&input)?;
+    shelf_chapters(db, store, &book.id, true)?;
+    db.get_book(&book.id)?.ok_or_else(|| "书籍不存在".into())
+}
+
+pub fn shelf_chapters(db: &Db, store: &Store, id: &str, adding: bool) -> Result<Vec<Chapter>, String> {
+    let local = db.get_chapters(id)?;
     if !local.is_empty() {
         return Ok(local);
     }
-    let book = state.db.get_book(id)?.ok_or("书籍不存在")?;
-    let key = cache_key(&book.source_id, &crate::rules::legado::clean_request_url(&book.url));
-    let Some(source) = state.db.get_source(&book.source_id)? else { return Ok(local) };
+    let book = db.get_book(id)?.ok_or("书籍不存在")?;
+    let key = cache_key(&book.source_id, &book.url);
+    let Some(source) = db.get_source(&book.source_id)? else { return Ok(local) };
     let Some((detail, toc)) = store.catalogs.get(&key, source.updated_at) else { return Ok(local) };
-    state.db.save_chapters(id, &detail.toc_url, &toc.chapters)?;
+    db.save_chapters(id, &detail.toc_url, &toc.chapters)?;
     if adding && book.current_chapter_idx < 0 {
         if let Some(idx) = store.catalogs.start(&key, source.updated_at) {
             if let Some(ch) = toc.chapters.get(idx) {
-                state.db.update_progress(id, idx as i64, &ch.title, Some(0), Some(0.0))?;
+                db.update_progress(id, idx as i64, &ch.title, Some(0), Some(0.0))?;
             }
         }
     }
@@ -483,7 +487,7 @@ pub fn preview_local_catalog(
 ) -> Result<Catalog, String> {
     *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let book = state.db.get_book(&book_id)?.ok_or("书籍不存在")?;
-    let chapters = shelf_chapters(&state, &store, &book_id, false)?;
+    let chapters = shelf_chapters(&state.db, &store, &book_id, false)?;
     if chapters.is_empty() {
         return Err("这本书还没有目录，请先刷新目录".into());
     }

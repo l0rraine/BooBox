@@ -30,6 +30,10 @@ test("chapter links resolve relative addresses against the book url", () => {
   assert.equal(resolveChapterUrl("https://cdn.test/c", "https://example.org"), "https://cdn.test/c");
   assert.equal(resolveChapterUrl("//cdn.test/c", "https://example.org"), "https://cdn.test/c");
   assert.equal(resolveChapterUrl("", "https://example.org"), "");
+  assert.equal(resolveChapterUrl("data:contentUrl;base64,e30=", "https://example.org"), "");
+  assert.equal(resolveChapterUrl("javascript:void(0)", "data:detailsUrl;base64,e30="), "");
+  assert.equal(resolveChapterUrl("/1", "data:detailsUrl;base64,e30="), "");
+  assert.equal(resolveChapterUrl("https://cdn.test/c", "data:detailsUrl;base64,e30="), "https://cdn.test/c");
 });
 
 test("switching sources remaps bookmarks and restores parked ones on return", () => {

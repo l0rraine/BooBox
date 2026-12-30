@@ -16,9 +16,10 @@ export function resolveChapterUrl(chapterUrl: string, bookUrl?: string): string 
   const raw = chapterUrl.trim();
   if (!raw) return "";
   try {
-    return new URL(raw, bookUrl || undefined).href;
+    const url = new URL(raw, bookUrl || undefined);
+    return /^https?:$/.test(url.protocol) ? url.href : "";
   } catch {
-    return raw;
+    return "";
   }
 }
 
