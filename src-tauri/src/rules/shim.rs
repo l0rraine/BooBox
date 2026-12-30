@@ -3,7 +3,7 @@
 //! 优先级：应用数据目录的下载缓存（通过 manifest 校验 sha256 / minAbi / 版本格式）→ APP 内置垫片。
 //! 规范见 `legado-rule-converter/manifest/v1/legado-js.md` §5.7：
 //! - 垫片是纯 JS，只依赖 `__bb` 原语，与作者脚本同一沙箱、同一信任边界；
-//! - 客户端联网更新只做整包校验（sha256 + 大小 + minAbi），校验失败不落盘、不切换；
+//! - 全局兼容层只接受内置同版同内容或受信发布签名。单站适配见 site_shim。
 //! - 离线或缓存损坏时回落到内置版本，不阻塞书源使用。
 use super::primitives::{abi_compatible, parse_version, ABI_VERSION};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub struct RuntimeManifest {
     pub bytes: u64,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub signature: String,
     #[serde(default)]
     pub primitives: Vec<String>,
 }
@@ -162,6 +164,39 @@ pub fn validate_manifest(manifest: &RuntimeManifest, kernel_abi: &str) -> Result
     Ok(())
 }
 
+// 签名覆盖实际执行代码的散列、版本与 ABI 下限。发布私钥不进入 APP 或服务。
+fn signing_message(m: &RuntimeManifest) -> Vec<u8> {
+    serde_json::to_vec(&(&m.name, &m.version, &m.min_abi, m.bytes, &m.sha256)).unwrap()
+}
+
+fn verify_release(m: &RuntimeManifest) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+    let version = parse_version(&m.version).ok_or("RUNTIME_MANIFEST_INVALID:version")?;
+    let current = active();
+    if version < parse_version(&current.version).unwrap() { return Err("RUNTIME_ROLLBACK".into()); }
+    if version == parse_version(&current.version).unwrap() {
+        return if m.sha256 == current.sha256 { Ok(()) } else { Err("RUNTIME_VERSION_CONFLICT".into()) };
+    }
+    #[cfg(not(test))]
+    let key = {
+        let pin = option_env!("BOOBOX_RUNTIME_PUBLIC_KEY").ok_or("RUNTIME_SIGNER_NOT_CONFIGURED")?;
+        let raw = STANDARD.decode(pin).map_err(|_| "RUNTIME_BAD_PUBLIC_KEY")?;
+        VerifyingKey::from_sec1_bytes(&raw).map_err(|_| "RUNTIME_BAD_PUBLIC_KEY")?
+    };
+    #[cfg(test)]
+    let key: VerifyingKey = *test_signer().verifying_key();
+    let sig = STANDARD.decode(&m.signature).ok().and_then(|bytes| Signature::from_slice(&bytes).ok())
+        .ok_or("RUNTIME_SIGNATURE_INVALID")?;
+    key.verify(&signing_message(m), &sig).map_err(|_| "RUNTIME_SIGNATURE_INVALID".into())
+}
+
+#[cfg(test)]
+fn test_signer() -> &'static p256::ecdsa::SigningKey {
+    static KEY: OnceLock<p256::ecdsa::SigningKey> = OnceLock::new();
+    KEY.get_or_init(|| p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng))
+}
+
 /// 读取并校验缓存目录中的垫片。失败时不修改任何状态，由调用方决定回落。
 pub fn select_from_dir(dir: &Path, kernel_abi: &str) -> Result<(RuntimeManifest, Arc<String>), String> {
     let manifest_raw = std::fs::read(dir.join(MANIFEST_NAME))
@@ -187,6 +222,7 @@ pub fn select_from_dir(dir: &Path, kernel_abi: &str) -> Result<(RuntimeManifest,
     if !sha256_hex(&code_bytes).eq_ignore_ascii_case(manifest.sha256.trim()) {
         return Err("RUNTIME_HASH_MISMATCH:sha256".into());
     }
+    verify_release(&manifest)?;
     let code = String::from_utf8(code_bytes).map_err(|_| "RUNTIME_MANIFEST_INVALID:utf8".to_string())?;
     Ok((manifest, Arc::new(code)))
 }
@@ -217,9 +253,13 @@ pub fn activate_from_dir(dir: &Path) -> Result<ShimStatus, String> {
 /// 把站点地址规范化为 `/runtime` 目录（支持填站点根地址或完整 `/runtime` 地址）。
 pub fn normalize_runtime_base(base: &str) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
-        return Err("RUNTIME_BAD_BASE:需要以 http:// 或 https:// 开头的地址".into());
+    let url = url::Url::parse(base).map_err(|_| "RUNTIME_BAD_BASE")?;
+    let local = url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    if (url.scheme() != "https" && !local) || url.host_str().is_none() || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("RUNTIME_BAD_BASE:仅允许 HTTPS 站点或本机回环地址".into());
     }
+    let base = url.as_str().trim_end_matches('/');
     if base.ends_with("/runtime") {
         Ok(base.to_string())
     } else {
@@ -235,16 +275,12 @@ pub fn resolve_shim_url(runtime_base: &str, manifest: &RuntimeManifest) -> Resul
     } else {
         raw.to_string()
     };
-    if raw.starts_with("http://") || raw.starts_with("https://") {
-        return Ok(raw);
+    let base = url::Url::parse(&format!("{runtime_base}/")).map_err(|_| "RUNTIME_BAD_BASE")?;
+    let target = base.join(&raw).map_err(|_| "RUNTIME_MANIFEST_INVALID:url")?;
+    if target.origin() != base.origin() || !target.username().is_empty() || target.password().is_some() {
+        return Err("RUNTIME_MANIFEST_INVALID:origin".into());
     }
-    let origin = url::Url::parse(runtime_base)
-        .map(|u| u.origin().ascii_serialization())
-        .map_err(|_| "RUNTIME_BAD_BASE:无法解析站点地址".to_string())?;
-    url::Url::parse(&format!("{origin}/"))
-        .and_then(|u| u.join(&raw))
-        .map(|u| u.to_string())
-        .map_err(|_| format!("RUNTIME_MANIFEST_INVALID:url {raw}"))
+    Ok(target.to_string())
 }
 
 async fn fetch_limited(
@@ -253,7 +289,7 @@ async fn fetch_limited(
     limit: usize,
     what: &str,
 ) -> Result<Vec<u8>, String> {
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -270,14 +306,12 @@ async fn fetch_limited(
             return Err(format!("RUNTIME_FETCH_FAILED:{what}:too large"));
         }
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("RUNTIME_FETCH_FAILED:{what}:{e}"))?;
-    if bytes.len() > limit {
-        return Err(format!("RUNTIME_FETCH_FAILED:{what}:too large"));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| format!("RUNTIME_FETCH_FAILED:{what}"))? {
+        if bytes.len() + chunk.len() > limit { return Err(format!("RUNTIME_FETCH_FAILED:{what}:too large")); }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -298,6 +332,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub async fn refresh(base: &str, cache_dir: &Path) -> Result<RuntimeManifest, String> {
     let runtime_base = normalize_runtime_base(base)?;
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20))
         .user_agent(format!("BooBox/{}", env!("CARGO_PKG_VERSION")))
         .build()
@@ -307,6 +342,7 @@ pub async fn refresh(base: &str, cache_dir: &Path) -> Result<RuntimeManifest, St
     let manifest: RuntimeManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|e| format!("RUNTIME_MANIFEST_INVALID:{e}"))?;
     validate_manifest(&manifest, ABI_VERSION)?;
+    verify_release(&manifest)?;
     let shim_url = resolve_shim_url(&runtime_base, &manifest)?;
     let shim_bytes = fetch_limited(&client, &shim_url, MAX_SHIM_BYTES, "shim").await?;
     if manifest.bytes > 0 && shim_bytes.len() as u64 != manifest.bytes {
@@ -319,6 +355,7 @@ pub async fn refresh(base: &str, cache_dir: &Path) -> Result<RuntimeManifest, St
     if !sha256_hex(&shim_bytes).eq_ignore_ascii_case(manifest.sha256.trim()) {
         return Err("RUNTIME_HASH_MISMATCH:sha256".into());
     }
+    std::str::from_utf8(&shim_bytes).map_err(|_| "RUNTIME_MANIFEST_INVALID:utf8")?;
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("RUNTIME_CACHE_FAILED:{e}"))?;
     // 先写脚本再写清单：中途失败时旧清单与新脚本哈希不匹配，加载端会回落内置版本
     write_atomic(&cache_dir.join(SHIM_NAME), &shim_bytes)?;
@@ -328,20 +365,12 @@ pub async fn refresh(base: &str, cache_dir: &Path) -> Result<RuntimeManifest, St
 
 /// 拉取、校验、落盘并热切换到新垫片。远端版本低于当前生效版本时不降级。
 pub async fn refresh_and_activate(base: &str, cache_dir: &Path) -> Result<ShimStatus, String> {
+    static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = UPDATE.lock().await;
     let outcome = async {
-        let manifest = refresh(base, cache_dir).await?;
-        let remote = parse_version(manifest.version.trim())
-            .ok_or_else(|| format!("RUNTIME_MANIFEST_INVALID:version {}", manifest.version))?;
-        let current = parse_version(&active_version());
-        if let Some(cur) = current {
-            if remote < cur {
-                // 远端比当前生效版本旧：忽略此次更新，保持现状
-                return Ok(status());
-            }
-        }
+        refresh(base, cache_dir).await?;
         activate_from_dir(cache_dir)
-    }
-    .await;
+    }.await;
     match outcome {
         Ok(st) => Ok(st),
         Err(err) => Err(record_error(err)),
@@ -371,7 +400,9 @@ mod tests {
     }
 
     fn manifest_for(code: &str, version: &str) -> RuntimeManifest {
-        RuntimeManifest {
+        use p256::ecdsa::signature::Signer;
+        use base64::Engine;
+        let mut manifest = RuntimeManifest {
             name: "legado-compat".into(),
             version: version.into(),
             abi: "1.0".into(),
@@ -380,7 +411,21 @@ mod tests {
             bytes: code.len() as u64,
             sha256: sha256_hex(code.as_bytes()),
             ..Default::default()
-        }
+        };
+        let sig: p256::ecdsa::Signature = test_signer().sign(&signing_message(&manifest));
+        manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        manifest
+    }
+
+    #[test]
+    fn rejects_unsigned_changes_and_rollbacks() {
+        let mut m = manifest_for("v2", "1.2.0");
+        assert!(verify_release(&m).is_ok());
+        m.signature.clear();
+        assert_eq!(verify_release(&m).unwrap_err(), "RUNTIME_SIGNATURE_INVALID");
+        assert_eq!(verify_release(&manifest_for("old","1.0.0")).unwrap_err(), "RUNTIME_ROLLBACK");
+        assert_eq!(verify_release(&manifest_for("other",BUILTIN_VERSION)).unwrap_err(), "RUNTIME_VERSION_CONFLICT");
+        assert!(verify_release(&manifest_for(BUILTIN_CODE,BUILTIN_VERSION)).is_ok());
     }
 
     fn write_cache(dir: &Path, manifest: &RuntimeManifest, code: &str) {
@@ -451,10 +496,9 @@ mod tests {
         );
         let mut abs = manifest.clone();
         abs.url = "https://cdn.example.net/shim.js".into();
-        assert_eq!(
-            resolve_shim_url("https://example.org/runtime", &abs).unwrap(),
-            "https://cdn.example.net/shim.js"
-        );
+        assert!(resolve_shim_url("https://example.org/runtime", &abs).is_err());
+        assert!(normalize_runtime_base("http://example.org").is_err());
+        assert!(normalize_runtime_base("https://user@example.org").is_err());
         let mut empty = manifest;
         empty.url.clear();
         assert_eq!(

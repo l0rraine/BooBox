@@ -897,8 +897,8 @@ function StorageSection() {
     if (!base) { toast.error("请先填写兼容垫片更新地址"); return; }
     setShimBusy(true);
     try {
-      if (base !== (settings.runtimeShimBase ?? "")) await persistSettings({ runtimeShimBase: base });
       const next = await api.refreshRuntimeShim(base);
+      if (base !== (settings.runtimeShimBase ?? "")) await persistSettings({ runtimeShimBase: base });
       setShim(next);
       toast.success("兼容垫片已更新", `legado-compat@${next.version} · ${next.origin === "cached" ? "已缓存" : "内置"}`);
     } catch (e) {
@@ -973,13 +973,13 @@ function StorageSection() {
       {/* 兼容垫片 */}
       <section className="paper-card mb-5 px-5 py-4">
         <div className="flex items-center justify-between gap-3">
-          <h3 className="text-sm font-medium text-[var(--ux-ink)]">兼容垫片</h3>
+          <h3 className="text-sm font-medium text-[var(--ux-ink)]">Legado 基础兼容层</h3>
           <span className="text-xs text-[var(--ux-ink-2)]">
             {shim ? `legado-compat@${shim.version} · ${shim.origin === "cached" ? "已缓存" : "内置"}` : "读取中…"}
           </span>
         </div>
         <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          Legado 脚本兼容层（java.* / Packages.* 等由它提供）。填写转换服务站点地址后可在线更新，无需重装 APP；离线或校验失败时使用内置版本。
+          通用规则由 Rust 内核处理，单站垫片随书源更新。这里仅更新所有脚本源共用的基础兼容层，新版本须通过发布签名校验。
         </p>
         {shim?.lastError && (
           <p className="mt-1 text-[11px] text-[var(--ux-ink-3)]">最近一次加载/更新问题：{shim.lastError}</p>
