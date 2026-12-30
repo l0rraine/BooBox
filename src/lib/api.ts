@@ -16,6 +16,7 @@ import type {
   SearchProgress,
   ShelfRefreshEvent,
   ShelfRefreshResult,
+  Delivery,
   LoginActionResult,
   SourceRecord,
   RuntimeShimStatus,
@@ -174,6 +175,9 @@ export const api = {
   /** 读取已保存的登录信息（用于登录面板预填） */
   sourceLoginInfo: (sourceId: string) =>
     call<Record<string, unknown>>("source_login_info", { sourceId }),
+  /** 按当前内核 ABI 与生效的兼容垫片复检交付状态 */
+  checkSourceDelivery: (sourceId: string) =>
+    call<Delivery>("check_source_delivery", { sourceId }),
   /** 清除书源的 Cookie（kind 为空清除全部；"login" 只清登录态） */
   clearSourceCookies: (sourceId: string, kind?: string) =>
     call<SourceRecord>("clear_source_cookies", { sourceId, kind: kind ?? null }),

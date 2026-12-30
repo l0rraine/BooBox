@@ -1116,6 +1116,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         summary: Vec::new(),
         warnings: Vec::new(),
         field_mappings: Vec::new(),
+        delivery: None,
     };
 
     // 搜索
@@ -1571,6 +1572,10 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     if source.toc.list.is_empty() {
         report.warnings.push("缺少 ruleToc.chapterList，目录将不可用".into());
     }
+    report.delivery = Some(crate::rules::delivery::assess(
+        &source,
+        &crate::rules::shim::active_version(),
+    ));
     Ok((source, report))
 }
 

@@ -248,12 +248,27 @@ export interface FieldMapping {
   note: string;
 }
 
+export interface DeliveryReason {
+  code: string;
+  field: string;
+}
+
+/** 客户端交付复检结果（契约 1.3） */
+export interface Delivery {
+  profile: string;
+  version: string;
+  minimumVersion: string;
+  status: "candidate" | "review" | "unsupported" | string;
+  reasons: DeliveryReason[];
+}
+
 export interface ConversionReport {
   sourceName: string;
   engine: string;
   summary: string[];
   warnings: string[];
   fieldMappings: FieldMapping[];
+  delivery?: Delivery;
 }
 
 export interface SourceRecord {

@@ -4931,6 +4931,22 @@ async fn run_source_login_action(
     })
 }
 
+/// 按当前内核 ABI 与生效的兼容垫片复检书源交付状态（契约 1.3）。
+#[tauri::command]
+fn check_source_delivery(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<models::Delivery, String> {
+    let rec = state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    Ok(crate::rules::delivery::assess(
+        &rec.rule,
+        &crate::rules::shim::active_version(),
+    ))
+}
+
 /// 读取已保存的登录信息（source.putLoginInfo），供登录面板预填表单。
 #[tauri::command]
 fn source_login_info(state: State<'_, AppState>, source_id: String) -> serde_json::Value {
@@ -5179,6 +5195,7 @@ pub fn run() {
             start_source_login,
             run_source_login_action,
             source_login_info,
+            check_source_delivery,
             clear_source_cookies,
             refresh_shelf,
             refresh_books,

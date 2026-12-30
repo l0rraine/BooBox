@@ -874,7 +874,13 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let now = now_ms();
         let rule_json = serde_json::to_string(source).map_err(|e| e.to_string())?;
-        let report_json = serde_json::to_string(report).map_err(|e| e.to_string())?;
+        // 交付复检按当前内核 ABI 与生效的兼容垫片重算，保存在报告里随记录返回
+        let mut report_out = report.clone();
+        report_out.delivery = Some(crate::rules::delivery::assess(
+            source,
+            &crate::rules::shim::active_version(),
+        ));
+        let report_json = serde_json::to_string(&report_out).map_err(|e| e.to_string())?;
         let raw_json = serde_json::to_string(raw).map_err(|e| e.to_string())?;
         conn.execute(
             r#"INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json, created_at, updated_at, test_ok, test_msg)

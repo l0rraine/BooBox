@@ -1,6 +1,7 @@
 pub mod captcha;
 pub mod cjk;
 pub mod crypto;
+pub mod delivery;
 pub mod engine;
 mod render;
 pub mod extract;

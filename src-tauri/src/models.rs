@@ -352,6 +352,26 @@ fn default_format() -> String { "boobox/v1".into() }
 fn default_wave_style() -> String { "wave".into() }
 fn default_true() -> bool { true }
 
+/// 交付复检原因（契约 1.3，与转换器 delivery.reasons 同码）。
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryReason {
+    pub code: String,
+    pub field: String,
+}
+
+/// 客户端交付复检结果（见 rules::delivery）。
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    pub profile: String,
+    pub version: String,
+    pub minimum_version: String,
+    /// candidate 可试跑 | review 需复核 | unsupported 当前客户端/规则不能交付
+    pub status: String,
+    pub reasons: Vec<DeliveryReason>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversionReport {
@@ -360,6 +380,9 @@ pub struct ConversionReport {
     pub summary: Vec<String>,
     pub warnings: Vec<String>,
     pub field_mappings: Vec<FieldMapping>,
+    /// 导入/保存时按当前内核与兼容垫片复检的交付状态
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

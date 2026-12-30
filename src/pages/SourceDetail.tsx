@@ -33,7 +33,7 @@ import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } fro
 import { revealIntro, toggleProgress } from "@/store/backgroundTips";
 import { FAILURE_TOAST_DURATION_MS, toast } from "@/store/toast";
 import { goBack } from "@/lib/backNavigation";
-import type { GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
+import type { Delivery, GuardMode, ShelfRefreshResult, SourceRecord, SourceTestResult, TestStep } from "@/lib/types";
 
 const GUARD_MODES: { value: GuardMode; label: string }[] = [
   { value: "inherit", label: "跟随全局" },
@@ -153,6 +153,7 @@ export function SourceDetailPage() {
   const [guardBusy, setGuardBusy] = useState(false);
   const [newName, setNewName] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [delivery, setDelivery] = useState<Delivery | null>(null);
 
   const [booksOpen, setBooksOpen] = useState(false);
   const [selectedBookIds, setSelectedBookIds] = useState<Set<string>>(new Set());
@@ -185,6 +186,8 @@ export function SourceDetailPage() {
       const record=await api.getSource(id);
       setSource(record);
       if (record) setTestRes(lastTest(record));
+      setDelivery(record?.report?.delivery ?? null);
+      void api.checkSourceDelivery(id).then(setDelivery).catch(() => {});
     } catch (e) {
       setError(cleanError(e));
     } finally {
@@ -498,6 +501,27 @@ export function SourceDetailPage() {
               </span>
             </div>
             <p className="text-[11px] text-[var(--ux-ink-3)]">导入于 {new Date(source.createdAt).toLocaleString()}</p>
+            {delivery && (
+              <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--ux-ink-3)]">
+                <span className={cn(
+                  "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+                  delivery.status === "candidate"
+                    ? "bg-[rgb(var(--ux-mint-rgb)/0.12)] text-[var(--ux-mint)]"
+                    : delivery.status === "review"
+                      ? "bg-[rgb(var(--ux-warn-rgb)/0.12)] text-[var(--ux-warn)]"
+                      : "bg-[rgb(var(--ux-danger-rgb)/0.12)] text-[var(--ux-danger)]",
+                )}>
+                  交付标准 {delivery.status === "candidate" ? "可试跑" : delivery.status === "review" ? "需复核" : "不支持"}
+                </span>
+                <span>契约 {delivery.version} · 最低 {delivery.minimumVersion}</span>
+                {delivery.reasons.length > 0 && (
+                  <span title={delivery.reasons.map((r) => `${r.code}${r.field ? `:${r.field}` : ""}`).join("\n")}>
+                    {delivery.reasons.slice(0, 3).map((r) => r.code).join("、")}
+                    {delivery.reasons.length > 3 ? ` 等 ${delivery.reasons.length} 项` : ""}
+                  </span>
+                )}
+              </p>
+            )}
           </div>
         </div>
 

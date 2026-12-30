@@ -7,6 +7,7 @@
 //! - `{"op":"verify","rule":{...boobox/v1...},"keyword":"...","compat":"1.0.0","interactive":false}`
 //! - `{"op":"runtime-check","rule":{...},"compat":"1.0.0"}`
 //! - `{"op":"login-action","rule":{...},"action":"login(true)","values":{...},"scriptGet":false}`
+//! - `{"op":"delivery-check","rule":{...},"compat":"1.0.0"}`
 //! - `{"op":"version"}`
 //!
 //! 响应：
@@ -88,6 +89,7 @@ pub async fn handle_request(input: &str) -> String {
         "" | "verify" => verify(req).await,
         "runtime-check" => runtime_check(&req),
         "login-action" => login_action(req).await,
+        "delivery-check" => delivery_check(&req),
         "version" => serde_json::json!({
             "ok": true,
             "kernel": KERNEL_VERSION,
@@ -131,6 +133,26 @@ fn runtime_check(req: &KernelRequest) -> String {
             error_json(runtime_error_code(&msg), &msg)
         }
     }
+}
+
+/// 按当前内核 ABI 与垫片版本复检规则交付状态（契约 1.3，与客户端 rules::delivery 同一实现）。
+fn delivery_check(req: &KernelRequest) -> String {
+    if req.rule.is_none() {
+        return error_json("BAD_REQUEST", "缺少 rule");
+    }
+    let source = match parse_rule(req) {
+        Ok(s) => s,
+        Err(e) => return error_json("BAD_RULE", &e),
+    };
+    let compat = req.compat.clone().unwrap_or_else(shim::active_version);
+    let delivery = crate::rules::delivery::assess(&source, &compat);
+    serde_json::json!({
+        "ok": true,
+        "kernel": KERNEL_VERSION,
+        "compat": compat,
+        "delivery": delivery,
+    })
+    .to_string()
 }
 
 /// 无头执行登录脚本动作（无 UI：toast/log 忽略，网页交互返回 INTERACTION_REQUIRED）。
