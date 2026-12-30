@@ -293,6 +293,7 @@ impl<'a> Session<'a> {
         active: bool,
         network: Option<(HostScheduler, tokio::sync::watch::Receiver<()>)>,
     ) -> Result<Self, String> {
+        super::site_shim::check(source)?;
         Self::new_with(source, page, phase, hint, active, network, None, None)
     }
 
@@ -610,6 +611,8 @@ impl<'a> Session<'a> {
                         eval_legacy(&ctx, patch.code.as_bytes(), Some(&eval_error))?;
                     }
                 }
+                // 基础兼容层在闭包内持有桥。作者库和字段通过兼容接口调用，不能直接取得宿主对象。
+                g.remove("__bb")?;
                 if !plan.library.trim().is_empty() {
                     eval_legacy(&ctx, plan.library.as_bytes(), Some(&eval_error))?;
                 }
@@ -788,6 +791,8 @@ pub async fn run_login_action(
     if login.script.trim().is_empty() {
         return Err("该书源没有登录脚本，无法执行账号登录".to_string());
     }
+    // 按原规则校验，随后才拼接本次登录动作。
+    super::site_shim::check(source)?;
     let mut effective = source.clone();
     let plan = effective.scripts.get_or_insert_with(Default::default);
     let mut library = String::with_capacity(plan.library.len() + login.script.len() + 8);
@@ -851,6 +856,7 @@ pub(super) async fn parse<T: Send + 'static>(
     hint: &str,
     f: impl FnOnce(&BookSource, &FetchedPage, &Session<'_>) -> Result<T, String> + Send + 'static,
 ) -> Result<(FetchedPage, T), String> {
+    super::site_shim::check(source)?;
     if !source
         .scripts
         .as_ref()
@@ -902,11 +908,11 @@ mod tests {
 
     #[test]
     fn global_capabilities_and_isolation() {
-        let (source,page)=sample("java.put('k','hello'); [typeof fetch, typeof require,typeof window,typeof java.ajax,java.get('k')].join(',')");
+        let (source,page)=sample("java.put('k','hello'); [typeof fetch, typeof require,typeof window,typeof __bb,typeof java.ajax,java.get('k')].join(',')");
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
         assert_eq!(
             js.field("searchUrl", String::new()).unwrap(),
-            "undefined,undefined,undefined,function,hello"
+            "undefined,undefined,undefined,undefined,function,hello"
         );
         let (second, page) = sample("java.get('k')");
         let other = Session::new(&second, &page, "searchUrl", "abc", true, None).unwrap();
@@ -1023,13 +1029,17 @@ mod tests {
         let (mut source, page) = sample("java.customApi()");
         source.runtime = Some(RuntimeSpec {
             patches: vec![RuntimePatch {
-                id: "p1".into(),
+                id: super::super::site_shim::bind(&source, "custom", "java.customApi = function(){ return 'patched'; };"),
                 code: "java.customApi = function(){ return 'patched'; };".into(),
             }],
             ..Default::default()
         });
         let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
         assert_eq!(js.field("searchUrl", String::new()).unwrap(), "patched");
+        let mut another = source.clone();
+        another.id.push('2');
+        let err = Session::new(&another, &page, "searchUrl", "abc", true, None).err().unwrap();
+        assert!(err.starts_with("SITE_SHIM_INVALID"));
     }
 
     #[test]

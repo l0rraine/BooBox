@@ -1,4 +1,4 @@
-//! 客户端交付复检（契约 1.13）：规则导入或检查时按当前内核 ABI 与兼容垫片复检。
+//! 客户端交付复检（契约 1.3）：规则导入或检查时按当前内核 ABI 与兼容垫片复检。
 //!
 //! 与转换器 `src/core/standard.ts::assessDelivery` 同一套语义，但面向已反序列化的
 //! `BookSource`：结构、脚本大小与字段名、`runtime` 与当前 ABI/垫片版本、登录表单。
@@ -114,9 +114,16 @@ pub fn assess(source: &BookSource, compat: &str) -> Delivery {
 
     // 运行时声明
     if dynamic && source.runtime.is_none() {
-        flag("RUNTIME_UNDECLARED", "runtime", false);
+        flag("RUNTIME_UNDECLARED", "runtime", true);
     }
     if let Some(spec) = &source.runtime {
+        if spec.abi.trim().is_empty() { flag("RUNTIME_UNDECLARED", "runtime.abi", true); }
+        if spec.compat.trim().is_empty() { flag("RUNTIME_UNDECLARED", "runtime.compat", true); }
+        if super::site_shim::check(source).is_err() {
+            flag("SITE_SHIM_INVALID", "runtime.patches", true);
+        } else if !spec.patches.is_empty() {
+            flag("SITE_SHIM", "runtime.patches", false);
+        }
         if let Err(err) = check_runtime(spec, compat) {
             match err {
                 RuntimeError::KernelTooOld(_) => flag("KERNEL_TOO_OLD", "runtime", true),
@@ -462,11 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn undeclared_runtime_is_review_not_blocking() {
+    fn undeclared_runtime_cannot_pass_delivery() {
         let mut r = dynamic_rule();
         r.runtime = None;
         let d = assess(&r, "1.1.0");
-        assert_eq!(d.status, "review");
+        assert_eq!(d.status, "unsupported");
         assert!(d.reasons.iter().any(|x| x.code == "RUNTIME_UNDECLARED" && x.field == "runtime"));
     }
 
@@ -499,7 +506,7 @@ mod tests {
         let d = assess(&r, "1.1.0");
         assert_eq!(d.status, "unsupported");
         assert!(d.reasons.iter().any(|x| x.code == "SCRIPT_FIELD_UNKNOWN"));
-        assert_eq!(crate::rules::primitives::ABI_VERSION, "1.0");
+        assert_eq!(crate::rules::primitives::ABI_VERSION, "1.1");
 
         let mut r = dynamic_rule();
         r.scripts.as_mut().unwrap().fields.get_mut("ruleContent.content").unwrap().code = "x".repeat(MAX_FIELD_CHARS + 1);

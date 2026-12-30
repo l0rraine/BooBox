@@ -123,7 +123,11 @@ fn parse_rule(req: &KernelRequest) -> Result<BookSource, String> {
         .rule
         .clone()
         .ok_or_else(|| "缺少 rule".to_string())?;
-    serde_json::from_value::<BookSource>(value).map_err(|e| e.to_string())
+    let source = serde_json::from_value::<BookSource>(value).map_err(|e| e.to_string())?;
+    if req.op != "delivery-check" {
+        crate::rules::site_shim::check(&source)?;
+    }
+    Ok(source)
 }
 
 fn runtime_check(req: &KernelRequest) -> String {
@@ -284,7 +288,7 @@ mod tests {
         let out: serde_json::Value =
             serde_json::from_str(&handle_request("{\"op\":\"version\"}").await).unwrap();
         assert_eq!(out["ok"], true);
-        assert_eq!(out["abi"], "1.0");
+        assert_eq!(out["abi"], "1.1");
         assert_eq!(out["compat"], shim::active_version());
         assert_eq!(out["primitives"].as_array().unwrap().len(), 8);
     }

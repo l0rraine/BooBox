@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const ABI_VERSION: &str = "1.0";
+pub const ABI_VERSION: &str = "1.1";
 
 pub const PRIMITIVE_NET_REQUEST: &str = "net.request";
 pub const PRIMITIVE_STORE: &str = "store";

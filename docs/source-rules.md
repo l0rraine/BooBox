@@ -64,9 +64,10 @@ Android 的动态网页共用一个原生通道，始终串行。数值为调度
 
 - 输入有 result、baseUrl、key、searchKey、page（当前首个搜索页为 1）、chapter.title、source.getKey()。单独脚本的 result 为原始页面或当前行文本，串接时为前一步的结果。replaceRegex 脚本接收已提取的正文。
 - java.getString、getStringList、getElements、getElement 解析当前行或页面。元素为 HTML 字符串，不具备 Jsoup 对象的全部方法。支持同页 java.get、java.put、source.get、source.put。java.log 不记录私人数据。
-- 脚本生成的地址须与书源同源。脚本无法直接访问 Tauri、文件、系统、任意 Java 类和网页 DOM。没有登录脚本、webJs 或脚本 POST 接口。
-- `loginUrl` 为 JavaScript 时不执行脚本；若其中有 `java.startBrowserAwait("https://…", …)` 的字面量地址，会提取为网页登录地址，交给书源详情页的内置登录窗口使用。`loginUi` 表单和按钮仍不渲染。
-- 书源详情可单独启用 java.ajax(url)，默认关闭。权限按书源 ID 保存，同 ID 覆盖时保留。只允许同源公网域名的匿名 HTTPS GET，不跟随重定向，不携带自定义请求头或 Cookie。每页至多两次，每次响应不超过 1 MiB。收到错误后停止本页补充请求。
+- 阅读阶段支持受限的本地 JSON 交接地址。登录表单只在客户端按用户操作执行。书源脚本不能直接取得 Tauri、文件、任意 Java 类或网页 DOM。
+- 书源详情可开启脚本补充请求，默认关闭。权限按书源 ID 保存，覆盖同一 ID 后保留。默认限书源原站的公网 HTTPS GET。名称型来源没有默认授权站点。额外站点需逐一授权 HTTPS 来源（协议、主机、端口）和方法（GET、HEAD、POST）。关闭总开关暂停该源全部补充请求，撤销可删除单项授权。
+- 每个脚本会话最多两次补充请求。不跟随跳转，不复用阅读 Cookie，仅允许 Accept、Accept-Language、User-Agent、Content-Type、Origin、Referer 头。仅 POST 可发送正文，上限 256 KiB。响应上限 1 MiB。脚本能自行构造 URL 和正文，请只授权可信来源。主阅读请求自动合并的 loginHeader 限书源 HTTPS 原站。
+- 通用规则交给 Rust 内核。单站垫片随 `runtime.patches` 交付，按书源 ID、地址和脚本版本绑定，不能通过导入规则为自己授权。ABI 1.1 仍能读取 ABI 1.0 的规则。未声明 runtime 的旧脚本源不符合新交付条件，原来的本地导入和运行路径仍保留。见[兼容设计与验收](legado-compatibility.md)。
 - 尚未完全覆盖模板表达式、脚本链和跨页状态。转换报告中出现 JS 仅代表生成计划，不能证明能通过运行检测。
 
 ## 正文需要登录
