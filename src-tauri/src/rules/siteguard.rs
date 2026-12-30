@@ -174,13 +174,21 @@ fn push_pair(pairs: &mut Vec<(String, String)>, name: &str, value: &str) {
 
 /// 组装要发送的 Cookie 请求头：书源 header 里的 Cookie < jar 中会话 Cookie < 持久化 Cookie（优先级最高）。
 pub fn cookie_header_for(jar: &Jar, source: &BookSource, url: &Url) -> String {
+    cookie_header_with(jar, source, url, &source.header)
+}
+
+pub(super) fn cookie_header_with(
+    jar: &Jar, source: &BookSource, url: &Url, headers: &BTreeMap<String, String>,
+) -> String {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let mut pairs: Vec<(String, String)> = Vec::new();
-    // 1) 书源自定义 header 中的 Cookie
-    if let Some((_, raw)) = source
-        .header
+    // 1) 未带域名的 Cookie 仅能发回书源 HTTPS 原站。
+    let same_site = Url::parse(&source.url)
+        .is_ok_and(|u| u.scheme() == "https" && u.origin() == url.origin());
+    if let Some((_, raw)) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .filter(|_| same_site)
     {
         for part in raw.split(';') {
             if let Some((n, v)) = part.trim().split_once('=') {

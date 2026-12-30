@@ -62,8 +62,22 @@ export function webPreviewMessage(err: unknown): string | null {
   return text.slice(WEB_PREVIEW_PREFIX.length).trim() || "该章节只提供网页试读片段，请换源阅读。";
 }
 
+const scriptNetworkHints: Record<string, string> = {
+  DISABLED: "脚本补充请求未开启。可在书源详情核对站点和授权。",
+  BLOCKED: "补充请求被拦截。请核对目标站点、请求方法和请求头。",
+  LIMIT: "已达到脚本补充请求上限。",
+  TIMEOUT: "脚本补充请求超时。",
+  FAILED: "脚本补充请求失败，请检查网络或站点状态。",
+};
+
 export function cleanError(err: unknown): string {
-  return loginRequiredMessage(err) ?? webPreviewMessage(err) ?? (errorText(err) || "未知错误");
+  const message = loginRequiredMessage(err) ?? webPreviewMessage(err) ?? (errorText(err) || "未知错误");
+  const match = /\bSCRIPT_AJAX_([A-Z]+)(?::(\d{3}))?$/.exec(message);
+  if (!match) return message;
+  const hint = match[1] === "HTTP" && match[2]
+    ? `补充请求返回 HTTP ${match[2]}。`
+    : scriptNetworkHints[match[1]];
+  return hint ? `${message} · ${hint}` : message;
 }
 
 export function clamp(n: number, min: number, max: number): number {

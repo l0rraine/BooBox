@@ -11,6 +11,7 @@ pub mod local_data;
 pub mod primitives;
 pub mod script;
 mod script_get;
+mod search_request;
 mod template;
 pub mod scheduler;
 pub mod shim;

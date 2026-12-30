@@ -52,6 +52,8 @@ pub(super) struct Session<'a> {
     started: Instant,
     waited: Rc<std::cell::Cell<Duration>>,
     remaining: std::cell::Cell<usize>,
+    // 仅保存当前字段最后一次补充请求的失败类别，不记录请求或响应内容。
+    net_failure: Rc<RefCell<Option<String>>>,
     /// 交互原语处理器；None 时 toast/log 为 no-op，其余交互返回 INTERACTION_REQUIRED（无头验证）
     ui: Option<UiHandler>,
     /// `__bb.log` 收集（登录动作等需要回显日志的场景）
@@ -228,6 +230,8 @@ fn stable_code(message: &str) -> Option<&str> {
         "SCRIPT_AJAX_DISABLED",
         "SCRIPT_AJAX_BLOCKED",
         "SCRIPT_AJAX_FAILED",
+        "SCRIPT_AJAX_HTTP",
+        "SCRIPT_AJAX_TIMEOUT",
         "LEGADO_API_UNSUPPORTED:",
         "KERNEL_TOO_OLD:",
         "INTERACTION_REQUIRED:",
@@ -322,6 +326,7 @@ impl<'a> Session<'a> {
             row_json: row_json.clone(),
             started,
             remaining: std::cell::Cell::new(16 * 1024 * 1024),
+            net_failure: Rc::default(),
             ui,
             logs,
         };
@@ -355,6 +360,7 @@ impl<'a> Session<'a> {
                 || started.elapsed().saturating_sub(wait_clock.get()) > Duration::from_secs(2)
         })));
         let context = Context::full(&rt).map_err(|_| "无法初始化 JS 上下文")?;
+        let net_failure = session.net_failure.clone();
         let init_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let eval_error = init_error.clone();
         row.replace(page.text.clone());
@@ -398,17 +404,21 @@ impl<'a> Session<'a> {
                     let waited = waited.clone();
                     let callback = rquickjs::function::MutFn::from(move |opts_json: String| -> rquickjs::Result<String> {
                         let fail = |code: &str, error: String| -> String {
+                            let category = if code == "SCRIPT_AJAX_HTTP" {
+                                format!("{code}:{error}")
+                            } else { code.to_owned() };
+                            net_failure.replace(Some(category));
                             serde_json::json!({"ok": false, "status": 0, "code": code, "error": error}).to_string()
                         };
                         let opts: serde_json::Value = serde_json::from_str(&opts_json).unwrap_or_default();
                         let mut req = super::script_get::ScriptRequest::default();
                         req.url = opts["url"].as_str().unwrap_or("").trim().to_string();
                         req.method = opts["method"].as_str().unwrap_or("GET").trim().to_string();
-                        if let Some(obj) = opts["headers"].as_object() {
-                            for (k, v) in obj {
-                                let value = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
-                                req.headers.push((k.clone(), value));
-                            }
+                        if !opts["headers"].is_null() {
+                            let Ok(headers) = super::search_request::headers(&opts["headers"]) else {
+                                return Ok(fail("SCRIPT_AJAX_BLOCKED", "请求头格式无效".into()));
+                            };
+                            req.headers.extend(headers);
                         }
                         if let Some(body) = opts["body"].as_str() {
                             if !body.is_empty() {
@@ -435,9 +445,17 @@ impl<'a> Session<'a> {
                         });
                         waited.set(waited.get() + before.elapsed());
                         Ok(match read {
-                            Ok(body) => serde_json::json!({"ok": true, "status": 200, "url": req.url, "headers": {}, "body": body}).to_string(),
+                            Ok(response) => {
+                                net_failure.take();
+                                serde_json::json!({"ok": true, "status": response.status, "url": req.url, "headers": {}, "body": response.body}).to_string()
+                            },
                             Err(err) => {
-                                let code = if err.contains("未开启") || err.contains("已关闭") {
+                                if let Some(status) = err.strip_prefix("脚本请求 HTTP ").and_then(|v|v.parse::<u16>().ok()) {
+                                    return Ok(fail("SCRIPT_AJAX_HTTP", status.to_string()));
+                                }
+                                let code = if err.contains("超时") {
+                                    "SCRIPT_AJAX_TIMEOUT"
+                                } else if err.contains("未开启") || err.contains("已关闭") {
                                     "SCRIPT_AJAX_DISABLED"
                                 } else if err.contains("不允许") || err.contains("仅支持") || err.contains("无效") || err.contains("超过") || err.contains("不支持") || err.contains("缺少主机") {
                                     "SCRIPT_AJAX_BLOCKED"
@@ -670,6 +688,7 @@ impl<'a> Session<'a> {
             value
         };
         let as_json = step.use_raw && self.row_json.get();
+        self.net_failure.take();
         let outcome = ctx.with(|ctx| -> Result<String, String> {
             let run: Function = ctx
                 .globals()
@@ -680,13 +699,28 @@ impl<'a> Session<'a> {
                 Err(_) => Err(caught_message(ctx.catch())),
             }
         });
+        // 一些聚合规则 catch 后返回空值，或继续访问 null.data。
+        // 只在关键字段未产生结果时补充错误类别，保留有效的备用结果。
+        let failure = self.net_failure.take().filter(|_| matches!(path,
+            "searchUrl" | "ruleSearch.bookList" | "ruleBookInfo.init" | "ruleToc.chapterList" | "ruleContent.content"));
         let output = match outcome {
-            Ok(output) => output,
+            Ok(output) => {
+                if let Some(code) = &failure {
+                    if matches!(output.trim(), "" | "null" | "undefined") {
+                        return Err(format!("{path} JS {code}"));
+                    }
+                }
+                output
+            },
             Err(message) => {
                 let reason = if self.started.elapsed().saturating_sub(self.waited.get())
                     >= Duration::from_secs(2)
                 {
                     "超时".to_string()
+                } else if let Some(code) = stable_code(&message).filter(|s| !s.starts_with("SCRIPT_AJAX_")) {
+                    code.to_string()
+                } else if let Some(code) = failure {
+                    code
                 } else if let Some(code) = stable_code(&message) {
                     code.to_string()
                 } else {
@@ -956,6 +990,45 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("SCRIPT_AJAX_BLOCKED"), "{err}");
+    }
+
+    #[test]
+    fn caught_ajax_failure_surfaces_only_when_required_output_fails() {
+        for fallback in ["''","null","null.data","'valid'"] {
+            let code = format!("try{{java.ajax('https://other.invalid/?private')}}catch(e){{{fallback}}}");
+            let (source,page)=sample(&code);
+            let session=Session::new(&source,&page,"searchUrl","",true,None).unwrap();
+            let value=session.field("searchUrl",String::new());
+            if fallback=="'valid'" {
+                assert_eq!(value.unwrap(),"valid");
+            } else {
+                assert_eq!(value.unwrap_err(),"searchUrl JS SCRIPT_AJAX_DISABLED");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ajax_from_local_pages_keeps_anonymous_grants_and_limits() {
+        let (source, mut page) = sample(r#"
+            var endpoint='https://books.invalid/read';
+            function run(headers) {
+                try {
+                    java.ajax(endpoint+','+JSON.stringify({method:'POST',headers:headers,body:'demo'}));
+                    return 'unexpected';
+                } catch(e) { return e.code; }
+            }
+            [run(JSON.stringify({Cookie:'private'})),run({Authorization:'private'}),run({})].join('|')
+        "#);
+        page.final_url="data:;base64,e30=".into();
+        let scheduler=HostScheduler::new(None);
+        let mut settings=AppSettings::default();
+        settings.script_get_sources.push(source.id.clone());
+        settings.script_grants.push(crate::models::ScriptGrant{
+            source_id:source.id.clone(),origin:"https://books.invalid".into(),method:"POST".into()
+        });
+        scheduler.apply_settings(&settings);
+        let (_,output) = parse(&scheduler,&source,"searchUrl",page,"",|_,_,js| js.field("searchUrl",String::new())).await.unwrap();
+        assert_eq!(output,"SCRIPT_AJAX_BLOCKED|SCRIPT_AJAX_BLOCKED|SCRIPT_AJAX_LIMIT");
     }
 
     #[test]

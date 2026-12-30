@@ -172,17 +172,23 @@ fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap
     Ok(map)
 }
 
-/// 执行一次脚本补充请求，返回解码后的响应正文。
+pub(super) struct ScriptResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// 执行一次匿名补充请求，仅回传真实状态和解码后的正文。
 pub(super) async fn request(
     scheduler: &HostScheduler,
     id: &str,
     source: &str,
     base: &str,
     req: &ScriptRequest,
-) -> Result<String, String> {
+) -> Result<ScriptResponse, String> {
     if !scheduler.allows_script_get(id) {
         return Err("脚本补充请求未开启".into());
     }
+    let base = if super::local_data::is_local_data(base) { source } else { base };
     let url = resolve_target(base, &req.url)?;
     let method = if req.method.trim().is_empty() {
         "GET".to_string()
@@ -233,14 +239,20 @@ pub(super) async fn request(
     if let Some(body) = &req.body {
         request = request.body(body.clone());
     }
-    let mut response = request.send().await.map_err(|_| "脚本补充请求失败")?;
+    let response = request.send().await.map_err(|e| {
+        if e.is_timeout() { "脚本补充请求超时" } else { "脚本补充请求失败" }
+    })?;
+    let result = read_response(response).await?;
+    permit.finish(RequestOutcome::Success { status: result.status, latency_ms: started.elapsed().as_millis() as u64 });
+    Ok(result)
+}
+
+async fn read_response(mut response: reqwest::Response) -> Result<ScriptResponse, String> {
     let status = response.status().as_u16();
-    let latency_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
         // 脚本补充请求（如书源探测可选接口 /get_avatar）失败不记入站点风控冷却：
         // 调度器按可注册域名聚合，单条补充请求的 4xx/5xx 不应冷却主请求路径。
         // 这里直接释放许可，仅保留基础请求间隔。
-        drop(permit);
         return Err(format!("脚本请求 HTTP {status}"));
     }
     let mut bytes = Vec::new();
@@ -250,8 +262,17 @@ pub(super) async fn request(
         }
         bytes.extend_from_slice(&chunk);
     }
-    permit.finish(RequestOutcome::Success { status, latency_ms });
-    Ok(super::engine::decode_body(response.headers(), &bytes))
+    Ok(ScriptResponse { status, body: super::engine::decode_body(response.headers(), &bytes) })
+}
+
+#[tokio::test]
+async fn script_http_preserves_status_and_hides_error_body() {
+    let response = |status, text: &'static str| tauri::http::Response::builder()
+        .status(status).body(text).unwrap().into();
+    let created = read_response(response(201, "created")).await.unwrap();
+    assert_eq!((created.status, created.body.as_str()), (201, "created"));
+    assert_eq!(read_response(response(204, "")).await.unwrap().status, 204);
+    assert_eq!(read_response(response(429, "private")).await.err().unwrap(), "脚本请求 HTTP 429");
 }
 
 #[test]

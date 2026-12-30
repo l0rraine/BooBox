@@ -11,3 +11,14 @@ test("chapter access errors are routed to the right reader action", () => {
   assert.equal(cleanError("bb-login::请先登录"), "请先登录");
   assert.equal(cleanError("Error: 普通错误"), "普通错误");
 });
+
+test("supplementary request failures keep the field and code without suggesting a login", () => {
+  const failure = "ruleToc.chapterList JS SCRIPT_AJAX_DISABLED";
+  const message = cleanError(failure);
+  assert.ok(message.startsWith(failure));
+  assert.match(message, /未开启/);
+  assert.equal(cleanError(message), message);
+  assert.match(cleanError("ruleBookInfo.init JS SCRIPT_AJAX_HTTP:429"), /返回 HTTP 429/);
+  assert.match(cleanError("SCRIPT_AJAX_BLOCKED"), /请求头/);
+  assert.equal(loginRequiredMessage(cleanError("SCRIPT_AJAX_HTTP:401")), null);
+});

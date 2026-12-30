@@ -1,6 +1,7 @@
 use crate::models::*;
 use super::script::{self,Session};
 use super::local_data::{diagnostic_url, storage_url};
+use super::search_request::Options as SearchOptions;
 use crate::rules::extract::{
     extract_from_doc, extract_from_element, extract_from_json, html_to_paragraphs, resolve_url,
     select_list,
@@ -554,7 +555,7 @@ fn render_template_with_key(tpl: &str, encoded_key: &str, key: &str, page: Optio
             .replace("{{encodeURIComponent(searchKey)}}", &component);
     }
     if let Some(p) = page {
-        out = out.replace("{{page}}", p);
+        out = out.replace("{{page}}", p).replace("{{searchPage}}", p);
         if let Ok(number) = p.parse::<u32>() {
             if out.contains("{{") {
                 static PAGE_SUFFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -760,7 +761,7 @@ pub async fn request_html_with_priority(
     priority: Priority,
 ) -> Result<FetchedPage, String> {
     let interactive = TEST_INTERACTIVE.try_with(|v| *v).unwrap_or(true);
-    request_page(ctx, source, method, url, body, priority, interactive).await
+    request_page(ctx, source, method, url, body, priority, interactive, None).await
 }
 
 /// 请求头：静态 `header` 与动态 `header` 脚本合并。Legado 书源可用 `header: @js: ...`
@@ -789,7 +790,14 @@ async fn request_headers(
             }
         }
     }
-    headers.extend(source.header.clone());
+    for (key, value) in &source.header {
+        headers.retain(|name, _| !name.eq_ignore_ascii_case(key));
+        headers.insert(key.clone(), value.clone());
+    }
+    // URL 动态切换站点时不能继承原站凭据。域名 Cookie 由站点存储按目标地址匹配。
+    let allowed = |key: &str| same_site || !matches!(key.to_ascii_lowercase().as_str(),
+        "cookie" | "authorization" | "proxy-authorization" | "x-api-key" | "x-auth-token" | "token" | "x-token");
+    headers.retain(|k,_| allowed(k));
     let has_script = source
         .scripts
         .as_ref()
@@ -824,9 +832,10 @@ async fn request_headers(
             serde_json::Value::Null => continue,
             other => other.to_string(),
         };
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || !allowed(k) {
             continue;
         }
+        headers.retain(|name,_| !name.eq_ignore_ascii_case(k));
         headers.insert(k.clone(), text);
     }
     Ok(headers)
@@ -840,13 +849,22 @@ async fn request_page(
     body: Option<&str>,
     priority: Priority,
     interactive: bool,
+    search: Option<&SearchOptions>,
 ) -> Result<FetchedPage, String> {
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 300000);
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
-    let source_headers = request_headers(ctx, source, url).await?;
+    let mut source_headers = request_headers(ctx, source, url).await?;
+    if let Some(options) = search {
+        source_headers.retain(|k,_| !options.headers.contains_key(&k.to_ascii_lowercase()));
+        source_headers.extend(options.headers.clone());
+    }
+    let header = |name: &str, fallback: &str| source_headers.iter()
+        .find(|(k,_)| k.eq_ignore_ascii_case(name))
+        .map(|(_,v)| v.clone()).unwrap_or_else(|| fallback.to_owned());
+    let dynamic_post = search.is_some() && is_post;
     // 自定义头可以包含站点私有令牌。跨站跳转不得自动重发这些头。
-    let scoped_client = if source_headers.keys().any(|k| !matches!(
+    let scoped_client = if dynamic_post || source_headers.keys().any(|k| !matches!(
         k.to_ascii_lowercase().as_str(), "user-agent" | "accept" | "accept-language"
     )) {
         Some(make_http_client_with_policy(ctx.guard.jar.clone(), reqwest::redirect::Policy::custom(|attempt| {
@@ -873,14 +891,14 @@ async fn request_page(
         // 合并书源 header 里的 Cookie、内存 Jar 会话 Cookie 与持久化的登录 / Cloudflare Cookie
         let cookie = url::Url::parse(url)
             .ok()
-            .map(|u| siteguard::cookie_header_for(&ctx.guard.jar, source, &u))
+            .map(|u| siteguard::cookie_header_with(&ctx.guard.jar, source, &u, &source_headers))
             .unwrap_or_default();
         let mut builder = if is_post {
             client
                 .post(url)
                 .header(
                     reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
+                    header("content-type", "application/x-www-form-urlencoded"),
                 )
                 .body(body.unwrap_or("").to_string())
         } else {
@@ -896,11 +914,13 @@ async fn request_page(
             .header("User-Agent", ua)
             .header(
                 "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
             )
-            .header("Accept-Language", "zh-CN,zh;q=0.9");
+            .header("Accept-Language", header("accept-language", "zh-CN,zh;q=0.9"));
         for (k, v) in &source_headers {
             if k.eq_ignore_ascii_case("user-agent")
+                || k.eq_ignore_ascii_case("accept")
+                || k.eq_ignore_ascii_case("accept-language")
                 || k.eq_ignore_ascii_case("cookie")
                 || (is_post && k.eq_ignore_ascii_case("content-type"))
             {
@@ -947,7 +967,8 @@ async fn request_page(
                 if siteguard::is_cloudflare_challenge(status.as_u16(), &headers, &text) {
                     permit.finish(RequestOutcome::Challenge);
                     // 聚合检索只返回待验证状态，不在后台弹出站点页面。
-                    if !interactive {
+                    // 动态正文只发往已核对的目标，不拼入验证页面地址或在浏览器重放。
+                    if !interactive || dynamic_post {
                         return Err(siteguard::cf_error(url));
                     }
                     // 非浏览器 TLS/HTTP2 指纹会被 Bot 防护拦截（如 69shuba 即使带合法 cf_clearance 仍返回 403），
@@ -1162,7 +1183,7 @@ async fn search_run(
     }
     let charset = source.search.charset.as_deref().unwrap_or("utf-8");
     let encoded_key = encode_key(keyword, charset);
-    let mut search_method_override: Option<String> = None;
+    let mut options = SearchOptions::default();
     let rendered = if has_search_script {
         let input = FetchedPage {
             final_url: source.url.clone(),
@@ -1197,23 +1218,9 @@ async fn search_run(
         if raw.is_empty() {
             return Err("搜索脚本返回空地址".into());
         }
-        // 动态搜索地址可带 Legado 请求选项后缀 `,{method,headers,body}`；地址里允许 {{page}} 等模板占位
-        let mut url_part = raw.to_string();
-        if let Some(idx) = raw.rfind(",{").filter(|_| !super::local_data::is_local_data(raw)) {
-            if let Ok(opts) = serde_json::from_str::<serde_json::Value>(&raw[idx + 1..]) {
-                if opts.is_object() {
-                    url_part = raw[..idx].trim().to_string();
-                    if let Some(m) = opts["method"].as_str() {
-                        search_method_override = Some(m.to_ascii_uppercase());
-                    }
-                }
-            }
-        }
-        let expanded = url_part
-            .replace("{{page}}", "1")
-            .replace("{{searchPage}}", "1")
-            .replace("{{key}}", &encoded_key)
-            .replace("{{searchKey}}", &encoded_key);
+        let (address, parsed) = SearchOptions::split(raw)?;
+        options = parsed;
+        let expanded = render_template_with_key(address, &encoded_key, keyword, Some("1"));
         if expanded.starts_with("http://")
             || expanded.starts_with("https://")
             || super::local_data::is_local_data(&expanded)
@@ -1237,14 +1244,14 @@ async fn search_run(
     } else {
         resolve_url(&source.url, &rendered)
     };
-    let method = search_method_override.unwrap_or_else(|| {
-        source
-            .search
-            .method
-            .as_deref()
-            .unwrap_or("GET")
-            .to_ascii_uppercase()
-    });
+    let method = options.method.as_deref().or(source.search.method.as_deref())
+        .unwrap_or("GET").to_ascii_uppercase();
+    if has_search_script {
+        options.check(&source.url, &url, &method, source.search.render.is_some())?;
+    }
+    if !matches!(method.as_str(), "GET" | "POST") {
+        return Err("搜索仅支持 GET 或 POST".into());
+    }
     let page = if local {
         super::local_data::local_page(&url)?
     } else if let Some(options) = &source.search.render {
@@ -1260,31 +1267,19 @@ async fn search_run(
             &source.search.list,
         )
         .await?
-    } else if method == "POST" {
-        let body_tpl = source.search.body.clone().unwrap_or_default();
-        let body = render_template_with_key(&body_tpl, &encoded_key, keyword, Some("1"));
-        check_search_template(&body)?;
-        request_page(
-            ctx,
-            source,
-            "POST",
-            &url,
-            Some(&body),
-            Priority::Interactive,
-            interactive,
-        )
-        .await?
     } else {
+        let body = if method == "POST" {
+            let template = options.body.as_deref().or(source.search.body.as_deref()).unwrap_or_default();
+            let body = render_template_with_key(template, &encoded_key, keyword, Some("1"));
+            check_search_template(&body)?;
+            Some(body)
+        } else {
+            None
+        };
         request_page(
-            ctx,
-            source,
-            "GET",
-            &url,
-            None,
-            Priority::Interactive,
-            interactive,
-        )
-        .await?
+            ctx, source, &method, &url, body.as_deref(), Priority::Interactive,
+            interactive, has_search_script.then_some(&options),
+        ).await?
     };
     let (page, result) = script::parse(
         ctx.scheduler,
@@ -2599,12 +2594,33 @@ mod tests {
         assert_eq!(headers.get("X-Token").map(String::as_str), Some("t-26"));
         assert_eq!(headers.get("X-Static-Override").map(String::as_str), Some("dyn"));
         assert!(!headers.contains_key("Empty"));
-        scheduler.store_set(&source.id, "loginHeader", "", r#"{"Authorization":"test"}"#).unwrap();
+        scheduler.store_set(&source.id, "loginHeader", "", r#"{"Authorization":"test","cookie":"session=demo"}"#).unwrap();
+        let home = url::Url::parse("https://example.org/book").unwrap();
+        let merged = request_headers(&ctx, &source, home.as_str()).await.unwrap();
+        assert_eq!(siteguard::cookie_header_with(&ctx.guard.jar, &source, &home, &merged), "session=demo");
+        source.header.insert("Cookie".into(),"synthetic=yes".into());
+        source.header.insert("X-Api-Key".into(),"synthetic".into());
         for (url, allowed) in [("https://example.org/book",true),("http://example.org/book",false),
             ("https://other.example.org/book",false),("https://example.org:444/book",false)] {
             let h = request_headers(&ctx, &source, url).await.unwrap();
-            assert_eq!(h.contains_key("Authorization"), allowed);
+            for key in ["Authorization", "Cookie", "X-Api-Key", "X-Token"] {
+                assert_eq!(h.contains_key(key), allowed, "{key}");
+            }
+            let target = url::Url::parse(url).unwrap();
+            let cookie = siteguard::cookie_header_with(&ctx.guard.jar, &source, &target, &h);
+            assert_eq!(cookie, if allowed { "synthetic=yes" } else { "" });
+            assert_eq!(siteguard::cookie_header_for(&ctx.guard.jar, &source, &target), cookie);
         }
+        source.header.remove("Cookie");
+        scheduler.store_del(&source.id, "loginHeader", "");
+        let cleared = request_headers(&ctx, &source, home.as_str()).await.unwrap();
+        assert!(!cleared.contains_key("Authorization"));
+        assert!(siteguard::cookie_header_with(&ctx.guard.jar, &source, &home, &cleared).is_empty());
+    }
+
+    #[test]
+    fn dynamic_request_template_preserves_page_aliases_and_encoding() {
+        assert_eq!(render_template("q={{searchKey}}&p={{searchPage}}&n={{page}}", "A&B", Some("2")), "q=A%26B&p=2&n=2");
     }
 
     #[test]

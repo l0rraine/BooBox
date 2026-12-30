@@ -112,7 +112,7 @@ function TestLogRow({
           {label}
           {ms != null && <span className="text-[10px] font-normal tabular-nums text-[var(--ux-ink-3)]">{formatMs(ms)}</span>}
         </p>
-        {message && <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{message}</p>}
+        {message && <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{ok || pending ? message : cleanError(message)}</p>}
         {details.slice(0, 3).map((detail, index) => (
           <p key={index} className="mt-0.5 [overflow-wrap:anywhere] text-[11px] text-[var(--ux-ink-3)]">{detail}</p>
         ))}
@@ -290,7 +290,7 @@ export function SourceDetailPage() {
       const res = await verifySource(source.id,word);
       setTestRes(res);
       if (res.ok) toast.success("校验通过", res.summary);
-      else toast.error("校验失败", res.summary);
+      else toast.error("校验失败", cleanError(res.summary));
       void refreshSources().catch(e=>console.warn("刷新书源失败",e));
     } catch (e) {
       const summary = cleanError(e);

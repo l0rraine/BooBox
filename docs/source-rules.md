@@ -14,6 +14,8 @@
 
 ## 搜索地址与 XPath
 
+动态搜索脚本可返回 `/search,{"method":"POST","headers":{"Content-Type":"application/json"},"body":"{\"q\":\"demo\"}"}`。选项按 JSON 解析，仅本次主搜索有效。GET 不接受正文。动态 POST 限书源原站（协议、主机和端口一致），名称型标识没有默认原站。正文为字符串，未指定 Content-Type 时沿用表单类型。动态搜索选项仅允许 Accept、Accept-Language、Content-Type、User-Agent，空 Cookie 占位符会被忽略。非法选项报 `SCRIPT_SEARCH_ADDRESS`，不会退回 GET。受限本地 JSON 地址单独解析。
+
 搜索首请求支持 `{{encodeURIComponent(key)}}`（按 UTF-8 编码，空格为 %20）和 `{{page > 1 ? '/' + page : ''}}`（首页不附加页码）。模板中还可使用只含 `page`、整数、括号和 `+ - *` 的纯整数表达式，例如 `{{(page-1)*10}}`；它不会求值任意 JavaScript。搜索地址或请求体仍有未展开的双花括号时，先报模板错误，避免发送无效请求。
 
 常用 XPath 可转换为本地选择器，包括 `//*[contains(@class, 'bookbox')]`、`//dd[a]`、`@XPath:.//a/@href` 和字段末尾的 `contains(text(), '下一页')`。文本筛选会读取匹配元素的后代文本。复杂谓词、位置和组合仍需按页面核对。
