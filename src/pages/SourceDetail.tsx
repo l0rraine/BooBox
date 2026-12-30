@@ -1,6 +1,7 @@
 import {selectWord,deleteWord,keywordFor,lastTest,useTests,verifySource} from "@/store/sourceTests";
 import {repairPrompt} from "@/lib/repairPrompt";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   ScrollText, Copy, Pencil, Plus, AlertCircle,
@@ -124,6 +125,66 @@ function TestLogRow({
 
 
 
+function NetworkAccess({ source }: { source: SourceRecord }) {
+  const [access, setAccess] = useState<Awaited<ReturnType<typeof api.sourceAccess>>>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const id = source.id;
+  useEffect(() => {
+    let active = true;
+    let request = 0;
+    const load = async () => {
+      const index = ++request;
+      try {
+        const result = await api.sourceAccess(id);
+        if (active && index === request) { setAccess(result); setError(""); }
+      } catch (e) {
+        if (active && index === request) { setAccess(undefined); setError(cleanError(e)); }
+      }
+    };
+    const subscription = listen<string>("source-access-changed", event => {
+      if (event.payload === id) void load();
+    }, { target: "main" });
+    const initialLoad = () => { if (active) void load(); };
+    void subscription.then(initialLoad, initialLoad);
+    return () => { active = false; void subscription.then(off => off(), () => {}); };
+  }, [id, source.updatedAt, refresh]);
+
+  const revoke = async (origin?: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await api.revokeSourceAccess(id, origin);
+      setRefresh(n => n + 1);
+    } catch (e) { toast.error("撤销失败", cleanError(e)); }
+    finally { setBusy(false); }
+  };
+  const revokeButton = (label: string, origin?: string) => (
+    <button type="button" disabled={busy} onClick={() => void revoke(origin)}
+      aria-label={origin ? `撤销对 ${origin} 的授权` : label}
+      className="shrink-0 px-2 py-2 text-xs font-medium text-[var(--ux-accent)] disabled:opacity-50">{label}</button>
+  );
+  return <section className="space-y-1 border-b border-[var(--ux-line)] pb-3">
+    <div className="flex min-h-8 items-center justify-between gap-3">
+      <h3 className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck size={16}/>跨站访问</h3>
+      {(error || (access && access.origins.length > 1)) && revokeButton("撤销全部")}
+    </div>
+    {error && <p role="alert" className="text-xs text-amber-600">{error}</p>}
+    {access?.allSites && <div className="flex items-center justify-between gap-2">
+      <span className="text-sm font-medium text-amber-700 dark:text-amber-400">已允许此书源访问任意站点</span>
+      {revokeButton("撤销")}
+    </div>}
+    {access?.origins.map(site => <div key={site} className="flex items-center justify-between gap-2 text-xs">
+      <span className="break-all">{site}</span>{revokeButton("撤销", site)}
+    </div>)}
+    <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+      {access?.allSites ? "新站点也可直接接收搜索词和账号信息。" : "访问未授权站点时会询问。子域名、协议或端口不同视为不同站点。"}
+      可在访问提示中选择“长期授权”。授权仅在本机生效，包含后台请求和所有支持的请求方法。书源脚本更新后需重新确认。
+    </p>
+  </section>;
+}
+
 function ScriptAccess({ source }: { source: SourceRecord }) {
   const settings = useAppStore(s => s.settings);
   const persist = useAppStore(s => s.persistSettings);
@@ -152,9 +213,7 @@ function ScriptAccess({ source }: { source: SourceRecord }) {
     {!!patches.length && <p className="break-all text-xs text-[var(--ux-ink-2)]">
       单站垫片 · {patches.map(p => p.id.split(":")[1] || p.id).join("、")}
     </p>}
-    <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-      脚本访问其他站点时，每次都要确认。子域名、协议或端口不同也会提示。没有网址的书源访问任何站点都要确认。请核对目标站点，搜索词和账号信息可能随请求发送。
-    </p>
+    <NetworkAccess source={source}/>
     <div className="flex items-center justify-between gap-4">
       <div>
         <p className="text-sm font-medium">允许脚本补充请求</p>
@@ -170,9 +229,9 @@ function ScriptAccess({ source }: { source: SourceRecord }) {
       }}/>
     </div>
     {enabled && <>
-      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">原站其他方法可在下方授权，或请求时单次确认。已保存的跨站授权也需要每次确认。</p>
+      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">原站其他方法可预先授权或单次确认。旧版跨站记录不能替代上方的长期授权。</p>
       {grants.filter(g => g.sourceId === source.id).map(g => <div key={g.method + g.origin} className="flex items-center justify-between gap-2 text-xs">
-        <span className="break-all">{g.method} {g.origin}</span>
+        <span className="break-all">{g.origin !== origin ? "旧版记录 · " : ""}{g.method} {g.origin}</span>
         <button className="shrink-0 p-2" disabled={saving} onClick={() => void save({ scriptGrants: grants.filter(row => row !== g) })}>撤销</button>
       </div>)}
       {origin && <div className="flex items-center gap-2 text-xs">

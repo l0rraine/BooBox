@@ -1,4 +1,5 @@
 pub mod legado_backup;
+pub(crate) mod source_access;
 use crate::models::*;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -874,6 +875,7 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let now = now_ms();
         let rule_json = serde_json::to_string(source).map_err(|e| e.to_string())?;
+        source_access::expire(&conn, &source.id, source)?;
         // 交付复检按当前内核 ABI 与生效的兼容垫片重算，保存在报告里随记录返回
         let mut report_out = report.clone();
         report_out.delivery = Some(crate::rules::delivery::assess(
@@ -1012,6 +1014,7 @@ impl Db {
             .query_row("SELECT updated_at FROM sources WHERE id = ?1", params![id], |r| r.get(0))
             .optional()
             .map_err(|e| e.to_string())?;
+        source_access::clear(&tx, id)?;
         let removed = tx
             .execute("DELETE FROM sources WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -1044,6 +1047,7 @@ impl Db {
     pub fn update_source_rule(&self, id: &str, rule: &BookSource) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let rule_json = serde_json::to_string(rule).map_err(|e| e.to_string())?;
+        source_access::expire(&conn, id, rule)?;
         conn.execute(
             "UPDATE sources SET rule_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![rule_json, now_ms(), id],
@@ -1061,6 +1065,7 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         let rule_json = serde_json::to_string(rule).map_err(|e| e.to_string())?;
         let report_json = serde_json::to_string(report).map_err(|e| e.to_string())?;
+        source_access::expire(&conn, id, rule)?;
         conn.execute(
             "UPDATE sources SET rule_json = ?1, report_json = ?2, updated_at = ?3 WHERE id = ?4",
             params![rule_json, report_json, now_ms(), id],
@@ -2010,6 +2015,7 @@ impl Db {
                 "''"
             };
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            source_access::before_restore(&tx)?;
             let script = format!(
                 r#"
                 DELETE FROM chapter_lists;
@@ -2288,6 +2294,7 @@ fn apply_merge(tx: &Connection, diff: &BackupDiff) -> Result<MergeReport, String
     // 用户在另一台设备上删书源就是他想删，替他拦下来等于让他永远删不掉。
     // 删完把因此失去书源的书名记进报告，界面提示用户自己处理。
     for item in &diff.sources_deleted {
+        source_access::clear(tx, &item.id)?;
         tx.execute("DELETE FROM sources WHERE id = ?1", params![item.id])
             .map_err(|e| format!("删除书源失败: {e}"))?;
         report.sources_deleted += 1;
@@ -2739,6 +2746,11 @@ fn upsert_book(conn: &Connection, row: &BookRow) -> Result<(), String> {
 }
 
 fn upsert_source(conn: &Connection, row: &SourceRow) -> Result<(), String> {
+    if let Ok(rule) = serde_json::from_str::<BookSource>(&row.rule_json) {
+        source_access::expire(conn, &row.id, &rule)?;
+    } else {
+        source_access::clear(conn, &row.id)?;
+    }
     conn.execute(
         "INSERT INTO sources (id, name, url, enabled, rule_json, report_json, raw_json,
                               created_at, updated_at, test_ok, test_msg)

@@ -585,7 +585,7 @@ async fn run_job_inner(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
-            scheduler: &state.scheduler,
+            scheduler: &state.scheduler.background(&source.rule),
         };
         // 批量下载由队列统一重试。
         source.rule.max_retries = Some(0);
@@ -720,7 +720,7 @@ pub fn spawn_prefetch(
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
-                    scheduler: &state.scheduler,
+                    scheduler: &state.scheduler.background(&source.rule),
                 };
                 let f = tokio::select! {
                     biased;

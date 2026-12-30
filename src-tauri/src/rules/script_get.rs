@@ -37,14 +37,19 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
                 )
         }
         std::net::IpAddr::V6(ip) => {
-            ip.segments()[0] & 0xe000 == 0x2000 && ip.segments()[0] != 0x2001 && ip.segments()[0] != 0x2002
+            ip.segments()[0] & 0xe000 == 0x2000
+                && ip.segments()[0] != 0x2001
+                && ip.segments()[0] != 0x2002
         }
     }
 }
 
 /// 代理占位地址（fake-IP）：系统 DNS 被 TUN 接管时常见，此时改用 DoH 查询真实公网地址。
 async fn doh_lookup(host: &str) -> Vec<std::net::IpAddr> {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
@@ -126,7 +131,11 @@ async fn resolve_public_ip(host: &str, port: u16) -> Result<std::net::IpAddr, St
 
 fn resolve_target(base: &str, raw: &str) -> Result<Url, String> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.len() > MAX_URL || raw.contains(",{") || raw.chars().any(char::is_control) {
+    if raw.is_empty()
+        || raw.len() > MAX_URL
+        || raw.contains(",{")
+        || raw.chars().any(char::is_control)
+    {
         return Err("脚本请求地址无效".into());
     }
     let url = if raw.starts_with("http://") || raw.starts_with("https://") {
@@ -158,9 +167,16 @@ fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap
     let mut map = reqwest::header::HeaderMap::new();
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        let forbidden = !matches!(lower.as_str(),
-            "accept" | "accept-language" | "content-type" | "user-agent" | "referer" | "origin");
-        if forbidden || name.is_empty() || name.len() > 64 || value.len() > MAX_HEADER_VALUE || value.contains(['\r', '\n']) {
+        let forbidden = !matches!(
+            lower.as_str(),
+            "accept" | "accept-language" | "content-type" | "user-agent" | "referer" | "origin"
+        );
+        if forbidden
+            || name.is_empty()
+            || name.len() > 64
+            || value.len() > MAX_HEADER_VALUE
+            || value.contains(['\r', '\n'])
+        {
             return Err(format!("脚本请求头不允许或非法: {name}"));
         }
         let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
@@ -210,7 +226,7 @@ pub(super) async fn request(
         return Err("脚本请求正文超过 256 KiB".into());
     }
     let headers = header_map(&req.headers)?;
-    // The master switch must be on. An interactive exception lasts for this one request.
+    // Unapproved methods at the original site and cross-site grants have separate scopes.
     scheduler
         .consent
         .network(
@@ -218,7 +234,7 @@ pub(super) async fn request(
             url.as_str(),
             &method,
             "脚本申请发送补充请求",
-            !permitted,
+            !permitted && Url::parse(source).is_ok_and(|site| site.origin() == url.origin()),
         )
         .await
         .map_err(|_| "脚本请求不允许访问该站点".to_string())?;
@@ -294,17 +310,28 @@ async fn read_response(mut response: reqwest::Response) -> Result<ScriptResponse
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(ScriptResponse { status, body: super::engine::decode_body(response.headers(), &bytes) })
+    Ok(ScriptResponse {
+        status,
+        body: super::engine::decode_body(response.headers(), &bytes),
+    })
 }
 
 #[tokio::test]
 async fn script_http_preserves_status_and_hides_error_body() {
-    let response = |status, text: &'static str| tauri::http::Response::builder()
-        .status(status).body(text).unwrap().into();
+    let response = |status, text: &'static str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .body(text)
+            .unwrap()
+            .into()
+    };
     let created = read_response(response(201, "created")).await.unwrap();
     assert_eq!((created.status, created.body.as_str()), (201, "created"));
     assert_eq!(read_response(response(204, "")).await.unwrap().status, 204);
-    assert_eq!(read_response(response(429, "private")).await.err().unwrap(), "脚本请求 HTTP 429");
+    assert_eq!(
+        read_response(response(429, "private")).await.err().unwrap(),
+        "脚本请求 HTTP 429"
+    );
 }
 
 #[test]
@@ -313,18 +340,25 @@ fn exact_grants_do_not_follow_the_page_or_cross_sources() {
     let mut settings = crate::models::AppSettings::default();
     settings.script_get_sources = vec!["a".into(), "b".into()];
     settings.script_grants.push(crate::models::ScriptGrant {
-        source_id:"a".into(), origin:"https://api.example.org".into(), method:"POST".into()
+        source_id: "a".into(),
+        origin: "https://api.example.org".into(),
+        method: "POST".into(),
     });
     scheduler.apply_settings(&settings);
     let site = "https://example.org/";
     let api = Url::parse("https://api.example.org/read").unwrap();
-    assert!(scheduler.script_permitted("a",site,&Url::parse(site).unwrap(),"GET"));
-    assert!(!scheduler.script_permitted("a",site,&api,"GET"));
-    assert!(scheduler.script_permitted("a","名称型来源",&api,"POST"));
-    assert!(!scheduler.script_permitted("b",site,&api,"POST"));
-    assert!(!scheduler.script_permitted("a",site,&Url::parse("https://api.example.org:9443/").unwrap(),"POST"));
+    assert!(scheduler.script_permitted("a", site, &Url::parse(site).unwrap(), "GET"));
+    assert!(!scheduler.script_permitted("a", site, &api, "GET"));
+    assert!(scheduler.script_permitted("a", "名称型来源", &api, "POST"));
+    assert!(!scheduler.script_permitted("b", site, &api, "POST"));
+    assert!(!scheduler.script_permitted(
+        "a",
+        site,
+        &Url::parse("https://api.example.org:9443/").unwrap(),
+        "POST"
+    ));
     scheduler.apply_settings(&crate::models::AppSettings::default());
-    assert!(!scheduler.script_permitted("a",site,&api,"POST"));
+    assert!(!scheduler.script_permitted("a", site, &api, "POST"));
 }
 
 #[tokio::test]

@@ -543,7 +543,7 @@ pub async fn preview_content(
         client: &state.client,
         guard: &state.guard,
         settings: &settings,
-        scheduler: &state.scheduler.foreground(&app, &source.name),
+        scheduler: &state.scheduler.foreground(&app, &source.rule),
     };
     let result = match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
         Ok(fetched) => fetched,

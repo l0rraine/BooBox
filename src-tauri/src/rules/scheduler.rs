@@ -277,8 +277,18 @@ fn jitter_ms(base: u64, pct: u64) -> u64 {
 }
 
 impl HostScheduler {
-    pub fn foreground(&self, app: &tauri::AppHandle, name: &str) -> Self {
-        Self { inner: self.inner.clone(), consent: super::consent::Consent::foreground(app, name) }
+    pub fn foreground(&self, app: &tauri::AppHandle, rule: &crate::models::BookSource) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            consent: super::consent::Consent::foreground(app, &rule.name).bind(self.inner.db.as_ref(), rule),
+        }
+    }
+
+    pub fn background(&self, rule: &crate::models::BookSource) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            consent: super::consent::Consent::default().bind(self.inner.db.as_ref(), rule),
+        }
     }
 
     pub fn new(db: Option<Db>) -> Self {

@@ -840,6 +840,16 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
 }
 
 #[tauri::command]
+fn source_access(state: State<'_, AppState>, id: String) -> Result<db::source_access::Access, String> {
+    state.db.source_access(&id)
+}
+
+#[tauri::command]
+fn revoke_source_access(state: State<'_, AppState>, id: String, origin: Option<String>) -> Result<(), String> {
+    state.db.revoke_access(&id, origin.as_deref())
+}
+
+#[tauri::command]
 fn delete_source(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.db.delete_source(&id)
 }
@@ -1095,7 +1105,7 @@ async fn test_source(
     let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(None);
     let started = tokio::time::Instant::now();
     let interactive = !background.unwrap_or(false);
-    let scheduler = if interactive { state.scheduler.foreground(&app, &record.name) } else { state.scheduler.clone() };
+    let scheduler = if interactive { state.scheduler.foreground(&app, &record.rule) } else { state.scheduler.background(&record.rule) };
     let task = engine::TEST_WAIT.scope(wait_tx, engine::TEST_PROGRESS.scope(progress.clone(), async {
             let mut result = {
                 let ctx = EngineContext {
@@ -1105,7 +1115,7 @@ async fn test_source(
                     scheduler: &scheduler,
                 };
                 let ui = interactive.then(|| {
-                    reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
+                    reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone(), scheduler.consent.clone())
                 });
                 crate::rules::script::with_ui(
                     ui,
@@ -1140,7 +1150,7 @@ async fn test_source(
                             scheduler: &scheduler,
                         };
                         let ui = interactive.then(|| {
-                            reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
+                            reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone(), scheduler.consent.clone())
                         });
                         result = crate::rules::script::with_ui(
                             ui,
@@ -1261,12 +1271,12 @@ async fn search_books(
         let completed = &completed;
         let client = client.clone();
         let guard = guard.clone();
-        let scheduler = scheduler.foreground(&app, &source.name);
+        let scheduler = scheduler.foreground(&app, &source.rule);
         let fanqie = fanqie.clone();
         let settings = &settings;
         let keyword = &keyword;
         let ui = if interactive {
-            Some(reading_ui_handler(app.clone(), &state, source.id.clone(), source.url.clone()))
+            Some(reading_ui_handler(app.clone(), &state, source.id.clone(), source.url.clone(), scheduler.consent.clone()))
         } else {
             None
         };
@@ -1355,7 +1365,7 @@ async fn search_books(
                         client: &state.client,
                         guard: &state.guard,
                         settings: &settings,
-                        scheduler: &state.scheduler.foreground(&app, &updated.name),
+                        scheduler: &state.scheduler.foreground(&app, &updated.rule),
                     };
                     let ui = if interactive {
                         Some(reading_ui_handler(
@@ -1363,6 +1373,7 @@ async fn search_books(
                             &state,
                             updated.id.clone(),
                             updated.url.clone(),
+                            ctx.scheduler.consent.clone(),
                         ))
                     } else {
                         None
@@ -1428,7 +1439,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
-    let scheduler = state.scheduler.foreground(app, &source.name);
+    let scheduler = state.scheduler.foreground(app, &source.rule);
     // 详情页：遇到 Cloudflare 挑战时自动验证并重试一次
     let mut detail_retry = false;
     let detail = loop {
@@ -1443,6 +1454,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             state,
             source.id.clone(),
             source.url.clone(),
+            scheduler.consent.clone(),
         ));
         match crate::rules::script::with_ui(ui, engine::fetch_detail(&ctx, &source.rule, &book.url)).await {
             Ok(d) => break d,
@@ -1488,6 +1500,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             state,
             source.id.clone(),
             source.url.clone(),
+            scheduler.consent.clone(),
         ));
         match crate::rules::script::with_ui(ui, engine::fetch_toc(&ctx, &source.rule, &toc_url)).await {
             Ok(t) => break t,
@@ -1595,7 +1608,7 @@ async fn get_chapter_content(
     let mut source = cached_source
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
-    let scheduler = state.scheduler.foreground(&app, &source.name);
+    let scheduler = state.scheduler.foreground(&app, &source.rule);
     // 正文页：遇到 Cloudflare 挑战时自动验证并重试一次
     let mut content_retry = false;
     let fetched = loop {
@@ -1610,6 +1623,7 @@ async fn get_chapter_content(
             &state,
             source.id.clone(),
             source.url.clone(),
+            scheduler.consent.clone(),
         ));
         match crate::rules::script::with_ui(
             ui,
@@ -1788,7 +1802,7 @@ async fn refresh_single_book(
                 client: &state.client,
                 guard: &state.guard,
                 settings: &settings,
-                scheduler: &state.scheduler,
+                scheduler: &state.scheduler.background(&source.rule),
             };
             match engine::fetch_detail_with_priority(&ctx, &source.rule, &book.url, Priority::Refresh)
                 .await
@@ -1834,7 +1848,7 @@ async fn refresh_single_book(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
-            scheduler: &state.scheduler,
+            scheduler: &state.scheduler.background(&source.rule),
         };
         match engine::fetch_toc_with_priority(&ctx, &source.rule, &toc_url, Priority::Refresh).await {
             Ok(t) => break t,
@@ -4780,15 +4794,11 @@ fn resolve_login_web_url(source_url: &str, raw: &str) -> Result<String, String> 
 }
 
 async fn script_browser_url(
-    app: &AppHandle,
-    db: &Db,
-    id: &str,
+    consent: &rules::consent::Consent,
     site: &str,
     raw: &str,
 ) -> Result<String, String> {
     let url = resolve_login_web_url(site, raw)?;
-    let source = db.get_source(id)?.ok_or("书源不存在")?;
-    let consent = rules::consent::Consent::foreground(app, &source.name);
     consent
         .network(
             site,
@@ -4812,6 +4822,7 @@ async fn browser_await_page(
     refetch: bool,
     kind: GuardKind,
     jar: &Arc<Jar>,
+    consent: &rules::consent::Consent,
 ) -> Result<String, String> {
     let rec = db
         .get_source(source_id)?
@@ -4851,7 +4862,6 @@ async fn browser_await_page(
     let rule = &rec.rule;
     let client =
         engine::make_http_client_with_policy(jar.clone(), reqwest::redirect::Policy::none())?;
-    let consent = rules::consent::Consent::foreground(app, &rec.name);
     let mut target = url::Url::parse(url).map_err(|_| "无效的网页地址".to_string())?;
     let mut redirects = 0;
     let resp = loop {
@@ -4933,6 +4943,7 @@ fn login_ui_handler(
     state: &AppState,
     source_id: String,
     source_url: String,
+    consent: rules::consent::Consent,
     messages: Arc<Mutex<Vec<String>>>,
 ) -> crate::rules::script::UiHandler {
     use crate::rules::script::UiHandler;
@@ -4949,7 +4960,7 @@ fn login_ui_handler(
                 .trim()
                 .to_string()
         };
-        let browser_url = || handle.block_on(script_browser_url(&app, &db, &source_id, &source_url, &first()));
+        let browser_url = || handle.block_on(script_browser_url(&consent, &source_url, &first()));
         match name {
             "toast" | "longToast" => {
                 let text = first();
@@ -4975,6 +4986,7 @@ fn login_ui_handler(
                 let db = db.clone();
                 let jar = jar.clone();
                 let sid = source_id.clone();
+                let consent = consent.clone();
                 handle.spawn(async move {
                     let result = browser_await_page(
                         &app,
@@ -4985,6 +4997,7 @@ fn login_ui_handler(
                         refetch,
                         GuardKind::Login,
                         &jar,
+                        &consent,
                     )
                     .await;
                     let _ = tx.send(result);
@@ -4999,6 +5012,7 @@ fn login_ui_handler(
                 let db = db.clone();
                 let jar = jar.clone();
                 let sid = source_id.clone();
+                let consent = consent.clone();
                 handle.spawn(async move {
                     let _ = browser_await_page(
                         &app,
@@ -5009,6 +5023,7 @@ fn login_ui_handler(
                         false,
                         GuardKind::Login,
                         &jar,
+                        &consent,
                     )
                     .await;
                 });
@@ -5035,6 +5050,7 @@ fn reading_ui_handler(
     state: &AppState,
     source_id: String,
     source_url: String,
+    consent: rules::consent::Consent,
 ) -> crate::rules::script::UiHandler {
     use crate::rules::script::UiHandler;
     let handle = tokio::runtime::Handle::current();
@@ -5050,7 +5066,7 @@ fn reading_ui_handler(
                 .trim()
                 .to_string()
         };
-        let browser_url = || handle.block_on(script_browser_url(&app, &db, &source_id, &source_url, &first()));
+        let browser_url = || handle.block_on(script_browser_url(&consent, &source_url, &first()));
         match name {
             "toast" | "longToast" => {
                 let text = first();
@@ -5078,9 +5094,10 @@ fn reading_ui_handler(
                 let db2 = db.clone();
                 let jar2 = jar.clone();
                 let sid2 = source_id.clone();
+                let consent = consent.clone();
                 handle.spawn(async move {
                     let result = browser_await_page(
-                        &app2, &guard_rt2, &db2, &sid2, &url, refetch, kind, &jar2,
+                        &app2, &guard_rt2, &db2, &sid2, &url, refetch, kind, &jar2, &consent,
                     )
                     .await;
                     let _ = tx.send(result);
@@ -5117,12 +5134,13 @@ async fn run_source_login_action(
     };
     let _ = login;
     let messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let scheduler = state.scheduler.foreground(&app, &rec.name);
+    let scheduler = state.scheduler.foreground(&app, &rec.rule);
     let ui = login_ui_handler(
         app,
         &state,
         source_id.clone(),
         rec.rule.url.clone(),
+        scheduler.consent.clone(),
         messages.clone(),
     );
     let values = values.unwrap_or_else(|| serde_json::json!({}));
@@ -5339,6 +5357,8 @@ pub fn run() {
             refresh_runtime_shim,
             fetch_source_text,
             delete_source,
+            source_access,
+            revoke_source_access,
             set_source_enabled,
             set_source_needs_guard,
             set_source_guard_mode,
