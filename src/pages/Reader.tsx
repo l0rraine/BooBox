@@ -57,6 +57,8 @@ import { notifyBackgroundTaskStarted, showBackgroundTaskPanel } from "@/store/ba
 import { toast } from "@/store/toast";
 import { backFromReader, readerFrom, registerBackInterceptor } from "@/lib/backNavigation";
 import { FontPickerDialog } from "@/components/FontPickerDialog";
+import { LoginDialog } from "@/components/LoginDialog";
+import type { SourceRecord } from "@/lib/types";
 import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
@@ -274,6 +276,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const [loginRequired, setLoginRequired] = useState(false);
   const [webPreview, setWebPreview] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
+  const [loginRecord, setLoginRecord] = useState<SourceRecord | null>(null);
+  const [loginDialogOpen, setLoginDialogOpen] = useState(false);
   const [showLoading, setShowLoading] = useState(false);
 
   const [tocOpen, setTocOpen] = useState(false);
@@ -477,6 +481,18 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     loginInFlightRef.current = true;
     setLoginBusy(true);
     try {
+      // 带 loginUi 表单的登录 UI 源：打开应用内登录面板按需执行登录脚本
+      try {
+        const record = await api.getSource(sourceId);
+        const login = record.rule.login;
+        if (login?.script?.trim() && (login.ui?.length ?? 0) > 0) {
+          setLoginRecord(record);
+          setLoginDialogOpen(true);
+          return;
+        }
+      } catch {
+        // 读取书源失败时退回网页登录流程
+      }
       // Android uses the main WebView for the login page and reloads the
       // previous URL afterwards. Keep the failing chapter in the hash so the
       // reload returns here instead of the last successfully saved chapter.
@@ -2442,6 +2458,19 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         <ReaderTools article={articleRef} />
         {gridOpen && <TapSettings grid={grid} save={changeGrid} close={() => setGridOpen(false)} />}
       </>}
+      <LoginDialog
+        open={loginDialogOpen}
+        record={loginRecord}
+        onOpenChange={setLoginDialogOpen}
+        onUpdated={(next, event) => {
+          setLoginRecord(next);
+          if (event?.value === "true") {
+            setLoginDialogOpen(false);
+            toast.success("登录状态已更新", "正在重新加载本章");
+            reloadAfterLoginRef.current?.(currentIdxRef.current);
+          }
+        }}
+      />
       {ttsOn && controls && <ListeningSheet
         theme={readerThemeClass} title={book?.name ?? "听书"} cover={book?.cover}
         chapter={audioChapter?.title ?? "正在加载章节…"} engine={engineLabel} provider={provider}

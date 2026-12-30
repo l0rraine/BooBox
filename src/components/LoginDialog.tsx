@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Loader2, LogIn, ShieldCheck, Trash2 } from "lucide-react";
 import {
   Dialog,
@@ -12,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { cleanError } from "@/lib/utils";
 import { toast } from "@/store/toast";
-import type { SourceRecord } from "@/lib/types";
+import type { LoginUiItem, SourceRecord } from "@/lib/types";
 
 function isAndroid() {
   return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
@@ -26,6 +27,18 @@ export function isGuangyuSource(raw: unknown) {
     jsLib.includes("https://v1.qingtian618.com");
 }
 
+/** 去掉按钮名前的表情前缀，用于提示文案。 */
+function plainLabel(name: string) {
+  const text = name.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  return text || name;
+}
+
+function shortMessage(messages: string[]) {
+  const last = messages.length ? messages[messages.length - 1] : "";
+  const compact = last.replace(/\s+/g, " ").trim();
+  return compact.length > 100 ? compact.slice(0, 100) + "…" : compact;
+}
+
 export function LoginDialog({
   open,
   record,
@@ -35,24 +48,99 @@ export function LoginDialog({
   open: boolean;
   record?: SourceRecord | null;
   onOpenChange: (open: boolean) => void;
-  onUpdated: (next: SourceRecord) => void;
+  /** `event.value === "true"` 表示登录脚本或网页登录成功（供阅读页决定是否重新加载章节） */
+  onUpdated: (next: SourceRecord, event?: { action: string; value: string }) => void;
 }) {
   const rule = record?.rule;
+  const loginConfig = rule?.login;
+  const uiItems = useMemo<LoginUiItem[]>(() => loginConfig?.ui ?? [], [loginConfig]);
+  const inputItems = useMemo(
+    () => uiItems.filter((item) => item.type === "text" || item.type === "password"),
+    [uiItems],
+  );
+  const buttonItems = useMemo(
+    () => uiItems.filter((item) => item.type === "button" && Boolean(item.action)),
+    [uiItems],
+  );
+  const hasAccountLogin = Boolean(loginConfig?.script?.trim() && (inputItems.length > 0 || buttonItems.length > 0));
   const guangyu = isGuangyuSource(record?.raw);
-  const savedLoginUrl = rule?.loginUrl || (guangyu ? "https://v1.qingtian618.com/user" : "");
+  const savedLoginUrl = rule?.loginUrl || loginConfig?.webUrl || (guangyu && !hasAccountLogin ? "https://v1.qingtian618.com/user" : "");
   const [url, setUrl] = useState(savedLoginUrl);
   const [busy, setBusy] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [running, setRunning] = useState<string | null>(null);
+  const [messages, setMessages] = useState<string[]>([]);
 
   useEffect(() => {
     if (open) {
       setUrl(savedLoginUrl);
       setBusy(false);
       setClearing(false);
+      setRunning(null);
+      setMessages([]);
+      setValues({});
     }
     // 只在打开时同步一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // 打开时读取已保存的登录信息，预填账号密码等输入项
+  const recordId = record?.id;
+  const inputNames = useMemo(() => inputItems.map((item) => item.name), [inputItems]);
+  useEffect(() => {
+    if (!open || !recordId || inputNames.length === 0) return;
+    let alive = true;
+    void api.sourceLoginInfo(recordId).then((info) => {
+      if (!alive) return;
+      const next: Record<string, string> = {};
+      for (const name of inputNames) {
+        const value = info?.[name];
+        if (typeof value === "string" || typeof value === "number") next[name] = String(value);
+      }
+      if (Object.keys(next).length) setValues((prev) => ({ ...next, ...prev }));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [open, recordId, inputNames]);
+
+  // 登录脚本执行期间的 toast/longToast 进度消息（事件实时推送）
+  useEffect(() => {
+    if (!open || !recordId) return;
+    let unlisten: (() => void) | undefined;
+    void listen<{ sourceId: string; message: string }>("source-login-message", (event) => {
+      if (event.payload.sourceId !== recordId) return;
+      const message = event.payload.message;
+      if (!message.trim()) return;
+      setMessages((prev) => (prev.includes(message) ? prev : [...prev, message].slice(-8)));
+    }).then((off) => { unlisten = off; });
+    return () => { unlisten?.(); };
+  }, [open, recordId]);
+
+  const runAction = async (item: LoginUiItem) => {
+    if (!record || !item.action || running) return;
+    setRunning(item.action);
+    setMessages([]);
+    try {
+      const result = await api.runSourceLoginAction(record.id, item.action, values);
+      const collected = result.messages ?? [];
+      if (collected.length) setMessages(collected.slice(-8));
+      const tail = shortMessage(collected);
+      const label = plainLabel(item.name);
+      if (result.value === "false") {
+        toast.error(`${label}失败`, tail || "登录脚本返回 false");
+      } else if (result.value === "true") {
+        toast.success(`${label}完成`, tail || undefined);
+      } else if (tail) {
+        toast.info(label, tail);
+      }
+      const next = await api.getSource(record.id);
+      onUpdated(next, { action: item.action ?? "", value: result.value });
+    } catch (e) {
+      toast.error("登录操作失败", cleanError(e));
+    } finally {
+      setRunning(null);
+    }
+  };
 
   const cookies = rule?.cookies ?? [];
   const loginCookies = cookies.filter((c) => c.origin === "login");
@@ -68,9 +156,9 @@ export function LoginDialog({
     setBusy(true);
     try {
       const next = await api.startSourceLogin(record.id, target);
-      onUpdated(next);
       const saved = (next.rule.cookies ?? []).filter((c) => c.origin === "login");
-      if (saved.length > 0) toast.success("已保存网页登录状态", guangyu ? "该源的搜索仍依赖 Legado 脚本" : undefined);
+      onUpdated(next, saved.length > 0 ? { action: "web-login", value: "true" } : undefined);
+      if (saved.length > 0) toast.success("已保存网页登录状态");
       else toast.info("已关闭网页", "未检测到可保存的登录状态");
       onOpenChange(false);
     } catch (e) {
@@ -94,21 +182,82 @@ export function LoginDialog({
     }
   };
 
+  const working = busy || Boolean(running);
+
   return (
-    <Dialog open={open} onOpenChange={(v) => !busy && onOpenChange(v)}>
+    <Dialog open={open} onOpenChange={(v) => !working && onOpenChange(v)}>
       <DialogContent className="max-h-[88dvh] w-[min(94vw,520px)] overflow-x-hidden overflow-y-auto p-0 [overflow-wrap:anywhere]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <LogIn className="h-4.5 w-4.5 text-[var(--ux-accent)]" />
-            {guangyu ? "光遇用户后台" : "书源登录"}
+            {hasAccountLogin ? "账号登录" : guangyu ? "光遇用户后台" : "书源登录"}
           </DialogTitle>
           <DialogDescription>
-            {guangyu ? "在应用内登录或管理账号。网页会话与 Legado 脚本登录不同，登录后仍无法使用脚本搜索。" : "通过内置网页登录，保存的登录状态仅用于该书源匹配的站点请求。"}
+            {hasAccountLogin
+              ? "登录脚本取自书源，在应用沙箱内运行；仅在点击下方按钮时执行，匿名阅读不受影响。"
+              : guangyu ? "在应用内登录或管理账号，登录后可继续通过该源阅读。" : "通过内置网页登录，保存的登录状态仅用于该书源匹配的站点请求。"}
           </DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 px-6 pb-6 pt-2">
+          {hasAccountLogin && (
+            <div className="space-y-3">
+              {inputItems.map((item) => (
+                <div key={item.name}>
+                  <label className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">
+                    {item.name}
+                  </label>
+                  <Input
+                    type={item.type === "password" ? "password" : "text"}
+                    value={values[item.name] ?? ""}
+                    onChange={(e) => setValues((prev) => ({ ...prev, [item.name]: e.target.value }))}
+                    placeholder={`请输入${item.name}`}
+                    disabled={working}
+                    autoComplete={item.type === "password" ? "current-password" : "off"}
+                    className="h-10 rounded-xl"
+                  />
+                </div>
+              ))}
+
+              {buttonItems.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {buttonItems.map((item) => {
+                    const isRunning = running === item.action;
+                    return (
+                      <Button
+                        key={item.name}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={working}
+                        onClick={() => void runAction(item)}
+                        className="min-w-[calc(50%-0.25rem)] flex-1 justify-center"
+                      >
+                        {isRunning && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        {item.name}
+                      </Button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {messages.length > 0 && (
+                <div className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-xl border border-[var(--ux-line)] bg-[rgb(var(--ux-surface-2-rgb)_/_0.55)] px-3 py-2 text-[11.5px] leading-relaxed text-[var(--ux-ink-2)]">
+                  {messages.join("\n")}
+                </div>
+              )}
+              {running && (
+                <p className="text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+                  正在执行登录脚本… 若弹出网页窗口，请在窗口中完成操作后关闭窗口。
+                </p>
+              )}
+            </div>
+          )}
+
           <div>
+            {hasAccountLogin && (
+              <p className="mb-2 text-xs font-medium text-[var(--ux-ink-2)]">网页登录 / Cookie</p>
+            )}
             <label className="mb-1.5 block text-xs font-medium text-[var(--ux-ink-2)]">
               网页登录地址
             </label>
@@ -120,10 +269,9 @@ export function LoginDialog({
               className="h-10 rounded-xl"
             />
             <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-              {guangyu ? "默认使用书源内的第一条线路，可修改为其他可信线路。" : rule?.loginUrl
+              {guangyu && !hasAccountLogin ? "默认使用书源内的第一条线路，可修改为其他可信线路。" : rule?.loginUrl || loginConfig?.webUrl
                 ? "已从书源 loginUrl 自动带入，可修改。"
                 : "该书源没有提供网页登录地址，请手动填写站点登录页地址。"}
-
             </p>
           </div>
 
@@ -164,7 +312,7 @@ export function LoginDialog({
                 variant="ghost"
                 size="sm"
                 onClick={() => void clearLogin()}
-                disabled={busy || clearing}
+                disabled={working || clearing}
                 className="mr-auto text-[var(--ux-danger)]"
               >
                 {clearing ? (
@@ -175,12 +323,12 @@ export function LoginDialog({
                 清除登录状态
               </Button>
             )}
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={busy}>
-              取消
+            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={working}>
+              关闭
             </Button>
-            <Button size="sm" onClick={() => void startLogin()} disabled={busy || !record}>
+            <Button size="sm" onClick={() => void startLogin()} disabled={working || !record || !url.trim()}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
-              {busy ? "等待登录完成…" : guangyu ? "打开用户后台" : "打开登录页"}
+              {busy ? "等待登录完成…" : guangyu && !hasAccountLogin ? "打开用户后台" : "打开登录页"}
             </Button>
           </div>
           {busy && (

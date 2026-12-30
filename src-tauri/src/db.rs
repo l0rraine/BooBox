@@ -936,6 +936,7 @@ impl Db {
                 scripts: None, front_guard: None,
                 runtime: None,
                 login_url: None,
+                login: None,
                 cookies: Vec::new(),
                 needs_guard: false,
                 guard_mode: None,
@@ -3284,6 +3285,7 @@ mod tests {
             scripts: None, front_guard: None,
             runtime: None,
             login_url: None,
+            login: None,
             cookies: Vec::new(),
             needs_guard: false, guard_mode: None,
         };
@@ -3354,6 +3356,7 @@ mod tests {
             scripts: None, front_guard: None,
             runtime: None,
             login_url: None,
+            login: None,
             cookies: Vec::new(),
             needs_guard: false, guard_mode: None,
         };
@@ -3452,6 +3455,7 @@ mod tests {
             scripts: None, front_guard: None,
             runtime: None,
             login_url: None,
+            login: None,
             cookies: Vec::new(),
             needs_guard: false, guard_mode: None,
         };

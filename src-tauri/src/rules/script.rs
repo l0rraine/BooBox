@@ -8,6 +8,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -22,6 +23,10 @@ const MAX_STORE_ENTRIES: usize = 512;
 /// 内置兼容垫片版本（= `shim::BUILTIN_VERSION`）；运行时实际生效版本见 `shim::active_version`。
 pub const COMPAT_VERSION: &str = super::shim::BUILTIN_VERSION;
 
+/// 交互原语 `__bb.ui` 的宿主处理器：`name` 为动作名，`args` 为 JSON 数组字符串。
+/// 返回原语响应（多数动作为空串；`startBrowserAwait`/`reLoginView` 返回响应 JSON）。
+pub type UiHandler = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 pub(super) struct Session<'a> {
     plan: Option<&'a ScriptPlan>,
     context: Option<Context>,
@@ -31,6 +36,10 @@ pub(super) struct Session<'a> {
     started: Instant,
     waited: Rc<std::cell::Cell<Duration>>,
     remaining: std::cell::Cell<usize>,
+    /// 交互原语处理器；None 时 toast/log 为 no-op，其余交互返回 INTERACTION_REQUIRED（无头验证）
+    ui: Option<UiHandler>,
+    /// `__bb.log` 收集（登录动作等需要回显日志的场景）
+    logs: Arc<Mutex<Vec<String>>>,
 }
 
 fn lookup(input: &str, selector: &str, kind: &str) -> String {
@@ -267,10 +276,26 @@ impl<'a> Session<'a> {
         active: bool,
         network: Option<(HostScheduler, tokio::sync::watch::Receiver<()>)>,
     ) -> Result<Self, String> {
+        Self::new_with(source, page, phase, hint, active, network, None, None)
+    }
+
+    fn new_with(
+        source: &'a BookSource,
+        page: &FetchedPage,
+        phase: &str,
+        hint: &str,
+        active: bool,
+        network: Option<(HostScheduler, tokio::sync::watch::Receiver<()>)>,
+        ui: Option<UiHandler>,
+        logs: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Result<Self, String> {
         let started = Instant::now();
         let row = Rc::new(RefCell::new(String::new()));
         let row_json = Rc::new(std::cell::Cell::new(false));
         let waited = Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let logs = logs.unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+        let ui_ctx = ui.clone();
+        let logs_ctx = logs.clone();
         let mut session = Self {
             waited: waited.clone(),
             plan: None,
@@ -279,6 +304,8 @@ impl<'a> Session<'a> {
             row_json: row_json.clone(),
             started,
             remaining: std::cell::Cell::new(16 * 1024 * 1024),
+            ui,
+            logs,
         };
         // 规则声明的 runtime 依赖不满足时明确拒绝，不静默降级。
         // 兼容垫片取当前生效版本（下载缓存或内置），种子脚本也随之切换。
@@ -471,21 +498,42 @@ impl<'a> Session<'a> {
                         crate::rules::cjk::convert(&op, &input)
                     }),
                 )?;
-                bb.set(
-                    "ui",
-                    Func::from(|name: String, _args: String| -> rquickjs::Result<String> {
-                        if name == "toast" || name == "longToast" {
-                            Ok(String::new())
-                        } else {
-                            Err(rquickjs::Error::new_from_js_message(
-                                "ui",
-                                "string",
-                                format!("INTERACTION_REQUIRED:{name}"),
-                            ))
-                        }
-                    }),
-                )?;
-                bb.set("log", Func::from(|_msg: String| String::new()))?;
+                {
+                    let ui_handler = ui_ctx.clone();
+                    let ui_waited = waited.clone();
+                    bb.set(
+                        "ui",
+                        Func::from(move |name: String, args: String| -> rquickjs::Result<String> {
+                            let outcome = match &ui_handler {
+                                Some(handler) => {
+                                    // 交互等待不计入 JS 执行超时
+                                    let before = Instant::now();
+                                    let out = handler(&name, &args);
+                                    ui_waited.set(ui_waited.get() + before.elapsed());
+                                    out
+                                }
+                                None if name == "toast" || name == "longToast" => Ok(String::new()),
+                                None => Err(format!("INTERACTION_REQUIRED:{name}")),
+                            };
+                            outcome.map_err(|msg| {
+                                rquickjs::Error::new_from_js_message("ui", "string", msg)
+                            })
+                        }),
+                    )?;
+                }
+                {
+                    let logs = logs_ctx.clone();
+                    bb.set(
+                        "log",
+                        Func::from(move |msg: String| -> String {
+                            let mut slot = logs.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.len() < 200 {
+                                slot.push(msg.chars().take(500).collect());
+                            }
+                            String::new()
+                        }),
+                    )?;
+                }
                 {
                     let waited = waited.clone();
                     bb.set(
@@ -684,6 +732,91 @@ impl<'a> Session<'a> {
         }
         Ok(target.to_string())
     }
+}
+
+/// 登录面板动作执行结果：`value` 为脚本返回值的字符串形式（无返回值为空串）。
+#[derive(Debug, Clone, Default)]
+pub struct LoginActionOutcome {
+    pub value: String,
+    pub logs: Vec<String>,
+}
+
+/// 在沙箱内执行书源登录脚本里的一条动作（loginUi 按钮的 `action`，如 `login(true)`）。
+/// `values` 是登录表单当前值，作为全局 `result` 暴露（同时支持对象属性与 Map 取值）。
+/// `ui` 为 None 时与无头验证一致：toast/log 忽略，网页交互返回 `INTERACTION_REQUIRED:<name>`。
+pub async fn run_login_action(
+    scheduler: &HostScheduler,
+    source: &BookSource,
+    action: &str,
+    values: serde_json::Value,
+    ui: Option<UiHandler>,
+) -> Result<LoginActionOutcome, String> {
+    let login = source
+        .login
+        .as_ref()
+        .ok_or_else(|| "该书源没有登录配置".to_string())?;
+    let action = action.trim();
+    if action.is_empty() {
+        return Err("登录动作不能为空".to_string());
+    }
+    if action.len() > 4096 {
+        return Err("登录动作过长".to_string());
+    }
+    if login.script.trim().is_empty() {
+        return Err("该书源没有登录脚本，无法执行账号登录".to_string());
+    }
+    let mut effective = source.clone();
+    let plan = effective.scripts.get_or_insert_with(Default::default);
+    let mut library = String::with_capacity(plan.library.len() + login.script.len() + 8);
+    library.push_str(&plan.library);
+    library.push_str("\n;\n");
+    library.push_str(&login.script);
+    plan.library = library;
+    plan.fields.insert(
+        "login".into(),
+        ScriptStep {
+            code: format!(
+                "globalThis.result = (typeof __legadoCompat === 'object' && typeof __legadoCompat.formValues === 'function') ? __legadoCompat.formValues(result) : result;\n{action}\n"
+            ),
+            use_raw: true,
+            path: None,
+        },
+    );
+    let page = FetchedPage {
+        final_url: source.url.clone(),
+        text: String::new(),
+        status: 200,
+        attempts: 0,
+        ms: 0,
+        headers: Default::default(),
+    };
+    let slot = scheduler.js_slot().await;
+    let scheduler = scheduler.clone();
+    let (_lifetime, stop) = tokio::sync::watch::channel(());
+    let values_json = serde_json::to_string(&values).unwrap_or_else(|_| "{}".to_string());
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_out = logs.clone();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let session = Session::new_with(
+            &effective,
+            &page,
+            "login",
+            "",
+            true,
+            Some((scheduler, stop)),
+            ui,
+            Some(logs),
+        )?;
+        session.set_row_json(values_json);
+        let value = session.field("login", String::new())?;
+        Ok(LoginActionOutcome {
+            value,
+            logs: logs_out.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        })
+    })
+    .await
+    .map_err(|_| "登录脚本工作线程退出".to_string())?
 }
 
 // JS never runs on the UI or async I/O thread. No runtime allocation on a native-only phase.
@@ -1042,5 +1175,108 @@ mod tests {
         let (_tx4, rx4) = tokio::sync::watch::channel(());
         let js4 = Session::new(&other, &page, "searchUrl", "x", true, Some((scheduler.clone(), rx4))).unwrap();
         assert_eq!(js4.field("searchUrl", String::new()).unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn login_actions_use_form_values_and_ui_bridge() {
+        use std::sync::{Arc, Mutex};
+        let raw = serde_json::json!({
+            "bookSourceName": "login-ui",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "loginUi": [
+                {"name": "邮箱", "type": "text"},
+                {"name": "密码", "type": "password"},
+                {"name": "登录", "type": "button", "action": "login(true)"},
+                {"name": "注册", "type": "button", "action": "register()"}
+            ],
+            "loginUrl": "function login(flag){ java.longToast('正在登录'); var e = flag ? result.邮箱 : result.get('邮箱'); result.put('备注', 'x'); source.putLoginInfo(JSON.stringify(result)); return e + '|' + result.get('密码') + '|' + result['密码']; }\nfunction register(){ var r = java.startBrowserAwait('https://example.org/register', '注册').body(); return 'reg:' + r; }\nfunction whoami(){ var info = source.getLoginInfoMap(); return info.get('邮箱') + '/' + info['邮箱']; }",
+            "ruleSearch": {"bookList": "li", "name": "a@text", "bookUrl": "a@href"}
+        });
+        let (source, _) = legado::convert_legado(&raw).unwrap();
+        let login = source.login.as_ref().expect("login config");
+        assert_eq!(login.ui.len(), 4);
+        assert_eq!(login.ui[2].action.as_deref(), Some("login(true)"));
+        assert!(login.script.contains("function register"));
+        let scheduler = HostScheduler::new(None);
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        let ui: UiHandler = Arc::new(move |name: &str, args: &str| {
+            recorder.lock().unwrap().push((name.to_string(), args.to_string()));
+            if name == "startBrowserAwait" {
+                Ok(serde_json::json!({
+                    "ok": true, "code": 200, "url": "https://example.org/register",
+                    "headers": {}, "body": "<html>注册页</html>"
+                })
+                .to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+
+        let out = run_login_action(
+            &scheduler,
+            &source,
+            "login(true)",
+            serde_json::json!({"邮箱": "a@b.c", "密码": "pw"}),
+            Some(ui.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, "a@b.c|pw|pw");
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, args)| name == "longToast" && args.contains("正在登录")));
+        let info = scheduler.store_get(&source.id, "loginInfo", "");
+        assert!(info.contains("a@b.c") && info.contains("备注"), "{info}");
+
+        // source.getLoginInfoMap() 同时支持 Map 取值与属性访问
+        let out = run_login_action(
+            &scheduler,
+            &source,
+            "whoami()",
+            serde_json::json!({}),
+            Some(ui.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, "a@b.c/a@b.c");
+
+        // startBrowserAwait 返回 StrResponse 风格对象，桥只记录一次交互
+        let out = run_login_action(
+            &scheduler,
+            &source,
+            "register()",
+            serde_json::json!({}),
+            Some(ui.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.value, "reg:<html>注册页</html>");
+        let last = calls.lock().unwrap().iter().rev().find(|(n, _)| n == "startBrowserAwait").cloned().unwrap();
+        assert_eq!(last.1, r#"["https://example.org/register","注册",true]"#);
+
+        // 无头（无 UI 处理器）：网页交互返回 INTERACTION_REQUIRED
+        let err = run_login_action(&scheduler, &source, "register()", serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("INTERACTION_REQUIRED:startBrowserAwait"), "{err}");
+
+        // 无登录配置 / 空动作明确拒绝
+        let (plain, _) = legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "plain", "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}"
+        }))
+        .unwrap();
+        assert!(run_login_action(&scheduler, &plain, "login(true)", serde_json::json!({}), None)
+            .await
+            .unwrap_err()
+            .contains("没有登录配置"));
+        assert!(run_login_action(&scheduler, &source, "  ", serde_json::json!({}), None)
+            .await
+            .unwrap_err()
+            .contains("登录动作不能为空"));
     }
 }

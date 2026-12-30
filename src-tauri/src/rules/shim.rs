@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// APP 内置垫片版本，与 `runtime/legado-compat.js` 文件头及 converter 的 `runtime/manifest.json` 一致。
-pub const BUILTIN_VERSION: &str = "1.0.0";
+pub const BUILTIN_VERSION: &str = "1.1.0";
 const BUILTIN_MIN_ABI: &str = "1.0";
 const BUILTIN_CODE: &str = include_str!("runtime/legado-compat.js");
 

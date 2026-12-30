@@ -755,7 +755,7 @@ export function SourceDetailPage() {
               className="flex w-full items-center justify-between gap-3 border-t border-[var(--ux-line)] px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)] md:px-6"
             >
               <span className="min-w-0">
-                <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
+                <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{(source.rule.login?.ui?.length ?? 0) > 0 ? "账号登录 / 网页登录" : isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
                 <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
                   已保存 {(source.rule.cookies ?? []).length} 条会话凭证
                 </span>
@@ -986,9 +986,11 @@ function SourceLoginNotice({ raw, resolvedLoginUrl }: { raw: unknown; resolvedLo
   return <div className="border-t border-[var(--ux-line)] px-5 py-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
     <strong>脚本兼容性</strong>
     {scriptedSearch && <p>搜索脚本可计算同源地址。请校验书源，确认所需接口是否可用。</p>}
-    {scriptedLogin && (extractedWebLogin
-      ? <p>不执行书源登录脚本；已提取其中的网页登录地址，可使用上方「网页登录 / Cookie」完成登录。</p>
-      : <p>不执行书源登录脚本。普通网页登录可能无法替代脚本登录。</p>)}
+    {scriptedLogin && (actions.length > 0
+      ? <p>登录表单与登录脚本随规则保留，可在上方「账号登录」面板按需执行（匿名阅读不依赖登录）{extractedWebLogin ? "；也可使用其中的网页登录地址完成网页登录。" : "。"}</p>
+      : extractedWebLogin
+        ? <p>已提取登录脚本中的网页登录地址，可使用上方「网页登录 / Cookie」完成登录。</p>
+        : <p>书源未提供登录表单；普通网页登录可能无法替代脚本登录。</p>)}
     {actions.length > 0 && <details><summary>查看脚本操作</summary><p className="mt-1 text-[var(--ux-ink-2)]">书源提供的操作：{actions.join("、")}</p></details>}
   </div>;
 }

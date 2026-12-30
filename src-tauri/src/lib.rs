@@ -394,6 +394,7 @@ fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
     converted.max_retries = old.max_retries.or(converted.max_retries);
     if !old.cookies.is_empty() { converted.cookies = old.cookies.clone(); }
     if old.login_url.is_some() { converted.login_url = old.login_url.clone(); }
+    if converted.login.is_none() { converted.login = old.login.clone(); }
     if serde_json::to_value(old).ok() != serde_json::to_value(&converted).ok() {
         db.save_source(&converted, &report, &rec.raw)
     } else {
@@ -611,6 +612,7 @@ fn create_source(state: State<'_, AppState>, name: String, url: String) -> Resul
         scripts: None, front_guard: None,
         runtime: None,
         login_url: None,
+        login: None,
         cookies: Vec::new(),
         needs_guard: false, guard_mode: None,
     };
@@ -768,6 +770,9 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
                         if source.login_url.is_none() {
                             source.login_url = existing.rule.login_url;
                         }
+                        if source.login.is_none() {
+                            source.login = existing.rule.login.clone();
+                        }
                     }
                     pending.push((source,report,item));
                 }
@@ -803,6 +808,9 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
                     }
                     if source.login_url.is_none() {
                         source.login_url = existing.rule.login_url;
+                    }
+                    if source.login.is_none() {
+                        source.login = existing.rule.login.clone();
                     }
                 }
                 pending.push((source,report,item));
@@ -4682,6 +4690,257 @@ async fn start_source_login(
     Ok(next)
 }
 
+/// 登录面板脚本动作结果：`value` 为脚本返回值（无返回值为空串），`messages` 为 toast/longToast 文案。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginActionResult {
+    value: String,
+    messages: Vec<String>,
+    logs: Vec<String>,
+}
+
+/// 解析登录脚本给出的网页地址：仅允许 http(s)，相对地址按书源地址补齐。
+fn resolve_login_web_url(source_url: &str, raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("登录脚本未提供网页地址".into());
+    }
+    let parsed = if raw.starts_with("http://") || raw.starts_with("https://") {
+        url::Url::parse(raw).map_err(|_| "无效的网页地址".to_string())?
+    } else {
+        let base = url::Url::parse(source_url)
+            .map_err(|_| "书源地址不是有效网址，无法解析相对登录地址".to_string())?;
+        base.join(raw).map_err(|_| "无效的网页地址".to_string())?
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http(s) 网页地址".into());
+    }
+    Ok(parsed.to_string())
+}
+
+/// 打开网页窗口（登录 / 验证），采集 Cookie 写回书源；`refetch` 为真时用新 Cookie 重新抓取页面对应
+/// Legado `java.startBrowserAwait(url, title, refetch)` 的语义，返回 `{ok, code, url, headers, body}` JSON。
+async fn browser_await_page(
+    app: &tauri::AppHandle,
+    guard_rt: &Arc<siteguard::GuardRuntime>,
+    db: &Db,
+    client: &reqwest::Client,
+    source_id: &str,
+    url: &str,
+    refetch: bool,
+) -> Result<String, String> {
+    let rec = db
+        .get_source(source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let ua = engine::effective_ua(&rec.rule);
+    let outcome = match siteguard::run_guard(app, guard_rt, url, GuardKind::Login, &ua).await {
+        Ok(outcome) => Some(outcome),
+        // 关闭窗口但没有新 Cookie：不当作失败，按原状态继续
+        Err(e) if e.contains("没有采集到任何 Cookie") => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(outcome) = &outcome {
+        if !outcome.cookies.is_empty() {
+            apply_guard_result(
+                db,
+                source_id,
+                GuardKind::Login.as_str(),
+                &outcome.cookies,
+                &outcome.user_agent,
+            )?;
+        }
+    }
+    if !refetch {
+        return Ok(serde_json::json!({
+            "ok": true, "code": 200, "url": url, "headers": {}, "body": ""
+        })
+        .to_string());
+    }
+    let rec = db
+        .get_source(source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let rule = &rec.rule;
+    let parsed = url::Url::parse(url).map_err(|_| "无效的网页地址".to_string())?;
+    let jar = Jar::default();
+    let cookie = siteguard::cookie_header_for(&jar, rule, &parsed);
+    let mut req = client
+        .get(parsed.clone())
+        .timeout(std::time::Duration::from_millis(
+            rule.timeout_ms.unwrap_or(20000).clamp(3000, 60000),
+        ))
+        .header("User-Agent", engine::effective_ua(rule))
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "zh-CN,zh;q=0.9");
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("网页窗口已关闭，但重新获取页面失败：{e}"))?;
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let headers = resp.headers().clone();
+    let bytes = resp.bytes().await.map_err(|e| format!("读取页面失败：{e}"))?;
+    let text = engine::decode_body(&headers, &bytes);
+    let header_map: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_string(), serde_json::Value::String(s.to_string())))
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "ok": (200..400).contains(&status),
+        "code": status,
+        "url": final_url,
+        "headers": header_map,
+        "body": text,
+    })
+    .to_string())
+}
+
+/// 登录面板动作的 UI 原语桥：toast/longToast 收集并推送事件；startBrowserAwait / reLoginView 打开
+/// 网页窗口并采集 Cookie；非阻塞浏览器动作后台打开；其余交互返回 INTERACTION_REQUIRED。
+fn login_ui_handler(
+    app: tauri::AppHandle,
+    state: &AppState,
+    source_id: String,
+    source_url: String,
+    messages: Arc<Mutex<Vec<String>>>,
+) -> crate::rules::script::UiHandler {
+    use crate::rules::script::UiHandler;
+    let handle = tokio::runtime::Handle::current();
+    let guard_rt = state.siteguard.clone();
+    let db = state.db.clone();
+    let client = state.client.clone();
+    Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
+        let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
+        let first = || -> String {
+            args.first()
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        match name {
+            "toast" | "longToast" => {
+                let text = first();
+                if !text.trim().is_empty() {
+                    if let Ok(mut m) = messages.lock() {
+                        if m.len() < 100 {
+                            m.push(text.clone());
+                        }
+                    }
+                    let _ = app.emit(
+                        "source-login-message",
+                        serde_json::json!({"sourceId": source_id, "message": text}),
+                    );
+                }
+                Ok(String::new())
+            }
+            "startBrowserAwait" | "reLoginView" => {
+                let url = resolve_login_web_url(&source_url, &first())?;
+                let refetch = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let app = app.clone();
+                let guard_rt = guard_rt.clone();
+                let db = db.clone();
+                let client = client.clone();
+                let sid = source_id.clone();
+                handle.spawn(async move {
+                    let result =
+                        browser_await_page(&app, &guard_rt, &db, &client, &sid, &url, refetch).await;
+                    let _ = tx.send(result);
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(660))
+                    .map_err(|_| "等待网页窗口超时".to_string())?
+            }
+            "startBrowser" | "startBrowserDp" | "showBrowser" | "showReadingBrowser" => {
+                let Ok(url) = resolve_login_web_url(&source_url, &first()) else {
+                    return Ok(String::new());
+                };
+                let app = app.clone();
+                let guard_rt = guard_rt.clone();
+                let db = db.clone();
+                let client = client.clone();
+                let sid = source_id.clone();
+                handle.spawn(async move {
+                    let _ =
+                        browser_await_page(&app, &guard_rt, &db, &client, &sid, &url, false).await;
+                });
+                Ok(String::new())
+            }
+            "open" => {
+                let url = first();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let _ = open_external_url(url);
+                }
+                Ok(String::new())
+            }
+            "refreshExplore" | "searchBook" | "getVerificationCode" => Ok(String::new()),
+            other => Err(format!("INTERACTION_REQUIRED:{other}")),
+        }
+    })
+}
+
+/// 执行书源登录面板里按钮的 action（如 `login(true)`）：在沙箱内运行登录脚本，
+/// 表单值作为 `result` 暴露；toast 通过事件推送并随结果返回。匿名阅读路径不经过这里。
+#[tauri::command]
+async fn run_source_login_action(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    action: String,
+    values: Option<serde_json::Value>,
+) -> Result<LoginActionResult, String> {
+    let rec = state
+        .db
+        .get_source(&source_id)?
+        .ok_or_else(|| "书源不存在".to_string())?;
+    let Some(login) = rec.rule.login.as_ref().filter(|l| !l.script.trim().is_empty()) else {
+        return Err("该书源没有账号登录脚本，请使用网页登录".into());
+    };
+    let _ = login;
+    let messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui = login_ui_handler(
+        app,
+        &state,
+        source_id.clone(),
+        rec.rule.url.clone(),
+        messages.clone(),
+    );
+    let values = values.unwrap_or_else(|| serde_json::json!({}));
+    let outcome = crate::rules::script::run_login_action(
+        &state.scheduler,
+        &rec.rule,
+        &action,
+        values,
+        Some(ui),
+    )
+    .await?;
+    let collected = messages.lock().map(|m| m.clone()).unwrap_or_default();
+    Ok(LoginActionResult {
+        value: outcome.value,
+        messages: collected,
+        logs: outcome.logs,
+    })
+}
+
+/// 读取已保存的登录信息（source.putLoginInfo），供登录面板预填表单。
+#[tauri::command]
+fn source_login_info(state: State<'_, AppState>, source_id: String) -> serde_json::Value {
+    let raw = state.scheduler.store_get(&source_id, "loginInfo", "");
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 /// 清除书源的登录态 / Cloudflare 放行 Cookie。kind 为 None 时清除全部，Some("login") 只清登录态。
 #[tauri::command]
 fn clear_source_cookies(
@@ -4918,6 +5177,8 @@ pub fn run() {
             custom_font_read_chunk,
             delete_custom_font,
             start_source_login,
+            run_source_login_action,
+            source_login_info,
             clear_source_cookies,
             refresh_shelf,
             refresh_books,

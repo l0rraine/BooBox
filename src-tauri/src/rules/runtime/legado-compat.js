@@ -1,5 +1,5 @@
 /*!
- * legado-compat 1.0.0 — Legado JS 兼容垫片
+ * legado-compat 1.1.0 — Legado JS 兼容垫片
  * 运行在内核原语 ABI 1.0（globalThis.__bb）之上，规范见 manifest/v1/legado-js.md。
  *
  * 约束：
@@ -18,6 +18,7 @@
  *   __bb.device(name)              -> string      androidId|deviceID|getWebViewUA|getAppVariant|lang|platform|qread
  *   __bb.text(op, input)           -> string      op: s2t|t2s
  *   __bb.ui(name, argsJson)        -> string      name: toast|longToast|open|startBrowser|...（无头验证抛 INTERACTION_REQUIRED）
+ *                                                 startBrowserAwait/reLoginView 返回 JSON {ok,code,url,headers,body}
  *   __bb.log(message)              -> ""
  *   __bb.extract(rule, kind)       -> string      kind: string|list|elements|element
  *   __bb.content.get() / __bb.content.set(text)
@@ -342,6 +343,34 @@
     } catch (e) { return {}; }
   }
 
+  // 登录表单值 / 登录信息：既是普通 JS 对象（result.邮箱、result['字段']、JSON.stringify），
+  // 也兼容 Java Map 风格方法（result.get('字段')、put、containsKey），覆盖各书源的两种写法。
+  function formValues(values) {
+    var obj = {};
+    if (values && typeof values === 'object' && !Array.isArray(values)) {
+      for (var k in values) {
+        if (Object.prototype.hasOwnProperty.call(values, k)) obj[k] = values[k];
+      }
+    }
+    function def(name, fn) {
+      try {
+        Object.defineProperty(obj, name, { value: fn, enumerable: false, configurable: true, writable: true });
+      } catch (e) {}
+    }
+    def('get', function (key) {
+      return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+    });
+    def('getString', function (key) {
+      return Object.prototype.hasOwnProperty.call(obj, key) ? asText(obj[key]) : '';
+    });
+    def('put', function (key, value) { obj[key] = value; return obj; });
+    def('remove', function (key) { var v = obj[key]; delete obj[key]; return v; });
+    def('containsKey', function (key) { return Object.prototype.hasOwnProperty.call(obj, key); });
+    def('keySet', function () { return Object.keys(obj); });
+    def('size', function () { return Object.keys(obj).length; });
+    return obj;
+  }
+
   var source = {
     getKey: function () { return asText(global.sourceUrl); },
     // 兼容两种用法：Legado 原版单字符串变量 source.getVariable()/setVariable(value)，
@@ -360,7 +389,7 @@
       var info = parseJsonObject(raw);
       return Object.prototype.hasOwnProperty.call(info, key) ? asText(info[key]) : '';
     },
-    getLoginInfoMap: function () { return parseJsonObject(storeGet('loginInfo', '')); },
+    getLoginInfoMap: function () { return formValues(parseJsonObject(storeGet('loginInfo', ''))); },
     putLoginInfo: function (info) {
       return storeSet('loginInfo', '', typeof info === 'string' ? info : JSON.stringify(info || {}));
     },
@@ -451,6 +480,26 @@
   function uiCall(kind, args) {
     var fn = prim('ui');
     return String(fn(kind, JSON.stringify(args || [])));
+  }
+  // Legado 的 startBrowserAwait / reLoginView 返回 StrResponse 风格对象（body()/code()/url()）
+  function uiResponse(raw) {
+    var parsed = null;
+    try { parsed = JSON.parse(String(raw)); } catch (e) { parsed = null; }
+    if (!parsed || typeof parsed !== 'object') {
+      parsed = { ok: true, code: 200, url: '', headers: {}, body: raw === undefined || raw === null ? '' : String(raw) };
+    }
+    var body = parsed.body === undefined || parsed.body === null ? '' : String(parsed.body);
+    var code = typeof parsed.code === 'number' ? parsed.code : 200;
+    var url = parsed.url === undefined || parsed.url === null ? '' : String(parsed.url);
+    var headers = parsed.headers && typeof parsed.headers === 'object' ? parsed.headers : {};
+    return {
+      body: function () { return body; },
+      code: function () { return code; },
+      url: function () { return url; },
+      headers: function () { return headers; },
+      toString: function () { return body; },
+      valueOf: function () { return body; },
+    };
   }
   function device(name) {
     return String(prim('device')(name));
@@ -1350,12 +1399,12 @@
     webView: function (html, ...rest) { return uiCall('webView', [toStr(html)].concat(rest)); },
     startBrowser: function (url, title) { return uiCall('startBrowser', [toStr(url), toStr(title)]); },
     startBrowserAwait: function (url, title, refetch, ...rest) {
-      return uiCall('startBrowserAwait', [toStr(url), toStr(title), !!refetch].concat(rest));
+      return uiResponse(uiCall('startBrowserAwait', [toStr(url), toStr(title), refetch === undefined ? true : !!refetch].concat(rest)));
     },
     startBrowserDp: function (url, title) { return uiCall('startBrowserDp', [toStr(url), toStr(title)]); },
     showBrowser: function (url, title) { return uiCall('showBrowser', [toStr(url), toStr(title)]); },
     showReadingBrowser: function (url, title) { return uiCall('showReadingBrowser', [toStr(url), toStr(title)]); },
-    reLoginView: function (url) { return uiCall('reLoginView', [toStr(url)]); },
+    reLoginView: function (url) { return uiResponse(uiCall('reLoginView', [toStr(url)])); },
     refreshExplore: function () { return uiCall('refreshExplore', []); },
     searchBook: function (key) { return uiCall('searchBook', [toStr(key)]); },
     getVerificationCode: function () { return uiCall('getVerificationCode', []); },
@@ -1428,9 +1477,10 @@
 
   // 供补丁/调试读取
   defineGlobal('__legadoCompat', {
-    version: '1.0.0', abi: '1.0',
+    version: '1.1.0', abi: '1.0',
     packages: PACKAGES,
     unsupported: unsupported,
     interaction: interaction,
+    formValues: formValues,
   });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

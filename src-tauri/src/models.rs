@@ -226,6 +226,45 @@ pub struct SavedCookie {
     pub saved_at: i64,
 }
 
+/// Legado loginUi 表单条目：输入项与按钮（button 的 action 为点击时执行的 JS 表达式）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginUiItem {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<serde_json::Value>,
+}
+
+/// 随规则下发的可选登录配置（M3）：登录表单定义 + 登录脚本 + 登录态检测脚本。
+/// 匿名阅读不依赖它；用户在登录面板点击按钮时由内核在沙箱内执行对应 JS。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SourceLogin {
+    /// loginUi 表单定义（text / password 输入项与带 action 的 button）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ui: Vec<LoginUiItem>,
+    /// Legado loginUrl 登录脚本（定义 login()/register()/logout() 等）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub script: String,
+    /// Legado loginCheckJs 登录态检测脚本
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub check_script: String,
+    /// 可提取的网页登录地址（literal loginUrl 或登录脚本中 startBrowserAwait 的字面量）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+}
+
+impl SourceLogin {
+    pub fn is_empty(&self) -> bool {
+        self.ui.is_empty() && self.script.trim().is_empty() && self.check_script.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookSource {
@@ -259,6 +298,9 @@ pub struct BookSource {
     /// 需要登录的书源：点击「登录」时打开的网页登录地址（Legado loginUrl 为 http(s) 地址时自动带入，也可手动填写）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_url: Option<String>,
+    /// 可选登录配置：loginUi 表单 + 登录脚本（随规则下发，客户端按需执行）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<SourceLogin>,
     /// 已采集的登录 / Cloudflare 放行 Cookie
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cookies: Vec<SavedCookie>,

@@ -827,7 +827,49 @@ fn parse_headers(value: &Value) -> std::collections::BTreeMap<String, String> {
     out
 }
 
+/// 解析 Legado `loginUi` 表单定义（JSON 字符串或数组），只保留客户端渲染/执行所需字段。
+fn parse_login_ui(raw: Option<&Value>) -> Vec<LoginUiItem> {
+    let arr: Vec<Value> = match raw {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    arr.into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text")
+                .to_string();
+            let action = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let style = obj.get("style").filter(|v| v.is_object()).cloned();
+            Some(LoginUiItem { name, kind, action, style })
+        })
+        .collect()
+}
+
 /// Extract only the literal URL opened by `java.startBrowserAwait(...)`.
+
 /// The rest of a book-source login script is never executed: the native login
 /// window performs the login and collects the site's cookies.
 fn extract_browser_login_url(script: &str) -> Option<String> {
@@ -1297,17 +1339,24 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
             });
         }
     }
-    // 登录：
-    // - loginUrl 为 http(s) 地址：可直接在应用内嵌登录窗口打开，用户登录后自动采集 Cookie
-    // - loginUrl 为 JS：只提取 startBrowserAwait 的字面量地址，不执行脚本
+    // 可选登录（M3）：
+    // - loginUi：表单条目随规则保留，客户端登录面板渲染，按钮 action 由内核沙箱执行
+    // - loginUrl：http(s)/相对地址 → 网页登录地址；JS 登录脚本 → 随规则保留，并提取 startBrowserAwait 字面量地址
+    // - loginCheckJs：随规则保留
     let login_raw = req_str(value, "loginUrl");
     let mut login_url: Option<String> = None;
+    let mut login_script = String::new();
+    let mut login_web_url: Option<String> = None;
     if !login_raw.is_empty() && login_raw != "/" {
         let trimmed = login_raw.trim();
-        let is_js = trimmed.starts_with('<') || trimmed.starts_with("@js:") || trimmed.contains("function") || trimmed.contains("java.");
+        let is_js = trimmed.starts_with('<')
+            || trimmed.starts_with("@js:")
+            || trimmed.contains("function")
+            || trimmed.contains("java.");
         let browser_login = is_js.then(|| extract_browser_login_url(trimmed)).flatten();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             login_url = Some(trimmed.to_string());
+            login_web_url = Some(trimmed.to_string());
             report.summary.push(format!(
                 "检测到网页登录地址：{}，导入后可在书源详情页点击「登录」打开登录窗口，登录完成后自动保存 Cookie",
                 trimmed
@@ -1319,13 +1368,19 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 status: "converted".into(),
                 note: "由应用内登录窗口完成登录并采集 Cookie".into(),
             });
-        } else if !is_js && (trimmed.contains(".php") || trimmed.starts_with('/') || trimmed.contains(".html") || trimmed.contains('?')) {
+        } else if !is_js
+            && (trimmed.contains(".php")
+                || trimmed.starts_with('/')
+                || trimmed.contains(".html")
+                || trimmed.contains('?'))
+        {
             let resolved = url::Url::parse(&base)
                 .ok()
                 .and_then(|b| b.join(trimmed).ok())
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| format!("{}/{}", base, trimmed.trim_start_matches('/')));
             login_url = Some(resolved.clone());
+            login_web_url = Some(resolved.clone());
             report.summary.push(format!(
                 "检测到网页登录地址：{}，导入后可在书源详情页点击「登录」打开登录窗口，登录完成后自动保存 Cookie",
                 resolved
@@ -1337,41 +1392,69 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 status: "converted".into(),
                 note: "相对登录地址已按 bookSourceUrl 解析".into(),
             });
-        } else if let Some(browser_url) = browser_login {
-            login_url = Some(browser_url.clone());
-            report.summary.push(format!(
-                "已从登录脚本中提取网页登录地址：{}；登录时使用栖页的网页登录窗口，不执行书源登录脚本",
-                browser_url
-            ));
-            report.warnings.push(
-                "登录脚本本身不执行；书源自带的 loginUi 表单和按钮不会显示，网页登录成功后仍会保存站点 Cookie".into(),
-            );
-            report.field_mappings.push(FieldMapping {
-                field: "loginUrl".into(),
-                original: trimmed.chars().take(160).collect::<String>(),
-                converted: format!("网页登录地址：{}", browser_url),
-                status: "adapted".into(),
-                note: "只提取 startBrowserAwait 的字面量地址，由应用内登录窗口完成登录并采集 Cookie".into(),
-            });
         } else {
-            report.warnings.push(
-                "书源的 loginUrl 是 JavaScript 登录脚本（通常配合 loginUi 账号密码表单），栖页不执行登录脚本；若站点支持网页登录，可在书源详情页手动填写登录页地址并点「登录」".into(),
-            );
-            report.field_mappings.push(FieldMapping {
-                field: "loginUrl".into(),
-                original: trimmed.chars().take(120).collect::<String>(),
-                converted: "—".into(),
-                status: "unsupported".into(),
-                note: "JS 登录脚本不支持；可改用网页登录地址".into(),
-            });
+            login_script = trimmed.to_string();
+            login_web_url = browser_login.clone();
+            if let Some(browser_url) = browser_login {
+                login_url = Some(browser_url.clone());
+                report.summary.push(format!(
+                    "已从登录脚本中提取网页登录地址：{}；登录脚本随规则保留，可在客户端登录面板按需执行",
+                    browser_url
+                ));
+                report.field_mappings.push(FieldMapping {
+                    field: "loginUrl".into(),
+                    original: trimmed.chars().take(160).collect::<String>(),
+                    converted: format!("网页登录地址：{}；登录脚本随规则下发", browser_url),
+                    status: "adapted".into(),
+                    note: "提取 startBrowserAwait 字面量地址；登录脚本在客户端沙箱内按需执行".into(),
+                });
+            } else {
+                report.summary.push(
+                    "检测到 JavaScript 登录脚本：随规则保留，由客户端登录面板按需执行".into(),
+                );
+                report.field_mappings.push(FieldMapping {
+                    field: "loginUrl".into(),
+                    original: trimmed.chars().take(120).collect::<String>(),
+                    converted: "登录脚本（客户端按需执行）".into(),
+                    status: "converted".into(),
+                    note: "匿名路径不执行登录脚本".into(),
+                });
+            }
         }
     }
-    if !req_str(value, "loginUi").is_empty() {
-        report.warnings.push("书源包含 loginUi（Legado 自定义登录表单），BooBox 不渲染该表单".into());
+    let login_ui = parse_login_ui(value.get("loginUi"));
+    let login_check = req_str(value, "loginCheckJs").trim().to_string();
+    if !login_ui.is_empty() {
+        report.summary.push(format!(
+            "检测到 loginUi 登录表单（{} 项）：随规则保留，客户端可按需打开登录面板，匿名路径不受影响",
+            login_ui.len()
+        ));
+        report.field_mappings.push(FieldMapping {
+            field: "loginUi".into(),
+            original: "已隐藏".into(),
+            converted: format!("登录表单（{} 项）", login_ui.len()),
+            status: "converted".into(),
+            note: "客户端登录面板按需渲染并执行按钮动作".into(),
+        });
     }
-    if !req_str(value, "loginCheckJs").is_empty() {
-        report.warnings.push("书源包含 loginCheckJs（登录态检测脚本），BooBox 不执行".into());
+    if !login_check.is_empty() {
+        report.field_mappings.push(FieldMapping {
+            field: "loginCheckJs".into(),
+            original: "已隐藏".into(),
+            converted: "登录态检测脚本".into(),
+            status: "converted".into(),
+            note: "随规则下发，客户端按需执行".into(),
+        });
     }
+    let login = {
+        let config = SourceLogin {
+            ui: login_ui,
+            script: login_script,
+            check_script: login_check,
+            web_url: login_web_url,
+        };
+        (!config.is_empty()).then_some(config)
+    };
 
     for key in ["responseTime", "respondTime", "concurrentRate", "enabledExplore"] {
         if let Some(Value::String(s)) = value.get(key) {
@@ -1470,6 +1553,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         content,
         front_guard,
         login_url,
+        login,
         cookies: Vec::new(),
         // 站点是否带验证由用户在书源卡片上标记，导入时不猜测
         needs_guard: false, guard_mode: None,
@@ -1833,6 +1917,45 @@ mod tests {
             .field_mappings
             .iter()
             .any(|m| m.field == "loginUrl" && m.status == "adapted"));
+    }
+
+    #[test]
+    fn retains_login_ui_and_login_script_for_client_login() {
+        let raw = serde_json::json!({
+            "bookSourceName": "login-ui",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "loginUi": "[{\"name\":\"邮箱\",\"type\":\"text\"},{\"name\":\"登录\",\"type\":\"button\",\"action\":\"login(true)\"}]",
+            "loginUrl": "function login(flag){ java.startBrowserAwait('https://example.org/login', '登录'); }",
+            "loginCheckJs": "result.length > 0"
+        });
+        let (source, report) = convert_legado(&raw).unwrap();
+        let login = source.login.as_ref().expect("login config");
+        assert_eq!(login.ui.len(), 2);
+        assert_eq!(login.ui[0].name, "邮箱");
+        assert_eq!(login.ui[1].kind, "button");
+        assert_eq!(login.ui[1].action.as_deref(), Some("login(true)"));
+        assert!(login.script.contains("function login"));
+        assert_eq!(login.check_script, "result.length > 0");
+        assert_eq!(login.web_url.as_deref(), Some("https://example.org/login"));
+        assert_eq!(source.login_url.as_deref(), Some("https://example.org/login"));
+        assert!(report
+            .field_mappings
+            .iter()
+            .any(|m| m.field == "loginUi" && m.status == "converted"));
+
+        // 仅 loginUi 无 loginUrl：仍保留表单配置，匿名路径照常
+        let (ui_only, _) = convert_legado(&serde_json::json!({
+            "bookSourceName": "ui-only",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "loginUi": [{"name": "账号", "type": "text"}]
+        }))
+        .unwrap();
+        let login = ui_only.login.as_ref().expect("login ui");
+        assert_eq!(login.ui.len(), 1);
+        assert!(login.script.is_empty());
+        assert!(ui_only.login_url.is_none());
     }
 
     #[test]

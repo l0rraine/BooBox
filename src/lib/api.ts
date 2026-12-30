@@ -16,6 +16,7 @@ import type {
   SearchProgress,
   ShelfRefreshEvent,
   ShelfRefreshResult,
+  LoginActionResult,
   SourceRecord,
   RuntimeShimStatus,
   TestProgress,
@@ -167,6 +168,12 @@ export const api = {
   /** 打开登录窗口/登录页，用户登录后采集 Cookie 并保存到书源 */
   startSourceLogin: (sourceId: string, loginUrl?: string) =>
     call<SourceRecord>("start_source_login", { sourceId, loginUrl: loginUrl ?? null }),
+  /** 执行登录面板按钮的 action（如 login(true)），表单值作为 result 传入 */
+  runSourceLoginAction: (sourceId: string, action: string, values: Record<string, string>) =>
+    call<LoginActionResult>("run_source_login_action", { sourceId, action, values }),
+  /** 读取已保存的登录信息（用于登录面板预填） */
+  sourceLoginInfo: (sourceId: string) =>
+    call<Record<string, unknown>>("source_login_info", { sourceId }),
   /** 清除书源的 Cookie（kind 为空清除全部；"login" 只清登录态） */
   clearSourceCookies: (sourceId: string, kind?: string) =>
     call<SourceRecord>("clear_source_cookies", { sourceId, kind: kind ?? null }),

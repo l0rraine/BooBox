@@ -77,6 +77,27 @@ export interface FrontGuardConfig {
   tocApiLimit?: number;
 }
 
+export interface LoginUiItem {
+  name: string;
+  type: string;
+  action?: string;
+  style?: Record<string, unknown>;
+}
+
+/** 随规则下发的可选登录配置：表单定义 + 登录脚本 + 登录态检测脚本 */
+export interface SourceLogin {
+  ui?: LoginUiItem[];
+  script?: string;
+  checkScript?: string;
+  webUrl?: string;
+}
+
+export interface LoginActionResult {
+  value: string;
+  messages: string[];
+  logs: string[];
+}
+
 export interface BookSource {
   scripts?: { library: string; fields: Record<string, { code: string; useRaw: boolean }> };
   format: string;
@@ -94,6 +115,8 @@ export interface BookSource {
   frontGuard?: FrontGuardConfig;
   /** 网页登录地址（Legado loginUrl 为 http(s) 地址时自动带入，也可手动填写） */
   loginUrl?: string;
+  /** 可选登录配置：loginUi 表单与登录脚本（按需在客户端沙箱执行） */
+  login?: SourceLogin;
   /** 已采集并持久化的登录 / Cloudflare 放行 Cookie */
   cookies?: SavedCookie[];
   /** 该书源可能带站点人机验证：内容为空时跑验证检测，命中则弹出验证窗口 */

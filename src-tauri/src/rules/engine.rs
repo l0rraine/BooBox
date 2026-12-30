@@ -253,6 +253,7 @@ pub fn login_cookies_authenticated(source: &BookSource, cookies: &[SavedCookie])
 fn source_login_required_error(source: &BookSource, detail: &str) -> String {
     if source.login_url.as_deref().is_some_and(|url| !url.trim().is_empty())
         || default_login_url(source).is_some()
+        || source.login.as_ref().is_some_and(|l| !l.is_empty())
     {
         login_required_error(detail)
     } else {
@@ -767,7 +768,24 @@ async fn request_headers(
     source: &BookSource,
     url: &str,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut headers = source.header.clone();
+    // 持久化的登录请求头（source.putLoginHeader）：Legado 每次请求都会自动附带，规则静态 header 可覆盖
+    let mut headers = BTreeMap::new();
+    let stored = ctx.scheduler.store_get(&source.id, "loginHeader", "");
+    if !stored.trim().is_empty() {
+        if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&stored) {
+            for (k, v) in obj {
+                let text = match v {
+                    serde_json::Value::String(text) => text,
+                    serde_json::Value::Null => continue,
+                    other => other.to_string(),
+                };
+                if !text.trim().is_empty() {
+                    headers.insert(k, text);
+                }
+            }
+        }
+    }
+    headers.extend(source.header.clone());
     let has_script = source
         .scripts
         .as_ref()
@@ -2085,6 +2103,19 @@ pub async fn fetch_content_with_priority(
             visited.push(next.clone());
             current_url = next_page.final_url;
             next_raw = parts.next_raw;
+        }
+    }
+
+    // 正文是站点返回的限额/未登录短提示时，不再当作章节内容展示；有登录配置的书源引导用户登录
+    if let Some(hint) = content_blocked_hint(&paragraphs) {
+        if source.login.as_ref().is_some_and(|l| !l.is_empty())
+            || source.login_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            || default_login_url(source).is_some()
+        {
+            return Err(source_login_required_error(
+                source,
+                &format!("本章正文被站点限制（{hint}），登录后可继续阅读。"),
+            ));
         }
     }
 

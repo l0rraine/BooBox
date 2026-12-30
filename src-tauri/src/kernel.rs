@@ -6,6 +6,7 @@
 //! 请求：
 //! - `{"op":"verify","rule":{...boobox/v1...},"keyword":"...","compat":"1.0.0","interactive":false}`
 //! - `{"op":"runtime-check","rule":{...},"compat":"1.0.0"}`
+//! - `{"op":"login-action","rule":{...},"action":"login(true)","values":{...},"scriptGet":false}`
 //! - `{"op":"version"}`
 //!
 //! 响应：
@@ -47,6 +48,12 @@ struct KernelRequest {
     /// 是否给该源开启脚本补充请求（对应客户端「书源详情开启脚本联网」）
     #[serde(default)]
     script_get: bool,
+    /// login-action：loginUi 按钮的 action 表达式
+    #[serde(default)]
+    action: Option<String>,
+    /// login-action：登录表单当前值（作为脚本里的 result）
+    #[serde(default)]
+    values: Option<serde_json::Value>,
 }
 
 fn error_json(code: &str, message: &str) -> String {
@@ -80,6 +87,7 @@ pub async fn handle_request(input: &str) -> String {
     match req.op.as_str() {
         "" | "verify" => verify(req).await,
         "runtime-check" => runtime_check(&req),
+        "login-action" => login_action(req).await,
         "version" => serde_json::json!({
             "ok": true,
             "kernel": KERNEL_VERSION,
@@ -121,6 +129,64 @@ fn runtime_check(req: &KernelRequest) -> String {
         Err(e) => {
             let msg = e.to_string();
             error_json(runtime_error_code(&msg), &msg)
+        }
+    }
+}
+
+/// 无头执行登录脚本动作（无 UI：toast/log 忽略，网页交互返回 INTERACTION_REQUIRED）。
+async fn login_action(req: KernelRequest) -> String {
+    if req.rule.is_none() {
+        return error_json("BAD_REQUEST", "缺少 rule");
+    }
+    let source = match parse_rule(&req) {
+        Ok(s) => s,
+        Err(e) => return error_json("BAD_RULE", &e),
+    };
+    let compat = req.compat.clone().unwrap_or_else(shim::active_version);
+    if let Some(spec) = source.runtime.as_ref() {
+        if let Err(e) = check_runtime(spec, &compat) {
+            let msg = e.to_string();
+            return error_json(runtime_error_code(&msg), &msg);
+        }
+    }
+    let action = req.action.unwrap_or_default();
+    let values = req.values.unwrap_or_else(|| serde_json::json!({}));
+    let mut settings = AppSettings::default();
+    if req.script_get {
+        settings.script_get_sources.push(source.id.clone());
+    }
+    let scheduler = HostScheduler::new(None);
+    scheduler.apply_settings(&settings);
+    match crate::rules::script::run_login_action(&scheduler, &source, &action, values, None).await {
+        Ok(out) => serde_json::json!({
+            "ok": true,
+            "kernel": KERNEL_VERSION,
+            "compat": compat,
+            "result": {"ok": true, "value": out.value, "logs": out.logs},
+        })
+        .to_string(),
+        Err(err) => {
+            let code = if err.contains("INTERACTION_REQUIRED") {
+                "INTERACTION_REQUIRED"
+            } else if err.contains("SCRIPT_AJAX_DISABLED") {
+                "SCRIPT_AJAX_DISABLED"
+            } else if err.contains("LEGADO_API_UNSUPPORTED") {
+                "LEGADO_API_UNSUPPORTED"
+            } else if err.contains("KERNEL_TOO_OLD") {
+                "KERNEL_TOO_OLD"
+            } else if err.contains("COMPAT_MISSING") {
+                "COMPAT_MISSING"
+            } else {
+                "LOGIN_ACTION_FAILED"
+            };
+            serde_json::json!({
+                "ok": false,
+                "code": code,
+                "error": err,
+                "kernel": KERNEL_VERSION,
+                "compat": compat,
+            })
+            .to_string()
         }
     }
 }
