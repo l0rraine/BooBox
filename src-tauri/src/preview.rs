@@ -224,12 +224,10 @@ pub async fn preview_source(
     *store.pending.lock().map_err(|_| "预览忙")? = Some((token.clone(), None));
     let mut book = state.db.get_book(&book_id)?.ok_or("书籍不存在")?;
     let old = state.db.get_chapters(&book_id)?;
-    let source_revision = state
-        .db
-        .get_source(&source_id)?
-        .ok_or("目标书源不存在")?
-        .updated_at;
-    let book_url = crate::rules::legado::reader_book_url(&book_url)?;
+    let source = state.db.get_source(&source_id)?.ok_or("目标书源不存在")?;
+    let source_revision = source.updated_at;
+    let consent = crate::rules::consent::Consent::foreground(&app, &source.name);
+    let book_url = crate::rules::legado::reader_book_url(book_url, &consent).await?;
     let saved = state.db.source_position(&book_id, &source_id, &book_url)?;
     book.source_id = source_id.clone();
     book.url = book_url;
@@ -335,7 +333,8 @@ pub async fn preview_catalog(
         .get_source(&source_id)?
         .ok_or("书源不存在")?;
     let source_revision = source.updated_at;
-    let book_url = crate::rules::legado::reader_book_url(&book_url)?;
+    let consent = crate::rules::consent::Consent::foreground(&app, &source.name);
+    let book_url = crate::rules::legado::reader_book_url(book_url, &consent).await?;
     let mut book = Book {
         id: String::new(),
         source_id: source_id.clone(),
@@ -449,8 +448,8 @@ pub fn select_preview_start(
     Ok(())
 }
 
-pub fn add_to_shelf(db: &Db, store: &Store, mut input: AddBookInput) -> Result<Book, String> {
-    input.book_url = crate::rules::legado::reader_book_url(&input.book_url)?;
+pub async fn add_to_shelf(db: &Db, store: &Store, mut input: AddBookInput, consent: &crate::rules::consent::Consent) -> Result<Book, String> {
+    input.book_url = crate::rules::legado::reader_book_url(input.book_url, consent).await?;
     let book = db.add_book(&input)?;
     shelf_chapters(db, store, &book.id, true)?;
     db.get_book(&book.id)?.ok_or_else(|| "书籍不存在".into())
@@ -524,6 +523,7 @@ pub fn preview_local_catalog(
 
 #[tauri::command]
 pub async fn preview_content(
+    app: AppHandle,
     state: State<'_, AppState>,
     store: State<'_, Store>,
     token: String,
@@ -543,7 +543,7 @@ pub async fn preview_content(
         client: &state.client,
         guard: &state.guard,
         settings: &settings,
-        scheduler: &state.scheduler,
+        scheduler: &state.scheduler.foreground(&app, &source.name),
     };
     let result = match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
         Ok(fetched) => fetched,

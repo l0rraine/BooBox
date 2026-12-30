@@ -1092,16 +1092,17 @@ async fn test_source(
         + render_budget(record.rule.book_info.render.as_ref())
         + render_budget(record.rule.toc.render.as_ref())
         + render_budget(record.rule.content.render.as_ref());
-    let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(false);
+    let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(None);
     let started = tokio::time::Instant::now();
     let interactive = !background.unwrap_or(false);
+    let scheduler = if interactive { state.scheduler.foreground(&app, &record.name) } else { state.scheduler.clone() };
     let task = engine::TEST_WAIT.scope(wait_tx, engine::TEST_PROGRESS.scope(progress.clone(), async {
             let mut result = {
                 let ctx = EngineContext {
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
-                    scheduler: &state.scheduler,
+                    scheduler: &scheduler,
                 };
                 let ui = interactive.then(|| {
                     reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
@@ -1136,7 +1137,7 @@ async fn test_source(
                             client: &state.client,
                             guard: &state.guard,
                             settings: &settings,
-                            scheduler: &state.scheduler,
+                            scheduler: &scheduler,
                         };
                         let ui = interactive.then(|| {
                             reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
@@ -1164,11 +1165,11 @@ async fn test_source(
     // Charge only time spent in a verification window to the separate, bounded wait budget.
     let mut remaining = std::time::Duration::from_millis(limit);
     let mut verification = std::time::Duration::from_secs(180);
-    let mut waiting = false;
+    let mut waiting = None;
     let mut stopped = false;
     let mut result = loop {
         let since = tokio::time::Instant::now();
-        let budget = if waiting { &mut verification } else { &mut remaining };
+        let budget = if waiting.is_some() { &mut verification } else { &mut remaining };
         tokio::select! {
             biased;
             result = &mut task => break result,
@@ -1176,7 +1177,8 @@ async fn test_source(
                 *budget = budget.saturating_sub(since.elapsed());
                 waiting = *wait_rx.borrow_and_update();
                 let _ = progress.send(TestProgress::Stage {
-                    stage: if waiting { "等待人机验证" } else { "验证窗口已关闭，继续检测" }.to_owned(),
+                    stage: waiting.map(|reason| format!("等待{reason}"))
+                        .unwrap_or_else(|| "验证窗口已关闭，继续检测".to_owned()),
                 });
             }
             _ = wait_for_cancel(&SOURCE_TEST_CANCEL) => {
@@ -1189,7 +1191,8 @@ async fn test_source(
             }
             _ = tokio::time::sleep(*budget) => break SourceTestResult {
                 ok: false, keyword: keyword.clone(), total_ms: 0, steps: vec![],
-                summary: if waiting { "人机验证等待超时".into() } else { format!("校验超时（{} 秒）", limit as f64 / 1000.0) },
+                summary: waiting.map(|reason| format!("{reason}等待超时"))
+                    .unwrap_or_else(|| format!("校验超时（{} 秒）", limit as f64 / 1000.0)),
                 sample_cover: None, sample_author: None, sample_intro: None, chapter_sample: None,
             },
         }
@@ -1258,7 +1261,7 @@ async fn search_books(
         let completed = &completed;
         let client = client.clone();
         let guard = guard.clone();
-        let scheduler = scheduler.clone();
+        let scheduler = scheduler.foreground(&app, &source.name);
         let fanqie = fanqie.clone();
         let settings = &settings;
         let keyword = &keyword;
@@ -1352,7 +1355,7 @@ async fn search_books(
                         client: &state.client,
                         guard: &state.guard,
                         settings: &settings,
-                        scheduler: &state.scheduler,
+                        scheduler: &state.scheduler.foreground(&app, &updated.name),
                     };
                     let ui = if interactive {
                         Some(reading_ui_handler(
@@ -1400,8 +1403,10 @@ async fn search_books(
 }
 
 #[tauri::command]
-fn add_book(state: State<'_, AppState>, store: State<'_, preview::Store>, input: AddBookInput) -> Result<Book, String> {
-    preview::add_to_shelf(&state.db, &store, input)
+async fn add_book(app: AppHandle, state: State<'_, AppState>, store: State<'_, preview::Store>, input: AddBookInput) -> Result<Book, String> {
+    let source = state.db.get_source(&input.source_id)?.ok_or("书源不存在")?;
+    let consent = rules::consent::Consent::foreground(&app, &source.name);
+    preview::add_to_shelf(&state.db, &store, input, &consent).await
 }
 
 #[tauri::command]
@@ -1423,6 +1428,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
+    let scheduler = state.scheduler.foreground(app, &source.name);
     // 详情页：遇到 Cloudflare 挑战时自动验证并重试一次
     let mut detail_retry = false;
     let detail = loop {
@@ -1430,7 +1436,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
-            scheduler: &state.scheduler,
+            scheduler: &scheduler,
         };
         let ui = Some(reading_ui_handler(
             app.clone(),
@@ -1475,7 +1481,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
-            scheduler: &state.scheduler,
+            scheduler: &scheduler,
         };
         let ui = Some(reading_ui_handler(
             app.clone(),
@@ -1589,6 +1595,7 @@ async fn get_chapter_content(
     let mut source = cached_source
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let settings = state.settings();
+    let scheduler = state.scheduler.foreground(&app, &source.name);
     // 正文页：遇到 Cloudflare 挑战时自动验证并重试一次
     let mut content_retry = false;
     let fetched = loop {
@@ -1596,7 +1603,7 @@ async fn get_chapter_content(
             client: &state.client,
             guard: &state.guard,
             settings: &settings,
-            scheduler: &state.scheduler,
+            scheduler: &scheduler,
         };
         let ui = Some(reading_ui_handler(
             app.clone(),
@@ -4772,13 +4779,34 @@ fn resolve_login_web_url(source_url: &str, raw: &str) -> Result<String, String> 
     Ok(parsed.to_string())
 }
 
+async fn script_browser_url(
+    app: &AppHandle,
+    db: &Db,
+    id: &str,
+    site: &str,
+    raw: &str,
+) -> Result<String, String> {
+    let url = resolve_login_web_url(site, raw)?;
+    let source = db.get_source(id)?.ok_or("书源不存在")?;
+    let consent = rules::consent::Consent::foreground(app, &source.name);
+    consent
+        .network(
+            site,
+            &url,
+            "浏览器",
+            "脚本申请打开网页，可能读取页面内容或登录状态。",
+            false,
+        )
+        .await?;
+    Ok(url)
+}
+
 /// 打开网页窗口（登录 / 验证），采集 Cookie 写回书源；`refetch` 为真时用新 Cookie 重新抓取页面对应
 /// Legado `java.startBrowserAwait(url, title, refetch)` 的语义，返回 `{ok, code, url, headers, body}` JSON。
 async fn browser_await_page(
     app: &tauri::AppHandle,
     guard_rt: &Arc<siteguard::GuardRuntime>,
     db: &Db,
-    client: &reqwest::Client,
     source_id: &str,
     url: &str,
     refetch: bool,
@@ -4795,9 +4823,7 @@ async fn browser_await_page(
         Err(e) if kind == GuardKind::Login && e.contains("没有采集到任何 Cookie") => None,
         Err(e) => return Err(e),
     };
-    if kind != GuardKind::Login
-        && outcome.as_ref().map_or(true, |o| o.cookies.is_empty())
-    {
+    if kind != GuardKind::Login && outcome.as_ref().map_or(true, |o| o.cookies.is_empty()) {
         return Err("验证窗口已关闭，未采集到验证 Cookie，请完成验证后重试".into());
     }
     if let Some(outcome) = &outcome {
@@ -4823,38 +4849,71 @@ async fn browser_await_page(
         .get_source(source_id)?
         .ok_or_else(|| "书源不存在".to_string())?;
     let rule = &rec.rule;
-    let parsed = url::Url::parse(url).map_err(|_| "无效的网页地址".to_string())?;
-    let jar = Jar::default();
-    let cookie = siteguard::cookie_header_for(&jar, rule, &parsed);
-    let mut req = client
-        .get(parsed.clone())
-        .timeout(std::time::Duration::from_millis(
-            rule.timeout_ms.unwrap_or(20000).clamp(3000, 60000),
-        ))
-        .header("User-Agent", engine::effective_ua(rule))
-        .header(
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        )
-        .header("Accept-Language", "zh-CN,zh;q=0.9");
-    if !cookie.is_empty() {
-        req = req.header("Cookie", cookie);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("网页窗口已关闭，但重新获取页面失败：{e}"))?;
+    let client =
+        engine::make_http_client_with_policy(jar.clone(), reqwest::redirect::Policy::none())?;
+    let consent = rules::consent::Consent::foreground(app, &rec.name);
+    let mut target = url::Url::parse(url).map_err(|_| "无效的网页地址".to_string())?;
+    let mut redirects = 0;
+    let resp = loop {
+        consent
+            .network(
+                &rule.url,
+                target.as_str(),
+                "GET",
+                "网页关闭后，脚本申请重新读取页面内容。",
+                false,
+            )
+            .await?;
+        let cookie = siteguard::cookie_header_for(jar, rule, &target);
+        let mut req = client
+            .get(target.clone())
+            .timeout(std::time::Duration::from_millis(
+                rule.timeout_ms.unwrap_or(20000).clamp(3000, 60000),
+            ))
+            .header("User-Agent", engine::effective_ua(rule))
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "zh-CN,zh;q=0.9");
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| format!("网页窗口已关闭，但重新获取页面失败：{}", e.without_url()))?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        if redirects >= 10 {
+            return Err("网页跳转次数过多".into());
+        }
+        target = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| target.join(s).ok())
+            .ok_or("无效的网页跳转地址")?;
+        redirects += 1;
+    };
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
     let headers = resp.headers().clone();
-    let bytes = resp.bytes().await.map_err(|e| format!("读取页面失败：{e}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取页面失败：{e}"))?;
     let text = engine::decode_body(&headers, &bytes);
     let header_map: serde_json::Map<String, serde_json::Value> = headers
         .iter()
         .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_string(), serde_json::Value::String(s.to_string())))
+            v.to_str().ok().map(|s| {
+                (
+                    k.as_str().to_string(),
+                    serde_json::Value::String(s.to_string()),
+                )
+            })
         })
         .collect();
     Ok(serde_json::json!({
@@ -4880,7 +4939,6 @@ fn login_ui_handler(
     let handle = tokio::runtime::Handle::current();
     let guard_rt = state.siteguard.clone();
     let db = state.db.clone();
-    let client = state.client.clone();
     let jar = state.guard.jar.clone();
     Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
         let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
@@ -4891,6 +4949,7 @@ fn login_ui_handler(
                 .trim()
                 .to_string()
         };
+        let browser_url = || handle.block_on(script_browser_url(&app, &db, &source_id, &source_url, &first()));
         match name {
             "toast" | "longToast" => {
                 let text = first();
@@ -4908,13 +4967,12 @@ fn login_ui_handler(
                 Ok(String::new())
             }
             "startBrowserAwait" | "reLoginView" => {
-                let url = resolve_login_web_url(&source_url, &first())?;
+                let url = browser_url()?;
                 let refetch = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let app = app.clone();
                 let guard_rt = guard_rt.clone();
                 let db = db.clone();
-                let client = client.clone();
                 let jar = jar.clone();
                 let sid = source_id.clone();
                 handle.spawn(async move {
@@ -4922,7 +4980,6 @@ fn login_ui_handler(
                         &app,
                         &guard_rt,
                         &db,
-                        &client,
                         &sid,
                         &url,
                         refetch,
@@ -4936,13 +4993,10 @@ fn login_ui_handler(
                     .map_err(|_| "等待网页窗口超时".to_string())?
             }
             "startBrowser" | "startBrowserDp" | "showBrowser" | "showReadingBrowser" => {
-                let Ok(url) = resolve_login_web_url(&source_url, &first()) else {
-                    return Ok(String::new());
-                };
+                let url = browser_url()?;
                 let app = app.clone();
                 let guard_rt = guard_rt.clone();
                 let db = db.clone();
-                let client = client.clone();
                 let jar = jar.clone();
                 let sid = source_id.clone();
                 handle.spawn(async move {
@@ -4950,7 +5004,6 @@ fn login_ui_handler(
                         &app,
                         &guard_rt,
                         &db,
-                        &client,
                         &sid,
                         &url,
                         false,
@@ -4962,10 +5015,7 @@ fn login_ui_handler(
                 Ok(String::new())
             }
             "open" => {
-                let url = first();
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    let _ = open_external_url(url);
-                }
+                let _ = open_external_url(browser_url()?);
                 Ok(String::new())
             }
             "refreshExplore" | "searchBook" | "getVerificationCode" => Ok(String::new()),
@@ -4990,7 +5040,6 @@ fn reading_ui_handler(
     let handle = tokio::runtime::Handle::current();
     let guard_rt = state.siteguard.clone();
     let db = state.db.clone();
-    let client = state.client.clone();
     let jar = state.guard.jar.clone();
     Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
         let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
@@ -5001,6 +5050,7 @@ fn reading_ui_handler(
                 .trim()
                 .to_string()
         };
+        let browser_url = || handle.block_on(script_browser_url(&app, &db, &source_id, &source_url, &first()));
         match name {
             "toast" | "longToast" => {
                 let text = first();
@@ -5013,7 +5063,7 @@ fn reading_ui_handler(
                 Ok(String::new())
             }
             "startBrowserAwait" | "reLoginView" => {
-                let url = resolve_login_web_url(&source_url, &first())?;
+                let url = browser_url()?;
                 let title = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
                 let refetch = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
                 let lower = title.to_ascii_lowercase();
@@ -5026,12 +5076,11 @@ fn reading_ui_handler(
                 let app2 = app.clone();
                 let guard_rt2 = guard_rt.clone();
                 let db2 = db.clone();
-                let client2 = client.clone();
                 let jar2 = jar.clone();
                 let sid2 = source_id.clone();
                 handle.spawn(async move {
                     let result = browser_await_page(
-                        &app2, &guard_rt2, &db2, &client2, &sid2, &url, refetch, kind, &jar2,
+                        &app2, &guard_rt2, &db2, &sid2, &url, refetch, kind, &jar2,
                     )
                     .await;
                     let _ = tx.send(result);
@@ -5040,9 +5089,7 @@ fn reading_ui_handler(
                     .map_err(|_| "等待验证窗口超时".to_string())?
             }
             "startBrowser" | "startBrowserDp" | "showBrowser" | "showReadingBrowser" | "open" => {
-                if let Ok(url) = resolve_login_web_url(&source_url, &first()) {
-                    let _ = open_external_url(url);
-                }
+                let _ = open_external_url(browser_url()?);
                 Ok(String::new())
             }
             "refreshExplore" | "searchBook" | "getVerificationCode" => Ok(String::new()),
@@ -5070,6 +5117,7 @@ async fn run_source_login_action(
     };
     let _ = login;
     let messages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let scheduler = state.scheduler.foreground(&app, &rec.name);
     let ui = login_ui_handler(
         app,
         &state,
@@ -5079,7 +5127,7 @@ async fn run_source_login_action(
     );
     let values = values.unwrap_or_else(|| serde_json::json!({}));
     let outcome = crate::rules::script::run_login_action(
-        &state.scheduler,
+        &scheduler,
         &rec.rule,
         &action,
         values,

@@ -158,15 +158,15 @@ pub fn clean_request_url(raw: &str) -> String {
 }
 
 /// 阅读器内部书址。外部链接、旧版 ZIP 导入仍只接受 HTTP(S)。
-pub fn reader_book_url(raw: &str) -> Result<String, String> {
-    if super::local_data::is_local_data(raw) {
+pub async fn reader_book_url(raw: String, consent: &super::consent::Consent) -> Result<String, String> {
+    if super::local_data::is_local_data(&raw) {
         let header = raw.trim().split(',').next().unwrap_or_default();
         if header.eq_ignore_ascii_case("data:catalogUrl;base64") || header.eq_ignore_ascii_case("data:contentUrl;base64") {
             return Err("目录或正文章节地址不能用作书籍地址".into());
         }
-        return super::local_data::storage_url(raw.to_owned());
+        return super::local_data::storage_url(raw, consent, "此书").await;
     }
-    let url = clean_request_url(raw);
+    let url = clean_request_url(&raw);
     if !is_http_book_url(&url) {
         return Err("该书源地址不受支持".into());
     }

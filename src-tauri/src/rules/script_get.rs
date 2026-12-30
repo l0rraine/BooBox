@@ -188,7 +188,11 @@ pub(super) async fn request(
     if !scheduler.allows_script_get(id) {
         return Err("脚本补充请求未开启".into());
     }
-    let base = if super::local_data::is_local_data(base) { source } else { base };
+    let base = if super::local_data::is_local_data(base) {
+        source
+    } else {
+        base
+    };
     let url = resolve_target(base, &req.url)?;
     let method = if req.method.trim().is_empty() {
         "GET".to_string()
@@ -198,9 +202,7 @@ pub(super) async fn request(
     if !matches!(method.as_str(), "GET" | "POST" | "HEAD") {
         return Err(format!("脚本请求方法不支持: {method}"));
     }
-    if !scheduler.script_permitted(id, source, &url, &method) {
-        return Err(format!("脚本请求不允许访问 {method} {}", url.origin().ascii_serialization()));
-    }
+    let permitted = scheduler.script_permitted(id, source, &url, &method);
     if method != "POST" && req.body.is_some() {
         return Err("脚本请求不允许携带正文".into());
     }
@@ -208,43 +210,73 @@ pub(super) async fn request(
         return Err("脚本请求正文超过 256 KiB".into());
     }
     let headers = header_map(&req.headers)?;
-    let host = url.host_str().ok_or("脚本请求地址缺少主机")?.to_string();
-    let host_bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-    let permit = scheduler.acquire(url.as_str(), Priority::Prefetch).await?;
-    if !scheduler.allows_script_get(id) {
-        return Err("脚本补充请求已关闭".into());
-    }
-    let address = resolve_public_ip(&host_bare, port).await.map_err(|e| e.to_string())?;
-    if !scheduler.script_permitted(id, source, &url, &method) {
-        return Err("脚本请求不允许访问该站点".into());
-    }
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8));
-    if host_bare.parse::<std::net::IpAddr>().is_err() {
-        builder = builder.resolve(&host_bare, std::net::SocketAddr::new(address, port));
-    }
-    let client = builder.build().map_err(|_| "无法建立匿名请求")?;
-    let started = Instant::now();
-    let mut request = match method.as_str() {
-        "POST" => client.post(url.clone()),
-        "HEAD" => client.head(url.clone()),
-        _ => client.get(url.clone()),
-    };
-    request = request.headers(headers);
-    if let Some(body) = &req.body {
-        request = request.body(body.clone());
-    }
-    let response = request.send().await.map_err(|e| {
-        if e.is_timeout() { "脚本补充请求超时" } else { "脚本补充请求失败" }
-    })?;
-    let result = read_response(response).await?;
-    permit.finish(RequestOutcome::Success { status: result.status, latency_ms: started.elapsed().as_millis() as u64 });
-    Ok(result)
+    // The master switch must be on. An interactive exception lasts for this one request.
+    scheduler
+        .consent
+        .network(
+            source,
+            url.as_str(),
+            &method,
+            "脚本申请发送补充请求",
+            !permitted,
+        )
+        .await
+        .map_err(|_| "脚本请求不允许访问该站点".to_string())?;
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let host = url.host_str().ok_or("脚本请求地址缺少主机")?.to_string();
+        let host_bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = url
+            .port_or_known_default()
+            .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+        let permit = scheduler.acquire(url.as_str(), Priority::Prefetch).await?;
+        if !scheduler.allows_script_get(id) {
+            return Err("脚本补充请求已关闭".into());
+        }
+        let address = resolve_public_ip(&host_bare, port)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !scheduler.allows_script_get(id)
+            || (permitted && !scheduler.script_permitted(id, source, &url, &method))
+        {
+            return Err("脚本请求不允许访问该站点".into());
+        }
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8));
+        if host_bare.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve(&host_bare, std::net::SocketAddr::new(address, port));
+        }
+        let client = builder.build().map_err(|_| "无法建立匿名请求")?;
+        let started = Instant::now();
+        let mut request = match method.as_str() {
+            "POST" => client.post(url.clone()),
+            "HEAD" => client.head(url.clone()),
+            _ => client.get(url.clone()),
+        };
+        request = request.headers(headers);
+        if let Some(body) = &req.body {
+            request = request.body(body.clone());
+        }
+        let response = request.send().await.map_err(|e| {
+            if e.is_timeout() {
+                "脚本补充请求超时"
+            } else {
+                "脚本补充请求失败"
+            }
+        })?;
+        let result = read_response(response).await?;
+        permit.finish(RequestOutcome::Success {
+            status: result.status,
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "脚本补充请求超时".to_owned())?
 }
 
 async fn read_response(mut response: reqwest::Response) -> Result<ScriptResponse, String> {
@@ -293,6 +325,33 @@ fn exact_grants_do_not_follow_the_page_or_cross_sources() {
     assert!(!scheduler.script_permitted("a",site,&Url::parse("https://api.example.org:9443/").unwrap(),"POST"));
     scheduler.apply_settings(&crate::models::AppSettings::default());
     assert!(!scheduler.script_permitted("a",site,&api,"POST"));
+}
+
+#[tokio::test]
+async fn saved_cross_origin_grant_still_needs_a_live_confirmation() {
+    let scheduler = HostScheduler::new(None);
+    let mut settings = crate::models::AppSettings::default();
+    settings.script_get_sources.push("a".into());
+    settings.script_grants.push(crate::models::ScriptGrant {
+        source_id: "a".into(),
+        origin: "https://api.example.org".into(),
+        method: "POST".into(),
+    });
+    scheduler.apply_settings(&settings);
+    let req = ScriptRequest {
+        url: "/query".into(),
+        method: "POST".into(),
+        ..Default::default()
+    };
+    let result = request(
+        &scheduler,
+        "a",
+        "https://example.org",
+        "https://api.example.org/book",
+        &req,
+    )
+    .await;
+    assert_eq!(result.err().as_deref(), Some("脚本请求不允许访问该站点"));
 }
 
 #[test]

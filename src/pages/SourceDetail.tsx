@@ -65,7 +65,7 @@ function runningLogRows(stages: string[], liveSteps: TestStep[]): TestLogItem[] 
   let current = "";
   for (const stage of stages) {
     if (stage === "开始校验") current = "开始校验";
-    else if (stage === "等待人机验证") current = "人机验证";
+    else if (stage === "等待人机验证" || stage === "等待书源授权") current = stage.slice(2);
     else if (stage.startsWith("验证窗口已关闭")) current = "校验中";
     else if (/^\d+\/\d+\s+/.test(stage)) current = stage.replace(/^\d+\/\d+\s+/, "");
   }
@@ -81,6 +81,7 @@ function runningLogRows(stages: string[], liveSteps: TestStep[]): TestLogItem[] 
 
 function runningTestLabel(stage: string) {
   if (stage === "等待人机验证") return "正在验证…";
+  if (stage === "等待书源授权") return "等待书源授权…";
   if (stage.includes("搜索")) return "正在搜索…";
   if (stage.includes("详情")) return "正在获取详情…";
   if (stage.includes("目录")) return "正在获取目录…";
@@ -126,37 +127,39 @@ function TestLogRow({
 function ScriptAccess({ source }: { source: SourceRecord }) {
   const settings = useAppStore(s => s.settings);
   const persist = useAppStore(s => s.persistSettings);
-  const [address, setAddress] = useState("");
-  const [method, setMethod] = useState("GET");
+  const [method, setMethod] = useState("POST");
+  const origin = (() => {
+    try {
+      const site = new URL(source.url);
+      return site.protocol === "https:" && !site.username && !site.password ? site.origin : "";
+    } catch { return ""; }
+  })();
   const [saving, setSaving] = useState(false);
   const grants = settings.scriptGrants ?? [];
   const enabled = settings.scriptGetSources?.includes(source.id) ?? false;
   const save = async (patch: Parameters<typeof persist>[0]) => {
     setSaving(true);
-    try { await persist(patch); setAddress(""); }
+    try { await persist(patch); }
     catch (e) { toast.error("授权保存失败", cleanError(e)); }
     finally { setSaving(false); }
   };
   const add = () => {
-    let url: URL;
-    try { url = new URL(address.trim()); }
-    catch { toast.error("请输入 HTTPS 站点地址"); return; }
-    if (url.protocol !== "https:" || url.username || url.password || url.href !== url.origin + "/") {
-      toast.error("只填写 HTTPS 站点，可带端口，请去掉路径和参数"); return;
-    }
-    if (grants.some(g => g.sourceId === source.id && g.origin === url.origin && g.method === method)) return;
-    void save({ scriptGrants: [...grants, { sourceId: source.id, origin: url.origin, method }] });
+    if (!origin || grants.some(g => g.sourceId === source.id && g.origin === origin && g.method === method)) return;
+    void save({ scriptGrants: [...grants, { sourceId: source.id, origin, method }] });
   };
   const patches = source.rule.runtime?.patches ?? [];
   return <div className="mt-4 space-y-3 rounded-xl bg-[var(--ux-surface-2)] px-4 py-3">
     {!!patches.length && <p className="break-all text-xs text-[var(--ux-ink-2)]">
       单站垫片 · {patches.map(p => p.id.split(":")[1] || p.id).join("、")}
     </p>}
+    <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+      脚本访问其他站点时，每次都要确认。子域名、协议或端口不同也会提示。没有网址的书源访问任何站点都要确认。请核对目标站点，搜索词和账号信息可能随请求发送。
+    </p>
     <div className="flex items-center justify-between gap-4">
       <div>
         <p className="text-sm font-medium">允许脚本补充请求</p>
         <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          开启后仅允许书源原站的 HTTPS GET。每个脚本会话最多两次，不自动携带登录凭据。覆盖同一书源后授权仍有效。
+          开启后，原站 HTTPS GET 可直接发送。每个脚本会话最多两次，不自动携带登录凭据。覆盖同一书源后开关仍有效。
         </p>
       </div>
       <Switch checked={enabled} onCheckedChange={next => {
@@ -167,18 +170,18 @@ function ScriptAccess({ source }: { source: SourceRecord }) {
       }}/>
     </div>
     {enabled && <>
-      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">额外授权按站点和方法生效。名称型书源需手动添加目标站。脚本可向已授权站点发送数据，请只信任已核对的书源。</p>
+      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">原站其他方法可在下方授权，或请求时单次确认。已保存的跨站授权也需要每次确认。</p>
       {grants.filter(g => g.sourceId === source.id).map(g => <div key={g.method + g.origin} className="flex items-center justify-between gap-2 text-xs">
         <span className="break-all">{g.method} {g.origin}</span>
         <button className="shrink-0 p-2" disabled={saving} onClick={() => void save({ scriptGrants: grants.filter(row => row !== g) })}>撤销</button>
       </div>)}
-      <div className="flex items-center gap-2 text-xs">
-        <select aria-label="请求方法" className="rounded-lg bg-[var(--ux-surface)] p-2" value={method} onChange={e => setMethod(e.target.value)}>
-          {["GET", "HEAD", "POST"].map(m => <option key={m}>{m}</option>)}
+      {origin && <div className="flex items-center gap-2 text-xs">
+        <select aria-label="原站请求方法" className="rounded-lg bg-[var(--ux-surface)] p-2" value={method} onChange={e => setMethod(e.target.value)}>
+          {["HEAD", "POST"].map(m => <option key={m}>{m}</option>)}
         </select>
-        <input aria-label="额外授权站点" className="min-w-0 flex-1 rounded-lg bg-[var(--ux-surface)] p-2" value={address} onChange={e => setAddress(e.target.value)} placeholder="https://api.example.org"/>
-        <button className="shrink-0 p-2 font-medium text-[var(--ux-accent)]" disabled={saving || !address.trim()} onClick={add}>授权</button>
-      </div>
+        <span className="min-w-0 flex-1 break-all">{origin}</span>
+        <button className="shrink-0 p-2 font-medium text-[var(--ux-accent)]" disabled={saving || grants.some(g => g.sourceId === source.id && g.origin === origin && g.method === method)} onClick={add}>授权原站</button>
+      </div>}
     </>}
   </div>;
 }

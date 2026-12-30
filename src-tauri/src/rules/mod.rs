@@ -1,5 +1,6 @@
 pub mod captcha;
 pub mod cjk;
+pub(crate) mod consent;
 pub mod crypto;
 pub mod delivery;
 pub mod engine;

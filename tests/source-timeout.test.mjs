@@ -46,6 +46,22 @@ test("verification can outlast the request timeout and return a result",async()=
   assert.equal(t.state().manual,false);
 });
 
+test("等待书源授权暂停请求计时，超时提示区分人机验证",async()=>{
+  const t=setup();
+  t.stage("等待书源授权");
+  t.advance(60000);
+  t.stage("验证窗口已关闭，继续检测");
+  t.advance(10000);
+  t.finish({ok:true,steps:[],summary:"通过"});
+  assert.equal((await t.result).ok,true);
+  const timed=setup();
+  timed.stage("等待书源授权");
+  timed.advance(181500);
+  const result=await timed.result;
+  assert.equal(result.summary,"书源授权等待超时");
+  assert.equal(result.steps[0].label,"书源授权");
+});
+
 test("closing verification preserves elapsed request time",async()=>{
   const t=setup();
   t.advance(20000);

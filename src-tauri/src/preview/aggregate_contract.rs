@@ -43,7 +43,9 @@ async fn converter_aggregate_contract() {
         .unwrap();
     let guard = GuardState::new(jar);
     let settings = AppSettings::default();
-    let scheduler = HostScheduler::new(None);
+    let mut scheduler = HostScheduler::new(None);
+    // Explicit consent only for the authored loopback fixtures.
+    scheduler.consent = crate::rules::consent::Consent::simulated(true);
     let ctx = EngineContext {
         client: &client,
         guard: &guard,
@@ -80,7 +82,9 @@ async fn converter_aggregate_contract() {
             let item = &rows[0];
             assert_eq!(item.name, name);
             assert_eq!(item.author, "山人");
-            let url = reader_book_url(&item.book_url).unwrap();
+            let url = reader_book_url(item.book_url.clone(), &scheduler.consent)
+                .await
+                .unwrap();
             assert_eq!(url, item.book_url);
             assert!(url.contains(r#",{"type":""#));
             let detail = fetch_detail(&ctx, source, &url).await.unwrap();
@@ -117,7 +121,9 @@ async fn converter_aggregate_contract() {
         "sourceId":sources[0].id,"bookUrl":choices[0].0,"name":"星河","author":"山人"
     }))
     .unwrap();
-    let added = add_to_shelf(&db, &store, input).unwrap();
+    let added = add_to_shelf(&db, &store, input, &scheduler.consent)
+        .await
+        .unwrap();
     assert_eq!(added.current_chapter_idx, 1);
     assert_eq!(added.toc_url, choices[0].1);
     let id = added.id;
@@ -129,7 +135,9 @@ async fn converter_aggregate_contract() {
         let mut book = db.get_book(&id).unwrap().unwrap();
         let (url, toc, chapters) = &choices[idx];
         book.source_id = sources[idx].id.clone();
-        book.url = reader_book_url(url).unwrap();
+        book.url = reader_book_url(url.clone(), &scheduler.consent)
+            .await
+            .unwrap();
         let previous = db.source_position(&id, &book.source_id, &book.url).unwrap();
         let (index, page, scroll) =
             restored(previous, chapters, &book.name).unwrap_or((0, idx as i64, 0.25));

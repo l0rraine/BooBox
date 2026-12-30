@@ -104,7 +104,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
     // Mirror the native deadlines, with a little time for IPC delivery.
     const started = performance.now();
     let since = started;
-    let waiting = false;
+    let waiting = "";
     let normalMs = limit + 1500;
     let verificationMs = 181500;
     let arm!: () => void;
@@ -113,7 +113,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
         window.clearTimeout(timer);
         timer = window.setTimeout(()=>resolve({
           ok:false, keyword, totalMs:Math.round(performance.now()-started),
-          summary:waiting?"人机验证等待超时":"校验超时", steps:[],
+          summary:waiting?`${waiting}等待超时`:"校验超时", steps:[],
           sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null
         }),waiting ? verificationMs : normalMs);
       };
@@ -137,7 +137,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
         normalMs = Math.max(normalMs, 241500);
         arm();
       }
-      const next = stage==="等待人机验证";
+      const next = stage==="等待人机验证" || stage==="等待书源授权" ? stage.slice(2) : "";
       if (next!==waiting) {
         const now = performance.now();
         if (waiting) verificationMs -= now-since;
@@ -155,7 +155,7 @@ export async function verifySource(id:string,keyword:string,background=false) {
     if (!res.steps.length && !res.ok) {
       const state = useTests.getState();
       const rawStage = state.stages.at(-1) ?? "开始校验";
-      const stage = rawStage === "等待人机验证" ? "人机验证" : rawStage.replace(/^\d+\/\d+\s+/, "");
+      const stage = waiting || rawStage.replace(/^\d+\/\d+\s+/, "");
       res.steps = [...state.liveSteps, {key:"timeout",label:stage,ok:false,ms:res.totalMs,message:res.summary,details:[]}];
     }
     save("test-result:"+id,{...res,sampleCover:null,sampleAuthor:null,sampleIntro:null,chapterSample:null,

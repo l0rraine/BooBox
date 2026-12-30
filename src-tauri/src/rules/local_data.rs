@@ -118,18 +118,31 @@ fn has_credentials(data: &serde_json::Value) -> bool {
 }
 
 /// 本地路由进入搜索缓存或书架前验证。保留 type，其余选项（包括 js）不落盘。
-pub fn storage_url(raw: String) -> Result<String, String> {
+pub(super) fn prepare_url(raw: String) -> Result<(String, bool), String> {
     if !is_local_data(&raw) {
-        return Ok(raw);
+        return Ok((raw, false));
     }
     let input = raw.trim();
     let (_, json, hint) = decode(input)?;
-    if has_credentials(&json) {
-        return Err("LOCAL_DATA_UNSUPPORTED 本地地址含登录字段，请改用书源登录存储".into());
-    }
+    let sensitive = has_credentials(&json);
     let mut address = input.splitn(3, ',').take(2).collect::<Vec<_>>().join(",");
     if let Some(t) = hint {
         address.push_str(&format!(r#",{{"type":"{t}"}}"#));
+    }
+    Ok((address, sensitive))
+}
+
+pub(super) const NEEDS_CONSENT: &str =
+    "LOCAL_DATA_CONFIRMATION_REQUIRED 本地地址可能含登录凭据，未获本次许可";
+
+pub(super) async fn storage_url(
+    raw: String,
+    consent: &super::consent::Consent,
+    action: &str,
+) -> Result<String, String> {
+    let (address, sensitive) = prepare_url(raw)?;
+    if sensitive && !consent.local(action).await {
+        return Err(NEEDS_CONSENT.into());
     }
     Ok(address)
 }
@@ -160,9 +173,11 @@ mod tests {
         assert_eq!(local_page(&url).unwrap().text, r#"{"key":"k"}"#);
     }
 
-    #[test]
-    fn reader_addresses_preserve_only_valid_route_hints() {
-        use crate::rules::legado::reader_book_url;
+    #[tokio::test]
+    async fn reader_addresses_preserve_only_valid_route_hints() {
+        use crate::rules::consent::Consent;
+        let off = Consent::default();
+        let reader_book_url = |s: &str| crate::rules::legado::reader_book_url(s.to_owned(), &off);
         let address = |text: &str| {
             format!(
                 "data:detailsUrl;base64,{}",
@@ -172,8 +187,8 @@ mod tests {
         let base = address(r#"{"book_id":"22","source":"甲"}"#);
         let url = format!(r#"{base},{{"type":"detail","js":"ignored"}}"#);
         let expected = format!(r#"{base},{{"type":"detail"}}"#);
-        assert_eq!(reader_book_url(&url).unwrap(), expected);
-        assert_eq!(reader_book_url(&expected).unwrap(), expected);
+        assert_eq!(reader_book_url(&url).await.unwrap(), expected);
+        assert_eq!(reader_book_url(&expected).await.unwrap(), expected);
         assert!(!diagnostic_url(&url).contains(&base));
         for input in [
             "中文书名",
@@ -183,19 +198,28 @@ mod tests {
             "data:contentUrl;base64,e30=",
             "data:catalogUrl;base64,e30=",
         ] {
-            assert!(reader_book_url(input).is_err());
+            assert!(reader_book_url(input).await.is_err());
         }
         for data in [
             r#"{"a":[{"Cookie":"dummy"}]}"#,
             r#"{"access_token":"dummy"}"#,
             r#"{"url":"https://example.org/?session_id=dummy"}"#,
         ] {
+            assert_eq!(
+                crate::rules::legado::reader_book_url(address(data), &Consent::simulated(true))
+                    .await
+                    .unwrap(),
+                address(data)
+            );
             assert!(!reader_book_url(&address(data))
+                .await
                 .unwrap_err()
                 .contains("dummy"));
         }
         assert_eq!(
-            reader_book_url(r#"https://example.org/b,{"webView":true}"#).unwrap(),
+            reader_book_url(r#"https://example.org/b,{"webView":true}"#)
+                .await
+                .unwrap(),
             "https://example.org/b"
         );
     }

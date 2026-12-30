@@ -14,7 +14,7 @@
 
 ## 搜索地址与 XPath
 
-动态搜索脚本可返回 `/search,{"method":"POST","headers":{"Content-Type":"application/json"},"body":"{\"q\":\"demo\"}"}`。选项按 JSON 解析，仅本次主搜索有效。GET 不接受正文。动态 POST 限书源原站（协议、主机和端口一致），名称型标识没有默认原站。正文为字符串，未指定 Content-Type 时沿用表单类型。动态搜索选项仅允许 Accept、Accept-Language、Content-Type、User-Agent，空 Cookie 占位符会被忽略。非法选项报 `SCRIPT_SEARCH_ADDRESS`，不会退回 GET。受限本地 JSON 地址单独解析。
+动态搜索脚本可返回 `/search,{"method":"POST","headers":{"Content-Type":"application/json"},"body":"{\"q\":\"demo\"}"}`。选项按 JSON 解析，仅本次主搜索有效。GET 不接受正文。动态 GET 和 POST 发往原站以外的目标前都要确认。名称型标识没有默认原站。正文为字符串，未指定 Content-Type 时沿用表单类型。动态搜索选项仅允许 Accept、Accept-Language、Content-Type、User-Agent，空 Cookie 占位符会被忽略。非法选项报 `SCRIPT_SEARCH_ADDRESS`，不会退回 GET。受限本地 JSON 地址单独解析。
 
 搜索首请求支持 `{{encodeURIComponent(key)}}`（按 UTF-8 编码，空格为 %20）和 `{{page > 1 ? '/' + page : ''}}`（首页不附加页码）。模板中还可使用只含 `page`、整数、括号和 `+ - *` 的纯整数表达式，例如 `{{(page-1)*10}}`；它不会求值任意 JavaScript。搜索地址或请求体仍有未展开的双花括号时，先报模板错误，避免发送无效请求。
 
@@ -67,7 +67,10 @@ Android 的动态网页共用一个原生通道，始终串行。数值为调度
 - 输入有 result、baseUrl、key、searchKey、page（当前首个搜索页为 1）、chapter.title、source.getKey()。单独脚本的 result 为原始页面或当前行文本，串接时为前一步的结果。replaceRegex 脚本接收已提取的正文。
 - java.getString、getStringList、getElements、getElement 解析当前行或页面。元素为 HTML 字符串，不具备 Jsoup 对象的全部方法。支持同页 java.get、java.put、source.get、source.put。java.log 不记录私人数据。
 - 阅读阶段支持受限的本地 JSON 交接地址。登录表单只在客户端按用户操作执行。书源脚本不能直接取得 Tauri、文件、任意 Java 类或网页 DOM。
-- 书源详情可开启脚本补充请求，默认关闭。权限按书源 ID 保存，覆盖同一 ID 后保留。默认限书源原站的公网 HTTPS GET。名称型来源没有默认授权站点。额外站点需逐一授权 HTTPS 来源（协议、主机、端口）和方法（GET、HEAD、POST）。关闭总开关暂停该源全部补充请求，撤销可删除单项授权。
+- 含脚本的书源以 `bookSourceUrl` 为基准，按协议、完整主机名和有效端口判断同源。子域名、端口或协议变化均需确认。名称型书源访问任何站点都需确认。此规则覆盖搜索、详情、目录、正文、脚本打开网页和补充请求。主请求的 HTTP 跳转逐跳检查，跨站重发 POST 正文会单独警示。跨站请求失败后不自动重试。封面按本批目标站点确认，拒绝后保留书籍并去掉对应封面。外部浏览器打开后的页面活动和网页内部资源由浏览器管理。
+- 前台弹窗列出书源、原站、目标站点和请求方式，隐藏路径、请求参数和头值。仅本次允许。取消、关闭或无法弹窗时不发出需要确认的请求。手动校验时，等待书源授权和人机验证共用 180 秒等待额度，不占普通请求时间。后台任务和无界面内核不会自动同意，已有的 `scriptGetOrigins` 也不能代替本次确认。需要确认的主请求返回 `SCRIPT_ORIGIN_CONFIRMATION_REQUIRED`。
+- 发现含常见登录字段的本地 JSON 地址时，按当前书源的本次操作提示缓存、书架、备份和同步泄露风险。搜索时显示涉及的条数，取消只跳过这些结果。全部跳过时返回 `LOCAL_DATA_CONFIRMATION_REQUIRED`。格式和大小校验始终有效。
+- 书源详情可开启脚本补充请求，默认关闭。开关按书源 ID 保存，覆盖同一 ID 后保留。开启后同源公网 HTTPS GET 可直接发送，同源 HEAD 和 POST 可以预先授权或单次确认。旧版保存的跨站授权仍可撤销，不能免去逐次确认。关闭开关会暂停该源所有补充请求。
 - 每个脚本会话最多两次补充请求。不跟随跳转，不复用阅读 Cookie，仅允许 Accept、Accept-Language、User-Agent、Content-Type、Origin、Referer 头。仅 POST 可发送正文，上限 256 KiB。响应上限 1 MiB。脚本能自行构造 URL 和正文，请只授权可信来源。主阅读请求自动合并的 loginHeader 限书源 HTTPS 原站。
 - 通用规则交给 Rust 内核。单站垫片随 `runtime.patches` 交付，按书源 ID、地址和脚本版本绑定，不能通过导入规则为自己授权。ABI 1.1 仍能读取 ABI 1.0 的规则。未声明 runtime 的旧脚本源不符合新交付条件，原来的本地导入和运行路径仍保留。见[兼容设计与验收](legado-compatibility.md)。
 - 尚未完全覆盖模板表达式、脚本链和跨页状态。转换报告中出现 JS 仅代表生成计划，不能证明能通过运行检测。
@@ -98,7 +101,7 @@ WebView 会启动浏览器内核、加载完整页面资源，比普通 HTTP 更
 
 ## 动态正文
 
-默认使用普通 HTTP。只有同源 HTTP(S) 章节支持动态模式。Legado 在 ruleContent 内添加 render，boobox/v1 在 content 内添加 render。章节链接或正文选择器尾部的 `,{"webView":true}` 也会启用，显式 render 优先。此设置只影响正文及其分页。
+默认使用普通 HTTP。动态模式要求 HTTP(S) 地址。静态规则限同源，含脚本的书源经用户确认可加载其他站点，渲染结果必须和本次目标同源。Legado 在 ruleContent 内添加 render，boobox/v1 在 content 内添加 render。章节链接或正文选择器尾部的 `,{"webView":true}` 也会启用，显式 render 优先。此设置只影响正文及其分页。
 
 ~~~json
 {

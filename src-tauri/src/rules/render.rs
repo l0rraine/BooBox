@@ -46,9 +46,39 @@ pub(super) fn page_url(raw: &str, page: usize) -> Result<String,String> {
     Ok(url.into())
 }
 
-pub async fn load(
+pub(super) struct RenderTarget(Url);
+
+pub(super) async fn target(
     source: &BookSource,
     raw: &str,
+    consent: &super::consent::Consent,
+) -> Result<RenderTarget, String> {
+    let url = Url::parse(raw).map_err(|_| "动态页面地址无效")?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("动态页面地址无效".into());
+    }
+    if source.scripts.is_some() {
+        consent
+            .network(
+                &source.url,
+                url.as_str(),
+                "WebView",
+                "脚本申请加载动态页面",
+                false,
+            )
+            .await?;
+    } else if !Url::parse(&source.url).is_ok_and(|base| url.origin() == base.origin()) {
+        return Err("动态章节必须与书源同源".into());
+    }
+    Ok(RenderTarget(url))
+}
+
+pub(super) async fn load(
+    source: &BookSource,
+    raw: RenderTarget,
     options: &RenderOptions,
 ) -> Result<FetchedPage, String> {
     load_inner(source, raw, options, None, true).await
@@ -57,9 +87,9 @@ pub async fn load(
 /// Render a non-content rule page (search, detail or directory) in the same
 /// isolated WebView used for chapters. Only the engine's own polling script
 /// runs in the page; no book-source JavaScript is injected.
-pub async fn load_stage(
+pub(super) async fn load_stage(
     source: &BookSource,
-    raw: &str,
+    raw: RenderTarget,
     options: &RenderOptions,
     fallback_wait: &str,
 ) -> Result<FetchedPage, String> {
@@ -79,20 +109,12 @@ fn stage_wait_for(selector: &str) -> String {
 
 async fn load_inner(
     source: &BookSource,
-    raw: &str,
+    RenderTarget(url): RenderTarget,
     options: &RenderOptions,
     fallback_wait: Option<&str>,
     content_stage: bool,
 ) -> Result<FetchedPage, String> {
-    let url = Url::parse(raw).map_err(|_| "章节地址无效")?;
-    let base = Url::parse(&source.url).map_err(|_| "动态渲染需要有效书源地址")?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.origin() != base.origin()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("动态章节必须与书源同源".into());
-    }
+    let raw = url.as_str();
     let scripted = source.scripts.as_ref().is_some_and(|p|p.fields.contains_key("ruleContent.content"));
     if options.mode != "webview"
         || (content_stage && source.content.content.kind != ExtractKind::Css && !scripted)

@@ -206,6 +206,7 @@ const MAX_KV_MEM: usize = 4096;
 #[derive(Clone)]
 pub struct HostScheduler {
     inner: Arc<Inner>,
+    pub(crate) consent: super::consent::Consent,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -276,6 +277,10 @@ fn jitter_ms(base: u64, pct: u64) -> u64 {
 }
 
 impl HostScheduler {
+    pub fn foreground(&self, app: &tauri::AppHandle, name: &str) -> Self {
+        Self { inner: self.inner.clone(), consent: super::consent::Consent::foreground(app, name) }
+    }
+
     pub fn new(db: Option<Db>) -> Self {
         Self::with_config(db, SchedulerConfig::default())
     }
@@ -291,7 +296,7 @@ impl HostScheduler {
             kv_mem: Mutex::new(HashMap::new()),
             db,
         });
-        let scheduler = Self { inner };
+        let scheduler = Self { inner, consent: Default::default() };
         if let Some(db) = &scheduler.inner.db {
             if let Ok(rows) = db.load_host_states() {
                 for row in rows {

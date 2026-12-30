@@ -440,7 +440,7 @@ impl<'a> Session<'a> {
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => Err("已取消".to_string()),
-                                result = tokio::time::timeout(Duration::from_secs(12), super::script_get::request(&scheduler, &id, &site, &base, &req)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
+                                result = super::script_get::request(&scheduler, &id, &site, &base, &req) => result,
                             }
                         });
                         waited.set(waited.get() + before.elapsed());
@@ -729,7 +729,7 @@ impl<'a> Session<'a> {
                     if !detail.is_empty() {
                         format!("执行失败：{detail}")
                     } else if step.code.contains("java.ajax") {
-                        "补充请求需在书源详情开启，仅支持本站匿名 HTTPS GET".to_string()
+                        "补充请求需开启并确认目标站点".to_string()
                     } else if ["java.post", "java.connect", "java.webView"]
                         .iter()
                         .any(|v| step.code.contains(v))
@@ -749,7 +749,12 @@ impl<'a> Session<'a> {
             match super::extract::json_path_get(&value, sel) {
                 Some(serde_json::Value::String(text)) => text.clone(),
                 Some(other) => serde_json::to_string(other).unwrap_or_default(),
-                None => return Err(format!("{path} 脚本输出未匹配 {sel}")),
+                None => {
+                    if let Some(code) = failure {
+                        return Err(format!("{path} JS {code}（脚本输出未匹配 {sel}）"));
+                    }
+                    return Err(format!("{path} 脚本输出未匹配 {sel}"));
+                },
             }
         } else {
             output
@@ -775,20 +780,15 @@ impl<'a> Session<'a> {
         if super::local_data::is_local_data(&result) {
             return Ok(result);
         }
-        // 部分聚合源以名称作为 bookSourceUrl（不是 URL），此时无法做同源校验，只限制 HTTP(S)
-        let site = url::Url::parse(&source.url).ok();
-        let target = url::Url::parse(base)
-            .and_then(|u| u.join(&result))
+        // 这里只解析地址，访问前由引擎统一检查实际目标（含重定向）。
+        let target = url::Url::parse(&result)
+            .or_else(|_| url::Url::parse(base).and_then(|u| u.join(&result)))
+            .or_else(|_| url::Url::parse(&source.url).and_then(|u| u.join(&result)))
             .map_err(|_| format!("{path} 未返回有效地址"))?;
-        let same_origin = site
-            .as_ref()
-            .is_none_or(|site| site.origin() == target.origin());
         if !matches!(target.scheme(), "http" | "https")
-            || !same_origin
-            || !target.username().is_empty()
-            || target.password().is_some()
+            || !target.username().is_empty() || target.password().is_some()
         {
-            return Err(format!("{path} 仅支持同源 HTTP(S) 地址"));
+            return Err(format!("{path} 仅支持无内嵌凭据的 HTTP(S) 地址"));
         }
         Ok(target.to_string())
     }
@@ -909,12 +909,18 @@ pub(super) async fn parse<T: Send + 'static>(
     let source = source.clone();
     let hint = hint.to_owned();
     let ui = current_ui();
-    tokio::task::spawn_blocking(move || {
+    // Keep the manual test's wait clock available to synchronous JS callbacks.
+    let wait = super::engine::TEST_WAIT.try_with(Clone::clone).ok();
+    let run = move || {
         let _slot = slot;
         let session =
             Session::new_with(&source, &page, phase, &hint, true, Some((scheduler, stop)), ui, None)?;
         let value = f(&source, &page, &session)?;
         Ok((page, value))
+    };
+    tokio::task::spawn_blocking(move || match wait {
+        Some(tx) => super::engine::TEST_WAIT.sync_scope(tx, run),
+        None => run(),
     })
     .await
     .map_err(|_| "JS 工作线程退出".to_string())?
@@ -957,14 +963,15 @@ mod tests {
     fn restrict_urls() {
         for (code, expected) in [
             ("'/search?q='+key+'&p='+page", true),
-            ("'https://other.invalid/path'", false),
+            ("'https://other.invalid/path'", true),
+            ("'https://user@other.invalid/path'", false),
             ("'file:///x'", false),
         ] {
             let (source, page) = sample(code);
             let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
             let result = js.url("searchUrl", String::new(), &source, &page.final_url);
             assert_eq!(result.is_ok(), expected);
-            if expected {
+            if expected && code.starts_with("'/") {
                 assert_eq!(result.unwrap(), "https://example.org/search?q=abc&p=1");
             }
         }
@@ -1005,6 +1012,15 @@ mod tests {
                 assert_eq!(value.unwrap_err(),"searchUrl JS SCRIPT_AJAX_DISABLED");
             }
         }
+    }
+
+    #[test]
+    fn missing_path_after_caught_failure_retains_reason() {
+        let (mut source, page) = sample("try{java.ajax('/detail')}catch(e){'{}'}");
+        source.scripts.as_mut().unwrap().fields.get_mut("searchUrl").unwrap().path = Some("$.data".into());
+        let session = Session::new(&source,&page,"searchUrl","",true,None).unwrap();
+        let err = session.field("searchUrl",String::new()).unwrap_err();
+        assert!(err.contains("SCRIPT_AJAX_DISABLED") && err.contains("$.data"));
     }
 
     #[tokio::test]

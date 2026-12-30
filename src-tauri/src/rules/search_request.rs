@@ -115,7 +115,6 @@ impl Options {
 
     pub fn check(
         &self,
-        site: &str,
         target: &str,
         method: &str,
         render: bool,
@@ -135,9 +134,6 @@ impl Options {
             || (self.body.is_some() && method != "POST")
         {
             return Err(INVALID.into());
-        }
-        if method == "POST" && !Url::parse(site).is_ok_and(|u| u.origin() == target.origin()) {
-            return Err("SCRIPT_SEARCH_ADDRESS 动态 POST 搜索仅允许书源原站".into());
         }
         Ok(())
     }
@@ -165,20 +161,10 @@ mod tests {
         assert_eq!(url, "/q");
         assert_eq!(opts.headers.len(), 1);
         assert_eq!(opts.body.as_deref(), Some("[{},{}]"));
-        let site = "https://books.example";
-        assert!(opts
-            .check(site, "https://books.example/search", "POST", false)
-            .is_ok());
-        for target in [
-            "http://books.example",
-            "https://books.example:9443",
-            "https://user@books.example",
-            "https://other.example",
-        ] {
-            assert!(opts.check(site, target, "POST", false).is_err());
-        }
-        assert!(opts.check(site, site, "GET", false).is_err());
-        assert!(opts.check("名称型", site, "POST", false).is_err());
+        assert!(opts.check("https://books.example/search", "POST", false).is_ok());
+        assert!(opts.check("https://user@books.example", "POST", false).is_err());
+        assert!(opts.check("https://books.example", "GET", false).is_err());
+        assert!(opts.check("https://books.example", "POST", true).is_err());
         let data = r#"data:;base64,e30=,{"type":"local"}"#;
         assert_eq!(Options::split(data).unwrap().0, data);
     }
