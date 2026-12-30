@@ -181,6 +181,32 @@ pub struct BookInfoData {
     pub word_count: String,
     pub last_chapter: String,
     pub toc_url: String,
+    // Never serialize the script's request body, headers or query into the bookshelf.
+    pub(crate) toc_request: Option<TocRequest>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TocRequest {
+    address: String,
+    options: SearchOptions,
+}
+
+fn scripted_toc(source: &BookSource, base: &str, raw: String) -> Result<(String, Option<TocRequest>), String> {
+    if raw.trim().is_empty() {
+        return Ok((base.to_owned(), None));
+    }
+    let invalid = || "目录请求选项无效，仅支持 GET 或携带字符串请求体的 POST".to_owned();
+    let (address, options) = SearchOptions::split(raw.trim()).map_err(|_| invalid())?;
+    let target = Session::resolve_target("ruleBookInfo.tocUrl", address.to_owned(), source, base)?;
+    let method = options.method.as_deref().unwrap_or("GET");
+    options.check(&target, method, source.toc.render.is_some()).map_err(|_| invalid())?;
+    if method == "GET" && options.headers.is_empty() {
+        return Ok((target, None));
+    }
+    if source.toc.render.is_some() || source.front_guard.is_some() || (method == "POST" && options.body.is_none()) {
+        return Err(invalid());
+    }
+    Ok((String::new(), Some(TocRequest { address: target, options })))
 }
 
 #[derive(Clone)]
@@ -791,6 +817,7 @@ async fn request_headers(
         }
     }
     for (key, value) in &source.header {
+        if key.eq_ignore_ascii_case("referer") && !same_site { continue; }
         headers.retain(|name, _| !name.eq_ignore_ascii_case(key));
         headers.insert(key.clone(), value.clone());
     }
@@ -1602,7 +1629,7 @@ pub async fn fetch_detail_with_priority(
     } else {
         get_html_with_priority(ctx, source, book_url, priority).await?
     };
-    let (page, (name, author, kind, word_count, last_chapter, intro, cover, toc_url)) =
+    let (page, (name, author, kind, word_count, last_chapter, intro, cover, (toc_url, toc_request))) =
         script::parse(
             ctx.scheduler,
             source,
@@ -1646,7 +1673,7 @@ pub async fn fetch_detail_with_priority(
                             None => page_field(r, &doc, json.as_ref(), &page.final_url),
                         })
                         .unwrap_or_default();
-                    if path.ends_with("Url") {
+                    if path.ends_with("Url") && path != "ruleBookInfo.tocUrl" {
                         js.url(path, value, source, &page.final_url)
                     } else {
                         js.field(path, value)
@@ -1664,10 +1691,13 @@ pub async fn fetch_detail_with_priority(
                     f("ruleBookInfo.coverUrl", &source.book_info.cover_url).unwrap_or_default();
                 let cover = resolve_url(&page.final_url, &cover_raw);
                 let toc_raw = f("ruleBookInfo.tocUrl", &source.book_info.toc_url)?;
-                let toc_url = if toc_raw.is_empty() {
-                    page.final_url.clone()
+                // Split options before URL parsing can percent-encode the JSON quotes.
+                let toc_url = if js.has("ruleBookInfo.tocUrl") {
+                    scripted_toc(source, &page.final_url, toc_raw)?
+                } else if toc_raw.is_empty() {
+                    (page.final_url.clone(), None)
                 } else {
-                    resolve_url(&page.final_url, &toc_raw)
+                    (resolve_url(&page.final_url, &toc_raw), None)
                 };
                 Ok((
                     name,
@@ -1700,15 +1730,16 @@ pub async fn fetch_detail_with_priority(
         word_count,
         last_chapter,
         toc_url: storage_url(toc_url, &ctx.scheduler.consent, "目录").await?,
+        toc_request,
     })
 }
 
 pub async fn fetch_toc(
     ctx: &EngineContext<'_>,
     source: &BookSource,
-    toc_url: &str,
+    detail: &BookInfoData,
 ) -> Result<TocData, String> {
-    fetch_toc_with_priority(ctx, source, toc_url, Priority::Interactive).await
+    fetch_toc_with_priority(ctx, source, &detail.toc_url, detail.toc_request.as_ref(), Priority::Interactive).await
 }
 
 fn parse_toc_page(
@@ -1764,13 +1795,16 @@ fn parse_toc_page(
     ))
 }
 
-pub async fn fetch_toc_with_priority(
+pub(crate) async fn fetch_toc_with_priority(
     ctx: &EngineContext<'_>,
     source: &BookSource,
     toc_url: &str,
+    first_request: Option<&TocRequest>,
     priority: Priority,
 ) -> Result<TocData, String> {
-    let cleaned_url = if super::local_data::is_local_data(toc_url) {
+    let cleaned_url = if let Some(req) = first_request {
+        req.address.clone()
+    } else if super::local_data::is_local_data(toc_url) {
         toc_url.trim().to_string()
     } else {
         super::legado::clean_request_url(toc_url)
@@ -1803,7 +1837,14 @@ pub async fn fetch_toc_with_priority(
         } else if !visited.insert(current.clone()) {
             break;
         }
-        let page = if super::local_data::is_local_data(&current) {
+        let page = if let Some(req) = first_request.filter(|_| pages == 0) {
+            let options = &req.options;
+            let interactive = TEST_INTERACTIVE.try_with(|v| *v).unwrap_or(true);
+            request_page(
+                ctx, source, options.method.as_deref().unwrap_or("GET"), &current,
+                options.body.as_deref(), priority, interactive, Some(options),
+            ).await?
+        } else if super::local_data::is_local_data(&current) {
             super::local_data::local_page(&current)?
         } else if use_toc_api {
             match front_guard_toc_page(ctx, source, &current, priority, api_curr).await {
@@ -2504,7 +2545,11 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
             if !d.last_chapter.is_empty() {
                 details.push(format!("最新章节：{}", d.last_chapter));
             }
-            details.push(format!("目录地址：{}", diagnostic_url(&d.toc_url)));
+            details.push(if d.toc_request.is_some() {
+                "目录地址：动态请求（已隐藏）".into()
+            } else {
+                format!("目录地址：{}", diagnostic_url(&d.toc_url))
+            });
             record_step(&mut steps, TestStep {
                 key: "detail".into(),
                 label: "详情".into(),
@@ -2548,7 +2593,7 @@ async fn test_steps(ctx: &EngineContext<'_>, source: &BookSource, keyword: &str,
     // 目录
     report_stage("3/4 目录");
     let t = Instant::now();
-    let toc_res = fetch_toc(ctx, source, &detail.toc_url).await;
+    let toc_res = fetch_toc(ctx, source, &detail).await;
     let toc = match toc_res {
         Ok(t_data) => {
             let mut details = vec![
@@ -2762,6 +2807,59 @@ mod tests {
             attempts: 1,
             ms: 0,
             headers: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_catalog_posts_once_then_uses_get_without_the_body_or_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let home = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", home.local_addr().unwrap());
+        let (source, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName":"demo", "bookSourceUrl":base, "searchUrl":"/find",
+            "ruleBookInfo":{"name":"$.title","tocUrl":r#"$.gid@js:'/list,'+JSON.stringify({method:'POST',body:'data='+JSON.stringify({gid:result}),headers:{Accept:'application/json'}})"#},
+            "ruleToc":{"chapterList":"$.items","chapterName":"$.name","chapterUrl":"$.url","nextTocUrl":"$.next"}
+        })).unwrap();
+        let jar = Arc::new(Jar::default());
+        let ctx = EngineContext {
+            client: &make_http_client(jar.clone()).unwrap(),
+            guard: &GuardState::new(jar),
+            settings: &AppSettings::default(),
+            scheduler: &HostScheduler::new(None),
+        };
+        let server = tokio::spawn(async move {
+            for (path, json) in [
+                ("GET /detail ", r#"{"title":"test","gid":"42"}"#),
+                ("POST /list ", r#"{"items":[{"name":"A","url":"/a"}],"next":"/more"}"#),
+                ("GET /more ", r#"{"items":[{"name":"B","url":"/b"}]}"#),
+            ] {
+                let (mut sock, _) = home.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let body = if path.starts_with("POST") { r#"data={"gid":"42"}"# } else { "" };
+                while !bytes.windows(4).any(|v| v == b"\r\n\r\n") || !bytes.ends_with(body.as_bytes()) {
+                    assert!(sock.read_buf(&mut bytes).await.unwrap() > 0 && bytes.len() < 8192);
+                }
+                let request = String::from_utf8(bytes).unwrap();
+                assert!(request.starts_with(path), "{request}");
+                assert_eq!(request.to_lowercase().contains("\r\naccept: application/json\r\n"), !body.is_empty());
+                assert_eq!(request.split_once("\r\n\r\n").unwrap().1, body);
+                sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",json.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let detail = fetch_detail(&ctx, &source, &format!("{base}/detail")).await.unwrap();
+        assert!(detail.toc_url.is_empty() && detail.toc_request.is_some());
+        let toc = fetch_toc(&ctx, &source, &detail).await.unwrap();
+        assert_eq!(toc.chapters.len(), 2);
+        assert_eq!(toc.chapters[1].title, "B");
+        server.await.unwrap();
+        for raw in [
+            r#"/toc,{"method":"POST"}"#,
+            r#"/toc,{"body":"PRIVATE"}"#,
+            r#"/toc,{"headers":{"Cookie":"PRIVATE"}}"#,
+            r#"/toc,{"method":"POST","body":"PRIVATE""#,
+        ] {
+            let err = scripted_toc(&source, &base, raw.to_owned()).err().unwrap();
+            assert!(!err.contains("PRIVATE"));
         }
     }
 
@@ -3523,7 +3621,7 @@ mod tests {
             .unwrap_or_else(|_| "斗破苍穹".to_string());
         let items = search_source(&ctx, &source, &keyword).await.unwrap();
         let detail = fetch_detail(&ctx, &source, &items[0].book_url).await.unwrap();
-        let toc = fetch_toc(&ctx, &source, &detail.toc_url).await.unwrap();
+        let toc = fetch_toc(&ctx, &source, &detail).await.unwrap();
         println!(
             "LIVE keyword={} book={} toc={} chapters={} pages={} first={} last={} total_ms={}",
             keyword,

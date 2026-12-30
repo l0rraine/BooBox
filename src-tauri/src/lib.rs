@@ -1485,8 +1485,8 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
         word_count: if detail.word_count.trim().is_empty() { book.word_count.clone() } else { detail.word_count.clone() },
         last_chapter: if detail.last_chapter.trim().is_empty() { book.last_chapter.clone() } else { detail.last_chapter.clone() },
         toc_url: detail.toc_url.clone(),
+        toc_request: None,
     };
-    let toc_url = detail.toc_url.clone();
     let mut toc_retry = false;
     let mut toc = loop {
         let ctx = EngineContext {
@@ -1502,7 +1502,7 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             source.url.clone(),
             scheduler.consent.clone(),
         ));
-        match crate::rules::script::with_ui(ui, engine::fetch_toc(&ctx, &source.rule, &toc_url)).await {
+        match crate::rules::script::with_ui(ui, engine::fetch_toc(&ctx, &source.rule, &detail)).await {
             Ok(t) => break t,
             Err(e) => {
                 if !toc_retry {
@@ -1794,8 +1794,10 @@ async fn refresh_single_book(
         .get_source(&book.source_id)?
         .ok_or_else(|| "该书对应的书源已被删除".to_string())?;
     let mut toc_url = book.toc_url.clone();
-    if toc_url.trim().is_empty() {
-        // 还没同步过详情页：先取详情拿到目录地址
+    let mut toc_request = None;
+    if toc_url.trim().is_empty() || source.rule.scripts.as_ref()
+        .is_some_and(|s| s.fields.contains_key("ruleBookInfo.tocUrl")) {
+        // 动态目录参数只在内存使用，后台刷新从详情重新生成。
         let mut detail_retry = true;
         let detail = loop {
             let ctx = EngineContext {
@@ -1834,9 +1836,11 @@ async fn refresh_single_book(
             word_count: if detail.word_count.trim().is_empty() { book.word_count.clone() } else { detail.word_count.clone() },
             last_chapter: if detail.last_chapter.trim().is_empty() { book.last_chapter.clone() } else { detail.last_chapter.clone() },
             toc_url: detail.toc_url.clone(),
+            toc_request: None,
         };
         state.db.update_book_detail(&book.id, &detail_for_db)?;
-        toc_url = if detail.toc_url.trim().is_empty() {
+        toc_request = detail.toc_request;
+        toc_url = if toc_request.is_none() && detail.toc_url.trim().is_empty() {
             book.url.clone()
         } else {
             detail.toc_url.clone()
@@ -1850,7 +1854,7 @@ async fn refresh_single_book(
             settings: &settings,
             scheduler: &state.scheduler.background(&source.rule),
         };
-        match engine::fetch_toc_with_priority(&ctx, &source.rule, &toc_url, Priority::Refresh).await {
+        match engine::fetch_toc_with_priority(&ctx, &source.rule, &toc_url, toc_request.as_ref(), Priority::Refresh).await {
             Ok(t) => break t,
             Err(e) => {
                 if toc_retry {

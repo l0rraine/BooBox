@@ -90,7 +90,7 @@ async fn converter_aggregate_contract() {
             let detail = fetch_detail(&ctx, source, &url).await.unwrap();
             assert_eq!(detail.name, name);
             assert_eq!(detail.author, item.author);
-            let toc = fetch_toc(&ctx, source, &detail.toc_url).await.unwrap();
+            let toc = fetch_toc(&ctx, source, &detail).await.unwrap();
             assert_eq!(toc.chapters.len(), 2);
             for ch in &toc.chapters {
                 check_chapter(&ctx, source, ch, name, tag).await;
@@ -178,7 +178,7 @@ async fn converter_aggregate_contract() {
         assert_eq!(pos.0, chapters[expected.0].url);
         assert_eq!(restored(Some(pos), chapters, "星河"), Some(expected));
         let detail = fetch_detail(&ctx, &source, url).await.unwrap();
-        let toc = fetch_toc(&ctx, &source, &detail.toc_url).await.unwrap();
+        let toc = fetch_toc(&ctx, &source, &detail).await.unwrap();
         check_chapter(
             &ctx,
             &source,
@@ -198,6 +198,6 @@ async fn converter_aggregate_contract() {
     assert_eq!(book.current_chapter_idx, 1);
     let source = restored.get_source(&book.source_id).unwrap().unwrap().rule;
     let detail = fetch_detail(&ctx, &source, &book.url).await.unwrap();
-    let toc = fetch_toc(&ctx, &source, &detail.toc_url).await.unwrap();
+    let toc = fetch_toc(&ctx, &source, &detail).await.unwrap();
     check_chapter(&ctx, &source, &toc.chapters[1], "星河", "丙").await;
 }

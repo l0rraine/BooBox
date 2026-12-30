@@ -321,19 +321,19 @@ pub(super) fn json_path_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value
             continue;
         }
         let mut name = seg;
-        let mut indices: Vec<usize> = Vec::new();
+        let mut indices = Vec::new();
         if let Some(bracket) = seg.find('[') {
             name = &seg[..bracket];
             let rest = &seg[bracket..];
             for part in rest.split('[').skip(1) {
-                indices.push(part.strip_suffix(']')?.parse::<usize>().ok()?);
+                indices.push(part.strip_suffix(']')?);
             }
         }
         if !name.is_empty() {
             cur = cur.get(name)?;
         }
         for idx in indices {
-            cur = cur.get(idx)?;
+            cur = if idx == "-1" { cur.as_array()?.last()? } else { cur.get(idx.parse::<usize>().ok()?)? };
         }
     }
     Some(cur)

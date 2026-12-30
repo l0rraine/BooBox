@@ -681,6 +681,7 @@ mod tests {
                 word_count: String::new(),
                 last_chapter: String::new(),
                 toc_url: String::new(),
+                toc_request: None,
             },
             &[Chapter { idx: 0, title: "第1章 甲".into(), url: "/1".into() }],
         );

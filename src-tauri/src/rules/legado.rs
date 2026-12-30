@@ -503,7 +503,16 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
     }
 
     // 拆分 ##regex##replacement
-    let segments: Vec<&str> = lower.split("##").collect();
+    // Keep cleanup operators inside {{...}} attached to their own field.
+    let mut rest = lower;
+    while let Some((prefix, tail)) = rest.split_once("{{") {
+        if prefix.contains("##") { break; }
+        let Some((_, after)) = tail.split_once("}}") else { break; };
+        rest = after;
+    }
+    let boundary = rest.find("##").map(|i| lower.len() - rest.len() + i).unwrap_or(lower.len());
+    let segments: Vec<&str> = std::iter::once(&lower[..boundary])
+        .chain(lower[boundary..].strip_prefix("##").into_iter().flat_map(|s| s.split("##"))).collect();
     let selector_part_raw = segments.first().copied().unwrap_or("").trim();
     let regex = segments
         .get(1)

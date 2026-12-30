@@ -776,6 +776,12 @@ impl<'a> Session<'a> {
         if !self.has(path) || result.is_empty() {
             return Ok(result);
         }
+        Self::resolve_target(path, result, source, base)
+    }
+
+    pub(super) fn resolve_target(
+        path: &str, result: String, source: &BookSource, base: &str,
+    ) -> Result<String, String> {
         // data: 本地 JSON 交接地址（阶段间传递参数/目录/正文）直接放行
         if super::local_data::is_local_data(&result) {
             return Ok(result);

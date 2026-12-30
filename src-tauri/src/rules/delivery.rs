@@ -158,6 +158,14 @@ pub fn assess(source: &BookSource, compat: &str) -> Delivery {
 
     // 静态请求头：凭据不进规则；动态请求头只能走 scripts.fields.header
     for (key, value) in &source.header {
+        if key.eq_ignore_ascii_case("referer") {
+            minimum = "1.3.0";
+            let valid = url::Url::parse(&source.url).is_ok_and(|url| {
+                url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+                    && *value == format!("{}/", url.origin().ascii_serialization())
+            });
+            if !valid { flag("SCHEMA", &format!("header.{key}"), true); }
+        }
         if key.eq_ignore_ascii_case("cookie") || key.eq_ignore_ascii_case("authorization") {
             if !value.trim().is_empty() {
                 flag("AUTH", &format!("header.{key}"), true);
@@ -323,7 +331,7 @@ pub fn assess(source: &BookSource, compat: &str) -> Delivery {
             flag("RUNTIME", "bookInfo.init", true);
         } else if init.trim().starts_with("json:") {
             // 1.2 详情定位语法
-            if dynamic {
+            if minimum == "1.3.0" {
                 // 1.3 已包含 1.2
             } else {
                 minimum = "1.2.0";
@@ -519,6 +527,16 @@ mod tests {
         let d = assess(&r, "1.1.0");
         assert_eq!(d.status, "unsupported");
         assert!(d.reasons.iter().any(|x| x.code == "MISSING_FIELD" && x.field == "content.content"));
+    }
+
+    #[test]
+    fn static_referer_must_be_the_source_https_root() {
+        let mut r = static_rule();
+        for url in ["https://example.org/", "https://other.org/", "https://example.org/?secret", "http://example.org/"] {
+            r.header.insert("Referer".into(), url.into());
+            let d = assess(&r, "1.1.0");
+            assert_eq!(d.reasons.iter().any(|x| x.field == "header.Referer"), url != "https://example.org/");
+        }
     }
 
     #[test]

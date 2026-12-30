@@ -1,4 +1,4 @@
-//! Request options produced by searchUrl are valid for one search only.
+//! Per-request options for scripted search and first-page catalog requests.
 use super::local_data::is_local_data;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use url::Url;
 const INVALID: &str = "SCRIPT_SEARCH_ADDRESS 搜索请求选项无效或不受支持";
 const BLOCKED: &str = "SCRIPT_SEARCH_ADDRESS 动态搜索不能传入凭据或受限请求头";
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(super) struct Options {
     pub method: Option<String>,
     pub body: Option<String>,
