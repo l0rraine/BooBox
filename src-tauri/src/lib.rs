@@ -1094,6 +1094,7 @@ async fn test_source(
         + render_budget(record.rule.content.render.as_ref());
     let (wait_tx, mut wait_rx) = tokio::sync::watch::channel(false);
     let started = tokio::time::Instant::now();
+    let interactive = !background.unwrap_or(false);
     let task = engine::TEST_WAIT.scope(wait_tx, engine::TEST_PROGRESS.scope(progress.clone(), async {
             let mut result = {
                 let ctx = EngineContext {
@@ -1102,7 +1103,14 @@ async fn test_source(
                     settings: &settings,
                     scheduler: &state.scheduler,
                 };
-                engine::test_with_ui(&ctx, &record.rule, &keyword, !background.unwrap_or(false)).await
+                let ui = interactive.then(|| {
+                    reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
+                });
+                crate::rules::script::with_ui(
+                    ui,
+                    engine::test_with_ui(&ctx, &record.rule, &keyword, interactive),
+                )
+                .await
             };
             // 若试跑中遇到站点验证：自动打开验证窗口 / 验证页，拿到放行 Cookie 后再试一次
             let blocked = result
@@ -1130,7 +1138,14 @@ async fn test_source(
                             settings: &settings,
                             scheduler: &state.scheduler,
                         };
-                        result = engine::run_source_test(&ctx, &record.rule, &keyword).await;
+                        let ui = interactive.then(|| {
+                            reading_ui_handler(app.clone(), &state, record.id.clone(), record.url.clone())
+                        });
+                        result = crate::rules::script::with_ui(
+                            ui,
+                            engine::run_source_test(&ctx, &record.rule, &keyword),
+                        )
+                        .await;
                     }
                     Err(e) => verify_err = Some(e),
                 }
@@ -1247,6 +1262,11 @@ async fn search_books(
         let fanqie = fanqie.clone();
         let settings = &settings;
         let keyword = &keyword;
+        let ui = if interactive {
+            Some(reading_ui_handler(app.clone(), &state, source.id.clone(), source.url.clone()))
+        } else {
+            None
+        };
         futs.push(async move {
             let started = Instant::now();
             let ctx = EngineContext {
@@ -1255,7 +1275,11 @@ async fn search_books(
                 settings,
                 scheduler: &scheduler,
             };
-            let result = engine::search_with_ui(&ctx, &source.rule, keyword, interactive).await;
+            let result = crate::rules::script::with_ui(
+                ui,
+                engine::search_with_ui(&ctx, &source.rule, keyword, interactive),
+            )
+            .await;
             let result = filter_exact_search_items(result, keyword);
             let result = if engine::default_login_url(&source.rule).is_some() {
                 merge_fanqie_app_search(&fanqie, &source, keyword, result).await
@@ -1330,7 +1354,21 @@ async fn search_books(
                         settings: &settings,
                         scheduler: &state.scheduler,
                     };
-                    let again = engine::search_source(&ctx, &updated.rule, &keyword).await;
+                    let ui = if interactive {
+                        Some(reading_ui_handler(
+                            app.clone(),
+                            &state,
+                            updated.id.clone(),
+                            updated.url.clone(),
+                        ))
+                    } else {
+                        None
+                    };
+                    let again = crate::rules::script::with_ui(
+                        ui,
+                        engine::search_source(&ctx, &updated.rule, &keyword),
+                    )
+                    .await;
                     let again = filter_exact_search_items(again, &keyword);
                     let again = if engine::default_login_url(&updated.rule).is_some() {
                         merge_fanqie_app_search(&fanqie, &updated, &keyword, again).await
@@ -1401,7 +1439,13 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             settings: &settings,
             scheduler: &state.scheduler,
         };
-        match engine::fetch_detail(&ctx, &source.rule, &book.url).await {
+        let ui = Some(reading_ui_handler(
+            app.clone(),
+            state,
+            source.id.clone(),
+            source.url.clone(),
+        ));
+        match crate::rules::script::with_ui(ui, engine::fetch_detail(&ctx, &source.rule, &book.url)).await {
             Ok(d) => break d,
             Err(e) => {
                 if !detail_retry {
@@ -1440,7 +1484,13 @@ async fn remote_catalog(app:&AppHandle,state:&AppState,book:&Book)->Result<(engi
             settings: &settings,
             scheduler: &state.scheduler,
         };
-        match engine::fetch_toc(&ctx, &source.rule, &toc_url).await {
+        let ui = Some(reading_ui_handler(
+            app.clone(),
+            state,
+            source.id.clone(),
+            source.url.clone(),
+        ));
+        match crate::rules::script::with_ui(ui, engine::fetch_toc(&ctx, &source.rule, &toc_url)).await {
             Ok(t) => break t,
             Err(e) => {
                 if !toc_retry {
@@ -1555,7 +1605,18 @@ async fn get_chapter_content(
             settings: &settings,
             scheduler: &state.scheduler,
         };
-        match engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title).await {
+        let ui = Some(reading_ui_handler(
+            app.clone(),
+            &state,
+            source.id.clone(),
+            source.url.clone(),
+        ));
+        match crate::rules::script::with_ui(
+            ui,
+            engine::fetch_content(&ctx, &source.rule, &chapter.url, &chapter.title),
+        )
+        .await
+        {
             Ok(f) => break f,
             Err(e) => {
                 #[cfg(target_os = "android")]
@@ -4728,26 +4789,35 @@ async fn browser_await_page(
     source_id: &str,
     url: &str,
     refetch: bool,
+    kind: GuardKind,
+    jar: &Arc<Jar>,
 ) -> Result<String, String> {
     let rec = db
         .get_source(source_id)?
         .ok_or_else(|| "书源不存在".to_string())?;
     let ua = engine::effective_ua(&rec.rule);
-    let outcome = match siteguard::run_guard(app, guard_rt, url, GuardKind::Login, &ua).await {
+    let outcome = match siteguard::run_guard(app, guard_rt, url, kind, &ua).await {
         Ok(outcome) => Some(outcome),
-        // 关闭窗口但没有新 Cookie：不当作失败，按原状态继续
-        Err(e) if e.contains("没有采集到任何 Cookie") => None,
+        // 登录窗口关闭但没有新 Cookie：不当作失败，按原状态继续；站点验证则视为未完成
+        Err(e) if kind == GuardKind::Login && e.contains("没有采集到任何 Cookie") => None,
         Err(e) => return Err(e),
     };
+    if kind != GuardKind::Login
+        && outcome.as_ref().map_or(true, |o| o.cookies.is_empty())
+    {
+        return Err("验证窗口已关闭，未采集到验证 Cookie，请完成验证后重试".into());
+    }
     if let Some(outcome) = &outcome {
         if !outcome.cookies.is_empty() {
             apply_guard_result(
                 db,
                 source_id,
-                GuardKind::Login.as_str(),
+                kind.as_str(),
                 &outcome.cookies,
                 &outcome.user_agent,
             )?;
+            // 共享 Jar 同步新 Cookie，同一操作内后续引擎请求立即带上
+            siteguard::jar_store_cookies(jar, url, &outcome.cookies);
         }
     }
     if !refetch {
@@ -4818,6 +4888,7 @@ fn login_ui_handler(
     let guard_rt = state.siteguard.clone();
     let db = state.db.clone();
     let client = state.client.clone();
+    let jar = state.guard.jar.clone();
     Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
         let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
         let first = || -> String {
@@ -4851,10 +4922,21 @@ fn login_ui_handler(
                 let guard_rt = guard_rt.clone();
                 let db = db.clone();
                 let client = client.clone();
+                let jar = jar.clone();
                 let sid = source_id.clone();
                 handle.spawn(async move {
-                    let result =
-                        browser_await_page(&app, &guard_rt, &db, &client, &sid, &url, refetch).await;
+                    let result = browser_await_page(
+                        &app,
+                        &guard_rt,
+                        &db,
+                        &client,
+                        &sid,
+                        &url,
+                        refetch,
+                        GuardKind::Login,
+                        &jar,
+                    )
+                    .await;
                     let _ = tx.send(result);
                 });
                 rx.recv_timeout(std::time::Duration::from_secs(660))
@@ -4868,16 +4950,104 @@ fn login_ui_handler(
                 let guard_rt = guard_rt.clone();
                 let db = db.clone();
                 let client = client.clone();
+                let jar = jar.clone();
                 let sid = source_id.clone();
                 handle.spawn(async move {
-                    let _ =
-                        browser_await_page(&app, &guard_rt, &db, &client, &sid, &url, false).await;
+                    let _ = browser_await_page(
+                        &app,
+                        &guard_rt,
+                        &db,
+                        &client,
+                        &sid,
+                        &url,
+                        false,
+                        GuardKind::Login,
+                        &jar,
+                    )
+                    .await;
                 });
                 Ok(String::new())
             }
             "open" => {
                 let url = first();
                 if url.starts_with("http://") || url.starts_with("https://") {
+                    let _ = open_external_url(url);
+                }
+                Ok(String::new())
+            }
+            "refreshExplore" | "searchBook" | "getVerificationCode" => Ok(String::new()),
+            other => Err(format!("INTERACTION_REQUIRED:{other}")),
+        }
+    })
+}
+
+/// 阅读 / 校验 / 搜索路径的 UI 原语桥。与登录面板桥的区别：
+/// - `toast`/`longToast` 通过 `source-runtime-message` 事件推送到前端（全局 toast），不收集；
+/// - `startBrowserAwait`/`reLoginView` 按标题/动作选择站点验证或登录窗口，采集 Cookie 写回书源
+///   并同步共享 Jar，再按 `refetch` 用新 Cookie 重取页面，返回 `{ok,code,url,headers,body}`；
+/// - 非阻塞浏览器动作与 `open` 交系统浏览器，不在后台弹窗；
+/// - 其余交互返回 `INTERACTION_REQUIRED:<name>`，由脚本决定是否继续。
+fn reading_ui_handler(
+    app: tauri::AppHandle,
+    state: &AppState,
+    source_id: String,
+    source_url: String,
+) -> crate::rules::script::UiHandler {
+    use crate::rules::script::UiHandler;
+    let handle = tokio::runtime::Handle::current();
+    let guard_rt = state.siteguard.clone();
+    let db = state.db.clone();
+    let client = state.client.clone();
+    let jar = state.guard.jar.clone();
+    Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
+        let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
+        let first = || -> String {
+            args.first()
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        match name {
+            "toast" | "longToast" => {
+                let text = first();
+                if !text.trim().is_empty() {
+                    let _ = app.emit(
+                        "source-runtime-message",
+                        serde_json::json!({"sourceId": source_id, "message": text}),
+                    );
+                }
+                Ok(String::new())
+            }
+            "startBrowserAwait" | "reLoginView" => {
+                let url = resolve_login_web_url(&source_url, &first())?;
+                let title = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let refetch = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+                let lower = title.to_ascii_lowercase();
+                let kind = if name == "reLoginView" || title.contains("登录") || lower.contains("login") {
+                    GuardKind::Login
+                } else {
+                    GuardKind::Site
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let app2 = app.clone();
+                let guard_rt2 = guard_rt.clone();
+                let db2 = db.clone();
+                let client2 = client.clone();
+                let jar2 = jar.clone();
+                let sid2 = source_id.clone();
+                handle.spawn(async move {
+                    let result = browser_await_page(
+                        &app2, &guard_rt2, &db2, &client2, &sid2, &url, refetch, kind, &jar2,
+                    )
+                    .await;
+                    let _ = tx.send(result);
+                });
+                rx.recv_timeout(std::time::Duration::from_secs(660))
+                    .map_err(|_| "等待验证窗口超时".to_string())?
+            }
+            "startBrowser" | "startBrowserDp" | "showBrowser" | "showReadingBrowser" | "open" => {
+                if let Ok(url) = resolve_login_web_url(&source_url, &first()) {
                     let _ = open_external_url(url);
                 }
                 Ok(String::new())

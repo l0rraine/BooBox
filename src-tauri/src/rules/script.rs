@@ -27,6 +27,22 @@ pub const COMPAT_VERSION: &str = super::shim::BUILTIN_VERSION;
 /// 返回原语响应（多数动作为空串；`startBrowserAwait`/`reLoginView` 返回响应 JSON）。
 pub type UiHandler = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
+tokio::task_local! {
+    /// 当前异步任务作用域内的交互处理器（阅读/校验/搜索由客户端注入）；未设置时为无头语义。
+    static UI_BRIDGE: Option<UiHandler>;
+}
+
+/// 在指定交互处理器作用域内运行异步任务：作用域内经 `script::parse` 执行的阶段脚本
+/// 会把该处理器注入沙箱，供 `java.toast/longToast/startBrowserAwait/...` 使用。
+/// `None` 与未设置作用域一致：toast/log 忽略，其余交互返回 `INTERACTION_REQUIRED:<name>`。
+pub async fn with_ui<F: std::future::Future>(ui: Option<UiHandler>, fut: F) -> F::Output {
+    UI_BRIDGE.scope(ui, fut).await
+}
+
+fn current_ui() -> Option<UiHandler> {
+    UI_BRIDGE.try_with(|v| v.clone()).ok().flatten()
+}
+
 pub(super) struct Session<'a> {
     plan: Option<&'a ScriptPlan>,
     context: Option<Context>,
@@ -845,9 +861,11 @@ pub(super) async fn parse<T: Send + 'static>(
     let (_lifetime, stop) = tokio::sync::watch::channel(());
     let source = source.clone();
     let hint = hint.to_owned();
+    let ui = current_ui();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let session = Session::new(&source, &page, phase, &hint, true, Some((scheduler, stop)))?;
+        let session =
+            Session::new_with(&source, &page, phase, &hint, true, Some((scheduler, stop)), ui, None)?;
         let value = f(&source, &page, &session)?;
         Ok((page, value))
     })
@@ -1278,5 +1296,50 @@ mod tests {
             .await
             .unwrap_err()
             .contains("登录动作不能为空"));
+    }
+
+    #[tokio::test]
+    async fn with_ui_bridge_handles_interactions_and_keeps_headless_default() {
+        use std::sync::{Arc, Mutex};
+        let (source, page) = sample(
+            "java.longToast('正在验证'); java.startBrowserAwait('https://example.org/v', '真人验证', true).body()",
+        );
+        let scheduler = HostScheduler::new(None);
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = calls.clone();
+        let ui: UiHandler = Arc::new(move |name: &str, args: &str| {
+            recorder.lock().unwrap().push((name.to_string(), args.to_string()));
+            if name == "startBrowserAwait" {
+                Ok(serde_json::json!({
+                    "ok": true, "code": 200, "url": "https://example.org/v",
+                    "headers": {}, "body": "验证后的页面"
+                })
+                .to_string())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let run = |_: &BookSource, _: &FetchedPage, js: &Session| {
+            js.field("searchUrl", String::new())
+        };
+        let (_, value) = with_ui(Some(ui.clone()), parse(&scheduler, &source, "searchUrl", page.clone(), "", run))
+            .await
+            .unwrap();
+        assert_eq!(value, "验证后的页面");
+        let seen = calls.lock().unwrap().clone();
+        assert!(seen.iter().any(|(name, args)| name == "longToast" && args.contains("正在验证")));
+        assert!(seen.iter().any(|(name, args)| name == "startBrowserAwait" && args.contains("真人验证")));
+
+        // 未设置作用域 / None：toast 忽略，网页交互返回 INTERACTION_REQUIRED
+        let err = parse(&scheduler, &source, "searchUrl", page.clone(), "", run)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("INTERACTION_REQUIRED:startBrowserAwait"), "{err}");
+        let err = with_ui(None, parse(&scheduler, &source, "searchUrl", page, "", run))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("INTERACTION_REQUIRED:startBrowserAwait"), "{err}");
     }
 }

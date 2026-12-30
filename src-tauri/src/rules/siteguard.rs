@@ -214,6 +214,30 @@ pub fn cookie_header_for(jar: &Jar, source: &BookSource, url: &Url) -> String {
         .join("; ")
 }
 
+/// 把验证/登录窗口采集的 Cookie 写入共享 Jar，使同一操作内的后续引擎请求立即带上新 Cookie。
+pub fn jar_store_cookies(jar: &Jar, url: &str, cookies: &[SavedCookie]) {
+    let Ok(target) = Url::parse(url) else { return };
+    for c in cookies {
+        let name = c.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut line = format!("{name}={}", c.value);
+        let path = c
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or("/");
+        line.push_str(&format!("; Path={path}"));
+        let domain = c.domain.trim();
+        if !domain.is_empty() {
+            line.push_str(&format!("; Domain={domain}"));
+        }
+        jar.add_cookie_str(&line, &target);
+    }
+}
+
 /// 判断响应是否为 Cloudflare 人机验证（managed challenge / JS challenge / 拦截页）。
 pub fn is_cloudflare_challenge(status: u16, headers: &HeaderMap, body: &str) -> bool {
     let header_str = |name: &str| -> String {

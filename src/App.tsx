@@ -2,6 +2,7 @@ import { isAndroid, isWifiConnected, onWifiConnected, setBackAtRoot } from "@/li
 import { resetBackgroundActivity } from "@/lib/backgroundActivity";
 import { fallbackBackPath, runBackInterceptors } from "@/lib/backNavigation";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useReleaseCheck } from "@/components/AppUpdate";
 import { BackgroundTaskCenter } from "@/components/BackgroundTaskCenter";
 import { Component, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
@@ -27,6 +28,21 @@ import { SourcesPage } from "@/pages/Sources";
 import { SourceDetailPage } from "@/pages/SourceDetail";
 import { SettingsPage } from "@/pages/Settings";
 import { setupSystemThemeListener, useAppStore } from "@/store/app";
+import { toast } from "@/store/toast";
+
+/** 阅读 / 校验 / 搜索期间书源脚本的 toast / longToast（线路切换、验证提示等）统一显示。 */
+function SourceRuntimeMessages() {
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<{ sourceId: string; message: string }>("source-runtime-message", (event) => {
+      const msg = (event.payload?.message ?? "").replace(/\s+/g, " ").trim();
+      if (!msg) return;
+      toast.info("书源提示", msg.length > 120 ? msg.slice(0, 120) + "…" : msg);
+    }).then((off) => { unlisten = off; });
+    return () => { unlisten?.(); };
+  }, []);
+  return null;
+}
 
 function ShellLayout() {
   return (
@@ -285,6 +301,7 @@ export default function App() {
             <BackgroundTaskCenter />
           </>
         )}
+        <SourceRuntimeMessages />
         <ToastViewport />
       </HashRouter>
     </AppErrorBoundary>

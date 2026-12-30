@@ -26,6 +26,7 @@ pub struct EngineContext<'a> {
     pub scheduler: &'a HostScheduler,
 }
 
+#[derive(Clone)]
 pub struct FetchedPage {
     pub final_url: String,
     pub text: String,
