@@ -49,12 +49,28 @@ struct KernelRequest {
     /// 是否给该源开启脚本补充请求（对应客户端「书源详情开启脚本联网」）
     #[serde(default)]
     script_get: bool,
+    /// 仅由受信的 CLI 调用方提供，转换服务只授予已配置的精确 GET 目标。
+    #[serde(default)]
+    script_get_origins: Vec<String>,
     /// login-action：loginUi 按钮的 action 表达式
     #[serde(default)]
     action: Option<String>,
     /// login-action：登录表单当前值（作为脚本里的 result）
     #[serde(default)]
     values: Option<serde_json::Value>,
+}
+
+fn script_settings(req: &KernelRequest, source: &BookSource) -> AppSettings {
+    let mut settings = AppSettings::default();
+    if req.script_get {
+        settings.script_get_sources.push(source.id.clone());
+        for origin in &req.script_get_origins {
+            settings.script_grants.push(crate::models::ScriptGrant {
+                source_id: source.id.clone(), origin: origin.clone(), method: "GET".into(),
+            });
+        }
+    }
+    settings
 }
 
 fn error_json(code: &str, message: &str) -> String {
@@ -171,12 +187,9 @@ async fn login_action(req: KernelRequest) -> String {
             return error_json(runtime_error_code(&msg), &msg);
         }
     }
+    let settings = script_settings(&req, &source);
     let action = req.action.unwrap_or_default();
     let values = req.values.unwrap_or_else(|| serde_json::json!({}));
-    let mut settings = AppSettings::default();
-    if req.script_get {
-        settings.script_get_sources.push(source.id.clone());
-    }
     let scheduler = HostScheduler::new(None);
     scheduler.apply_settings(&settings);
     match crate::rules::script::run_login_action(&scheduler, &source, &action, values, None).await {
@@ -190,6 +203,10 @@ async fn login_action(req: KernelRequest) -> String {
         Err(err) => {
             let code = if err.contains("INTERACTION_REQUIRED") {
                 "INTERACTION_REQUIRED"
+            } else if err.contains("SCRIPT_AJAX_BLOCKED") {
+                "SCRIPT_AJAX_BLOCKED"
+            } else if err.contains("SCRIPT_AJAX_LIMIT") {
+                "SCRIPT_AJAX_LIMIT"
             } else if err.contains("SCRIPT_AJAX_DISABLED") {
                 "SCRIPT_AJAX_DISABLED"
             } else if err.contains("LEGADO_API_UNSUPPORTED") {
@@ -228,6 +245,7 @@ async fn verify(req: KernelRequest) -> String {
             return error_json(runtime_error_code(&msg), &msg);
         }
     }
+    let settings = script_settings(&req, &source);
     let keyword = req
         .keyword
         .map(|k| k.trim().to_string())
@@ -239,10 +257,6 @@ async fn verify(req: KernelRequest) -> String {
         Err(e) => return error_json("CLIENT_ERROR", &e),
     };
     let guard = GuardState::new(jar);
-    let mut settings = AppSettings::default();
-    if req.script_get {
-        settings.script_get_sources.push(source.id.clone());
-    }
     let scheduler = HostScheduler::new(None);
     scheduler.apply_settings(&settings);
     let ctx = EngineContext {

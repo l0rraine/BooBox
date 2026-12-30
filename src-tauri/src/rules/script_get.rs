@@ -135,13 +135,13 @@ fn resolve_target(base: &str, raw: &str) -> Result<Url, String> {
         Url::parse(base).and_then(|b| b.join(raw))
     }
     .map_err(|_| "脚本请求地址无效".to_string())?;
-    if !matches!(url.scheme(), "http" | "https")
+    if url.scheme() != "https"
         || url.password().is_some()
         || !url.username().is_empty()
         || url.host_str().is_none()
         || url.as_str().len() > MAX_URL
     {
-        return Err("脚本请求仅支持匿名 HTTP(S) 地址".into());
+        return Err("脚本请求仅支持匿名 HTTPS 地址".into());
     }
     if let Some(host) = url.host_str() {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -158,10 +158,8 @@ fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap
     let mut map = reqwest::header::HeaderMap::new();
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        let forbidden = matches!(
-            lower.as_str(),
-            "host" | "connection" | "content-length" | "transfer-encoding" | "te" | "upgrade" | "accept-encoding"
-        ) || lower.starts_with("proxy-");
+        let forbidden = !matches!(lower.as_str(),
+            "accept" | "accept-language" | "content-type" | "user-agent" | "referer" | "origin");
         if forbidden || name.is_empty() || name.len() > 64 || value.len() > MAX_HEADER_VALUE || value.contains(['\r', '\n']) {
             return Err(format!("脚本请求头不允许或非法: {name}"));
         }
@@ -178,6 +176,7 @@ fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap
 pub(super) async fn request(
     scheduler: &HostScheduler,
     id: &str,
+    source: &str,
     base: &str,
     req: &ScriptRequest,
 ) -> Result<String, String> {
@@ -193,6 +192,12 @@ pub(super) async fn request(
     if !matches!(method.as_str(), "GET" | "POST" | "HEAD") {
         return Err(format!("脚本请求方法不支持: {method}"));
     }
+    if !scheduler.script_permitted(id, source, &url, &method) {
+        return Err(format!("脚本请求不允许访问 {method} {}", url.origin().ascii_serialization()));
+    }
+    if method != "POST" && req.body.is_some() {
+        return Err("脚本请求不允许携带正文".into());
+    }
     if req.body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
         return Err("脚本请求正文超过 256 KiB".into());
     }
@@ -207,6 +212,9 @@ pub(super) async fn request(
         return Err("脚本补充请求已关闭".into());
     }
     let address = resolve_public_ip(&host_bare, port).await.map_err(|e| e.to_string())?;
+    if !scheduler.script_permitted(id, source, &url, &method) {
+        return Err("脚本请求不允许访问该站点".into());
+    }
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -247,12 +255,33 @@ pub(super) async fn request(
 }
 
 #[test]
+fn exact_grants_do_not_follow_the_page_or_cross_sources() {
+    let scheduler = HostScheduler::new(None);
+    let mut settings = crate::models::AppSettings::default();
+    settings.script_get_sources = vec!["a".into(), "b".into()];
+    settings.script_grants.push(crate::models::ScriptGrant {
+        source_id:"a".into(), origin:"https://api.example.org".into(), method:"POST".into()
+    });
+    scheduler.apply_settings(&settings);
+    let site = "https://example.org/";
+    let api = Url::parse("https://api.example.org/read").unwrap();
+    assert!(scheduler.script_permitted("a",site,&Url::parse(site).unwrap(),"GET"));
+    assert!(!scheduler.script_permitted("a",site,&api,"GET"));
+    assert!(scheduler.script_permitted("a","名称型来源",&api,"POST"));
+    assert!(!scheduler.script_permitted("b",site,&api,"POST"));
+    assert!(!scheduler.script_permitted("a",site,&Url::parse("https://api.example.org:9443/").unwrap(),"POST"));
+    scheduler.apply_settings(&crate::models::AppSettings::default());
+    assert!(!scheduler.script_permitted("a",site,&api,"POST"));
+}
+
+#[test]
 fn anonymous_only() {
     let site = "https://example.org";
     assert!(resolve_target(site, "/list").is_ok());
     assert!(resolve_target(site, "https://api.example.net/v1/search").is_ok());
     for bad in [
-        "http://127.0.0.1/",
+        "http://example.org/",
+        "https://127.0.0.1/",
         "file:///etc/passwd",
         "javascript:alert(1)",
         "https://x@example.org",
@@ -263,6 +292,9 @@ fn anonymous_only() {
     }
     assert!(header_map(&[("User-Agent".into(), "ua".into())]).is_ok());
     for bad in [
+        ("Cookie".into(), "x".into()),
+        ("Authorization".into(), "x".into()),
+        ("X-Token".into(), "x".into()),
         ("Host".to_string(), "x".to_string()),
         ("X-Evil".to_string(), "a\r\nb".to_string()),
         ("Proxy-Authorization".to_string(), "x".to_string()),

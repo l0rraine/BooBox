@@ -224,6 +224,7 @@ fn device_value(name: &str) -> String {
 /// 从 JS 异常消息中提取稳定错误码（保持 `CODE:detail` 形式），供引擎与转换端判定。
 fn stable_code(message: &str) -> Option<&str> {
     const PREFIXES: &[&str] = &[
+        "SCRIPT_AJAX_LIMIT",
         "SCRIPT_AJAX_DISABLED",
         "SCRIPT_AJAX_BLOCKED",
         "SCRIPT_AJAX_FAILED",
@@ -383,14 +384,16 @@ impl<'a> Session<'a> {
 
                 // ---------- __bb 原语桥 ----------
                 let bb = Object::new(ctx.clone())?;
-                bb.set("abi", "1.0")?;
+                bb.set("abi", super::primitives::ABI_VERSION)?;
 
-                // net.request：当前只支持 opt-in 的本站匿名 GET（沿用 script_get 的出站约束）
+                // 授权锚定原书源，不能从响应地址或脚本返回值推断。
                 let net = Object::new(ctx.clone())?;
                 {
                     let network = network.clone();
                     let id = source.id.clone();
                     let base = page.final_url.clone();
+                    let site = source.url.clone();
+                    let mut remaining = 2u8;
                     let waited = waited.clone();
                     let callback = rquickjs::function::MutFn::from(move |opts_json: String| -> rquickjs::Result<String> {
                         let fail = |code: &str, error: String| -> String {
@@ -417,12 +420,16 @@ impl<'a> Session<'a> {
                         if !scheduler.allows_script_get(&id) {
                             return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
                         }
+                        if remaining == 0 {
+                            return Ok(fail("SCRIPT_AJAX_LIMIT", "每个脚本会话最多两次补充请求".into()));
+                        }
+                        remaining -= 1;
                         let before = Instant::now();
                         let read = tokio::runtime::Handle::current().block_on(async {
                             tokio::select! {
                                 biased;
                                 _ = stop.changed() => Err("已取消".to_string()),
-                                result = tokio::time::timeout(Duration::from_secs(12), super::script_get::request(&scheduler, &id, &base, &req)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
+                                result = tokio::time::timeout(Duration::from_secs(12), super::script_get::request(&scheduler, &id, &site, &base, &req)) => result.unwrap_or_else(|_| Err("脚本补充请求超时".into())),
                             }
                         });
                         waited.set(waited.get() + before.elapsed());
@@ -942,13 +949,7 @@ mod tests {
             .await
             .err()
             .unwrap();
-        // 未授权来源 / 跨站地址：script_get 拒绝并保留稳定错误码
-        assert!(
-            err.contains("SCRIPT_AJAX_FAILED")
-                || err.contains("SCRIPT_AJAX_DISABLED")
-                || err.contains("SCRIPT_AJAX_BLOCKED"),
-            "{err}"
-        );
+        assert!(err.contains("SCRIPT_AJAX_BLOCKED"), "{err}");
     }
 
     #[test]

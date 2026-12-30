@@ -772,7 +772,9 @@ async fn request_headers(
     // 持久化的登录请求头（source.putLoginHeader）：Legado 每次请求都会自动附带，规则静态 header 可覆盖
     let mut headers = BTreeMap::new();
     let stored = ctx.scheduler.store_get(&source.id, "loginHeader", "");
-    if !stored.trim().is_empty() {
+    let same_site = url::Url::parse(&source.url).ok().zip(url::Url::parse(url).ok())
+        .is_some_and(|(site, target)| site.scheme() == "https" && site.origin() == target.origin());
+    if same_site && !stored.trim().is_empty() {
         if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(&stored) {
             for (k, v) in obj {
                 let text = match v {
@@ -842,6 +844,18 @@ async fn request_page(
     let retries = source.max_retries.unwrap_or(ctx.settings.max_retries).min(4);
     let is_post = method.eq_ignore_ascii_case("POST");
     let source_headers = request_headers(ctx, source, url).await?;
+    // 自定义头可以包含站点私有令牌。跨站跳转不得自动重发这些头。
+    let scoped_client = if source_headers.keys().any(|k| !matches!(
+        k.to_ascii_lowercase().as_str(), "user-agent" | "accept" | "accept-language"
+    )) {
+        Some(make_http_client_with_policy(ctx.guard.jar.clone(), reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 || attempt.previous().iter().any(|u| u.origin() != attempt.url().origin()) {
+                return attempt.error("携带书源请求头的跳转超限或跨站");
+            }
+            attempt.follow()
+        }))?)
+    } else { None };
+    let client = scoped_client.as_ref().unwrap_or(ctx.client);
     let host = bucket_host(url);
     let mut last_err = String::new();
     let started = Instant::now();
@@ -861,7 +875,7 @@ async fn request_page(
             .map(|u| siteguard::cookie_header_for(&ctx.guard.jar, source, &u))
             .unwrap_or_default();
         let mut builder = if is_post {
-            ctx.client
+            client
                 .post(url)
                 .header(
                     reqwest::header::CONTENT_TYPE,
@@ -869,7 +883,7 @@ async fn request_page(
                 )
                 .body(body.unwrap_or("").to_string())
         } else {
-            ctx.client.get(url)
+            client.get(url)
         };
         let ua = source_headers
             .iter()
@@ -2512,9 +2526,13 @@ fn detect_system_proxy() -> Option<String> {
 }
 
 pub fn make_http_client(jar: Arc<Jar>) -> Result<Client, String> {
+    make_http_client_with_policy(jar, reqwest::redirect::Policy::limited(10))
+}
+
+fn make_http_client_with_policy(jar: Arc<Jar>, policy: reqwest::redirect::Policy) -> Result<Client, String> {
     let mut builder = Client::builder()
         .cookie_provider(jar)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(policy)
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .http1_only();
@@ -2580,6 +2598,12 @@ mod tests {
         assert_eq!(headers.get("X-Token").map(String::as_str), Some("t-26"));
         assert_eq!(headers.get("X-Static-Override").map(String::as_str), Some("dyn"));
         assert!(!headers.contains_key("Empty"));
+        scheduler.store_set(&source.id, "loginHeader", "", r#"{"Authorization":"test"}"#).unwrap();
+        for (url, allowed) in [("https://example.org/book",true),("http://example.org/book",false),
+            ("https://other.example.org/book",false),("https://example.org:444/book",false)] {
+            let h = request_headers(&ctx, &source, url).await.unwrap();
+            assert_eq!(h.contains_key("Authorization"), allowed);
+        }
     }
 
     #[test]

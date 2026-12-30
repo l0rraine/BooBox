@@ -194,7 +194,7 @@ struct Inner {
     global: Arc<Limit>,
     js: Arc<Limit>,
     web: Arc<Limit>,
-    script_get_sources: Mutex<Vec<String>>,
+    script_permissions: Mutex<(Vec<String>, Vec<crate::models::ScriptGrant>)>,
     /// 书源脚本运行时状态的内存镜像（键：source\0scope\0key），跨阶段/页面共享
     kv_mem: Mutex<HashMap<String, String>>,
     db: Option<Db>,
@@ -287,7 +287,7 @@ impl HostScheduler {
             global: Limit::new(cfg.max_global_concurrency),
             js: Limit::new(2),
             web: Limit::new(1),
-            script_get_sources:Mutex::new(Vec::new()),
+            script_permissions: Mutex::default(),
             kv_mem: Mutex::new(HashMap::new()),
             db,
         });
@@ -349,7 +349,7 @@ impl HostScheduler {
 
     pub fn apply_settings(&self, settings: &crate::models::AppSettings) {
         self.apply_mode(settings.engine_mode);
-        *lock(&self.inner.script_get_sources) = settings.script_get_sources.clone();
+        *lock(&self.inner.script_permissions) = (settings.script_get_sources.clone(), settings.script_grants.clone());
     }
     // ---------- 书源脚本运行时状态（跨阶段共享，按书源隔离） ----------
     /// 读取脚本状态。`source`/`cookie`/`loginInfo`/`loginHeader`/`book`/`cache` 落在内存镜像与数据库；
@@ -409,7 +409,18 @@ impl HostScheduler {
     }
 
     pub(super) fn allows_script_get(&self, id: &str) -> bool {
-        lock(&self.inner.script_get_sources).iter().any(|s| s == id)
+        lock(&self.inner.script_permissions).0.iter().any(|s| s == id)
+    }
+
+    pub(super) fn script_permitted(&self, id: &str, source: &str, url: &url::Url, method: &str) -> bool {
+        if url.scheme() != "https" { return false; }
+        let permissions = lock(&self.inner.script_permissions);
+        if !permissions.0.iter().any(|s| s == id) { return false; }
+        if method == "GET" && url::Url::parse(source).is_ok_and(|site| site.origin() == url.origin()) {
+            return true;
+        }
+        let origin = url.origin().ascii_serialization();
+        permissions.1.iter().any(|g| g.source_id == id && g.method == method && g.origin == origin)
     }
 
     pub fn apply_mode(&self, mode: crate::models::EngineMode) {

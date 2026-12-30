@@ -626,6 +626,15 @@ impl Default for TtsModelParams {
     }
 }
 
+/// 授权只保存在用户设置里，书源包和单站垫片无权自行声明。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptGrant {
+    pub source_id: String,
+    pub origin: String,
+    pub method: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -633,6 +642,8 @@ pub struct AppSettings {
     pub engine_mode: EngineMode,
     #[serde(default)]
     pub script_get_sources: Vec<String>,
+    #[serde(default)]
+    pub script_grants: Vec<ScriptGrant>,
     /// dark | light | system
     pub theme: String,
     /// paper | sepia | green（仅浅色外观下的纸色；深色外观由 theme 决定使用夜间配色）
@@ -852,6 +863,7 @@ impl Default for AppSettings {
             cache_retries: None,
             engine_mode: EngineMode::default(),
             script_get_sources: Vec::new(),
+            script_grants: Vec::new(),
             prefetch_chapters: 3,
             font_weight: 500,
             letter_spacing: 0.1,

@@ -123,12 +123,71 @@ function TestLogRow({
 
 
 
+function ScriptAccess({ source }: { source: SourceRecord }) {
+  const settings = useAppStore(s => s.settings);
+  const persist = useAppStore(s => s.persistSettings);
+  const [address, setAddress] = useState("");
+  const [method, setMethod] = useState("GET");
+  const [saving, setSaving] = useState(false);
+  const grants = settings.scriptGrants ?? [];
+  const enabled = settings.scriptGetSources?.includes(source.id) ?? false;
+  const save = async (patch: Parameters<typeof persist>[0]) => {
+    setSaving(true);
+    try { await persist(patch); setAddress(""); }
+    catch (e) { toast.error("授权保存失败", cleanError(e)); }
+    finally { setSaving(false); }
+  };
+  const add = () => {
+    let url: URL;
+    try { url = new URL(address.trim()); }
+    catch { toast.error("请输入 HTTPS 站点地址"); return; }
+    if (url.protocol !== "https:" || url.username || url.password || url.href !== url.origin + "/") {
+      toast.error("只填写 HTTPS 站点，可带端口，请去掉路径和参数"); return;
+    }
+    if (grants.some(g => g.sourceId === source.id && g.origin === url.origin && g.method === method)) return;
+    void save({ scriptGrants: [...grants, { sourceId: source.id, origin: url.origin, method }] });
+  };
+  const patches = source.rule.runtime?.patches ?? [];
+  return <div className="mt-4 space-y-3 rounded-xl bg-[var(--ux-surface-2)] px-4 py-3">
+    {!!patches.length && <p className="break-all text-xs text-[var(--ux-ink-2)]">
+      单站垫片 · {patches.map(p => p.id.split(":")[1] || p.id).join("、")}
+    </p>}
+    <div className="flex items-center justify-between gap-4">
+      <div>
+        <p className="text-sm font-medium">允许脚本补充请求</p>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+          开启后仅允许书源原站的 HTTPS GET。每个脚本会话最多两次，不自动携带登录凭据。覆盖同一书源后授权仍有效。
+        </p>
+      </div>
+      <Switch checked={enabled} onCheckedChange={next => {
+        if (saving) return;
+        const ids = new Set(settings.scriptGetSources ?? []);
+        if (next) ids.add(source.id); else ids.delete(source.id);
+        void save({ scriptGetSources: [...ids] });
+      }}/>
+    </div>
+    {enabled && <>
+      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">额外授权按站点和方法生效。名称型书源需手动添加目标站。脚本可向已授权站点发送数据，请只信任已核对的书源。</p>
+      {grants.filter(g => g.sourceId === source.id).map(g => <div key={g.method + g.origin} className="flex items-center justify-between gap-2 text-xs">
+        <span className="break-all">{g.method} {g.origin}</span>
+        <button className="shrink-0 p-2" disabled={saving} onClick={() => void save({ scriptGrants: grants.filter(row => row !== g) })}>撤销</button>
+      </div>)}
+      <div className="flex items-center gap-2 text-xs">
+        <select aria-label="请求方法" className="rounded-lg bg-[var(--ux-surface)] p-2" value={method} onChange={e => setMethod(e.target.value)}>
+          {["GET", "HEAD", "POST"].map(m => <option key={m}>{m}</option>)}
+        </select>
+        <input aria-label="额外授权站点" className="min-w-0 flex-1 rounded-lg bg-[var(--ux-surface)] p-2" value={address} onChange={e => setAddress(e.target.value)} placeholder="https://api.example.org"/>
+        <button className="shrink-0 p-2 font-medium text-[var(--ux-accent)]" disabled={saving || !address.trim()} onClick={add}>授权</button>
+      </div>
+    </>}
+  </div>;
+}
+
 export function SourceDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
   const settings = useAppStore((s) => s.settings);
-  const persistSettings = useAppStore(s => s.persistSettings);
   const sources = useAppStore((s) => s.sources);
   const books = useAppStore((s) => s.books);
   const refreshSources = useAppStore((s) => s.refreshSources);
@@ -511,7 +570,8 @@ export function SourceDetailPage() {
                       ? "bg-[rgb(var(--ux-warn-rgb)/0.12)] text-[var(--ux-warn)]"
                       : "bg-[rgb(var(--ux-danger-rgb)/0.12)] text-[var(--ux-danger)]",
                 )}>
-                  交付标准 {delivery.status === "candidate" ? "可试跑" : delivery.status === "review" ? "需复核" : "不支持"}
+                  交付标准 {delivery.status === "candidate" ? "可试跑" : delivery.status === "review" ? "需复核" :
+                    delivery.reasons.every(r => r.code === "RUNTIME_UNDECLARED") ? "未声明运行环境" : "未通过"}
                 </span>
                 <span>契约 {delivery.version} · 最低 {delivery.minimumVersion}</span>
                 {delivery.reasons.length > 0 && (
@@ -525,19 +585,7 @@ export function SourceDetailPage() {
           </div>
         </div>
 
-        {rule.scripts && <div className="mt-4 flex items-center justify-between gap-4 rounded-xl bg-[var(--ux-surface-2)] px-4 py-3">
-          <div className="min-w-0">
-            <p className="text-sm font-medium">允许脚本补充请求</p>
-            <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              仅为信任的书源开启。允许脚本向本站发送匿名 HTTPS GET，每页最多两次。覆盖同一书源后仍有效。
-            </p>
-          </div>
-          <Switch checked={!!settings.scriptGetSources?.includes(source.id)} onCheckedChange={enabled => {
-            const ids = new Set(settings.scriptGetSources ?? []);
-            if (enabled) ids.add(source.id); else ids.delete(source.id);
-            void persistSettings({scriptGetSources: [...ids]}).catch(e => toast.error("设置保存失败",cleanError(e)));
-          }}/>
-        </div>}
+        {(rule.scripts || rule.login?.script) && <ScriptAccess key={source.id} source={source} />}
 
         <div className="@container mt-5 flex min-w-0 items-center gap-1.5 whitespace-nowrap @min-[400px]:gap-3">
           <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)] @min-[340px]:text-sm">使用</span>

@@ -99,6 +99,7 @@ export interface LoginActionResult {
 }
 
 export interface BookSource {
+  runtime?: { abi: string; compat: string; primitives: string[]; patches: { id: string; code: string }[] };
   scripts?: { library: string; fields: Record<string, { code: string; useRaw: boolean }> };
   format: string;
   id: string;
@@ -461,6 +462,7 @@ export const TTS_PARAMS_DEFAULT: TtsModelParams = {
 
 export interface AppSettings {
   scriptGetSources?: string[];
+  scriptGrants?: { sourceId: string; origin: string; method: string }[];
   engineMode?: "saver" | "balanced" | "performance";
   theme: "dark" | "light" | "system";
   /** 阅读纸色只影响浅色外观；深色外观由外观模式自动决定。 */
