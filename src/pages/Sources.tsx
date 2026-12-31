@@ -72,15 +72,15 @@ function hostOf(url: string): string {
   }
 }
 
-// 仅记录最近一次从列表进入详情时的位置，返回时优先锚定原行或相邻行。
-let listPosition: {
-  key: string;
+// 让每条列表历史记录保留各自的筛选、导入顺序和位置，WebView 重建后也能恢复。
+type ListPosition = {
   filter: string;
-  status:number;
-  candidates: string[];
+  status: number;
+  recentImport: string[];
+  id: string;
   offset: number;
   top: number;
-} | undefined;
+};
 
 // 按「校验通过 / 校验未通过 / 全部」分别记住各自的纵向滚动位置。
 const sourceScrollByStatus: Record<number, number> = {};
@@ -101,7 +101,7 @@ export function SourcesPage() {
   const listRef = useRef<HTMLDivElement>(null);
   const filterBarRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
-  const [restore] = useState(() => listPosition?.key === location.key ? listPosition : undefined);
+  const restore: ListPosition | undefined = location.state?.sourceList;
   const [pending,setPending] = useState<{body:string;message:string}|null>(null);
   const [status,setStatus] = useState(restore?.status ?? 1);
   const fallbackAllRef = useRef(false);
@@ -115,7 +115,7 @@ export function SourcesPage() {
     [...s.tasks].reverse().find((task) => task.key === SOURCE_TEST_ALL_KEY && isActiveBackgroundTask(task)));
   const [filter, setFilter] = useState(restore?.filter ?? "");
   // 最近一次导入的书源 id：导入后切到「校验未通过」并把它们排在该分类第一位。
-  const [recentImport, setRecentImport] = useState<string[]>([]);
+  const [recentImport, setRecentImport] = useState<string[]>(restore?.recentImport ?? []);
   useLayoutEffect(() => {
     const list = listRef.current;
     const main = list?.closest("main");
@@ -124,9 +124,9 @@ export function SourcesPage() {
       main.scrollTop = 0;
       return;
     }
-    const rows = new Map(Array.from(list.querySelectorAll<HTMLElement>("[data-source-id]"),
-      row => [row.dataset.sourceId, row] as const));
-    const anchor = restore.candidates.map(id => rows.get(id)).find(Boolean);
+    // 校验改变分类时原行会消失，此时保留原滚动值，避免最后一行消失时多跳一行。
+    const anchor = Array.from(list.querySelectorAll<HTMLElement>("[data-source-id]"))
+      .find(row => row.dataset.sourceId === restore.id);
     main.scrollTop = anchor
       ? anchor.getBoundingClientRect().top - list.getBoundingClientRect().top - restore.offset
       : restore.top;
@@ -198,13 +198,15 @@ export function SourcesPage() {
     const list = listRef.current;
     const main = list?.closest("main");
     if (list && main) {
-      listPosition = {
-        key: location.key,
-        filter, status,
-        candidates: [visible[index], visible[index + 1], visible[index - 1]].filter(Boolean).map(s => s.id),
+      const sourceList: ListPosition = {
+        filter, status, recentImport,
+        id: visible[index].id,
         offset: row.getBoundingClientRect().top - list.getBoundingClientRect().top - main.scrollTop,
         top: main.scrollTop,
       };
+      // 在 push 详情前同步更新当前记录，保留路由的 key 和 idx。
+      const state = window.history.state;
+      window.history.replaceState({ ...state, usr: { ...location.state, sourceList } }, "");
     }
     navigate(`/sources/${visible[index].id}`, { state: { fromSourceList: true } });
   }
