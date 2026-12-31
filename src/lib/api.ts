@@ -19,7 +19,6 @@ import type {
   Delivery,
   LoginActionResult,
   SourceRecord,
-  RuntimeShimStatus,
   TestProgress,
   SourceTestResult,
 } from "./types";
@@ -53,11 +52,6 @@ export const api = {
   createSource: (name: string, url: string) =>
     call<SourceRecord>("create_source", { name, url }),
   renameSource: (id: string, name: string) => call<SourceRecord>("rename_source", { id, name }),
-  /** 当前生效的兼容垫片信息 */
-  runtimeShimStatus: () => call<RuntimeShimStatus>("runtime_shim_status"),
-  /** 拉取并热切换兼容垫片；baseUrl 留空用设置中的地址 */
-  refreshRuntimeShim: (baseUrl?: string) =>
-    call<RuntimeShimStatus>("refresh_runtime_shim", { baseUrl: baseUrl?.trim() || null }),
   importLegadoBackup: (path: string) => call<{
     books: number; groups: number; sources: number; unmatched: number; skipped: number; issues: string[];
   }>("import_legado_backup", { path }),

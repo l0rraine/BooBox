@@ -1,6 +1,6 @@
-//! 兼容垫片（legado-compat）加载与热更新。
+//! 兼容垫片（legado-compat）本地加载。
 //!
-//! 优先级：应用数据目录的下载缓存（通过 manifest 校验 sha256 / minAbi / 版本格式）→ APP 内置垫片。
+//! 优先级：已有本地缓存（通过 manifest 校验 sha256 / minAbi / 版本格式）→ APP 内置垫片。
 //! 规范见 `legado-rule-converter/manifest/v1/legado-js.md` §5.7：
 //! - 垫片是纯 JS，只依赖 `__bb` 原语，与作者脚本同一沙箱、同一信任边界；
 //! - 全局兼容层只接受内置同版同内容或受信发布签名。单站适配见 site_shim。
@@ -8,7 +8,7 @@
 use super::primitives::{abi_compatible, parse_version, ABI_VERSION};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// APP 内置垫片版本，与 `runtime/legado-compat.js` 文件头及 converter 的 `runtime/manifest.json` 一致。
@@ -21,7 +21,7 @@ pub const SHIM_NAME: &str = "legado-compat.js";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_SHIM_BYTES: usize = 2 * 1024 * 1024;
 
-/// 网站托管的 `/runtime/manifest.json` 结构（只取客户端关心的字段，其余忽略）。
+/// 本地 runtime/manifest.json 的校验字段。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeManifest {
@@ -250,141 +250,10 @@ pub fn activate_from_dir(dir: &Path) -> Result<ShimStatus, String> {
     Ok(status())
 }
 
-/// 把站点地址规范化为 `/runtime` 目录（支持填站点根地址或完整 `/runtime` 地址）。
-pub fn normalize_runtime_base(base: &str) -> Result<String, String> {
-    let base = base.trim().trim_end_matches('/');
-    let url = url::Url::parse(base).map_err(|_| "RUNTIME_BAD_BASE")?;
-    let local = url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
-    if (url.scheme() != "https" && !local) || url.host_str().is_none() || !url.username().is_empty()
-        || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-        return Err("RUNTIME_BAD_BASE:仅允许 HTTPS 站点或本机回环地址".into());
-    }
-    let base = url.as_str().trim_end_matches('/');
-    if base.ends_with("/runtime") {
-        Ok(base.to_string())
-    } else {
-        Ok(format!("{base}/runtime"))
-    }
-}
-
-/// 解析 manifest 给出的垫片地址（绝对地址 / 相对站点根的 `/runtime/...`）。
-pub fn resolve_shim_url(runtime_base: &str, manifest: &RuntimeManifest) -> Result<String, String> {
-    let raw = manifest.url.trim();
-    let raw = if raw.is_empty() {
-        format!("/runtime/legado-compat@{}.js", manifest.version.trim())
-    } else {
-        raw.to_string()
-    };
-    let base = url::Url::parse(&format!("{runtime_base}/")).map_err(|_| "RUNTIME_BAD_BASE")?;
-    let target = base.join(&raw).map_err(|_| "RUNTIME_MANIFEST_INVALID:url")?;
-    if target.origin() != base.origin() || !target.username().is_empty() || target.password().is_some() {
-        return Err("RUNTIME_MANIFEST_INVALID:origin".into());
-    }
-    Ok(target.to_string())
-}
-
-async fn fetch_limited(
-    client: &reqwest::Client,
-    url: &str,
-    limit: usize,
-    what: &str,
-) -> Result<Vec<u8>, String> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("RUNTIME_FETCH_FAILED:{what}:{e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "RUNTIME_FETCH_FAILED:{what}:HTTP {}",
-            status.as_u16()
-        ));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > limit {
-            return Err(format!("RUNTIME_FETCH_FAILED:{what}:too large"));
-        }
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| format!("RUNTIME_FETCH_FAILED:{what}"))? {
-        if bytes.len() + chunk.len() > limit { return Err(format!("RUNTIME_FETCH_FAILED:{what}:too large")); }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("RUNTIME_CACHE_FAILED:{e}"))?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Windows 上目标已存在时 rename 会失败，先删除再替换
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path).map_err(|e| format!("RUNTIME_CACHE_FAILED:{e}"))
-        }
-    }
-}
-
-/// 从站点拉取 `/runtime/manifest.json` 与对应版本垫片，校验通过后写入缓存目录。
-/// 校验或下载失败时不改动缓存目录。
-pub async fn refresh(base: &str, cache_dir: &Path) -> Result<RuntimeManifest, String> {
-    let runtime_base = normalize_runtime_base(base)?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(format!("BooBox/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("RUNTIME_FETCH_FAILED:client:{e}"))?;
-    let manifest_url = format!("{runtime_base}/{MANIFEST_NAME}");
-    let manifest_bytes = fetch_limited(&client, &manifest_url, MAX_MANIFEST_BYTES, "manifest").await?;
-    let manifest: RuntimeManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("RUNTIME_MANIFEST_INVALID:{e}"))?;
-    validate_manifest(&manifest, ABI_VERSION)?;
-    verify_release(&manifest)?;
-    let shim_url = resolve_shim_url(&runtime_base, &manifest)?;
-    let shim_bytes = fetch_limited(&client, &shim_url, MAX_SHIM_BYTES, "shim").await?;
-    if manifest.bytes > 0 && shim_bytes.len() as u64 != manifest.bytes {
-        return Err(format!(
-            "RUNTIME_HASH_MISMATCH:size {} != {}",
-            shim_bytes.len(),
-            manifest.bytes
-        ));
-    }
-    if !sha256_hex(&shim_bytes).eq_ignore_ascii_case(manifest.sha256.trim()) {
-        return Err("RUNTIME_HASH_MISMATCH:sha256".into());
-    }
-    std::str::from_utf8(&shim_bytes).map_err(|_| "RUNTIME_MANIFEST_INVALID:utf8")?;
-    std::fs::create_dir_all(cache_dir).map_err(|e| format!("RUNTIME_CACHE_FAILED:{e}"))?;
-    // 先写脚本再写清单：中途失败时旧清单与新脚本哈希不匹配，加载端会回落内置版本
-    write_atomic(&cache_dir.join(SHIM_NAME), &shim_bytes)?;
-    write_atomic(&cache_dir.join(MANIFEST_NAME), &manifest_bytes)?;
-    Ok(manifest)
-}
-
-/// 拉取、校验、落盘并热切换到新垫片。远端版本低于当前生效版本时不降级。
-pub async fn refresh_and_activate(base: &str, cache_dir: &Path) -> Result<ShimStatus, String> {
-    static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = UPDATE.lock().await;
-    let outcome = async {
-        refresh(base, cache_dir).await?;
-        activate_from_dir(cache_dir)
-    }.await;
-    match outcome {
-        Ok(st) => Ok(st),
-        Err(err) => Err(record_error(err)),
-    }
-}
-
-/// 兼容垫片缓存目录（应用数据目录下 `runtime/`）。
-pub fn cache_dir(app_data_dir: &Path) -> PathBuf {
-    app_data_dir.join("runtime")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -478,95 +347,6 @@ mod tests {
         std::fs::write(dir.join(MANIFEST_NAME), "{not json").unwrap();
         let err = select_from_dir(&dir, ABI_VERSION).unwrap_err();
         assert!(err.starts_with("RUNTIME_MANIFEST_INVALID"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolves_runtime_urls_without_hardcoded_host() {
-        assert_eq!(normalize_runtime_base("https://example.org").unwrap(), "https://example.org/runtime");
-        assert_eq!(
-            normalize_runtime_base("https://example.org/runtime/").unwrap(),
-            "https://example.org/runtime"
-        );
-        assert!(normalize_runtime_base("ftp://example.org").is_err());
-        let manifest = manifest_for("x", "1.2.0");
-        assert_eq!(
-            resolve_shim_url("https://example.org/runtime", &manifest).unwrap(),
-            "https://example.org/runtime/legado-compat@1.2.0.js"
-        );
-        let mut abs = manifest.clone();
-        abs.url = "https://cdn.example.net/shim.js".into();
-        assert!(resolve_shim_url("https://example.org/runtime", &abs).is_err());
-        assert!(normalize_runtime_base("http://example.org").is_err());
-        assert!(normalize_runtime_base("https://user@example.org").is_err());
-        let mut empty = manifest;
-        empty.url.clear();
-        assert_eq!(
-            resolve_shim_url("https://example.org/runtime", &empty).unwrap(),
-            "https://example.org/runtime/legado-compat@1.2.0.js"
-        );
-    }
-
-    #[tokio::test]
-    async fn refresh_downloads_and_verifies_from_local_server() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // 使用内置垫片内容 + 新版本号模拟网站发布的新垫片（不切换全局状态，避免干扰并行用例）
-        let code = BUILTIN_CODE.to_string();
-        let manifest = manifest_for(&code, "1.9.9");
-        let manifest_json = serde_json::to_vec(&manifest).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shim_bytes = code.clone().into_bytes();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let body: Vec<u8> = if req.starts_with("GET /runtime/manifest.json") {
-                    manifest_json.clone()
-                } else if req.starts_with("GET /runtime/legado-compat@1.9.9.js") {
-                    shim_bytes.clone()
-                } else {
-                    b"not found".to_vec()
-                };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                sock.write_all(head.as_bytes()).await.unwrap();
-                sock.write_all(&body).await.unwrap();
-                let _ = sock.shutdown().await;
-            }
-        });
-
-        let dir = temp_dir("refresh");
-        let base = format!("http://{addr}");
-        let m = refresh(&base, &dir).await.unwrap();
-        assert_eq!(m.version, "1.9.9");
-        assert!(dir.join(MANIFEST_NAME).exists() && dir.join(SHIM_NAME).exists());
-        let (selected, loaded) = select_from_dir(&dir, ABI_VERSION).unwrap();
-        assert_eq!(selected.version, "1.9.9");
-        assert_eq!(loaded.as_bytes(), BUILTIN_CODE.as_bytes());
-        server.abort();
-
-        // 站点 404 → RUNTIME_FETCH_FAILED，缓存目录不被破坏
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bad_addr = listener.local_addr().unwrap();
-        let bad_server = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 512];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-            }
-        });
-        let err = refresh(&format!("http://{bad_addr}"), &dir).await.unwrap_err();
-        assert!(err.starts_with("RUNTIME_FETCH_FAILED"), "{err}");
-        bad_server.abort();
-        let (selected, _) = select_from_dir(&dir, ABI_VERSION).unwrap();
-        assert_eq!(selected.version, "1.9.9");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
