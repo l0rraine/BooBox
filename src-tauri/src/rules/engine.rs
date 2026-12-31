@@ -1011,7 +1011,7 @@ async fn request_hop(
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 300000);
     // A single approval never authorizes another transmission on a failed connection.
     let cross_site = source.scripts.is_some() && !url::Url::parse(&source.url)
-        .ok().zip(url::Url::parse(url).ok()).is_some_and(|(site, target)| site.origin() == target.origin());
+        .ok().zip(url::Url::parse(url).ok()).is_some_and(|(site, target)| super::consent::same_source_site(&site, &target));
     let retries = if cross_site || strip_private_headers { 0 } else {
         source.max_retries.unwrap_or(ctx.settings.max_retries).min(4)
     };

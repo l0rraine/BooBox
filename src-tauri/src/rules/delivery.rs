@@ -191,7 +191,7 @@ pub fn assess(source: &BookSource, compat: &str) -> Delivery {
                     || base.password().is_some()
                     || !target.username().is_empty()
                     || target.password().is_some()
-                    || base.origin() != target.origin()
+                    || !super::consent::same_source_site(&base, &target)
                 {
                     flag("CHECK_ORIGIN", "search.url", false);
                 }

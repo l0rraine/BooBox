@@ -431,7 +431,7 @@ impl HostScheduler {
         if url.scheme() != "https" { return false; }
         let permissions = lock(&self.inner.script_permissions);
         if !permissions.0.iter().any(|s| s == id) { return false; }
-        if method == "GET" && url::Url::parse(source).is_ok_and(|site| site.origin() == url.origin()) {
+        if method == "GET" && url::Url::parse(source).is_ok_and(|site| super::consent::same_source_site(&site, url)) {
             return true;
         }
         let origin = url.origin().ascii_serialization();

@@ -11,6 +11,27 @@ use tauri_plugin_dialog::{
 };
 use tokio::sync::{oneshot, Mutex, OnceCell};
 
+/// 仅用于判断书源是否需要跨站授权。Cookie、私有请求头和 POST 转发仍按真实 origin 处理。
+pub(super) fn same_source_site(site: &url::Url, target: &url::Url) -> bool {
+    if !matches!(site.scheme(), "http" | "https")
+        || site.scheme() != target.scheme()
+        || site.port_or_known_default() != target.port_or_known_default()
+        || [site, target].iter().any(|u| !u.username().is_empty() || u.password().is_some())
+    {
+        return false;
+    }
+    if site.host() == target.host() {
+        return true;
+    }
+    let (Some(a), Some(b)) = (site.domain(), target.domain()) else {
+        return false;
+    };
+    fn www_alias(host: &str, bare: &str) -> bool {
+        bare.contains('.') && !bare.starts_with("www.") && host.strip_prefix("www.") == Some(bare)
+    }
+    www_alias(a, b) || www_alias(b, a)
+}
+
 static DIALOG: Mutex<()> = Mutex::const_new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -291,14 +312,14 @@ impl Consent {
                         && u.username().is_empty()
                         && u.password().is_none()
                 })
-                .map(|u| u.origin().ascii_serialization())
         };
         let target = origin(raw).ok_or("脚本目标地址无效，无法确认")?;
         let site = origin(source);
-        if !force && site.as_ref() == Some(&target) {
+        if !force && site.as_ref().is_some_and(|u| same_source_site(u, &target)) {
             return Ok(());
         }
-        let cross = site.as_ref() != Some(&target);
+        let target = target.origin().ascii_serialization();
+        let site = site.map(|u| u.origin().ascii_serialization());
         let site = site.as_deref().unwrap_or("名称型书源，无默认站点");
         let transport = if target.starts_with("http:") {
             "连接未加密，传输内容可能被截获。\n"
@@ -321,7 +342,7 @@ impl Consent {
             Some(binding) if binding.site != source => {
                 return Err("书源地址已变化，请重新发起请求".into())
             }
-            Some(binding) if cross && !force => self.authorize(binding, &target, warning).await?,
+            Some(binding) if !force => self.authorize(binding, &target, warning).await?,
             _ => self.ask(warning).await,
         };
         if allowed {
@@ -386,6 +407,26 @@ mod tests {
         c.network("https://example.org", target, "GET", "test", false)
             .await
             .is_ok()
+    }
+
+    #[tokio::test]
+    async fn www_alias_needs_no_site_grant_but_forced_post_still_does() {
+        let c = Consent::default();
+        let bare = "https://suduguu.com";
+        let www = "https://WWW.suduguu.com:443/book";
+        for (source, target) in [(bare, www), (www, bare)] {
+            for method in ["GET", "WebView", "浏览器"] {
+                assert!(c.network(source, target, method, "test", false).await.is_ok());
+            }
+            assert!(c.network(source, target, "POST", "转发", true).await.is_err());
+        }
+        for target in [
+            "http://www.suduguu.com", "https://www.suduguu.com:8443",
+            "https://m.suduguu.com", "https://www.suduguu.com.example.org",
+            "https://www.www.suduguu.com", "https://user@www.suduguu.com",
+        ] {
+            assert!(c.network(bare, target, "GET", "test", false).await.is_err());
+        }
     }
 
     #[tokio::test]

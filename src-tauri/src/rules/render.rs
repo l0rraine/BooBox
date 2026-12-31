@@ -70,7 +70,7 @@ pub(super) async fn target(
                 false,
             )
             .await?;
-    } else if !Url::parse(&source.url).is_ok_and(|base| url.origin() == base.origin()) {
+    } else if !Url::parse(&source.url).is_ok_and(|base| super::consent::same_source_site(&base, &url)) {
         return Err("动态章节必须与书源同源".into());
     }
     Ok(RenderTarget(url))

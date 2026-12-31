@@ -222,7 +222,7 @@ pub(super) async fn request(
         return Err("脚本请求正文超过 256 KiB".into());
     }
     let headers = header_map(&req.headers)?;
-    let same = Url::parse(source).is_ok_and(|site| site.origin() == url.origin());
+    let same = Url::parse(source).is_ok_and(|site| super::consent::same_source_site(&site, &url));
     let target = url.origin().ascii_serialization();
     let legacy = enabled
         && (if same {
@@ -356,6 +356,9 @@ fn exact_grants_do_not_follow_the_page_or_cross_sources() {
     let site = "https://example.org/";
     let api = Url::parse("https://api.example.org/read").unwrap();
     assert!(scheduler.script_permitted("a", site, &Url::parse(site).unwrap(), "GET"));
+    let www = Url::parse("https://www.example.org/search").unwrap();
+    assert!(scheduler.script_permitted("a", site, &www, "GET"));
+    assert!(!scheduler.script_permitted("a", site, &www, "POST"));
     assert!(!scheduler.script_permitted("a", site, &api, "GET"));
     assert!(scheduler.script_permitted("a", "名称型来源", &api, "POST"));
     assert!(!scheduler.script_permitted("b", site, &api, "POST"));
