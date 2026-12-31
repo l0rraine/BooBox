@@ -484,7 +484,7 @@ export function SourceDetailPage() {
   if (error || !source) {
     return (
       <div className="page-enter mx-auto max-w-2xl">
-        <button type="button" onClick={() => navigate("/sources")} className="mb-4 inline-flex items-center gap-1.5 text-sm text-[var(--ux-ink-2)]">
+        <button type="button" onClick={() => goBack(navigate, "/sources")} className="mb-4 inline-flex items-center gap-1.5 text-sm text-[var(--ux-ink-2)]">
           <ArrowLeft className="h-4 w-4" />
           返回书源
         </button>
@@ -683,7 +683,7 @@ export function SourceDetailPage() {
           <div data-test-log className="mt-4 rounded-[18px] bg-[var(--ux-surface-2)] p-4">
             <div className="flex items-center justify-between gap-2">
               <p className="min-w-0 truncate text-xs font-medium text-[var(--ux-ink-2)]">
-                检测书名 · {truncateTestWord(runningTest ? keyword : (testRes?.keyword || keyword)) || "未选择"}
+                {!runningTest && !testRes && source.testMsg ? "最近检测摘要" : <>检测书名 · {truncateTestWord(runningTest ? keyword : (testRes?.keyword || keyword)) || "未选择"}</>}
               </p>
               {!runningTest && testRes && (
                 <span className="text-[11px] tabular-nums text-[var(--ux-ink-3)]">总耗时 {formatMs(testRes.totalMs)}</span>
@@ -691,7 +691,7 @@ export function SourceDetailPage() {
             </div>
             {!runningTest && !testRes ? (
               <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                尚未校验，点击「校验」开始。
+                {source.testMsg ? `最近检测：${cleanSourceError(source.testMsg)}（无分步日志）` : "尚未校验，点击「校验」开始。"}
               </p>
             ) : (
               <>
