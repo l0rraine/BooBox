@@ -637,6 +637,28 @@ fn guard_nav_url(url: &str, method: &str, body: Option<&str>) -> String {
     url.to_string()
 }
 
+/// Legado 的静态搜索入口可以是根路径或相对路径。仅允许在原站内补全。
+fn static_search_url(base: &str, rendered: String) -> Result<String, String> {
+    check_search_template(&rendered)?;
+    if rendered.starts_with("https://") || rendered.starts_with("http://") {
+        return Ok(rendered);
+    }
+    let invalid = "搜索地址无效";
+    let path = rendered.trim();
+    if path.is_empty() || path.starts_with("//") || path.starts_with('#')
+        || path.contains('\\') || path.starts_with('@') || path.starts_with('<')
+        || url::Url::parse(path).is_ok()
+    {
+        return Err(invalid.into());
+    }
+    let site = url::Url::parse(base).map_err(|_| invalid)?;
+    let target = site.join(path).map_err(|_| invalid)?;
+    if !matches!(site.scheme(), "http" | "https") || site.origin() != target.origin() {
+        return Err(invalid.into());
+    }
+    Ok(target.to_string())
+}
+
 fn diagnostic_search_url(source: &BookSource, keyword: &str) -> String {
     if source
         .scripts
@@ -1419,13 +1441,12 @@ async fn search_run(
         render_template_with_key(&source.search.url, &encoded_key, keyword, Some("1"))
     };
     let local = super::local_data::is_local_data(&rendered);
-    if !local {
+    if !local && has_search_script {
         check_search_template(&rendered)?;
-        if !(rendered.starts_with("http://") || rendered.starts_with("https://")) && !has_search_script {
-            return Err("搜索地址无效".into());
-        }
     }
-    let url = if rendered.starts_with("http://") || rendered.starts_with("https://") || local {
+    let url = if !local && !has_search_script {
+        static_search_url(&source.url, rendered)?
+    } else if rendered.starts_with("http://") || rendered.starts_with("https://") || local {
         rendered
     } else {
         resolve_url(&source.url, &rendered)
@@ -2798,6 +2819,22 @@ pub fn headers_placeholder() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_search_resolves_relative_paths_only_on_source_site() {
+        let base = "https://example.org/books/";
+        for (path, expected) in [
+            ("i/sor.aspx?key=%E8%AF%A1", "/books/i/sor.aspx?key=%E8%AF%A1"),
+            ("/i/sor.aspx", "/i/sor.aspx"),
+            ("/so/title.html?pageNum=1", "/so/title.html?pageNum=1"),
+            ("/search?keyword=title&page=1", "/search?keyword=title&page=1"),
+        ] {
+            assert_eq!(static_search_url(base, path.into()).unwrap(), format!("https://example.org{expected}"));
+        }
+        for bad in ["", "//other.org", "/\\other.org", "javascript:void(0)", "file:///x", "/{{unknown}}"] {
+            assert!(static_search_url(base, bad.into()).is_err());
+        }
+    }
 
     fn js_test_page(html: &str) -> FetchedPage {
         FetchedPage {
