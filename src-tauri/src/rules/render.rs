@@ -46,6 +46,31 @@ pub(super) fn page_url(raw: &str, page: usize) -> Result<String,String> {
     Ok(url.into())
 }
 
+/// 校验首页页码并列出同一章节的后续页地址。任何异常都在保存正文前报错。
+pub(super) fn chapter_pages(
+    final_url: &str,
+    html: &str,
+    selector: &str,
+    max_pages: usize,
+) -> Result<(usize, Vec<String>), String> {
+    let (start, total) = page_numbers(html, selector)?;
+    if start != 1 || total > max_pages {
+        return Err(format!("正文页码异常（第 {start}/{total} 页），未保存不完整章节"));
+    }
+    let urls = (2..=total)
+        .map(|page| page_url(final_url, page))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((total, urls))
+}
+
+/// 后续页必须仍显示同一章节的期望页码，避免站点返回重复页、缺页或串章。
+pub(super) fn verify_page(html: &str, selector: &str, expected: usize, total: usize) -> Result<(), String> {
+    if page_numbers(html, selector)? != (expected, total) {
+        return Err(format!("正文第 {expected}/{total} 页返回的页码不符，未保存不完整章节"));
+    }
+    Ok(())
+}
+
 pub(super) struct RenderTarget(Url);
 
 pub(super) async fn target(
@@ -259,6 +284,42 @@ fn rendered_page_numbers_are_checked() {
     assert!(page_numbers("<h1>标题(第4/3页)</h1>","h1").is_err());
     assert_eq!(page_url("https://example.org/chapter?lang=zh&page=2#p",3).unwrap(),
         "https://example.org/chapter?lang=zh&page=3");
+}
+
+#[test]
+fn chapter_pages_follow_same_chapter_and_reject_gaps_or_cross_chapter() {
+    let first = r#"<h1 class="pt10">第12章 初遇（第1/3页）</h1>"#;
+    let (total, pages) = chapter_pages(
+        "https://www.deqixss.com/book/123/456.html?lang=zh&page=1#top",
+        first,
+        "h1.pt10",
+        8,
+    )
+    .unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(
+        pages,
+        vec![
+            "https://www.deqixss.com/book/123/456.html?lang=zh&page=2",
+            "https://www.deqixss.com/book/123/456.html?lang=zh&page=3",
+        ]
+    );
+    // 单页章节不产生额外请求。
+    assert_eq!(
+        chapter_pages("https://www.deqixss.com/book/123/456.html", r#"<h1 class="pt10">第12章（第1/1页）</h1>"#, "h1.pt10", 8).unwrap().1.len(),
+        0
+    );
+    // 从第 2 页开始、超出页数上限或没有页码都拒绝整章。
+    assert!(chapter_pages("https://www.deqixss.com/c/1.html", r#"<h1 class="pt10">（第2/3页）</h1>"#, "h1.pt10", 8).is_err());
+    assert!(chapter_pages("https://www.deqixss.com/c/1.html", first, "h1.pt10", 2).is_err());
+    assert!(chapter_pages("https://www.deqixss.com/c/1.html", r#"<h1 class="pt10">第12章</h1>"#, "h1.pt10", 8).is_err());
+
+    // 后续页重复首页、跳到下一页、总页数变化或缺失页码都不能拼进正文。
+    assert!(verify_page(first, "h1.pt10", 2, 3).is_err());
+    assert!(verify_page(r#"<h1 class="pt10">（第3/3页）</h1>"#, "h1.pt10", 2, 3).is_err());
+    assert!(verify_page(r#"<h1 class="pt10">（第2/4页）</h1>"#, "h1.pt10", 2, 3).is_err());
+    assert!(verify_page(r#"<h1 class="pt10">（第2/3页）</h1>"#, "h1.pt10", 3, 3).is_err());
+    assert!(verify_page(r#"<h1 class="pt10">（第2/3页）</h1>"#, "h1.pt10", 2, 3).is_ok());
 }
 
 #[test]

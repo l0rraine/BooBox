@@ -1,0 +1,38 @@
+{
+  "bookSourceName": "书海阁（book.washai.net）",
+  "bookSourceUrl": "https://book.washai.net",
+  "searchUrl": "https://book.washai.net/book/bookclass.html?k={{key}},{\"webView\":true}",
+  "ruleSearch": {
+    "bookList": "@CSS:#bookList > article",
+    "name": "@CSS:h3.classBookTitle > a@text",
+    "bookUrl": "@CSS:h3.classBookTitle > a@href##^/(.*)$##https://book.washai.net/$1,{\"webView\":true}",
+    "author": "@CSS:p.classBookAuthor a@text",
+    "kind": "@CSS:a.classCoverCat@text",
+    "wordCount": "@CSS:p.classBookMeta@text",
+    "lastChapter": "@CSS:p.classBookChapter a@text",
+    "intro": "@CSS:p.classBookDesc@text",
+    "coverUrl": "@CSS:.classBookCover img@src"
+  },
+  "ruleBookInfo": {
+    "name": "@CSS:#bookName@text",
+    "author": "@CSS:#bookAuthor@text",
+    "kind": "@CSS:#bookCatBadge@text",
+    "wordCount": "@CSS:#bookWordCount@text",
+    "lastChapter": "@CSS:#lastIndexLink@text",
+    "intro": "@CSS:#bookDesc@text",
+    "coverUrl": "@CSS:meta[property=\"og:image\"]@content",
+    "tocUrl": "@CSS:a#allIndexLink@href##^/(.*)$##https://book.washai.net/$1,{\"webView\":true}"
+  },
+  "ruleToc": {
+    "chapterList": "@CSS:#bookIndexList > li[data-index-id]",
+    "chapterName": "@CSS:a@ownText",
+    "chapterUrl": "@CSS:a@href"
+  },
+  "ruleContent": {
+    "content": "@json:data.contentHtml",
+    "title": "@json:data.bookIndex.indexName"
+  },
+  "frontGuard": {
+    "baseUrl": "https://book.washai.net"
+  }
+}

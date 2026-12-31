@@ -372,8 +372,87 @@ fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
     msg.to_string()
 }
 
+fn legacy_rule_group<T: serde::Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+/// 旧版内置适配曾被写进转换结果，但 `raw_json` 仍是旧布局。这里做一次性、幂等的迁移：
+/// 把新版内置规则写回 `raw_json`，保留运行时状态与用户改动过的那一组规则。
+/// 直接导入旧版失效规则时不会自动修正，只在转换报告中提示更新。
+fn migrate_legacy_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
+    let Some(upgrade) = rules::builtin_rules::legacy_upgrade(&rec.raw) else {
+        return Ok(rec);
+    };
+    let (broken, _) = legado::convert_legado(&rec.raw)
+        .map_err(|e| format!("旧版书源规则无法比对，已保留现有规则：{e}"))?;
+    if broken.url.trim_end_matches('/') != rec.url.trim_end_matches('/') {
+        return Ok(rec);
+    }
+    let (baseline, _) = legado::convert_legado(&upgrade.raw)
+        .map_err(|e| format!("新版内置规则无法转换，已保留现有规则：{e}"))?;
+    // 只有当前规则明显来自旧版自动适配（或在其基础上改过一部分）才迁移；
+    // 与新导入的旧版失效规则（等于未修正转换结果）保持一致，只给出更新提示。
+    let old = &rec.rule;
+    let group_adapted = |old: &serde_json::Value, broken: &serde_json::Value, baseline: &serde_json::Value| {
+        old == baseline && baseline != broken
+    };
+    let adapted = group_adapted(&legacy_rule_group(&old.search), &legacy_rule_group(&broken.search), &legacy_rule_group(&baseline.search))
+        || group_adapted(&legacy_rule_group(&old.book_info), &legacy_rule_group(&broken.book_info), &legacy_rule_group(&baseline.book_info))
+        || group_adapted(&legacy_rule_group(&old.toc), &legacy_rule_group(&broken.toc), &legacy_rule_group(&baseline.toc))
+        || group_adapted(&legacy_rule_group(&old.content), &legacy_rule_group(&broken.content), &legacy_rule_group(&baseline.content));
+    if !adapted {
+        return Ok(rec);
+    }
+    if upgrade.kind == rules::builtin_rules::LegacyRule::Washai && old.front_guard.is_none() {
+        return Ok(rec);
+    }
+    let kind = upgrade.kind;
+    let mut raw = upgrade.raw;
+    if let Some(object) = raw.as_object_mut() {
+        object.insert("bookSourceName".into(), serde_json::Value::String(rec.name.clone()));
+    }
+    let (mut updated, mut report) = legado::convert_legado(&raw)
+        .map_err(|e| format!("迁移旧版书源规则失败，已保留现有规则：{e}"))?;
+    if updated.url.trim_end_matches('/') != rec.url.trim_end_matches('/') {
+        return Err("原规则与书源地址不一致，已保留现有规则".into());
+    }
+    fn pick<T: serde::Serialize + Clone>(old: &T, broken: &T, fresh: &T) -> T {
+        let old_value = legacy_rule_group(old);
+        let broken_value = legacy_rule_group(broken);
+        let fresh_value = legacy_rule_group(fresh);
+        if old_value == fresh_value || old_value == broken_value {
+            fresh.clone()
+        } else {
+            old.clone()
+        }
+    }
+    updated.id = rec.id.clone();
+    updated.name = rec.name.clone();
+    updated.url = rec.url.clone();
+    updated.enabled = rec.enabled;
+    updated.guard_mode = old.guard_mode.clone();
+    updated.needs_guard = old.needs_guard;
+    updated.search = pick(&old.search, &broken.search, &updated.search);
+    updated.book_info = pick(&old.book_info, &broken.book_info, &updated.book_info);
+    updated.toc = pick(&old.toc, &broken.toc, &updated.toc);
+    updated.content = pick(&old.content, &broken.content, &updated.content);
+    updated.header.extend(old.header.clone());
+    updated.timeout_ms = old.timeout_ms.or(updated.timeout_ms);
+    updated.max_retries = old.max_retries.or(updated.max_retries);
+    if !old.cookies.is_empty() { updated.cookies = old.cookies.clone(); }
+    if old.login_url.is_some() { updated.login_url = old.login_url.clone(); }
+    if updated.login.is_none() { updated.login = old.login.clone(); }
+    report.source_name = rec.name.clone();
+    report.summary.push(format!(
+        "已将旧版{}内置适配迁移为书源规则，原始规则已升级，后续转换不再依赖站点特判",
+        kind.label()
+    ));
+    db.save_source(&updated, &report, &raw)
+}
+
 /// Rebuild only imported Legado rules. Preserve runtime state and keep raw_json for the next upgrade.
 fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
+    let rec = migrate_legacy_source(db, rec)?;
     if rec.report.engine == "legado-rule-converter/v1" || rec.report.engine == legado::CONVERTER_VERSION
         || !rec.raw.get("bookSourceUrl").is_some_and(|v| v.is_string())
         || !rec.raw.get("bookSourceName").is_some_and(|v| v.is_string()) {
@@ -394,9 +473,7 @@ fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
     converted.guard_mode = old.guard_mode.clone();
     converted.needs_guard = old.needs_guard;
     if let Some(cfg) = &old.content.render {
-        if !legado::old_chapter_render(&rec.url, cfg) {
-            converted.content.render = Some(cfg.clone());
-        }
+        converted.content.render = Some(cfg.clone());
     }
     converted.header.extend(old.header.clone());
     converted.timeout_ms = old.timeout_ms.or(converted.timeout_ms);
@@ -415,10 +492,13 @@ fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
 fn repair_outdated_sources(db: &Db) {
     let Ok(list) = db.list_sources() else { return };
     for rec in list {
+        let rec = match migrate_legacy_source(db, rec) {
+            Ok(rec) => rec,
+            Err(_) => continue,
+        };
         if rec.report.engine == legado::CONVERTER_VERSION { continue; }
         // Existing startup migrations remain selective. Manual and batch tests check all versions.
         if legado::needs_selector_upgrade(&rec.raw)
-            || rec.rule.content.render.as_ref().is_some_and(|cfg|legado::old_chapter_render(&rec.url,cfg))
             || rec.rule.search.list.contains('@') || rec.rule.toc.list.contains('@')
             || rec.rule.toc.list.starts_with('-')
             || (rec.report.engine == "boobox/v1" && rec.report.warnings.iter().any(|v| v.contains("JS") || v.contains("JavaScript")))
@@ -5776,20 +5856,206 @@ mod integration_tests {
     }
 
     #[test]
-    fn detection_refreshes_stale_render_without_losing_raw_or_repeating_work() {
-        let db=Db::open_memory().unwrap();
-        let raw=serde_json::json!({"bookSourceName":"测试","bookSourceUrl":"https://www.deqixss.com/",
+    fn same_domain_custom_source_keeps_its_own_render() {
+        let db = Db::open_memory().unwrap();
+        let raw = serde_json::json!({"bookSourceName":"测试","bookSourceUrl":"https://www.deqixss.com/",
+            "ruleSearch":{"bookList":"li","name":"a@text","bookUrl":"a@href"},
             "ruleContent":{"content":"@css:#chapter-content@textNodes","render":{"mode":"webview","waitFor":"#chapter-content","minTextLength":20,"stableMs":2500,"timeoutMs":45000,"autoScroll":false}}});
-        let (mut rule,mut report)=convert_legado(&raw).unwrap();
-        rule.content.render=Some(serde_json::from_value(raw["ruleContent"]["render"].clone()).unwrap());
-        report.engine="boobox/v1-js2".into();
-        let old=db.save_source(&rule,&report,&raw).unwrap();
-        let now=current_source(&db,old).unwrap();
-        let cfg=now.rule.content.render.as_ref().unwrap();
-        assert!(cfg.auto_scroll);
-        assert_eq!(cfg.page_info.as_deref(),Some("h1.pt10"));
-        assert_eq!(now.raw,raw);
-        assert_eq!(current_source(&db,now.clone()).unwrap().updated_at,now.updated_at);
+        let (rule, mut report) = convert_legado(&raw).unwrap();
+        report.engine = "boobox/v1-js2".into();
+        let saved = db.save_source(&rule, &report, &raw).unwrap();
+        let now = current_source(&db, saved).unwrap();
+        let cfg = now.rule.content.render.as_ref().unwrap();
+        assert!(!cfg.auto_scroll);
+        assert_eq!(cfg.page_info, None);
+        assert_eq!(now.raw, raw);
+        assert_eq!(now.report.engine, legado::CONVERTER_VERSION);
+        assert!(now.report.warnings.iter().all(|w| !w.contains("旧版得奇")));
+        // 再次转换不回退也不会重复保存。
+        let again = current_source(&db, now.clone()).unwrap();
+        assert_eq!(again.updated_at, now.updated_at);
+        assert!(!again.rule.content.render.as_ref().unwrap().auto_scroll);
+    }
+
+    fn old_qidian_raw() -> serde_json::Value {
+        serde_json::json!({
+            "bookSourceName": "起点",
+            "bookSourceUrl": "https://m.qidian.com",
+            "bookSourceGroup": "keep",
+            "searchUrl": "/so/{{key}}.html?pageNum={{page}}",
+            "ruleSearch": {"bookList": r#"//*[@class="y-list__item"]"#, "bookUrl": r"{{@@a.0@href##chapter##book}}##\/0\/##.html", "name": "@css:h2@text"},
+            "ruleToc": {"chapterList": ".y-list__item@a", "chapterName": "p@text", "chapterUrl": "href"},
+            "ruleContent": {"content": ".content@p@textNodes", "title": "h1@text"}
+        })
+    }
+
+    #[test]
+    fn legacy_adapted_qidian_record_migrates_once_and_keeps_user_edits() {
+        let db = Db::open_memory().unwrap();
+        let old_raw = old_qidian_raw();
+        let (mut old_rule, mut report) =
+            convert_legado(&rules::builtin_rules::rule_value(rules::builtin_rules::QIDIAN_RULE)).unwrap();
+        old_rule.name = "我的起点".into();
+        old_rule.search.name.expr = "h3.custom".into();
+        old_rule.content.title.as_mut().unwrap().expr = "h1.custom".into();
+        old_rule.header.insert("X-Keep".into(), "1".into());
+        old_rule.timeout_ms = Some(41000);
+        report.engine = "boobox/v1-js3".into();
+        db.save_source(&old_rule, &report, &old_raw).unwrap();
+        db.rename_source(&old_rule.id, "我的起点").unwrap();
+        db.set_source_enabled(&old_rule.id, false).unwrap();
+
+        repair_outdated_sources(&db);
+        let saved = db.get_source(&old_rule.id).unwrap().unwrap();
+        assert_eq!(saved.report.engine, legado::CONVERTER_VERSION);
+        assert_eq!(saved.raw["ruleSearch"]["bookList"], "@css:.y-list__item > a[data-bid]");
+        assert_eq!(saved.raw["ruleSearch"]["bookUrl"], "@css:a[data-bid]@data-bid##^([0-9]+)$##/book/$1/");
+        assert_eq!(saved.raw["bookSourceGroup"], "keep");
+        assert_eq!(saved.raw["bookSourceName"], "我的起点");
+        assert_eq!(saved.rule.search.name.expr, "h3.custom");
+        assert_eq!(saved.rule.content.title.as_ref().unwrap().expr, "h1.custom");
+        assert_eq!(saved.rule.toc.list, ".y-list__item a[data-cid][href]");
+        assert_eq!(saved.rule.header["X-Keep"], "1");
+        assert_eq!(saved.rule.timeout_ms, Some(41000));
+        assert!(!saved.enabled);
+        assert!(saved.report.summary.iter().any(|v| v.contains("已将旧版起点内置适配迁移")));
+
+        let once = saved.clone();
+        repair_outdated_sources(&db);
+        let twice = db.get_source(&old_rule.id).unwrap().unwrap();
+        assert_eq!(twice.updated_at, once.updated_at);
+        assert_eq!(twice.raw, once.raw);
+        assert_eq!(serde_json::to_value(&twice.rule).unwrap(), serde_json::to_value(&once.rule).unwrap());
+        assert_eq!(current_source(&db, twice).unwrap().updated_at, once.updated_at);
+    }
+
+    #[test]
+    fn obsolete_qidian_import_only_warns_and_is_not_rewritten() {
+        let db = Db::open_memory().unwrap();
+        let raw = old_qidian_raw();
+        let (rule, report) = convert_legado(&raw).unwrap();
+        assert!(report.warnings.iter().any(|w| w.contains("旧版起点规则")));
+        let baseline = convert_legado(&rules::builtin_rules::rule_value(rules::builtin_rules::QIDIAN_RULE)).unwrap().0;
+        assert_ne!(rule.search.list, baseline.search.list);
+        let saved = db.save_source(&rule, &report, &raw).unwrap();
+        repair_outdated_sources(&db);
+        let after = current_source(&db, saved).unwrap();
+        assert_eq!(after.raw, raw);
+        assert_eq!(after.rule.search.list, rule.search.list);
+        assert!(after.report.warnings.iter().any(|w| w.contains("旧版起点规则")));
+    }
+
+    #[test]
+    fn legacy_adapted_deqi_record_upgrades_post_and_paged_render_once() {
+        let db = Db::open_memory().unwrap();
+        let old_raw = serde_json::json!({
+            "bookSourceName": "得奇",
+            "bookSourceUrl": "https://www.deqixss.com",
+            "loginUrl": "login.php?jumpurl=https://www.deqixss.com/",
+            "searchUrl": r#"https://www.deqixss.com/modules/article/search.php,{"method":"POST","body":"searchkey={{key}}&searchtype=all"}"#,
+            "ruleSearch": {"bookList": "class.bookbox", "bookUrl": "class.bookname@a@href"},
+            "ruleToc": {"chapterList": "#list-chapterAll@dd@a"},
+            "ruleContent": {"content": ".content@html##/scripts/chapter.js.php"}
+        });
+        let (old_rule, mut report) =
+            convert_legado(&rules::builtin_rules::rule_value(rules::builtin_rules::DEQI_RULE)).unwrap();
+        report.engine = "boobox/v1-js2".into();
+        let id = old_rule.id.clone();
+        db.save_source(&old_rule, &report, &old_raw).unwrap();
+
+        repair_outdated_sources(&db);
+        let saved = db.get_source(&id).unwrap().unwrap();
+        assert_eq!(saved.report.engine, legado::CONVERTER_VERSION);
+        assert_eq!(saved.raw["ruleSearch"]["bookList"], ".bookbox||html:has(.booktitle)");
+        assert!(saved.raw["searchUrl"].as_str().unwrap().contains("action=login&searchkey={{key}}&searchtype=all"));
+        assert_eq!(saved.raw["loginUrl"], "login.php?jumpurl=https://www.deqixss.com/");
+        let search = &saved.rule.search;
+        assert_eq!(search.method.as_deref(), Some("POST"));
+        assert_eq!(search.body.as_deref(), Some("action=login&searchkey={{key}}&searchtype=all"));
+        assert_eq!(search.charset.as_deref(), Some("utf-8"));
+        let render = saved.rule.content.render.as_ref().unwrap();
+        assert_eq!(render.wait_for, "#chapter-content");
+        assert!(render.auto_scroll);
+        assert_eq!(render.stable_ms, 900);
+        assert_eq!(render.min_text_length, 1);
+        assert_eq!(render.page_info.as_deref(), Some("h1.pt10"));
+        assert!(saved.report.summary.iter().any(|v| v.contains("已将旧版得奇内置适配迁移")));
+
+        let once = saved.clone();
+        repair_outdated_sources(&db);
+        let twice = db.get_source(&id).unwrap().unwrap();
+        assert_eq!(twice.updated_at, once.updated_at);
+        assert_eq!(twice.raw, once.raw);
+    }
+
+    #[test]
+    fn legacy_washai_migration_requires_adapted_record_and_explicit_declaration() {
+        let db = Db::open_memory().unwrap();
+        let old_raw = serde_json::json!({
+            "bookSourceName": "书海阁",
+            "bookSourceUrl": "https://book.washai.net/",
+            "searchUrl": "https://book.washai.net/book/bookclass.html?k={{key}}",
+            "ruleSearch": {"bookList": "#bookList > article", "name": "h3 a@text", "bookUrl": "h3 a@href"},
+            "ruleToc": {"chapterList": "#bookIndexList > li", "chapterName": "a@text", "chapterUrl": "a@href"},
+            "ruleContent": {"content": "@CSS:.readChapterAppendBody@html", "title": "@CSS:h1@text", "render": {"mode": "webview", "waitFor": ".readChapterAppendBody", "autoScroll": true}}
+        });
+        // 直接导入未声明 frontGuard 的同域书源：不自动启用协议，也不改写正文规则，只给提示。
+        let (fresh, fresh_report) = convert_legado(&old_raw).unwrap();
+        assert!(fresh.front_guard.is_none());
+        assert_eq!(fresh.content.content.expr, ".readChapterAppendBody");
+        assert_eq!(fresh.content.content.attr.as_deref(), Some("html"));
+        assert!(fresh.content.render.is_some());
+        assert!(fresh_report.warnings.iter().any(|w| w.contains("旧版书海阁规则")));
+        db.save_source(&fresh, &fresh_report, &old_raw).unwrap();
+        repair_outdated_sources(&db);
+        let after = db.get_source(&fresh.id).unwrap().unwrap();
+        assert!(after.rule.front_guard.is_none());
+        assert_eq!(after.rule.content.content.expr, ".readChapterAppendBody");
+        assert_eq!(after.raw, old_raw);
+        assert_eq!(after.report.engine, legado::CONVERTER_VERSION);
+
+        // 旧版自动适配过的存量记录：升级 raw_json 写入显式 frontGuard 与对应正文规则。
+        let builtin = convert_legado(&rules::builtin_rules::rule_value(rules::builtin_rules::WASHAI_RULE)).unwrap().0;
+        let mut adapted = fresh.clone();
+        adapted.id = crate::rules::legado::make_source_id("旧书海阁", "https://book.washai.net");
+        adapted.name = "旧书海阁".into();
+        adapted.front_guard = builtin.front_guard.clone();
+        adapted.content = builtin.content.clone();
+        let mut old_report = fresh_report.clone();
+        old_report.engine = "boobox/v1-js3".into();
+        db.save_source(&adapted, &old_report, &old_raw).unwrap();
+        repair_outdated_sources(&db);
+        let migrated = db.get_source(&adapted.id).unwrap().unwrap();
+        assert_eq!(migrated.report.engine, legado::CONVERTER_VERSION);
+        assert_eq!(migrated.raw["frontGuard"]["baseUrl"], "https://book.washai.net");
+        assert_eq!(migrated.rule.front_guard.as_ref().unwrap().base_url, "https://book.washai.net");
+        assert_eq!(migrated.rule.content.content.expr, "data.contentHtml");
+        assert_eq!(migrated.rule.content.title.as_ref().unwrap().expr, "data.bookIndex.indexName");
+        assert!(migrated.report.summary.iter().any(|v| v.contains("已将旧版书海阁内置适配迁移")));
+        let once = migrated.clone();
+        repair_outdated_sources(&db);
+        let twice = db.get_source(&adapted.id).unwrap().unwrap();
+        assert_eq!(twice.updated_at, once.updated_at);
+        assert_eq!(twice.raw, once.raw);
+    }
+
+    #[test]
+    fn explicit_washai_rule_survives_save_reload_and_reconversion() {
+        let item = rules::builtin_rules::rule_value(rules::builtin_rules::WASHAI_RULE);
+        let (source, report) = convert_legado(&item).expect("转换内置书海阁规则");
+        let saved = Db::open_memory().unwrap();
+        saved.save_source(&source, &report, &item).unwrap();
+        let loaded = saved.get_source(&source.id).unwrap().unwrap();
+        let config = loaded.rule.front_guard.as_ref().expect("frontGuard 应保留");
+        assert_eq!(config.base_url, "https://book.washai.net");
+        assert_eq!(config.chapter_api_path, "/book/queryReadPage");
+        assert_eq!(loaded.rule.content.content.expr, "data.contentHtml");
+        assert_eq!(loaded.raw, item);
+        let (again, _) = convert_legado(&loaded.raw).unwrap();
+        assert_eq!(
+            serde_json::to_value(&again.front_guard).unwrap(),
+            serde_json::to_value(&loaded.rule.front_guard).unwrap()
+        );
     }
 
     #[test]
@@ -5865,19 +6131,26 @@ mod integration_tests {
             assert!(!source.name.is_empty() && !source.url.is_empty());
             // 不能被误当成 Legado（Legado 转换会因为缺 bookSourceName 失败）
             assert!(convert_legado(&item).is_err());
+            // 本地保存并重新加载后显式 frontGuard 配置保持不变
+            let db = Db::open_memory().unwrap();
+            let saved = db.save_source(&source, &ConversionReport::default(), &item).unwrap();
+            let loaded = db.get_source(&source.id).unwrap().unwrap();
+            assert_eq!(
+                loaded.rule.front_guard.as_ref().map(|cfg| cfg.base_url.as_str()),
+                source.front_guard.as_ref().map(|cfg| cfg.base_url.as_str()),
+                "frontGuard 配置应在保存和重新加载后保留"
+            );
+            assert_eq!(saved.raw, item);
         }
     }
 
     #[tokio::test]
     #[ignore]
     async fn live_washai_full_chain() {
-        let raw = std::fs::read_to_string(r"D:\work\legado-bs-maker\sources\book.washai.net.json")
-            .expect("读取书海阁书源");
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let item = if value.is_array() { value[0].clone() } else { value };
+        let item = rules::builtin_rules::rule_value(rules::builtin_rules::WASHAI_RULE);
         let (source, report) = convert_legado(&item).expect("转换书源");
         assert!(source.front_guard.is_some());
-        assert!(!report.warnings.is_empty());
+        assert!(report.warnings.iter().all(|w| !w.contains("旧版书海阁")));
         let jar = Arc::new(Jar::default());
         let client = engine::make_http_client(jar.clone()).unwrap();
         let guard = GuardState::new(jar);

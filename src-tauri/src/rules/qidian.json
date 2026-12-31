@@ -1,4 +1,7 @@
 {
+  "bookSourceName": "起点",
+  "bookSourceUrl": "https://m.qidian.com",
+  "searchUrl": "/so/{{key}}.html?pageNum={{page}}",
   "ruleSearch": {
     "author": "@css:div > div > p@text",
     "bookList": "@css:.y-list__item > a[data-bid]",

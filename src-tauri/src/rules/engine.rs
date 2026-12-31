@@ -274,8 +274,8 @@ pub const WEB_PREVIEW_PREFIX: &str = "bb-web-preview::";
 /// Fanqie's own web login page. Some book sources only mention the login page
 /// inside an unextractable script, so the built-in Fanqie handler can always
 /// fall back to this address.
-pub use super::legacy_sites::{default_login_url, cached_content_is_login_gated, login_cookies_authenticated, FANQIE_WEB_LOGIN_URL};
-use super::legacy_sites::{ChapterAccess, fanqie_chapter_access};
+pub use super::fanqie::{default_login_url, cached_content_is_login_gated, login_cookies_authenticated, FANQIE_WEB_LOGIN_URL};
+use super::fanqie::{ChapterAccess, fanqie_chapter_access};
 
 fn login_required_error(detail: &str) -> String {
     format!("{LOGIN_REQUIRED_PREFIX}{detail}")
@@ -2314,16 +2314,12 @@ pub async fn fetch_content_with_priority(
     // scraper::Html 不是 Send，不能跨 await 持有，因此所有解析都放在同步函数里，
     // 跨 await 只保留 String。
     if let Some(info) = source.content.render.as_ref().and_then(|r| r.page_info.as_deref()) {
-        let (start, total) = super::render::page_numbers(&page.text, info)?;
-        if start != 1 || total > MAX_CONTENT_PAGES {
-            return Err(format!("正文页码异常（第 {start}/{total} 页），未保存不完整章节"));
-        }
-        for expected in 2..=total {
-            let next = super::render::page_url(&page.final_url, expected)?;
+        let (total, pages) =
+            super::render::chapter_pages(&page.final_url, &page.text, info, MAX_CONTENT_PAGES)?;
+        for (index, next) in pages.into_iter().enumerate() {
+            let expected = index + 2;
             let response = chapter_page(ctx, source, &next, priority).await?;
-            if super::render::page_numbers(&response.text, info)? != (expected, total) {
-                return Err(format!("正文第 {expected}/{total} 页返回的页码不符，未保存不完整章节"));
-            }
+            super::render::verify_page(&response.text, info, expected, total)?;
             let (_, parts) = parse_chapter(ctx, source, response, title_hint).await?;
             if parts.paragraphs.is_empty() {
                 return Err(format!("正文第 {expected}/{total} 页为空，未保存不完整章节"));
@@ -4105,4 +4101,125 @@ JSON.stringify({'User-Agent':'Agg/1.0','Accept':'application/json'})"#,
             None
         );
     }
+    #[test]
+    fn builtin_qidian_search_template_resolves_against_source_host() {
+        let (source, _) = crate::rules::legado::convert_legado(
+            &crate::rules::builtin_rules::rule_value(crate::rules::builtin_rules::QIDIAN_RULE),
+        )
+        .unwrap();
+        assert_eq!(source.search.url, "/so/{{key}}.html?pageNum={{page}}");
+        let rendered = render_template(&source.search.url, "诡秘", Some("1"));
+        assert_eq!(rendered, "/so/%E8%AF%A1%E7%A7%98.html?pageNum=1");
+        assert_eq!(
+            static_search_url(&source.url, rendered).unwrap(),
+            "https://m.qidian.com/so/%E8%AF%A1%E7%A7%98.html?pageNum=1"
+        );
+        let rendered = render_template(&source.search.url, "诡秘", Some("2"));
+        assert_eq!(
+            static_search_url(&source.url, rendered).unwrap(),
+            "https://m.qidian.com/so/%E8%AF%A1%E7%A7%98.html?pageNum=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_deqi_search_posts_form_body_to_local_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut source, _) = crate::rules::legado::convert_legado(
+            &crate::rules::builtin_rules::rule_value(crate::rules::builtin_rules::DEQI_RULE),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        source.url = base.clone();
+        source.search.url = format!("{base}/modules/article/search.php");
+        let expected_body = format!("action=login&searchkey={}&searchtype=all", encode_key("灵植", "utf-8"));
+        let expected_body_server = expected_body.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let read = sock.read(&mut buf).await.unwrap();
+                assert!(read > 0);
+                bytes.extend_from_slice(&buf[..read]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&bytes[..pos]).to_ascii_lowercase();
+                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:")).map(|v| v.trim().parse::<usize>().unwrap_or(0)).unwrap_or(0);
+                    if bytes.len() >= pos + 4 + length { break pos; }
+                }
+                assert!(bytes.len() < 32768);
+            };
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            assert!(text.starts_with("POST /modules/article/search.php HTTP/1.1\r\n"), "{text}");
+            assert!(text.to_ascii_lowercase().contains("content-type: application/x-www-form-urlencoded"), "{text}");
+            assert_eq!(&text[header_end + 4..], expected_body_server);
+            let body = r#"<html><body><div class="bookbox"><div class="bookname"><a href="/book/123.html">灵植</a></div><div class="author">作者：某人</div></div></body></html>"#;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await;
+        });
+        let jar = Arc::new(Jar::default());
+        let mut scheduler = HostScheduler::new(None);
+        scheduler.consent = crate::rules::consent::Consent::simulated(true);
+        let ctx = EngineContext {
+            client: &make_http_client(jar.clone()).unwrap(),
+            guard: &GuardState::new(jar),
+            settings: &AppSettings::default(),
+            scheduler: &scheduler,
+        };
+        let items = search_source(&ctx, &source, "灵植").await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "灵植");
+        assert_eq!(items[0].author, "某人");
+        assert_eq!(items[0].book_url, format!("{base}/book/123.html"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn next_content_url_concatenates_pages_once_and_stops_on_cycle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = [0u8; 4096];
+                let _ = sock.read(&mut bytes).await.unwrap();
+                let body = if index == 0 {
+                    r#"<div id="content"><p>第一页</p></div><a class="next" href="/ch2">下一页</a>"#
+                } else {
+                    r#"<div id="content"><p>第二页</p></div><a class="next" href="/ch1">回到开头</a>"#
+                };
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await;
+            }
+            // 已访问链接不得再次请求。
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await {
+                hits_server.fetch_add(10, Ordering::SeqCst);
+            }
+        });
+        let raw = serde_json::json!({
+            "bookSourceName": "分页", "bookSourceUrl": base,
+            "ruleContent": {"content": "@css:#content@html", "nextContentUrl": "a.next@href"}
+        });
+        let (source, _) = crate::rules::legado::convert_legado(&raw).unwrap();
+        let jar = Arc::new(Jar::default());
+        let mut scheduler = HostScheduler::new(None);
+        scheduler.consent = crate::rules::consent::Consent::simulated(true);
+        let ctx = EngineContext {
+            client: &make_http_client(jar.clone()).unwrap(),
+            guard: &GuardState::new(jar),
+            settings: &AppSettings::default(),
+            scheduler: &scheduler,
+        };
+        let content = fetch_content_with_priority(&ctx, &source, &format!("{base}/ch1"), "第一章", Priority::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(content.paragraphs, vec!["第一页".to_string(), "第二页".to_string()]);
+        assert_eq!(content.content, "第一页\n第二页");
+        server.await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
 }

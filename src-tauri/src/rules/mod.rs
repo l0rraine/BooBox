@@ -1,4 +1,5 @@
-mod legacy_sites;
+pub mod builtin_rules;
+mod fanqie;
 pub mod captcha;
 pub mod cjk;
 pub(crate) mod consent;

@@ -1,10 +1,13 @@
 {
+  "bookSourceName": "🌙 得奇小说",
+  "bookSourceUrl": "https://www.deqixss.com",
+  "loginUrl": "login.php?jumpurl=https://www.deqixss.com/",
   "ruleSearch": {
-    "author": ".author@text||.booktag a.red@text##^作者[：:]\\s*",
+    "author": ".author@text##^作者[：:]\\s*||.booktag a.red@text##^作者[：:]\\s*",
     "bookList": ".bookbox||html:has(.booktitle)",
     "bookUrl": ".bookname a@href||link[rel=canonical]@href",
     "coverUrl": ".bookcover img@src||.bookintro img@src",
-    "intro": ".update@textNodes||.bookintro@textNodes##^简介[：:]\\s*",
+    "intro": ".update@textNodes##^简介[：:]\\s*||.bookintro@textNodes##^简介[：:]\\s*",
     "lastChapter": ".cat a@text||.bookchapter@text",
     "name": ".bookname a@text||.booktitle@text",
     "wordCount": ".author:contains(字数)@text##^字数[：:]\\s*"

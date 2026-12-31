@@ -1073,16 +1073,13 @@ fn rule_object(value: &Value, key: &str) -> Value {
     }
 }
 
-pub const CONVERTER_VERSION: &str = "boobox/v1-js8";
-
-pub use super::legacy_sites::old_chapter_render;
-use super::legacy_sites::legacy_layout;
+pub const CONVERTER_VERSION: &str = "boobox/v1-js9";
 
 pub fn needs_selector_upgrade(raw: &Value) -> bool {
     if raw.get("bookSourceName").is_none() || raw.get("bookSourceUrl").is_none() {
         return false;
     }
-    legacy_layout(raw).is_some() || !req_str(&rule_object(raw, "ruleBookInfo"), "init").is_empty()
+    !req_str(&rule_object(raw, "ruleBookInfo"), "init").is_empty()
         || ["ruleSearch","ruleBookInfo","ruleToc","ruleContent"].iter().any(|key| {
         let object = rule_object(raw, key);
         object.as_object().is_some_and(|fields| fields.values().any(|v| {
@@ -1095,18 +1092,33 @@ pub fn needs_selector_upgrade(raw: &Value) -> bool {
     })
 }
 
-pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), String> {
-    let layout = legacy_layout(value);
-    let adapted;
-    let value = if let Some(layout) = layout {
-        let patch: Value = serde_json::from_str(layout).map_err(|e| e.to_string())?;
-        let mut copy = value.clone();
-        for (key, field) in patch.as_object().ok_or("内置书源规则格式错误")? {
-            copy[key] = field.clone();
+/// 规则显式声明 `frontGuard` 才启用原生 FrontGuard 适配。
+/// 同站但未声明的书源保持自己的选择器，不自动启用协议或改写正文规则。
+fn explicit_front_guard(base: &str, value: &Value, report: &mut ConversionReport) -> Option<FrontGuardConfig> {
+    let raw = value.get("frontGuard").filter(|v| !v.is_null())?;
+    let config: FrontGuardConfig = match serde_json::from_value(raw.clone()) {
+        Ok(config) => config,
+        Err(_) => {
+            report.warnings.push("frontGuard 配置格式错误，未启用 FrontGuard 适配".into());
+            return None;
         }
-        adapted = copy;
-        &adapted
-    } else { value };
+    };
+    let same_site = url::Url::parse(config.base_url.trim())
+        .ok()
+        .zip(url::Url::parse(base).ok())
+        .is_some_and(|(target, source)| {
+            matches!(target.scheme(), "http" | "https")
+                && super::consent::same_source_site(&source, &target)
+        });
+    if !same_site {
+        report.warnings.push("frontGuard.baseUrl 必须与书源网址同站，未启用 FrontGuard 适配".into());
+        return None;
+    }
+    report.summary.push("书源显式声明 FrontGuard 适配，正文通过声明接口获取".into());
+    Some(config)
+}
+
+pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), String> {
     let name = req_str(value, "bookSourceName");
     let url = req_str(value, "bookSourceUrl");
     if name.is_empty() || url.is_empty() {
@@ -1122,6 +1134,9 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         field_mappings: Vec::new(),
         delivery: None,
     };
+    if let Some(warning) = super::builtin_rules::deprecated_warning(value) {
+        report.warnings.push(warning.to_string());
+    }
 
     // 搜索
     let (search_url, search_opts) = strip_legado_options(&req_str(value, "searchUrl"));
@@ -1290,7 +1305,6 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         ),
     };
     // Legado ruleContent.replaceRegex：整章正文的全局替换，格式 ##pattern##replacement
-    super::legacy_sites::upgrade_render(&base, &mut content, &mut report);
     let replace_raw = req_str(&content_val, "replaceRegex");
     if looks_like_js(&replace_raw) {
         report.warnings.push("ruleContent.replaceRegex 使用 JS，将在正文提取后清洗".into());
@@ -1465,7 +1479,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         }
     }
 
-    let front_guard = super::legacy_sites::front_guard_layout(&base, &mut content, &content_val, &mut report);
+    let front_guard = explicit_front_guard(&base, value, &mut report);
 
     let raw_search = req_str(value, "searchUrl").trim().to_ascii_lowercase();
     let scripted = raw_search.starts_with("<js>") || raw_search.starts_with("@js:");
@@ -1477,9 +1491,6 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         if plan.fields.values().any(|s|s.code.contains("java.ajax")) || plan.library.contains("java.ajax") {
             report.summary.push("需要额外联网时会询问".into());
         }
-    }
-    if layout.is_some() {
-        report.summary.push("已识别旧版站点规则，使用内置的原生提取规则。原始 JSON 保留。".into());
     }
     report.engine = CONVERTER_VERSION.into();
     let source = BookSource {
@@ -2023,4 +2034,162 @@ mod tests {
         println!("warnings={:#?}", report.warnings);
         assert_eq!(source.url, "https://ixdzs.tw");
     }
+    #[test]
+    fn builtin_qidian_rule_is_standalone_and_extracts_all_stages() {
+        use super::convert_legado;
+        use crate::rules::extract::{extract_from_doc, extract_from_element, select_list, source_address};
+        use crate::rules::builtin_rules::{rule_value, QIDIAN_RULE};
+        use scraper::Html;
+
+        let raw = rule_value(QIDIAN_RULE);
+        let (source, report) = convert_legado(&raw).expect("内置起点规则应可直接转换");
+        assert!(report.warnings.iter().all(|w| !w.contains("旧版起点")));
+        assert_eq!(source.url, "https://m.qidian.com");
+        assert_eq!(source.search.url, "/so/{{key}}.html?pageNum={{page}}");
+        assert_eq!(source.search.list, ".y-list__item > a[data-bid]");
+        let search_doc = Html::parse_fragment(
+            r#"<div class="y-list__item"><a data-bid="1024170099" href="/book/1024170099/"><h2>书名</h2><img data-src="https://cover.example/a.jpg"><p>简介</p></a></div>"#,
+        );
+        let rows = select_list(&search_doc, &source.search.list);
+        assert_eq!(rows.len(), 1);
+        let book_url = extract_from_element(&source.search.book_url, &search_doc, Some(rows[0]), "https://m.qidian.com");
+        assert_eq!(book_url, "/book/1024170099/");
+        assert_eq!(source_address("https://m.qidian.com", &book_url).as_deref(), Some("https://m.qidian.com/book/1024170099/"));
+        assert_eq!(extract_from_element(&source.search.name, &search_doc, Some(rows[0]), "https://m.qidian.com"), "书名");
+        assert_eq!(extract_from_element(source.search.cover_url.as_ref().unwrap(), &search_doc, Some(rows[0]), "https://m.qidian.com"), "https://cover.example/a.jpg");
+
+        let detail_doc = Html::parse_fragment(
+            r#"<html><head><meta property="og:novel:book_name" content="书名"><meta property="og:novel:author" content="作者"><meta property="og:novel:category" content="玄幻"></head><body><a class="detail__chapters-catalog" href="/book/1024170099/catalog/">目录</a></body></html>"#,
+        );
+        assert_eq!(extract_from_doc(source.book_info.name.as_ref().unwrap(), &detail_doc, "https://m.qidian.com"), "书名");
+        assert_eq!(extract_from_doc(source.book_info.toc_url.as_ref().unwrap(), &detail_doc, "https://m.qidian.com"), "/book/1024170099/catalog/");
+
+        let toc_doc = Html::parse_fragment(
+            r#"<div class="y-list__item"><a data-cid="456" href="/chapter/1024170099/456/"><h2>第一章</h2></a></div>"#,
+        );
+        let links = select_list(&toc_doc, &source.toc.list);
+        assert_eq!(links.len(), 1);
+        assert_eq!(extract_from_element(&source.toc.name, &toc_doc, Some(links[0]), "https://m.qidian.com"), "第一章");
+        assert_eq!(extract_from_element(source.toc.url.as_ref().unwrap(), &toc_doc, Some(links[0]), "https://m.qidian.com"), "/chapter/1024170099/456/");
+
+        let content_doc = Html::parse_document(
+            r#"<html><body><h1 class="title">第一章 初遇</h1><main class="content"><p>第一段</p><p>第二段</p></main></body></html>"#,
+        );
+        assert_eq!(extract_from_doc(source.content.title.as_ref().unwrap(), &content_doc, "https://m.qidian.com"), "第一章 初遇");
+        let content = crate::rules::extract::chapter_text(&source.content.content, &content_doc);
+        assert!(content.contains("第一段") && content.contains("第二段"), "{content}");
+    }
+
+    #[test]
+    fn builtin_deqi_rule_is_standalone_with_post_and_paged_render() {
+        use super::convert_legado;
+        use crate::rules::extract::{extract_from_doc, extract_from_element, select_list};
+        use crate::rules::builtin_rules::{rule_value, DEQI_RULE};
+        use scraper::Html;
+
+        let raw = rule_value(DEQI_RULE);
+        let (source, report) = convert_legado(&raw).expect("内置得奇规则应可直接转换");
+        assert!(report.warnings.iter().all(|w| !w.contains("旧版得奇")));
+        assert_eq!(source.search.url, "https://www.deqixss.com/modules/article/search.php");
+        assert_eq!(source.search.method.as_deref(), Some("POST"));
+        assert_eq!(source.search.body.as_deref(), Some("action=login&searchkey={{key}}&searchtype=all"));
+        assert_eq!(source.search.charset.as_deref(), Some("utf-8"));
+        assert_eq!(source.login_url.as_deref(), Some("https://www.deqixss.com/login.php?jumpurl=https://www.deqixss.com/"));
+        assert_eq!(source.toc.list, "#list-chapterAll dd a[href]");
+        assert_eq!(source.content.content.expr, "#chapter-content");
+        let render = source.content.render.as_ref().expect("正文分页渲染配置");
+        assert_eq!(render.mode, "webview");
+        assert_eq!(render.wait_for, "#chapter-content");
+        assert_eq!(render.min_text_length, 1);
+        assert_eq!(render.stable_ms, 900);
+        assert_eq!(render.timeout_ms, 45000);
+        assert!(render.auto_scroll);
+        assert_eq!(render.page_info.as_deref(), Some("h1.pt10"));
+
+        let doc = Html::parse_fragment(
+            r#"<div class="bookbox"><div class="bookname"><a href="/book/123.html">书名</a></div><div class="author">作者：某人</div><div class="update">简介：内容</div></div>"#,
+        );
+        let rows = select_list(&doc, &source.search.list);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(extract_from_element(&source.search.name, &doc, Some(rows[0]), "https://www.deqixss.com"), "书名");
+        assert_eq!(extract_from_element(source.search.author.as_ref().unwrap(), &doc, Some(rows[0]), "https://www.deqixss.com"), "某人");
+        assert_eq!(extract_from_element(&source.search.book_url, &doc, Some(rows[0]), "https://www.deqixss.com"), "/book/123.html");
+
+        let toc_doc = Html::parse_fragment(r#"<dl id="list-chapterAll"><dd><a href="/book/123/1.html">第一章</a></dd></dl>"#);
+        assert_eq!(select_list(&toc_doc, &source.toc.list).len(), 1);
+        let content_doc = Html::parse_document(r#"<html><body><h1 class="pt10">第12章 初遇（第1/3页）</h1><div id="chapter-content"><p>第一段</p></div></body></html>"#);
+        let title = extract_from_doc(source.content.title.as_ref().unwrap(), &content_doc, "https://www.deqixss.com");
+        assert_eq!(title, "第12章 初遇");
+        let content = crate::rules::extract::chapter_text(&source.content.content, &content_doc);
+        assert!(content.contains("第一段"), "{content}");
+    }
+
+    #[test]
+    fn front_guard_is_enabled_only_by_explicit_same_site_declaration() {
+        use super::convert_legado;
+        use crate::models::ExtractKind;
+        use crate::rules::builtin_rules::{rule_value, WASHAI_RULE};
+
+        let raw = rule_value(WASHAI_RULE);
+        let (source, report) = convert_legado(&raw).expect("内置书海阁规则应可直接转换");
+        let config = source.front_guard.as_ref().expect("显式声明 frontGuard 应启用适配");
+        assert_eq!(config.base_url, "https://book.washai.net");
+        assert_eq!(config.renew_path, "/browser/renew");
+        assert_eq!(config.chapter_api_path, "/book/queryReadPage");
+        assert_eq!(source.content.content.kind, ExtractKind::Json);
+        assert_eq!(source.content.content.expr, "data.contentHtml");
+        assert_eq!(source.content.title.as_ref().unwrap().expr, "data.bookIndex.indexName");
+        assert!(report.summary.iter().any(|v| v.contains("FrontGuard")));
+        assert!(report.warnings.iter().all(|w| !w.contains("旧版书海阁")));
+
+        let undeclared = serde_json::json!({
+            "bookSourceName": "同域自定义",
+            "bookSourceUrl": "https://book.washai.net",
+            "searchUrl": "https://book.washai.net/book/bookclass.html?k={{key}}",
+            "ruleSearch": {"bookList": "#bookList > article", "name": "h3 a@text", "bookUrl": "h3 a@href"},
+            "ruleToc": {"chapterList": "#bookIndexList > li", "name": "a@text", "url": "a@href"},
+            "ruleContent": {"content": "@CSS:.customBody@html", "title": "@CSS:h1@text"}
+        });
+        let (custom, custom_report) = convert_legado(&undeclared).unwrap();
+        assert!(custom.front_guard.is_none());
+        assert_eq!(custom.content.content.expr, ".customBody");
+        assert_eq!(custom.content.content.attr.as_deref(), Some("html"));
+        assert!(custom_report.warnings.iter().any(|w| w.contains("旧版书海阁规则")));
+
+        let detailed = serde_json::json!({
+            "bookSourceName": "显式适配",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "ruleSearch": {"bookList": "li", "name": "a@text", "bookUrl": "a@href"},
+            "ruleContent": {"content": "@css:#content@html"},
+            "frontGuard": {"baseUrl": "https://example.org", "tocApiPath": "/book/indexList", "tocApiLimit": 100}
+        });
+        let (explicit, explicit_report) = convert_legado(&detailed).unwrap();
+        let config = explicit.front_guard.as_ref().unwrap();
+        assert_eq!(config.toc_api_path.as_deref(), Some("/book/indexList"));
+        assert_eq!(config.toc_api_limit, Some(100));
+        assert_eq!(explicit.content.content.expr, "#content");
+        assert!(explicit_report.warnings.iter().all(|w| !w.contains("frontGuard")));
+
+        let cross_site = serde_json::json!({
+            "bookSourceName": "跨站声明",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "frontGuard": {"baseUrl": "https://book.washai.net"}
+        });
+        let (ignored, report) = convert_legado(&cross_site).unwrap();
+        assert!(ignored.front_guard.is_none());
+        assert!(report.warnings.iter().any(|w| w.contains("frontGuard.baseUrl 必须与书源网址同站")));
+
+        let malformed = serde_json::json!({
+            "bookSourceName": "错误声明",
+            "bookSourceUrl": "https://example.org",
+            "searchUrl": "https://example.org/s?q={{key}}",
+            "frontGuard": "invalid"
+        });
+        let (ignored, report) = convert_legado(&malformed).unwrap();
+        assert!(ignored.front_guard.is_none());
+        assert!(report.warnings.iter().any(|w| w.contains("frontGuard 配置格式错误")));
+    }
+
 }
