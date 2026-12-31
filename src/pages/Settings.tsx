@@ -915,7 +915,7 @@ function SourceServerSection() {
         <Switch checked={enabled} onCheckedChange={setEnabled} disabled={busy || (!saved && !error)} />
       </div>
       <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-        启用后，导入的 Legado 规则会发送到服务器做静态校验与转换。请勿导入含私密参数的规则。可读性仍在本机校验。
+        启用后，Legado 规则将发送到服务器。{usePublic ? "公共服务器逐个转换并匿名联网校验搜索、详情、目录和正文，结果见书源详情。" : "自定义服务器使用静态转换。"}请勿提交含私密参数的规则。
       </p>
       <fieldset disabled={busy || (!saved && !error)} className="mt-3 min-w-0 text-xs">
         <SegmentedControl
@@ -930,7 +930,7 @@ function SourceServerSection() {
         {usePublic ? (
           <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-3">
             <p className="text-sm">{saved?.publicBase ?? "https://rule.1jia.life"}</p>
-            <p className="mt-1 text-[var(--ux-ink-2)]">已内置公共 API Key，无需填写。</p>
+            <p className="mt-1 text-[var(--ux-ink-2)]">已内置公共 API Key。默认用「诡秘之主」校验，本机可另选书名复核。</p>
           </div>
         ) : <div className="mt-3">
         <label>服务地址

@@ -669,7 +669,7 @@ async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: 
 }
 
 #[tauri::command]
-async fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>, app: AppHandle) -> Result<ImportResult, String> {
+async fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>, app: AppHandle, progress: tauri::ipc::Channel<(usize,usize)>) -> Result<ImportResult, String> {
     // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
     let cleaned: String = payload
         .trim_start_matches('\u{feff}')
@@ -725,7 +725,19 @@ async fn import_legado_source(state: State<'_, AppState>, payload: String, overw
     };
 
     let (mut remote, local_fallback) = match source_server::active(&app)? {
-        Some(server) => server.convert(&list, true).await?,
+        Some(server) => {
+            // Confirm known conflicts before starting slow online checks.
+            if !overwrite.unwrap_or(false) && !list.iter().any(|(_,item)| is_boobox_source(item)) {
+                let mut names = Vec::new();
+                for id in list.iter().filter_map(|(_,item)| server.public_id(item)) {
+                    if let Some(record) = state.db.get_source(&id)? { names.push(record.name); }
+                }
+                if !names.is_empty() {
+                    return Err(format!("OVERWRITE:{} 个书源已存在，包括 {}", names.len(), names.into_iter().take(3).collect::<Vec<_>>().join("、")));
+                }
+            }
+            server.convert(&list, true, Some(&progress)).await?
+        },
         None => Default::default(),
     };
     let mut result = ImportResult {

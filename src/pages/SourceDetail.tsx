@@ -610,7 +610,7 @@ export function SourceDetailPage() {
               ) : (
                 <span data-source-status="untested" className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[rgb(var(--ux-warn-rgb)/0.12)] px-2 py-0.5 text-[11px] font-medium text-[var(--ux-warn)]">
                   <SourceStatusIcon passed={false} className="h-3 w-3" />
-                  未检测
+                  本机未检测
                 </span>
               )}
             </div>
@@ -622,6 +622,9 @@ export function SourceDetailPage() {
               </span>
             </div>
             <p className="text-[11px] text-[var(--ux-ink-3)]">导入于 {new Date(source.createdAt).toLocaleString()}</p>
+            {source.report?.engine === "legado-rule-converter/v1" && source.report.summary?.[0] && (
+              <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">{source.report.summary[0]}</p>
+            )}
             {delivery && (
               <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--ux-ink-3)]">
                 <span className={cn(

@@ -61,8 +61,11 @@ export const api = {
   importLegadoBackup: (path: string) => call<{
     books: number; groups: number; sources: number; unmatched: number; skipped: number; issues: string[];
   }>("import_legado_backup", { path }),
-  importLegadoSource: (payload: string, overwrite=false) =>
-    call<ImportResult>("import_legado_source", { payload, overwrite }),
+  importLegadoSource: (payload: string, overwrite=false, onProgress?: (value: [number, number]) => void) => {
+    const progress = new Channel<[number, number]>();
+    if (onProgress) progress.onmessage = onProgress;
+    return call<ImportResult>("import_legado_source", { payload, overwrite, progress });
+  },
   /** 从网址拉取书源 JSON 文本（远程书源列表） */
   fetchSourceText: (url: string) => call<string>("fetch_source_text", { url }),
   deleteSource: (id: string) => call<void>("delete_source", { id }),

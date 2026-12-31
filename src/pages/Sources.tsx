@@ -86,9 +86,11 @@ let listPosition: {
 const sourceScrollByStatus: Record<number, number> = {};
 
 export function SourcesPage() {
+  const [serverProgress, setServerProgress] = useState<[number,number] | null>(null);
+  const [fullCheck, setFullCheck] = useState(false);
   const [serverBase, setServerBase] = useState("");
   useEffect(() => {
-    void api.sourceServerSettings().then(s => setServerBase(s.enabled ? (s.public ? s.publicBase : s.base) : "")).catch(() => setServerBase(""));
+    void api.sourceServerSettings().then(s => { setFullCheck(s.public && s.enabled); setServerBase(s.enabled ? (s.public ? s.publicBase : s.base) : ""); }).catch(() => setServerBase(""));
   }, []);
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
@@ -254,7 +256,7 @@ export function SourcesPage() {
       if (/^https?:\/\/\S+$/i.test(text)) {
         body = await api.fetchSourceText(text);
       }
-      const res = await api.importLegadoSource(body,overwrite).catch(e=>{
+      const res = await api.importLegadoSource(body,overwrite,setServerProgress).catch(e=>{
         const msg = cleanError(e);
         if (!msg.startsWith("OVERWRITE:")) throw e;
         setPending({body,message:msg.slice(10)}); return null;
@@ -268,7 +270,9 @@ export function SourcesPage() {
         selectStatus(2, true);
         setFilter("");
         const notices = [];
-        if (res.localFallback) notices.push("公共服务受限，剩余书源已在本机转换");
+        const verified = res.imported.filter(item => item.report?.summary?.[0]?.startsWith("服务器四阶段校验通过")).length;
+        if (verified) notices.push(`服务器校验通过 ${verified} 个`);
+        if (res.localFallback) notices.push("公共校验未完成，剩余书源已在本机转换");
         if (res.errors.length) notices.push(`${res.errors.length} 项失败`);
         if (res.skipped.length) notices.push(`跳过 ${res.skipped.length} 项`);
         const disabled = res.imported.filter(item => item.enabled === false).length;
@@ -287,6 +291,7 @@ export function SourcesPage() {
       toast.error("导入失败", cleanError(e));
     } finally {
       setBusy(false);
+      setServerProgress(null);
     }
   };
 
@@ -552,8 +557,13 @@ export function SourcesPage() {
           if (!busy) { setScanning(false); setImportOpen(false); }
         }}
         title={IMPORT_TITLES[mode]}
-        description={IMPORT_DESCS[mode] + (serverBase ? ` Legado 规则将发送至 ${serverBase} 转换。` : "")}
+        description={IMPORT_DESCS[mode] + (serverBase ? ` Legado 规则将发送至 ${serverBase} ${fullCheck ? "逐个转换并联网校验" : "转换"}。` : "")}
       >
+        {busy && serverProgress && (
+          <p role="status" className="mb-3 text-sm text-[var(--ux-accent)]">
+            服务器正在转换并校验第 {serverProgress[0]} / {serverProgress[1]} 个书源
+          </p>
+        )}
         {mode === "paste" && (
           <div>
             <textarea
