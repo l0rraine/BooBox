@@ -268,6 +268,7 @@ export function SourcesPage() {
         selectStatus(2, true);
         setFilter("");
         const notices = [];
+        if (res.localFallback) notices.push("公共服务受限，剩余书源已在本机转换");
         if (res.errors.length) notices.push(`${res.errors.length} 项失败`);
         if (res.skipped.length) notices.push(`跳过 ${res.skipped.length} 项`);
         const disabled = res.imported.filter(item => item.enabled === false).length;

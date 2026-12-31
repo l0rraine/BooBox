@@ -287,6 +287,7 @@ export interface SourceRecord {
 }
 
 export interface ImportResult {
+  localFallback: boolean;
   imported: SourceRecord[];
   skipped: string[];
   errors: string[];

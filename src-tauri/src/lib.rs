@@ -724,11 +724,12 @@ async fn import_legado_source(state: State<'_, AppState>, payload: String, overw
         }
     };
 
-    let mut remote = match source_server::active(&app)? {
-        Some(server) => server.convert(&list).await?,
+    let (mut remote, local_fallback) = match source_server::active(&app)? {
+        Some(server) => server.convert(&list, true).await?,
         None => Default::default(),
     };
     let mut result = ImportResult {
+        local_fallback,
         imported: Vec::new(),
         skipped: Vec::new(),
         errors: Vec::new(),

@@ -415,6 +415,8 @@ pub struct SourceRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
+    #[serde(default)]
+    pub local_fallback: bool,
     pub imported: Vec<SourceRecord>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,

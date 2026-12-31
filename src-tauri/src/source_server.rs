@@ -122,14 +122,15 @@ impl Server {
     pub async fn convert(
         &self,
         list: &[(usize, Value)],
-    ) -> Result<HashMap<usize, Converted>, String> {
+        allow_fallback: bool,
+    ) -> Result<(HashMap<usize, Converted>, bool), String> {
         let entries: Vec<_> = list
             .iter()
             .filter(|(_, v)| !crate::is_boobox_source(v) && identity(v).is_some())
             .collect();
         let mut results = HashMap::new();
         if entries.is_empty() {
-            return Ok(results);
+            return Ok((results, false));
         }
         let url = self.endpoint()?;
         let client = reqwest::Client::builder()
@@ -145,15 +146,31 @@ impl Server {
             if !self.token.trim().is_empty() {
                 req = req.bearer_auth(self.token.trim());
             }
-            let mut response = req.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    "书源校验服务器响应超时"
-                } else {
-                    "无法连接书源校验服务器，请检查地址、证书和网络"
+            let fallback = self.public && allow_fallback;
+            let mut response = match req.try_clone().ok_or("无法构建转换请求")?.send().await
+            {
+                Ok(res) => res,
+                Err(_) if fallback => return Ok((results, true)),
+                Err(e) if e.is_timeout() => return Err("书源校验服务器响应超时".into()),
+                Err(_) => return Err("无法连接书源校验服务器，请检查地址、证书和网络".into()),
+            };
+            if fallback && response.status().as_u16() == 429 {
+                let delay = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                if let Some(seconds @ 1..=5) = delay {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    response = match req.send().await {
+                        Ok(res) => res,
+                        Err(_) => return Ok((results, true)),
+                    };
                 }
-            })?;
+            }
             match response.status().as_u16() {
                 200 => (),
+                413 | 429 | 500..=599 if fallback => return Ok((results, true)),
                 401 | 403 => return Err("书源校验服务器认证失败，请检查 API Token".into()),
                 429 => return Err("书源服务器请求过于频繁，请稍后重试或切回本机转换".into()),
                 502..=504 => return Err("书源服务器暂时繁忙，请稍后重试或切回本机转换".into()),
@@ -179,15 +196,16 @@ impl Server {
                 results.insert(*idx, decode(raw, item));
             }
         }
-        Ok(results)
+        Ok((results, false))
     }
 }
 
 async fn test_source_server(server: &Server) -> Result<(), String> {
     let sample = json!({"bookSourceName":"Demo","bookSourceUrl":"https://example.org/","searchUrl":"/search?q={{key}}","ruleSearch":{"bookList":"a","name":"text","bookUrl":"href"}});
     server
-        .convert(&[(0, sample)])
+        .convert(&[(0, sample)], false)
         .await?
+        .0
         .remove(&0)
         .ok_or("服务器未返回测试书源")??;
     Ok(())
