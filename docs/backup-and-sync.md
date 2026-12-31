@@ -103,7 +103,7 @@ rev 立刻 +1，下一轮轮询判定「有变更」，再备份一次——**�
 
 ### 为什么档位常量放 `Settings.tsx` 而不是 `src/lib/storageSteps.ts`
 
-`tests/reader-source.test.mjs` 会遍历 `storageSteps` 的每个键，断言首尾边界和逐步可逆。
+`tests/frontend/reader-source.test.mjs` 会遍历 `storageSteps` 的每个键，断言首尾边界和逐步可逆。
 加一个 `keepDays` 进去那个测试直接红。这一块只有一个地方用，不值得为它改测试。
 
 ### 为什么本地日期要靠前端上报时区
@@ -243,7 +243,7 @@ rev 立刻 +1，下一轮轮询判定「有变更」，再备份一次——**�
 静默改书架，用户只会看到东西莫名其妙变了。
 
 **只有跳过条目、没有任何增改删时，不能说「云端较新」**——那会误导。
-这一条有测试锁着（`tests/cloud-sync-notify.test.mjs`）。
+这一条有测试锁着（`tests/frontend/cloud-sync-notify.test.mjs`）。
 
 ### 为什么同步不询问用户
 
@@ -369,7 +369,7 @@ rev 立刻 +1，下一轮轮询判定「有变更」，再备份一次——**�
 - **先拉后推只在「本地有变更要推」时才跑网络**。本地没变更时 `want_push` 为假，
   不发 PROPFIND 也不下载——这是有意的，别改成无条件先拉。周期 `cloud_sync` 则靠小探针 GET 判断云端是否更新
 - **「先拉后推」已通过单测锁住**：Rust `merging_a_newer_cloud_backup_bumps_rev_so_snapshots_must_be_retaken`
-  保证合并会推进 rev（否则推送路径不会重出快照）；前端 `tests/cloud-sync-notify.test.mjs` 锁提示文案
+  保证合并会推进 rev（否则推送路径不会重出快照）；前端 `tests/frontend/cloud-sync-notify.test.mjs` 锁提示文案
 - **成功上传即确认自己的快照戳**：自动上传与匹配保存目标的手动上传都会推进 `last_cloud_seen_at`，不会重复下载自己的旧版本；不匹配的手动目标不更新水位。
 - **墓碑是 v6 结构的一部分**：书/书源删除都会留下，随备份上传；只有较新的本机记录能击败它。新客户端兼容没有墓碑表的旧快照，旧客户端不能消费 v6 快照。
 - **上传确认与墓碑合并已有 Rust 单测**（旧快照不复活、远端删除只生效一次、双向时间冲突、重新加入清墓碑、导出戳不漂移）；两台设备并发编辑同一记录的真机场景仍未验证。

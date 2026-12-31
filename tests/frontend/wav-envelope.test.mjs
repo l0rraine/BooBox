@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   ENVELOPE_FPS, SPECTRUM_BARS,
   analyzeWavDataUrl, computeEnvelope, decodePcm16Base64, levelsAtTime, parseWavDataUrl,
-} from "../src/lib/wavEnvelope.ts";
+} from "../../src/lib/wavEnvelope.ts";
 
 const RATE = 24000;
 

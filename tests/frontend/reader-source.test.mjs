@@ -1,11 +1,11 @@
-import {correctReading} from "../src/lib/pronunciation.ts";
+import {correctReading} from "../../src/lib/pronunciation.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import {adjacentStep, storageSteps, timeoutLabel, prefetchForMode} from "../src/lib/storageSteps.ts";
-import {pageSwipe} from "../src/lib/pageSwipe.ts";
-import {readingParagraphs} from "../src/lib/cleanParagraphs.ts";
-import {repairPrompt} from "../src/lib/repairPrompt.ts";
-import {savedSearchItems, saveSearchItems} from "../src/lib/searchCache.ts";
+import {adjacentStep, storageSteps, timeoutLabel, prefetchForMode} from "../../src/lib/storageSteps.ts";
+import {pageSwipe} from "../../src/lib/pageSwipe.ts";
+import {readingParagraphs} from "../../src/lib/cleanParagraphs.ts";
+import {repairPrompt} from "../../src/lib/repairPrompt.ts";
+import {savedSearchItems, saveSearchItems} from "../../src/lib/searchCache.ts";
 test("pronunciation handles decimal captures, original literal rules and longest phrases",()=>{
   const rules = [
     {word:String.raw`(\d+)\.(\d+)`,replacement:"$1点$2",regex:true},

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { layoutPresets, selectedLayout } from "../src/lib/readerLayout.ts";
-import { foldGeometry } from "../src/lib/paperFold.ts";
+import { layoutPresets, selectedLayout } from "../../src/lib/readerLayout.ts";
+import { foldGeometry } from "../../src/lib/paperFold.ts";
 
 test("疏密预设仅联动行距、段距、字距和四边留白，细调后识别为自定义", () => {
   const keys = ["lineHeight", "paragraphGap", "letterSpacing", "pageMarginTop",

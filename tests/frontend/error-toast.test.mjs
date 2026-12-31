@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { friendlyToastError } from "../src/lib/errorToast.ts";
+import { friendlyToastError } from "../../src/lib/errorToast.ts";
 
 test("release 下把网络 / 超时等原始报错换成能看懂的说明", () => {
   const network = friendlyToastError(

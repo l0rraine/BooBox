@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { resolveChapterUrl } from "../src/lib/utils.ts";
+import { resolveChapterUrl } from "../../src/lib/utils.ts";
 import {
   cachedSwitchCandidates,
   readBookmarks,
   remapBookmarksForSwitch,
   rememberSwitchCandidate,
   writeBookmarks,
-} from "../src/lib/sourceSwitch.ts";
+} from "../../src/lib/sourceSwitch.ts";
 
 function withStorage(fn) {
   const previous = globalThis.localStorage;
@@ -96,7 +96,7 @@ test("confirmed switch candidates override older search cache entries", () => {
 });
 
 test("reader puts copy link, switch source, download and reload in one more menu", () => {
-  const reader = readFileSync(new URL("../src/pages/Reader.tsx", import.meta.url), "utf8");
+  const reader = readFileSync(new URL("../../src/pages/Reader.tsx", import.meta.url), "utf8");
   assert.match(reader, /aria-label="更多操作"/);
   assert.match(reader, /复制本章链接/);
   assert.match(reader, /SourceSwitchSheet/);

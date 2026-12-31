@@ -26,4 +26,4 @@
 
 - 下载约 412 MB，安装过程中预留 550 MB。也可直接导入同一版本的 wetts-q8.onnx，约 108 MB。校验通过后才替换原文件。分析在本机运行。
 - 维护者用 prepare.py 和指定版本的 ONNX 工具重新生成词表、图结构和量化参数。安装器按固定字节范围读取压缩包，不展开归档路径。若上游更换模型，需重新核对偏移、哈希及测试结果。
-- 设好 WETTS_ARCHIVE 指向原始压缩包、ORT_DYLIB 指向应用使用的运行库后，在 src-tauri 下执行 `cargo test --lib real_archive_and_inference -- --ignored --nocapture` 可验证转换及歧义例句。前端回归测试见 tests/reading-policy.test.mjs。
+- 设好 WETTS_ARCHIVE 指向原始压缩包、ORT_DYLIB 指向应用使用的运行库后，在 src-tauri 下执行 `cargo test --lib real_archive_and_inference -- --ignored --nocapture` 可验证转换及歧义例句。前端回归测试见 tests/frontend/reading-policy.test.mjs。

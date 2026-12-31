@@ -74,8 +74,8 @@
 | `src-tauri/gen/android/app/src/main/java/com/boobox/reader/SystemTtsBridge.kt` | 原生系统 TTS 桥：`UtteranceProgressListener.onAudioAvailable` 把 PCM 分成 base64 事件推给 WebView |
 | `src/pages/Reader.tsx` | 提供 `ttsPhase`、`audioElement`、书名/封面/进度/引擎/倍速；仅在 `ttsOn` 时挂载一个 `FloatingTtsBall` |
 | 声波 | WaveStylePicker 与 wavePainter 共用 Canvas 绘制。所有引擎共用同一设置 |
-| `tests/reader-tts-toolbar.test.mjs` | 交互状态机、布局、频谱数据源、原生桥协议与防回归断言 |
-| `tests/wav-envelope.test.mjs` | WAV 解析、FFT 包络、频率归属、PCM base64 解码、流式/离线窗一致性 |
+| `tests/frontend/reader-tts-toolbar.test.mjs` | 交互状态机、布局、频谱数据源、原生桥协议与防回归断言 |
+| `tests/frontend/wav-envelope.test.mjs` | WAV 解析、FFT 包络、频率归属、PCM base64 解码、流式/离线窗一致性 |
 
 ---
 
@@ -421,7 +421,7 @@ export function subscribeSystemTtsAudio(
     - **Reader 接线**：`touchstart` 的 `beginDrag()` 返回初始偏移（curl/none 返回 null），slide 交给 `ReaderTurnDrag`；`touchmove` 只在横向意图明确后喂入 `clientX`，方向锁定后查当前章边界，非边界调用 `dragTo(drag.offset,dir)`，边界保持纸页静止；`touchend` 用 `release({atEdge})` 的 commit/cancel/boundary 分支，commit 走原 `advancePage`（章内翻页或跨章），cancel 线性回弹，boundary 先回弹再交给原跨章逻辑。拖动全程不 setState，也不改正文布局；curl/scroll/none 继续原 `pageSwipe`。
     - **接缝光影**：slide 模式在图层内追加两个 `aria-hidden`、`pointer-events:none` 的绝对定位阴影节点（不叠加在文章字流里、不触发 React 渲染、不参与命中与选区）。正向新页从右进入时压在新页左缘，反向镜像；渐变从 34% 黑到透明，宽约 30 物理像素且不超过宿主宽度 8%。透明度 `sin(π × progress)`，progress=0/1 严格为 0；拖动直接写当前强度。两个光影节点从创建起就带 `will-change:opacity` 常驻合成层（不是每轮动画时临时提升，也不改正文的 will-change）：普通 commit/cancel 用 13 个 opacity 关键帧（12 段 sin(πp) 采样）的 WAAPI 与图层位移同长线性补间，交给合成器；只有接手动画后继续向前、offset 跨过 0 使露出侧切到另一张纸的少见分支才用 rAF 兜底同步位置，位置/宽度在常见路径上只写一次。`clearShadow()/cancel()` 取消光影动画并归零，`destroy()` 移除节点。
     - **实测踩坑**：不要删掉光影的 `will-change:opacity`，也不要退回普通 rAF 逐帧改 opacity。真机无朗读、8 次快速连滑对照里，未常驻提升的 WAAPI 光影一次出现 5 个 52–86ms 长任务（max gap 83.2ms）；逐帧 rAF 版仍有 1 个 56ms 长任务（max gap 49.9ms）；常驻提升后最终版两段各 8 次连滑均为 0 个 >24ms 帧间隔、0 长任务（见下）。WAAPI 里 13 个关键帧的透明度误差远小于一个像素的视觉阈值，真正关键的是避免每次松手临时建/拆合成层。
-    - 纯单测 `tests/reader-turn-motion.test.mjs` 覆盖方向锁与 2px 滞回、过中点回退仍取消、反向越过起点不跳向、接手动画 signed offset、章界 32px、剩余时长与零剩余；回归测试同时锁定线性补间、两片接缝光影与常驻提升、预热保留与 Reader 分支接线。
+    - 纯单测 `tests/frontend/reader-turn-motion.test.mjs` 覆盖方向锁与 2px 滞回、过中点回退仍取消、反向越过起点不跳向、接手动画 signed offset、章界 32px、剩余时长与零剩余；回归测试同时锁定线性补间、两片接缝光影与常驻提升、预热保留与 Reader 分支接线。
     - **第四轮真机结果（PTP-AN10 / Android 17 / WebView 151，debug local.16，系统朗读 1.6×）**：在章 144 从第 1 页起只向前翻真实新页，130ms 间隔连续 8 次为一段：第一段 1→9 页，330 帧、max gap **16.8ms**、>24ms 间隔 **0**、LongTask **0**、LoAF **0**；第二段 9→17 页，318 帧、max gap **16.7ms**、>24ms 间隔 **0**、LongTask **0**、LoAF **0**。真实触摸断言：拖 140px 松手补 **191ms linear**（剩余 246/386 × 300）；过中点后回退（-205px）即使仍过半也回弹 **159ms linear** 到原页；回退后再推进会重新提交（-260px，98ms）；反向拖 +140px 时阴影镜像在左侧旧页右缘；5px 抖动不锁方向、无动画；20px 推进提交且补 284ms；运行中动画接手 held=143.368px、再拖 80px 松手以 300ms 补完并继续下一真实页；键盘整段 100ms。章末 20px 拖拽纸页全程静止且不换章，60px（>32px）才进入下一章首页；释放中光影 computed opacity 实测 0.966（早段）→0.257（尾段）→最终 0，动画对象随落位清理。
 
 ---
@@ -432,20 +432,20 @@ export function subscribeSystemTtsAudio(
 
 ```bash
 npm run build
-node --test tests/*.test.mjs
+node --test tests/frontend/*.test.mjs
 ```
 
 当前 156 项全通过。相关测试覆盖：
 
-- `tests/wav-envelope.test.mjs`：
+- `tests/frontend/wav-envelope.test.mjs`：
   - WAV 固定格式解析、坏数据返回 null；
   - 离线包络随 PCM 幅度变化、静音落回 0.12；
   - 300Hz / 900Hz 落在预期柱子、`levelsAtTime` 越界钳制；
   - 16bit 小端 PCM base64 解码一致性；
   - 流式首帧（1024 样本）与整段离线分析首帧完全一致。
-- `tests/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交；播放态频谱画布独立合成层（`translateZ(0)` + `will-change:transform`）且设置页预览不提升；滑动翻页线性剩余补间、接缝光影与进度归零、相邻页预热宿主样式及销毁还原、无 touchstart 切裁剪。
-- `tests/reader-turn-motion.test.mjs`：方向锁 6px、2px 回退滞回、推进提交/回退取消、距离夹取、反向与接手 signed offset、章界 32px 静止、300ms 线性剩余时长。
-- `tests/reader-tts-toolbar.test.mjs`：
+- `tests/frontend/reader-swipe-performance.test.mjs`：Worker 离线分析、`loadstart` 竞态与降级、系统 TTS 延迟 FFT 与总帧上限、`isPageTurning` 翻页/滚动暂停、`measuredCue` 缓存、状态栏跨桥缓存、`translate3d` 形变、进度条松手提交；播放态频谱画布独立合成层（`translateZ(0)` + `will-change:transform`）且设置页预览不提升；滑动翻页线性剩余补间、接缝光影与进度归零、相邻页预热宿主样式及销毁还原、无 touchstart 切裁剪。
+- `tests/frontend/reader-turn-motion.test.mjs`：方向锁 6px、2px 回退滞回、推进提交/回退取消、距离夹取、反向与接手 signed offset、章界 32px 静止、300ms 线性剩余时长。
+- `tests/frontend/reader-tts-toolbar.test.mjs`：
   - 状态机：起播 `openFull(true)`→3s mini；暂停 `openFull(false)` 常驻；恢复 `collapse()`；切页暂停保持完整、否则 mini；
   - 点击迷你球调用 `openFull(true)`，点击展开后的封面调用 `onToggleSpeak`；
   - 拖动按迷你球几何、松手只在距停靠位 48px 内吸附并重启/保持计时；自由区保存原位置，极窄屏重叠选最近边；

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { voiceLabel, cuePage, afterChapter, sentenceAt, listeningTimeline, sentenceAtPercent,
-  saveListening, loadListening, clearListening } from "../src/lib/listening.ts";
+  saveListening, loadListening, clearListening } from "../../src/lib/listening.ts";
 
 test("章节定时只在读完指定章数后停止，时间定时跨章保持", () => {
   const next = afterChapter({ chapters: 2 });

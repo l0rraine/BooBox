@@ -1,11 +1,11 @@
-import { startSpectrumClock } from "../src/lib/spectrumClock.ts";
+import { startSpectrumClock } from "../../src/lib/spectrumClock.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { PageStrip } from "../src/lib/pageStrip.ts";
-import { setReaderVisible } from "../src/lib/android.ts";
+import { PageStrip } from "../../src/lib/pageStrip.ts";
+import { setReaderVisible } from "../../src/lib/android.ts";
 
-const root = new URL("../", import.meta.url);
+const root = new URL("../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
 
 test("朗读期间前后滑动不占主线程：频谱离线 Worker、翻页暂停绘制、定位与状态栏缓存", () => {

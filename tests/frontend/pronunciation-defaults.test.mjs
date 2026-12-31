@@ -1,6 +1,6 @@
-import {correctReading, loadReadings, resetReadings, saveReadings} from "../src/lib/pronunciation.ts";
-import {DEFAULT_READINGS} from "../src/lib/defaultReadings.ts";
-import {adaptReadings, readingAdapter} from "../src/lib/readingAdapters.ts";
+import {correctReading, loadReadings, resetReadings, saveReadings} from "../../src/lib/pronunciation.ts";
+import {DEFAULT_READINGS} from "../../src/lib/defaultReadings.ts";
+import {adaptReadings, readingAdapter} from "../../src/lib/readingAdapters.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 

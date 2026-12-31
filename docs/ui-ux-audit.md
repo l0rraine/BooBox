@@ -74,7 +74,7 @@
 - **订正与结论**：
   - 原报告中「把 `2px` 顶部呼吸线改为可点击入口」的建议**不具备移动端可操作性**（`2px` 线无法点击，且紧贴 Android 状态栏下沿，扩热区会与系统下拉手势及顶部返回按钮冲突），**已撤回**。
   - 按用户确认，后台队列当前的双轨反馈机制（`InlineTaskTip` + `AmbientActivityLine` + 默认隐藏的 `BackgroundTaskCenter`）**保持现状不改**。
-  - `ToastViewport` 仍维持现状（已通过 `tests/preview-toast-clearance.test.mjs` 保护 `/preview` 顶部避让）。
+  - `ToastViewport` 仍维持现状（已通过 `tests/frontend/preview-toast-clearance.test.mjs` 保护 `/preview` 顶部避让）。
 
 ### 6. [P2 · 已修复] `AppShell` 滚动恢复依赖缺失
 - **涉及位置**：`src/components/AppShell.tsx`

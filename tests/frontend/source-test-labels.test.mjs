@@ -5,7 +5,7 @@ import {
   DEFAULT_TEST_WORDS,
   truncateTestWord,
   verifyResultLabel,
-} from "../src/lib/sourceTestLabels.ts";
+} from "../../src/lib/sourceTestLabels.ts";
 
 test("source verification uses 诡秘之主 as the default title", () => {
   assert.equal(DEFAULT_TEST_WORD, "诡秘之主");

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
-const script = readFileSync(new URL("../src-tauri/src/rules/render.js", import.meta.url), "utf8");
+const script = readFileSync(new URL("../../src-tauri/src/rules/render.js", import.meta.url), "utf8");
 function fixture() {
   let clock = 0;
   const nodes = [];

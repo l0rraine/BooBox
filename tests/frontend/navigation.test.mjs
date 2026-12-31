@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { backFromReader, fallbackBackPath, goBack, readerFrom } from "../src/lib/backNavigation.ts";
+import { backFromReader, fallbackBackPath, goBack, readerFrom } from "../../src/lib/backNavigation.ts";
 
 test("阅读页左上角返回详情，再返回时回到原入口", (t) => {
   const history = { state: { idx: 0 } };

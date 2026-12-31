@@ -5,10 +5,10 @@ import {
   BALL_KEY, BALL_MARGIN, BALL_SIZE, BALL_SNAP_RANGE, BALL_COLUMN_WIDTH, BALL_PADDING,
   EXPANDED_BALL_WIDTH, TTS_RING_RADIUS, TTS_RING_STROKE_WIDTH,
   ballSide, clampBallPosition, defaultBallPosition, expandedBallWidth, loadBallPosition, saveBallPosition, snapBallToEdge,
-} from "../src/lib/readerToolbar.ts";
-import { SPECTRUM_BARS } from "../src/lib/wavEnvelope.ts";
+} from "../../src/lib/readerToolbar.ts";
+import { SPECTRUM_BARS } from "../../src/lib/wavEnvelope.ts";
 
-const root = new URL("../", import.meta.url);
+const root = new URL("../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
 
 const entries = new Map();

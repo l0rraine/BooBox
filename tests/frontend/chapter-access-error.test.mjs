@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cleanError, loginRequiredMessage, webPreviewMessage } from "../src/lib/utils.ts";
+import { cleanError, loginRequiredMessage, webPreviewMessage } from "../../src/lib/utils.ts";
 
 test("chapter access errors are routed to the right reader action", () => {
   assert.equal(loginRequiredMessage("Error: bb-login::请先登录"), "请先登录");

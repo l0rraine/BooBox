@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lineInsets, mergeLineBoxes, measureReaderLines } from "../src/lib/readerLines.ts";
+import { lineInsets, mergeLineBoxes, measureReaderLines } from "../../src/lib/readerLines.ts";
 
 test("紧凑排版的相邻字框轻微重叠时仍按独立行裁切", () => {
   const lines = mergeLineBoxes([

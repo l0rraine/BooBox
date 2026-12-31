@@ -169,7 +169,7 @@ BooBox 是双端（Windows + Android）本地应用，用户数据只存在本�
 
 - **做完一个提交一个。** 不要把多个不相关的改动混进同一个提交
 - 提交前自检：`cargo test --lib`（需设 `CC_x86_64_pc_windows_msvc=cl.exe` 和
-  `CXX_x86_64_pc_windows_msvc=cl.exe`）、`npm run build`、`node --test tests/*.test.mjs`
+  `CXX_x86_64_pc_windows_msvc=cl.exe`）、`npm run build`、`node --test tests/frontend/*.test.mjs`
 - 提交信息用中文，`feat:` / `fix:` / `perf:` / `style:` 前缀
 
 ## 五、临时文件

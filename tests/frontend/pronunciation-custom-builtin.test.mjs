@@ -11,8 +11,8 @@ import {
   restoreBuiltinReading,
   saveBuiltinReading,
   saveCustomReadings,
-} from "../src/lib/pronunciation.ts";
-import { DEFAULT_READINGS } from "../src/lib/defaultReadings.ts";
+} from "../../src/lib/pronunciation.ts";
+import { DEFAULT_READINGS } from "../../src/lib/defaultReadings.ts";
 
 function withStorage(fn) {
   const previous = globalThis.localStorage;

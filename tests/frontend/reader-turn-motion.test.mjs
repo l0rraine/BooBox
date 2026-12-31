@@ -7,7 +7,7 @@ import {
   TURN_DIRECTION_SLOP,
   EDGE_BOUNDARY_DISTANCE,
   settleMs,
-} from "../src/lib/pageTurnMotion.ts";
+} from "../../src/lib/pageTurnMotion.ts";
 
 test("滑动翻页方向锁与 2px 回退滞回：1px 抖动不改变推进/回退状态", () => {
   assert.equal(SLIDE_TURN_MS, 300);
