@@ -21,13 +21,6 @@ function isAndroid() {
   return typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 }
 
-/** 光遇用脚本描述后台入口，只识别已知站点，不运行导入的代码。 */
-export function isGuangyuSource(raw: unknown) {
-  if (!raw || typeof raw !== "object") return false;
-  const { bookSourceUrl, jsLib } = raw as Record<string, unknown>;
-  return bookSourceUrl === "光遇聚合" && typeof jsLib === "string" &&
-    jsLib.includes("https://v1.qingtian618.com");
-}
 
 /** 去掉按钮名前的表情前缀，用于提示文案。 */
 function plainLabel(name: string) {
@@ -35,25 +28,6 @@ function plainLabel(name: string) {
   return text || name;
 }
 
-const GUANGYU_DEFAULT_LINE = "https://v1.qingtian618.com";
-
-/** 从书源源变量 JSON 里取光遇源当前的线路地址（BaseUrl() 同一份数据）。 */
-function guangyuLine(variableRaw: string) {
-  try {
-    const parsed = JSON.parse(variableRaw);
-    const line = parsed?.["线路"];
-    if (typeof line === "string" && /^https?:\/\//i.test(line.trim())) {
-      return line.trim().replace(/\/+$/, "");
-    }
-  } catch { /* 忽略损坏的变量 */ }
-  return "";
-}
-
-/** 光遇站点登录页：账号登录用 /login，用户后台用 /user。 */
-function guangyuWebUrl(line: string, account: boolean) {
-  const base = (line || GUANGYU_DEFAULT_LINE).replace(/\/+$/, "");
-  return `${base}${account ? "/login" : "/user"}`;
-}
 
 function shortMessage(messages: string[]) {
   const last = messages.length ? messages[messages.length - 1] : "";
@@ -111,7 +85,7 @@ function SourceHtmlDialog({
     };
     const handler = (event: MessageEvent) => {
       const data = event.data as { type?: string; id?: string; html?: unknown } | null;
-      if (!data || data.type !== "bb-html-reply" || data.id !== id) return;
+      if (event.source !== frame.contentWindow || !data || data.type !== "bb-html-reply" || data.id !== id) return;
       if (settled) return;
       settled = true;
       cleanup(handler);
@@ -235,18 +209,9 @@ export function LoginDialog({
     [otherButtons, logoutButton],
   );
   const hasAccountLogin = Boolean(loginConfig?.script?.trim() && (inputItems.length > 0 || buttonItems.length > 0));
-  const guangyu = isGuangyuSource(record?.raw);
   const [url, setUrl] = useState("");
-  const [line, setLine] = useState("");
-  // 只有没有账号登录界面的书源（如番茄）才把网页登录当主入口；
-  // 有 loginUi 的书源（如光遇）主按钮执行书源登录脚本，直接用上面填的账号密码登录，
-  // 不再跳到站点网页里重新输一遍用户名密码。
   const webPrimary = !hasAccountLogin;
-  const savedLoginUrl = guangyu
-    ? line
-      ? guangyuWebUrl(line, hasAccountLogin)
-      : rule?.loginUrl || loginConfig?.webUrl || guangyuWebUrl("", hasAccountLogin)
-    : rule?.loginUrl || loginConfig?.webUrl || "";
+  const savedLoginUrl = rule?.loginUrl || loginConfig?.webUrl || "";
   const [busy, setBusy] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [loggedIn, setLoggedIn] = useState(false);
@@ -255,52 +220,20 @@ export function LoginDialog({
   const [messages, setMessages] = useState<string[]>([]);
   const [htmlDialog, setHtmlDialog] = useState<HtmlDialogPayload | null>(null);
 
-  const draftKey = record?.id ? `boobox.sourceLogin.${record.id}` : "";
-  const saveDraft = (nextValues: Record<string, string>, nextUrl: string) => {
-    if (!draftKey) return;
-    try {
-      localStorage.setItem(draftKey, JSON.stringify({ values: nextValues, url: nextUrl }));
-    } catch { /* 存储不可用时静默降级 */ }
-  };
-
+  const recordId = record?.id;
   useEffect(() => {
-    if (open) {
-      let draft: { values?: Record<string, string>; url?: string } = {};
-      if (draftKey) {
-        try {
-          const raw = localStorage.getItem(draftKey);
-          if (raw) draft = JSON.parse(raw);
-        } catch { /* 忽略损坏草稿 */ }
-      }
-      setUrl(typeof draft.url === "string" && draft.url.trim() ? draft.url : savedLoginUrl);
-      setBusy(false);
-      setClearing(false);
-      setRunning(null);
-      setMessages([]);
-      setValues(draft.values && typeof draft.values === "object" ? draft.values : {});
+    // 清理旧版明文草稿。动态地址由点击时的书源动作计算。
+    if (recordId) {
+      try { localStorage.removeItem(`boobox.sourceLogin.${recordId}`); } catch { /* 存储不可用 */ }
     }
-    // 只在打开时同步一次
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+    setValues({});
+    setLoggedIn(false);
+    setMessages([]);
+  }, [open, recordId]);
 
-  // 光遇书源的登录页由脚本按 BaseUrl() 拼出，地址来自源变量「线路」；打开面板时读出来作为登录页默认地址。
   useEffect(() => {
-    if (!open || !guangyu || !record?.id) return;
-    let alive = true;
-    let hasDraftUrl = false;
-    try {
-      const raw = draftKey ? localStorage.getItem(draftKey) : null;
-      const draft = raw ? JSON.parse(raw) : null;
-      hasDraftUrl = typeof draft?.url === "string" && draft.url.trim().length > 0;
-    } catch { /* 忽略损坏草稿 */ }
-    void api.sourceVariable(record.id).then((raw) => {
-      if (!alive) return;
-      const nextLine = guangyuLine(raw || "");
-      setLine(nextLine);
-      if (!hasDraftUrl && nextLine) setUrl(guangyuWebUrl(nextLine, hasAccountLogin));
-    }).catch(() => {});
-    return () => { alive = false; };
-  }, [open, guangyu, record?.id, draftKey, hasAccountLogin]);
+    if (open) setUrl(savedLoginUrl);
+  }, [open, recordId, savedLoginUrl]);
 
   // 记住登录面板是否打开：Android 网页登录会临时导航离开应用，返回后自动恢复面板和表单。
   useEffect(() => {
@@ -334,7 +267,6 @@ export function LoginDialog({
   };
 
   // 打开时读取已保存的登录信息，预填账号密码等输入项
-  const recordId = record?.id;
   const inputNames = useMemo(() => inputItems.map((item) => item.name), [inputItems]);
   useEffect(() => {
     if (!open || !recordId) return;
@@ -439,6 +371,7 @@ export function LoginDialog({
       const still = await api.sourceLoginState(record.id).catch(() => false);
       setLoggedIn(Boolean(still));
       if (!still) {
+        setValues({});
         setMessages([]);
         toast.info("已清除登录状态");
       }
@@ -458,14 +391,14 @@ export function LoginDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <LogIn className="h-4.5 w-4.5 text-[var(--ux-accent)]" />
-            {hasAccountLogin ? "账号登录" : guangyu ? "光遇用户后台" : "书源登录"}
+            {hasAccountLogin ? "账号登录" : "书源登录"}
           </DialogTitle>
           <DialogDescription>
             {hasAccountLogin
               ? loggedIn
                 ? "已保存登录状态，账号与密码已隐藏。需要切换账号时先清除登录状态。"
                 : "登录脚本取自书源，在应用沙箱内运行；填写账号密码后点登录，仅执行这一次，匿名阅读不受影响。"
-              : guangyu ? "在应用内登录或管理账号，登录后可继续通过该源阅读。" : "通过内置网页登录，保存的登录状态仅用于该书源匹配的站点请求。"}
+              : "通过内置网页登录，保存的登录状态仅用于该书源匹配的站点请求。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -522,7 +455,6 @@ export function LoginDialog({
                       onChange={(e) => {
                         const next = { ...values, [item.name]: e.target.value };
                         setValues(next);
-                        saveDraft(next, url);
                       }}
                       placeholder={`请输入${item.name}`}
                       disabled={working}
@@ -555,7 +487,7 @@ export function LoginDialog({
                       className="h-10 w-full justify-center rounded-xl text-sm font-semibold"
                     >
                       {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <LogIn className="h-3.5 w-3.5" />}
-                      {busy ? "等待登录完成…" : guangyu ? "打开用户后台" : "打开登录页"}
+                      {busy ? "等待登录完成…" : "打开登录页"}
                     </Button>
                     <p className="text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
                       点击后在应用内打开站点登录页，在网页里完成登录；回到 BooBox 时自动保存登录 Cookie。匿名阅读不受影响。
@@ -596,18 +528,13 @@ export function LoginDialog({
                       value={url}
                       onChange={(e) => {
                         setUrl(e.target.value);
-                        saveDraft(values, e.target.value);
                       }}
                       placeholder="登录网址或相对路径，如 /login"
                       disabled={busy}
                       className="h-10 rounded-xl"
                     />
                     <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-                      {guangyu
-                        ? line
-                          ? `使用当前线路 ${line} 的登录页，可手动改为其他线路。`
-                          : "默认使用书源内的第一条线路，可手动改为其他线路。"
-                        : rule?.loginUrl || loginConfig?.webUrl
+                      {rule?.loginUrl || loginConfig?.webUrl
                           ? "已从书源 loginUrl 自动带入，可修改。"
                           : "该书源没有提供网页登录地址，请手动填写站点登录页地址。"}
                     </p>

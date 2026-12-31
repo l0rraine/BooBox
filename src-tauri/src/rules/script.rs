@@ -1340,6 +1340,230 @@ mod tests {
         assert_eq!(js4.field("searchUrl", String::new()).unwrap(), "");
     }
 
+    fn login_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../tests/fixtures/login-source.json")).unwrap()
+    }
+
+    fn renamed_login_fixture() -> serde_json::Value {
+        let text = include_str!("../../../tests/fixtures/login-source.json")
+            .replace("光遇聚合", "改名站点")
+            .replace("first.example", "alpha.example")
+            .replace("second.example", "beta.example");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn recording_ui(calls: Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>>) -> UiHandler {
+        Arc::new(move |name, args| {
+            let args: Vec<serde_json::Value> = serde_json::from_str(args).unwrap_or_default();
+            calls.lock().unwrap().push((name.to_string(), args.clone()));
+            Ok(match name {
+                "startBrowserAwait" | "reLoginView" => serde_json::json!({
+                    "ok": true, "code": 200,
+                    "url": args.first().and_then(|v| v.as_str()).unwrap_or(""),
+                    "headers": {}, "body": ""
+                })
+                .to_string(),
+                _ => String::new(),
+            })
+        })
+    }
+
+    fn login_action(source: &BookSource, name: &str) -> String {
+        source
+            .login
+            .as_ref()
+            .unwrap()
+            .ui
+            .iter()
+            .find(|item| item.name == name)
+            .and_then(|item| item.action.clone())
+            .unwrap_or_else(|| panic!("missing login action {name}"))
+    }
+
+    #[test]
+    fn login_source_keeps_js_lib_and_actions_without_inferring_static_url() {
+        for raw in [login_fixture(), renamed_login_fixture()] {
+            let (source, _) = legado::convert_legado(&raw).unwrap();
+            let login = source.login.as_ref().expect("login config");
+            assert_eq!(login.ui.len(), 8);
+            assert_eq!(login.ui[3].action.as_deref(), Some("login(true)"));
+            assert!(login.script.contains("function user()"));
+            // BaseUrl() + '/user' 属于运行时动态计算，不提取也不猜测固定地址。
+            assert!(login.web_url.is_none());
+            assert!(source.login_url.is_none());
+            // 没有字段脚本时也必须为登录脚本保留 jsLib。
+            let scripts = source.scripts.as_ref().expect("jsLib kept for login");
+            assert!(scripts.fields.is_empty());
+            assert!(scripts.library.contains("function BaseUrl"));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_actions_follow_source_state_and_read_latest_route() {
+        let scheduler = HostScheduler::new(None);
+        let calls: Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui = recording_ui(calls.clone());
+        let (source, _) = legado::convert_legado(&login_fixture()).unwrap();
+        let has_call = |name: &str, text: &str| {
+            calls.lock().unwrap().iter().any(|(n, args)| {
+                n == name && args.iter().any(|v| v.as_str().is_some_and(|s| s.contains(text)))
+            })
+        };
+        let browser_urls = || -> Vec<String> {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| n == "startBrowserAwait")
+                .filter_map(|(_, args)| args.first().and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        };
+
+        let out = run_login_action(
+            &scheduler, &source, &login_action(&source, "登录账号"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(out.value, "false");
+        assert!(has_call("longToast", "请先输入账号密码"));
+
+        calls.lock().unwrap().clear();
+        let out = run_login_action(
+            &scheduler, &source, &login_action(&source, "登录账号"),
+            serde_json::json!({"邮箱": "not-an-email", "密码": "pw"}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(out.value, "false");
+        assert!(has_call("longToast", "请输入正确的邮箱格式"));
+
+        calls.lock().unwrap().clear();
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "注册账号"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(browser_urls(), vec!["https://first.example/register"]);
+        assert!(has_call("startBrowserAwait", "光遇看书注册"));
+
+        calls.lock().unwrap().clear();
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "用户后台"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert!(browser_urls().is_empty());
+        assert!(has_call("longToast", "请先登陆"));
+
+        // 模拟已保存令牌：用户后台由原书源动作在点击时按当前线路生成地址。
+        scheduler
+            .store_set(&source.id, "cookie", "https://first.example", "qttoken=abcdef123456789")
+            .unwrap();
+        calls.lock().unwrap().clear();
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "用户后台"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(browser_urls(), vec!["https://first.example/user"]);
+
+        // 切线动作写入源变量，下一次动作必须读取最新线路。
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "切换线路"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        calls.lock().unwrap().clear();
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "用户后台"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(browser_urls(), vec!["https://second.example/user"]);
+
+        // 注销动作清理脚本 Cookie，之后用户后台不再打开页面。
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "退出登录"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert_eq!(scheduler.store_get(&source.id, "cookie", "https://first.example"), "");
+        assert_eq!(scheduler.store_get(&source.id, "cookie", "https://second.example"), "");
+        calls.lock().unwrap().clear();
+        run_login_action(
+            &scheduler, &source, &login_action(&source, "用户后台"),
+            serde_json::json!({}), Some(ui.clone()),
+        ).await.unwrap();
+        assert!(browser_urls().is_empty());
+        assert!(has_call("longToast", "请先登陆"));
+    }
+
+    #[tokio::test]
+    async fn html_settings_action_cancel_and_apply_update_route() {
+        let scheduler = HostScheduler::new(None);
+        let (source, _) = legado::convert_legado(&login_fixture()).unwrap();
+        let action = login_action(&source, "设置线路");
+        let calls: Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>> = Arc::new(Mutex::new(Vec::new()));
+        // 用户取消设置页：保留原线路并提示，不产生半截状态。
+        let cancel_calls = calls.clone();
+        let cancel: UiHandler = Arc::new(move |name, args| {
+            let args: Vec<serde_json::Value> = serde_json::from_str(args).unwrap_or_default();
+            cancel_calls.lock().unwrap().push((name.to_string(), args));
+            if name == "startBrowserAwait" {
+                Err("已取消页面操作".into())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let out = run_login_action(&scheduler, &source, &action, serde_json::json!({}), Some(cancel))
+            .await.unwrap();
+        assert_eq!(out.value, "false");
+        assert_eq!(scheduler.store_get(&source.id, "source", ""), "");
+        assert!(calls.lock().unwrap().iter().any(|(n, args)| n == "longToast" && args.iter().any(|v| v.as_str() == Some("已取消设置"))));
+
+        // 在设置页应用后写入线路，后续动作按新线路生成地址。
+        let applied_calls = calls.clone();
+        let applied: UiHandler = Arc::new(move |name, args| {
+            let args: Vec<serde_json::Value> = serde_json::from_str(args).unwrap_or_default();
+            applied_calls.lock().unwrap().push((name.to_string(), args.clone()));
+            if name == "startBrowserAwait" {
+                return Ok(serde_json::json!({
+                    "ok": true, "code": 200, "url": "",
+                    "headers": {}, "body": "<html><body><span id=\"routeValue\">https://second.example</span></body></html>"
+                }).to_string());
+            }
+            Ok(String::new())
+        });
+        let out = run_login_action(&scheduler, &source, &action, serde_json::json!({}), Some(applied))
+            .await.unwrap();
+        assert_eq!(out.value, "true");
+        let data_call = calls.lock().unwrap().iter().find(|(n, _)| n == "startBrowserAwait").cloned().unwrap();
+        assert!(data_call.1[0].as_str().unwrap().starts_with("data:text/html;base64,"));
+        scheduler.store_set(&source.id, "cookie", "https://first.example", "qttoken=abcdef123456789").unwrap();
+        scheduler.store_set(&source.id, "cookie", "https://second.example", "qttoken=abcdef123456789").unwrap();
+        calls.lock().unwrap().clear();
+        run_login_action(&scheduler, &source, &login_action(&source, "用户后台"), serde_json::json!({}), Some(recording_ui(calls.clone()))).await.unwrap();
+        let urls: Vec<_> = calls.lock().unwrap().iter().filter(|(n,_)| n == "startBrowserAwait")
+            .filter_map(|(_, args)| args.first().and_then(|v| v.as_str()).map(str::to_string)).collect();
+        assert_eq!(urls, vec!["https://second.example/user"]);
+    }
+
+    #[tokio::test]
+    async fn renamed_login_source_keeps_state_isolated_per_source() {
+        let scheduler = HostScheduler::new(Some(crate::db::Db::open_memory().unwrap()));
+        let calls: Arc<Mutex<Vec<(String, Vec<serde_json::Value>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui = recording_ui(calls.clone());
+        let (original, _) = legado::convert_legado(&login_fixture()).unwrap();
+        let (renamed, _) = legado::convert_legado(&renamed_login_fixture()).unwrap();
+        for (source, host) in [(&original, "https://first.example"), (&renamed, "https://alpha.example")] {
+            scheduler.store_set(&source.id, "cookie", host, "qttoken=abcdef123456789").unwrap();
+        }
+        // 只用原书源切线，改名书源的默认线路必须保持自己的第一线路。
+        run_login_action(&scheduler, &original, &login_action(&original, "切换线路"), serde_json::json!({}), Some(ui.clone())).await.unwrap();
+        for (source, expected) in [(&original, "https://second.example/user"), (&renamed, "https://alpha.example/user")] {
+            calls.lock().unwrap().clear();
+            run_login_action(&scheduler, source, &login_action(source, "用户后台"), serde_json::json!({}), Some(ui.clone())).await.unwrap();
+            let urls: Vec<_> = calls.lock().unwrap().iter().filter(|(n,_)| n == "startBrowserAwait")
+                .filter_map(|(_, args)| args.first().and_then(|v| v.as_str()).map(str::to_string)).collect();
+            assert_eq!(urls, vec![expected]);
+        }
+        // 一个书源注销不影响另一个。
+        run_login_action(&scheduler, &original, &login_action(&original, "退出登录"), serde_json::json!({}), Some(ui.clone())).await.unwrap();
+        assert_eq!(scheduler.store_get(&original.id, "cookie", "https://first.example"), "");
+        assert_eq!(scheduler.store_get(&renamed.id, "cookie", "https://alpha.example"), "qttoken=abcdef123456789");
+    }
+
     #[tokio::test]
     async fn login_actions_use_form_values_and_ui_bridge() {
         use std::sync::{Arc, Mutex};

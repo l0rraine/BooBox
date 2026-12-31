@@ -4732,6 +4732,19 @@ async fn start_source_login(
             "该书源没有配置登录地址，请填写网页登录地址或相对路径".to_string()
         })?;
     let url = resolve_login_web_url(&rec.rule.url, &url)?;
+    // 书源提供的静态登录地址或用户手填的跨站地址同样按当前书源校验授权。
+    state
+        .scheduler
+        .foreground(&app, &rec.rule)
+        .consent
+        .network(
+            &rec.rule.url,
+            &url,
+            "浏览器",
+            "登录面板申请打开网页，可能读取页面内容或登录状态。",
+            false,
+        )
+        .await?;
     if rec.rule.login_url.as_deref() != Some(url.as_str()) {
         let mut rule = rec.rule.clone();
         rule.login_url = Some(url.clone());
@@ -4792,8 +4805,11 @@ fn resolve_login_web_url(source_url: &str, raw: &str) -> Result<String, String> 
     let address = crate::rules::extract::source_address(source_url, raw)
         .ok_or_else(|| "无法根据书源网址补全登录地址".to_string())?;
     let parsed = url::Url::parse(&address).map_err(|_| "无效的网页地址".to_string())?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("仅支持 http(s) 网页地址".into());
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("仅支持不含内嵌凭据的 http(s) 网页地址".into());
     }
     Ok(parsed.to_string())
 }
@@ -5331,13 +5347,6 @@ fn check_source_delivery(
     ))
 }
 
-/// 读取书源脚本写入的源变量（source.setVariable / source.getVariable），
-/// 用于前端推断登录页所在线路等默认值。
-#[tauri::command]
-fn source_variable(state: State<'_, AppState>, source_id: String) -> String {
-    state.scheduler.store_get(&source_id, "source", "")
-}
-
 /// 读取已保存的登录信息（source.putLoginInfo），供登录面板预填表单。
 #[tauri::command]
 fn source_login_info(state: State<'_, AppState>, source_id: String) -> serde_json::Value {
@@ -5605,7 +5614,6 @@ pub fn run() {
             source_html_dialog_result,
             source_login_info,
             source_login_state,
-            source_variable,
             check_source_delivery,
             clear_source_cookies,
             refresh_shelf,
@@ -5693,6 +5701,46 @@ mod integration_tests {
         );
         assert!(super::decode_html_data_url("data:image/png;base64,AAAA").is_err());
         assert!(super::decode_html_data_url("javascript:alert(1)").is_err());
+    }
+
+    #[tokio::test]
+    async fn login_browser_targets_follow_source_authorization() {
+        use crate::rules::consent::Consent;
+        // 同源静态地址不需要授权。
+        let same = Consent::default();
+        assert_eq!(
+            script_browser_url(&same, "https://example.org", "https://example.org/login")
+                .await
+                .unwrap(),
+            "https://example.org/login"
+        );
+        // 跨站或名称型书源的下一次动作按实际目标地址申请授权。
+        assert!(script_browser_url(&same, "https://example.org", "https://other.example/login")
+            .await
+            .is_err());
+        assert!(script_browser_url(&same, "光遇聚合", "https://api.example.org/user")
+            .await
+            .is_err());
+        let allowed = Consent::simulated(true);
+        assert_eq!(
+            script_browser_url(&allowed, "https://example.org", "https://api.example.org/user")
+                .await
+                .unwrap(),
+            "https://api.example.org/user"
+        );
+        let denied = Consent::simulated(false);
+        let err = script_browser_url(&denied, "https://example.org", "https://api.example.org/user")
+            .await
+            .unwrap_err();
+        assert!(err.contains("未获许可"), "{err}");
+        // 名称型书源无法补全相对地址，也不接受内嵌凭据或非 HTTP(S) 地址。
+        assert!(script_browser_url(&allowed, "光遇聚合", "/user").await.is_err());
+        assert!(script_browser_url(&allowed, "https://example.org", "https://u:p@example.org/login")
+            .await
+            .is_err());
+        assert!(script_browser_url(&allowed, "https://example.org", "javascript:alert(1)")
+            .await
+            .is_err());
     }
 
     #[test]

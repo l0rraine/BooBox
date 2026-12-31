@@ -959,7 +959,7 @@ fn split_script(raw: &str) -> Option<ScriptStep> {
     })
 }
 
-fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPlan> {
+fn script_plan(source: &Value, report: &mut ConversionReport, keep_library: bool) -> Option<ScriptPlan> {
     let mut plan = ScriptPlan::default();
     if let Some(mut step) = split_script(&req_str(source, "searchUrl")) {
         // 搜索地址脚本返回的是地址，不接 JSONPath 抽取
@@ -1040,10 +1040,15 @@ fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPl
             plan.fields.insert(path, step);
         }
     }
-    if plan.fields.is_empty() {
+    // 登录脚本也运行在同一个沙箱里，即使没有字段脚本也要保留 jsLib。
+    let library = req_str(source, "jsLib");
+    if plan.fields.is_empty() && (!keep_library || library.trim().is_empty()) {
         return None;
     }
-    plan.library = req_str(source, "jsLib");
+    plan.library = library;
+    if plan.fields.is_empty() {
+        return Some(plan);
+    }
     report.summary.push(format!(
         "{} 个字段使用独立 JS 环境，按需执行",
         plan.fields.len()
@@ -1435,6 +1440,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
             note: "随规则下发，客户端按需执行".into(),
         });
     }
+    let keep_login_library = !login_script.trim().is_empty() || !login_check.trim().is_empty();
     let login = {
         let config = SourceLogin {
             ui: login_ui,
@@ -1466,7 +1472,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     if scripted {
         report.warnings.insert(0, "搜索入口使用 JavaScript，联网按当前书源的授权范围执行。".into());
     }
-    let scripts=script_plan(value,&mut report);
+    let scripts = script_plan(value, &mut report, keep_login_library);
     if let Some(plan)=&scripts {
         if plan.fields.values().any(|s|s.code.contains("java.ajax")) || plan.library.contains("java.ajax") {
             report.summary.push("需要额外联网时会询问".into());

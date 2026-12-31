@@ -24,7 +24,7 @@ import {
 import { copyText } from "@/lib/copyText";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { InlineTaskTip } from "@/components/InlineTaskTip";
-import { LoginDialog, isGuangyuSource } from "@/components/LoginDialog";
+import { LoginDialog } from "@/components/LoginDialog";
 import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { Sheet, PromptSheet } from "@/components/ui/sheet";
 import { SourceStatusIcon } from "@/components/SourceStatus";
@@ -617,7 +617,7 @@ export function SourceDetailPage() {
             <LogIn size={16} className="shrink-0 text-[var(--ux-accent)]" />
             <span className="min-w-0">
               <span className="block text-[14px] font-medium text-[var(--ux-ink)]">
-                {(rule.login?.ui?.length ?? 0) > 0 ? "账号登录" : isGuangyuSource(source.raw) ? "光遇用户后台" : "网页登录 / Cookie"}
+                {(rule.login?.ui?.length ?? 0) > 0 ? "账号登录" : "网页登录 / Cookie"}
               </span>
               <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
                 {cookieCount > 0 ? `已保存 ${cookieCount} 条会话凭证` : "管理账号登录状态"}

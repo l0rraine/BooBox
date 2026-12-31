@@ -181,9 +181,6 @@ export const api = {
   /** 是否已保存该书源的登录态（网页登录 Cookie、脚本登录请求头或脚本 Cookie） */
   sourceLoginState: (sourceId: string) =>
     call<boolean>("source_login_state", { sourceId }),
-  /** 读取书源脚本写入的源变量（JSON 字符串） */
-  sourceVariable: (sourceId: string) =>
-    call<string>("source_variable", { sourceId }),
   /** 按当前内核 ABI 与生效的兼容垫片复检交付状态 */
   checkSourceDelivery: (sourceId: string) =>
     call<Delivery>("check_source_delivery", { sourceId }),
