@@ -19,7 +19,7 @@ pub(super) struct ScriptRequest {
     pub body: Option<String>,
 }
 
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
+pub(super) fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => {
             !ip.is_private()

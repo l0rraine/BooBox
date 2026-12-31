@@ -51,12 +51,14 @@ impl FrontGuardSession {
 pub struct GuardState {
     pub session: Mutex<Option<FrontGuardSession>>,
     pub jar: Arc<Jar>,
+    pub(super) reading_client: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl GuardState {
     pub fn new(jar: Arc<Jar>) -> Self {
         Self {
             session: Mutex::new(None),
+            reading_client: std::sync::OnceLock::new(),
             jar,
         }
     }

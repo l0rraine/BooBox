@@ -590,7 +590,7 @@ export function SourceDetailPage() {
         </div>
 
         {showHelp && <div className="mt-2 space-y-2 rounded-xl bg-[var(--ux-surface-2)] p-3 text-xs leading-relaxed text-[var(--ux-ink-2)] [overflow-wrap:anywhere]">
-          <p>书源需要访问其他网站或额外获取数据时，会先询问你。点「？ 更多」可查看用途和长期授权选项。拒绝后，该步骤可能无法完成。</p>
+          <p>普通搜索、封面和章节请求可跨站访问。脚本额外联网、打开其他站点的动态网页或跨站发送可能含登录信息的数据时，会按授权情况询问你。点「？ 更多」可查看用途和长期授权选项。</p>
           <p>长期授权仅在本机生效，后台也能使用。可以在这里撤销。脚本更新后需重新确认新授权。</p>
           {source.report?.engine === "legado-rule-converter/v1" && <p>{source.report.summary?.[0]}</p>}
           {delivery && <p>规则版本 {delivery.version} · 最低支持版本 {delivery.minimumVersion}

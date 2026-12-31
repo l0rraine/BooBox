@@ -881,19 +881,56 @@ async fn request_headers(
     Ok(headers)
 }
 
-async fn check_script_target(
-    ctx: &EngineContext<'_>,
-    source: &BookSource,
-    url: &str,
-    method: &str,
-) -> Result<(), String> {
-    if source.scripts.is_some() {
-        ctx.scheduler
-            .consent
-            .network(&source.url, url, method, "脚本请求访问其他站点", false)
-            .await?;
+// 只适用于引擎自身的阅读请求。脚本补充联网、登录窗口等有独立的授权流程。
+fn ordinary_read(url: &url::Url, body: Option<&str>) -> bool {
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return false;
     }
-    Ok(())
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            if !name.contains('.') || name.ends_with(".localhost") || name.ends_with(".local")
+                || name.ends_with(".internal") || name.ends_with(".lan") {
+                return false;
+            }
+        }
+        Some(url::Host::Ipv4(ip)) if super::script_get::is_public_ip(ip.into()) => {}
+        Some(url::Host::Ipv6(ip)) if super::script_get::is_public_ip(ip.into()) => {}
+        _ => return false,
+    }
+    if url.query_pairs().any(|(key, _)| super::local_data::credential_key(&key)) {
+        return false;
+    }
+    let Some(body) = body.map(str::trim).filter(|s| !s.is_empty()) else { return true };
+    // 只自动提交常用搜索、分页和书籍标识字段。未知结构和不透明正文仍需确认。
+    let ordinary_field = |name: &str| matches!(
+        name.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
+        "q" | "s" | "wd" | "w" | "k" | "key" | "keys" | "keyword" | "keywords" | "query"
+        | "search" | "searchkey" | "searchword" | "searchtype" | "searchtext" | "word"
+        | "name" | "bookname" | "title" | "author" | "id" | "bookid" | "chapterid"
+        | "page" | "p" | "pageno" | "pagenum" | "pagesize" | "limit" | "offset"
+        | "type" | "sort" | "order" | "submit" | "action" | "classid" | "category"
+    );
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) {
+        return map.iter().all(|(k, v)| ordinary_field(k) && !v.is_array() && !v.is_object());
+    }
+    body.contains('=') && url::form_urlencoded::parse(body.as_bytes()).all(|(k, _)| ordinary_field(&k))
+}
+
+async fn check_read_target(
+    ctx: &EngineContext<'_>, source: &BookSource, raw: &str, method: &str,
+    body: Option<&str>, forwarding: bool,
+) -> Result<(), String> {
+    let target = url::Url::parse(raw).map_err(|_| "书源请求地址无效")?;
+    if ordinary_read(&target, body) {
+        return Ok(());
+    }
+    let purpose = if forwarding {
+        "跳转将转发可能含登录信息的请求正文。"
+    } else {
+        "请求可能含敏感参数、非普通搜索数据，或目标为本地地址。"
+    };
+    ctx.scheduler.consent.network(&source.url, raw, method, purpose, forwarding).await
 }
 
 // 封面由前端加载。按目标站点合并同批确认，拒绝封面时仍保留书籍。
@@ -911,6 +948,10 @@ async fn check_cover(
     }
     if !url.username().is_empty() || url.password().is_some() {
         cover.clear();
+        return;
+    }
+    // 常规图片不写入授权缓存，避免同站其他含凭据的图片复用放行结果。
+    if ordinary_read(&url, None) {
         return;
     }
     let origin = url.origin().ascii_serialization();
@@ -954,20 +995,7 @@ async fn request_page(
     let mut cross_redirect = false;
     let mut strip_private_headers = false;
     for _ in 0..=10 {
-        if cross_redirect && body.is_some() {
-            ctx.scheduler
-                .consent
-                .network(
-                    &source.url,
-                    &target,
-                    method,
-                    "站点要求把上一请求的完整 POST 正文转发到另一站点，正文可能含登录凭据。",
-                    true,
-                )
-                .await?;
-        } else {
-            check_script_target(ctx, source, &target, method).await?;
-        }
+        check_read_target(ctx, source, &target, method, body, cross_redirect && body.is_some()).await?;
         let page = request_hop(
             ctx,
             source,
@@ -1010,13 +1038,16 @@ async fn request_hop(
 ) -> Result<FetchedPage, String> {
     let timeout_ms = source.timeout_ms.unwrap_or(ctx.settings.timeout_ms).clamp(3000, 300000);
     // A single approval never authorizes another transmission on a failed connection.
-    let cross_site = source.scripts.is_some() && !url::Url::parse(&source.url)
-        .ok().zip(url::Url::parse(url).ok()).is_some_and(|(site, target)| super::consent::same_source_site(&site, &target));
-    let retries = if cross_site || strip_private_headers { 0 } else {
+    let target = url::Url::parse(url).map_err(|_| "书源请求地址无效")?;
+    let cross_site = !url::Url::parse(&source.url).is_ok_and(|site| site.origin() == target.origin());
+    let retries = if (cross_site && !ordinary_read(&target, body)) || strip_private_headers { 0 } else {
         source.max_retries.unwrap_or(ctx.settings.max_retries).min(4)
     };
     let is_post = method.eq_ignore_ascii_case("POST");
     let mut source_headers = request_headers(ctx, source, url).await?;
+    if cross_site && !strip_private_headers {
+        source_headers.retain(|name, _| super::search_request::allowed_header(&name.to_ascii_lowercase()));
+    }
     if strip_private_headers {
         source_headers.retain(|name,_| matches!(name.to_ascii_lowercase().as_str(),
             "content-type" | "user-agent" | "accept" | "accept-language"));
@@ -1029,21 +1060,13 @@ async fn request_hop(
         .find(|(k,_)| k.eq_ignore_ascii_case(name))
         .map(|(_,v)| v.clone()).unwrap_or_else(|| fallback.to_owned());
     let dynamic_post = search.is_some() && is_post;
-    // 自定义头可以包含站点私有令牌。跨站跳转不得自动重发这些头。
-    let scoped_client = if source.scripts.is_some() {
-        // Validate the next destination before sending anything to it.
-        Some(make_http_client_with_policy(ctx.guard.jar.clone(), reqwest::redirect::Policy::none())?)
-    } else if dynamic_post || source_headers.keys().any(|k| !matches!(
-        k.to_ascii_lowercase().as_str(), "user-agent" | "accept" | "accept-language"
-    )) {
-        Some(make_http_client_with_policy(ctx.guard.jar.clone(), reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 || attempt.previous().iter().any(|u| u.origin() != attempt.url().origin()) {
-                return attempt.error("携带书源请求头的跳转超限或跨站");
-            }
-            attempt.follow()
-        }))?)
-    } else { None };
-    let client = scoped_client.as_ref().unwrap_or(ctx.client);
+    // 逐跳检查目标，复用连接池，避免每本书或每次跳转都新建客户端。
+    let pool = &ctx.guard.reading_client;
+    if pool.get().is_none() {
+        let client = make_http_client_with_policy(ctx.guard.jar.clone(), reqwest::redirect::Policy::none())?;
+        let _ = pool.set(client);
+    }
+    let client = pool.get().expect("reading client initialized");
     let host = bucket_host(url);
     let mut last_err = String::new();
     let started = Instant::now();
@@ -1105,7 +1128,7 @@ async fn request_hop(
                 let status = resp.status();
                 let final_url = resp.url().to_string();
                 let headers = resp.headers().clone();
-                if source.scripts.is_some() && matches!(status.as_u16(),301|302|303|307|308) {
+                if matches!(status.as_u16(),301|302|303|307|308) {
                     let ms = permit.elapsed_ms();
                     permit.finish(RequestOutcome::Success { status: status.as_u16(), latency_ms: ms });
                     return Ok(FetchedPage { final_url, headers, status: status.as_u16(), text: String::new(), attempts, ms });
@@ -1489,11 +1512,9 @@ async fn search_run(
     )
     .await?;
     let mut result = result.confirm(&ctx.scheduler.consent).await?;
-    if source.scripts.is_some() {
-        let mut decisions = BTreeMap::new();
-        for item in &mut result.items {
-            check_cover(ctx,source,&mut item.cover,&mut decisions).await;
-        }
+    let mut decisions = BTreeMap::new();
+    for item in &mut result.items {
+        check_cover(ctx, source, &mut item.cover, &mut decisions).await;
     }
     if result.items.is_empty() {
         // 搜索 0 条本身可能是正常情况，但书源声明「有验证」时先让检测器判断是否被拦
@@ -1733,9 +1754,7 @@ pub async fn fetch_detail_with_priority(
         }
     }
     let mut cover = cover;
-    if source.scripts.is_some() {
-        check_cover(ctx,source,&mut cover,&mut BTreeMap::new()).await;
-    }
+    check_cover(ctx, source, &mut cover, &mut BTreeMap::new()).await;
     Ok(BookInfoData {
         name: crate::chapters::book_title(&name),
         author,
@@ -2235,7 +2254,7 @@ async fn front_guard_toc_page(
     priority: Priority,
     curr: u32,
 ) -> Result<(FetchedPage, Option<usize>, usize), String> {
-    check_script_target(ctx,source,url,"GET").await?;
+    check_read_target(ctx, source, url, "GET", None, false).await?;
     // The FrontGuard flow makes several requests while holding this site permit.
     let permit = ctx.scheduler.acquire(url, priority).await?;
     let started = Instant::now();
@@ -2274,7 +2293,7 @@ pub async fn fetch_content_with_priority(
     let chapter_url = resolved.as_deref().unwrap_or(chapter_url);
     if let Some(_cfg) = &source.front_guard {
         // FrontGuard 流程内部会连续发多个请求：整段持有该站点许可，保证同站不并发、章节间仍有间隔
-        check_script_target(ctx,source,chapter_url,"GET").await?;
+        check_read_target(ctx, source, chapter_url, "GET", None, false).await?;
         let permit = ctx.scheduler.acquire(chapter_url, priority).await?;
         let started = Instant::now();
         let mut effective = source.clone();
@@ -2912,6 +2931,45 @@ mod tests {
             let err = scripted_toc(&source, &base, raw.to_owned()).err().unwrap();
             assert!(!err.contains("PRIVATE"));
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_reading_is_silent_but_script_network_and_sensitive_data_are_not() {
+        let (source, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName":"demo","bookSourceUrl":"https://example.org","searchUrl":"@js:'/search'"
+        })).unwrap();
+        let jar = Arc::new(Jar::default());
+        let scheduler = HostScheduler::new(None);
+        let ctx = EngineContext {
+            client: &make_http_client(jar.clone()).unwrap(),
+            guard: &GuardState::new(jar),
+            settings: &AppSettings::default(),
+            scheduler: &scheduler,
+        };
+        for url in [
+            "https://novel.example.org/book/1", "https://read.example.org/chapter/2",
+            "https://search.example.org/search?q=title", "https://other.example.net/search?key=title",
+        ] {
+            check_read_target(&ctx, &source, url, "GET", None, false).await.unwrap();
+        }
+        let api = "https://api.example.net/query";
+        for body in ["searchkey=title&searchtype=all&page=1", r#"{"keyword":"title","page":1}"#] {
+            check_read_target(&ctx, &source, api, "POST", Some(body), true).await.unwrap();
+        }
+        for body in ["q=title&password=PRIVATE", r#"{"keyword":"title","loginInfo":"PRIVATE"}"#, "opaque"] {
+            assert!(check_read_target(&ctx, &source, api, "POST", Some(body), false).await.is_err());
+        }
+        for url in ["https://other.example.net/?access_token=PRIVATE", "http://localhost/a", "http://192.168.1.1/"] {
+            assert!(check_read_target(&ctx, &source, url, "GET", None, false).await.is_err());
+        }
+        let mut decisions = BTreeMap::new();
+        let mut cover = "https://img.example.org/cover.jpg".to_string();
+        check_cover(&ctx, &source, &mut cover, &mut decisions).await;
+        assert!(!cover.is_empty() && decisions.is_empty());
+        cover.push_str("?token=PRIVATE");
+        check_cover(&ctx, &source, &mut cover, &mut decisions).await;
+        assert!(cover.is_empty());
+        assert!(scheduler.consent.request_permission(&source.url, "https://api.example.net", "GET").await.is_err());
     }
 
     #[tokio::test]

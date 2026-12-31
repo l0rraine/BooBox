@@ -88,7 +88,7 @@ fn decode(input: &str) -> Result<(String, serde_json::Value, Option<String>), St
 }
 
 // 只拦截已知凭据字段。书源不得把会话值嵌入可备份的书址或章节地址。
-fn credential_key(name: &str) -> bool {
+pub(super) fn credential_key(name: &str) -> bool {
     let key = name.to_ascii_lowercase().replace(['-', '_'], "");
     [
         "cookie",
@@ -99,6 +99,11 @@ fn credential_key(name: &str) -> bool {
         "logininfo",
         "loginheader",
         "apikey",
+        "secret",
+        "passwd",
+        "pwd",
+        "session",
+        "authkey",
     ]
     .iter()
     .any(|suffix| key.ends_with(suffix))
