@@ -344,6 +344,41 @@ pub fn select_list<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
     select_doc_elements(doc, selector)
 }
 
+/// 将书源网址视为目录前缀。根路径从站点根目录展开，查询串保留原路径。
+pub fn source_address(base: &str, raw: &str) -> Option<String> {
+    let path = raw.trim();
+    if path.starts_with("https://") || path.starts_with("http://") {
+        return Some(path.to_owned());
+    }
+    if path.is_empty() || super::local_data::is_local_data(path)
+        || path.starts_with("//") || path.starts_with(['#', '@', '<'])
+        || path.contains('\\') || url::Url::parse(path).is_ok()
+    {
+        return None;
+    }
+    let mut site = url::Url::parse(base).ok()?;
+    if !matches!(site.scheme(), "http" | "https") || !site.username().is_empty() || site.password().is_some() {
+        return None;
+    }
+    if !path.starts_with(['/', '?']) && !site.path().ends_with('/') {
+        site.path_segments_mut().ok()?.push("");
+    }
+    let target = site.join(path).ok()?;
+    (site.origin() == target.origin()).then(|| target.to_string())
+}
+
+/// 规则直接给出的路径以书源为基址，网页提取的链接以响应最终地址为基址。
+pub fn rule_address(base: &str, page: &str, rule: Option<&FieldRule>, raw: &str) -> String {
+    if rule.is_some_and(|r| matches!(r.kind, ExtractKind::Const | ExtractKind::Template))
+        || !(page.starts_with("http://") || page.starts_with("https://"))
+    {
+        if let Some(url) = source_address(base, raw) {
+            return url;
+        }
+    }
+    resolve_url(page, raw)
+}
+
 /// 把相对 URL 解析为绝对 URL。
 pub fn resolve_url(base_url: &str, raw: &str) -> String {
     let raw = raw.trim();
@@ -431,6 +466,19 @@ pub fn paragraphs_to_text(paragraphs: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_paths_use_source_directory_and_html_links_use_response_directory() {
+        let base = "https://example.org/library";
+        let page = "https://example.org/books/1/index.html";
+        let rule = FieldRule { kind: ExtractKind::Const, ..Default::default() };
+        assert_eq!(rule_address(base, page, Some(&rule), "toc"), "https://example.org/library/toc");
+        assert_eq!(rule_address(base, page, None, "2.html"), "https://example.org/books/1/2.html");
+        assert_eq!(rule_address(base, "data:application/json,{}", None, "cover.png"), "https://example.org/library/cover.png");
+        assert_eq!(rule_address(base, page, None, ""), "");
+        assert_eq!(source_address(base, "/login").unwrap(), "https://example.org/login");
+        assert!(source_address(base, "//other.org/login").is_none());
+    }
 
     #[test]
     fn resolves_relative_urls() {

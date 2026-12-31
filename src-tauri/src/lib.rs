@@ -4711,11 +4711,9 @@ async fn start_source_login(
         })
         .or_else(|| engine::default_login_url(&rec.rule).map(str::to_string))
         .ok_or_else(|| {
-            "该书源没有配置登录地址，请填写网页登录地址（以 http:// 或 https:// 开头）".to_string()
+            "该书源没有配置登录地址，请填写网页登录地址或相对路径".to_string()
         })?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("登录地址必须以 http:// 或 https:// 开头".into());
-    }
+    let url = resolve_login_web_url(&rec.rule.url, &url)?;
     if rec.rule.login_url.as_deref() != Some(url.as_str()) {
         let mut rule = rec.rule.clone();
         rule.login_url = Some(url.clone());
@@ -4773,13 +4771,9 @@ fn resolve_login_web_url(source_url: &str, raw: &str) -> Result<String, String> 
     if raw.is_empty() {
         return Err("登录脚本未提供网页地址".into());
     }
-    let parsed = if raw.starts_with("http://") || raw.starts_with("https://") {
-        url::Url::parse(raw).map_err(|_| "无效的网页地址".to_string())?
-    } else {
-        let base = url::Url::parse(source_url)
-            .map_err(|_| "书源地址不是有效网址，无法解析相对登录地址".to_string())?;
-        base.join(raw).map_err(|_| "无效的网页地址".to_string())?
-    };
+    let address = crate::rules::extract::source_address(source_url, raw)
+        .ok_or_else(|| "无法根据书源网址补全登录地址".to_string())?;
+    let parsed = url::Url::parse(&address).map_err(|_| "无效的网页地址".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("仅支持 http(s) 网页地址".into());
     }

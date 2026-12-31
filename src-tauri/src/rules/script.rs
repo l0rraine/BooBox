@@ -786,7 +786,10 @@ impl<'a> Session<'a> {
         // 这里只解析地址，访问前由引擎统一检查实际目标（含重定向）。
         let target = url::Url::parse(&result)
             .or_else(|_| url::Url::parse(base).and_then(|u| u.join(&result)))
-            .or_else(|_| url::Url::parse(&source.url).and_then(|u| u.join(&result)))
+            .or_else(|err| {
+                let address = super::extract::source_address(&source.url, &result).ok_or(err)?;
+                url::Url::parse(&address)
+            })
             .map_err(|_| format!("{path} 未返回有效地址"))?;
         if !matches!(target.scheme(), "http" | "https")
             || !target.username().is_empty() || target.password().is_some()
@@ -1132,6 +1135,19 @@ mod tests {
         another.id.push('2');
         let err = Session::new(&another, &page, "searchUrl", "abc", true, None).err().unwrap();
         assert!(err.starts_with("SITE_SHIM_INVALID"));
+    }
+
+    #[test]
+    fn relative_script_link_falls_back_to_source_directory_for_local_json() {
+        let (mut source, _) = sample("");
+        source.url = "https://example.org/books".into();
+        for (base, expected) in [
+            ("data:application/json,{}", "https://example.org/books/chapter"),
+            ("https://example.org/item/index", "https://example.org/item/chapter"),
+        ] {
+            let target = Session::resolve_target("ruleToc.chapterUrl", "chapter".into(), &source, base);
+            assert_eq!(target.unwrap(), expected);
+        }
     }
 
     #[test]

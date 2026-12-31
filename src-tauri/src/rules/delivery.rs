@@ -365,7 +365,7 @@ pub fn assess(source: &BookSource, compat: &str) -> Delivery {
     }
     if let Some(login_url) = &source.login_url {
         let trimmed = login_url.trim();
-        if !trimmed.is_empty() && !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        if !trimmed.is_empty() && super::extract::source_address(url_text, trimmed).is_none() {
             flag("LOGIN_INVALID", "loginUrl", true);
         }
     }

@@ -1393,17 +1393,9 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
                 status: "converted".into(),
                 note: "由应用内登录窗口完成登录并采集 Cookie".into(),
             });
-        } else if !is_js
-            && (trimmed.contains(".php")
-                || trimmed.starts_with('/')
-                || trimmed.contains(".html")
-                || trimmed.contains('?'))
+        } else if let Some(resolved) = super::extract::source_address(&base, trimmed)
+            .filter(|_| !is_js && !trimmed.contains(['(', ')', '{', '}', ';', ' ']))
         {
-            let resolved = url::Url::parse(&base)
-                .ok()
-                .and_then(|b| b.join(trimmed).ok())
-                .map(|u| u.to_string())
-                .unwrap_or_else(|| format!("{}/{}", base, trimmed.trim_start_matches('/')));
             login_url = Some(resolved.clone());
             login_web_url = Some(resolved.clone());
             report.summary.push(format!(
@@ -1873,6 +1865,16 @@ mod tests {
             "ruleSearch":{"bookList":"中文列表","name":"书名字段@text","bookUrl":"a@href"}
         });
         assert!(convert_legado(&source).is_ok());
+    }
+
+    #[test]
+    fn relative_login_path_keeps_source_directory() {
+        let raw = serde_json::json!({
+            "bookSourceName": "relative", "bookSourceUrl": "https://example.org/books",
+            "searchUrl": "/search?q={{key}}", "loginUrl": "account/login"
+        });
+        let (source, _) = convert_legado(&raw).unwrap();
+        assert_eq!(source.login_url.as_deref(), Some("https://example.org/books/account/login"));
     }
 
     #[test]

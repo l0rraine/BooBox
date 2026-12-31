@@ -149,10 +149,7 @@ export function LoginDialog({
   const startLogin = async () => {
     const target = url.trim();
     if (!record) return;
-    if (!(target.startsWith("http://") || target.startsWith("https://"))) {
-      toast.error("登录地址无效", "请填写以 http:// 或 https:// 开头的网页登录地址");
-      return;
-    }
+    if (!target) return;
     setBusy(true);
     try {
       const next = await api.startSourceLogin(record.id, target);
@@ -264,7 +261,7 @@ export function LoginDialog({
             <Input
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://example.com/login"
+              placeholder="登录网址或相对路径，如 /login"
               disabled={busy}
               className="h-10 rounded-xl"
             />

@@ -3,7 +3,7 @@ use super::script::{self,Session};
 use super::local_data::{diagnostic_url, storage_url};
 use super::search_request::Options as SearchOptions;
 use crate::rules::extract::{
-    extract_from_doc, extract_from_element, extract_from_json, html_to_paragraphs, resolve_url,
+    extract_from_doc, extract_from_element, extract_from_json, html_to_paragraphs, resolve_url, rule_address, source_address,
     select_list,
 };
 use crate::rules::front_guard::{self, GuardState, DEFAULT_UA};
@@ -640,23 +640,7 @@ fn guard_nav_url(url: &str, method: &str, body: Option<&str>) -> String {
 /// Legado 的静态搜索入口可以是根路径或相对路径。仅允许在原站内补全。
 fn static_search_url(base: &str, rendered: String) -> Result<String, String> {
     check_search_template(&rendered)?;
-    if rendered.starts_with("https://") || rendered.starts_with("http://") {
-        return Ok(rendered);
-    }
-    let invalid = "搜索地址无效";
-    let path = rendered.trim();
-    if path.is_empty() || path.starts_with("//") || path.starts_with('#')
-        || path.contains('\\') || path.starts_with('@') || path.starts_with('<')
-        || url::Url::parse(path).is_ok()
-    {
-        return Err(invalid.into());
-    }
-    let site = url::Url::parse(base).map_err(|_| invalid)?;
-    let target = site.join(path).map_err(|_| invalid)?;
-    if !matches!(site.scheme(), "http" | "https") || site.origin() != target.origin() {
-        return Err(invalid.into());
-    }
-    Ok(target.to_string())
+    source_address(base, &rendered).ok_or_else(|| "搜索地址无效".into())
 }
 
 fn diagnostic_search_url(source: &BookSource, keyword: &str) -> String {
@@ -667,7 +651,14 @@ fn diagnostic_search_url(source: &BookSource, keyword: &str) -> String {
     {
         return "JS 动态计算（不展示脚本和运行参数）".into();
     }
-    diagnostic_url(&render_template(&source.search.url, keyword, Some("1"))).to_owned()
+    let charset = source.search.charset.as_deref().unwrap_or("utf-8");
+    let rendered = render_template_with_key(
+        &source.search.url, &encode_key(keyword, charset), keyword, Some("1"),
+    );
+    if super::local_data::is_local_data(&rendered) {
+        return diagnostic_url(&rendered).to_owned();
+    }
+    static_search_url(&source.url, rendered).unwrap_or_else(|_| "未生成有效搜索地址".into())
 }
 
 fn render_template(tpl: &str, key: &str, page: Option<&str>) -> String {
@@ -1435,7 +1426,7 @@ async fn search_run(
         {
             expanded
         } else {
-            resolve_url(&source.url, &expanded)
+            source_address(&source.url, &expanded).unwrap_or_else(|| resolve_url(&source.url, &expanded))
         }
     } else {
         render_template_with_key(&source.search.url, &encoded_key, keyword, Some("1"))
@@ -1558,7 +1549,9 @@ fn parse_search_rows(
             &page.final_url,
         )?;
         // 聚合源的各条搜索结果独立。无效本地书址不进入缓存，也不影响其他来源。
-        let (book_url, sensitive) = match super::local_data::prepare_url(resolve_url(&page.final_url, &raw_url)) {
+        let (book_url, sensitive) = match super::local_data::prepare_url(rule_address(
+            &source.url, &page.final_url, Some(&source.search.book_url), &raw_url,
+        )) {
             Ok(url) => url,
             Err(reason) => {
                 result.rejected_local_urls += 1;
@@ -1595,7 +1588,7 @@ fn parse_search_rows(
             book_url,
             name,
             author: field("ruleSearch.author", &source.search.author),
-            cover: resolve_url(&page.final_url, &cover_raw),
+            cover: rule_address(&source.url, &page.final_url, source.search.cover_url.as_ref(), &cover_raw),
             kind: field("ruleSearch.kind", &source.search.kind),
             word_count: field("ruleSearch.wordCount", &source.search.word_count),
             last_chapter: field("ruleSearch.lastChapter", &source.search.last_chapter),
@@ -1629,6 +1622,7 @@ pub async fn fetch_detail_with_priority(
     } else {
         super::legado::clean_request_url(book_url)
     };
+    let cleaned_url = source_address(&source.url, &cleaned_url).unwrap_or(cleaned_url);
     let book_url = cleaned_url.as_str();
     let page = if super::local_data::is_local_data(book_url) {
         super::local_data::local_page(book_url)?
@@ -1710,7 +1704,7 @@ pub async fn fetch_detail_with_priority(
                 let intro = f("ruleBookInfo.intro", &source.book_info.intro).unwrap_or_default();
                 let cover_raw =
                     f("ruleBookInfo.coverUrl", &source.book_info.cover_url).unwrap_or_default();
-                let cover = resolve_url(&page.final_url, &cover_raw);
+                let cover = rule_address(&source.url, &page.final_url, source.book_info.cover_url.as_ref(), &cover_raw);
                 let toc_raw = f("ruleBookInfo.tocUrl", &source.book_info.toc_url)?;
                 // Split options before URL parsing can percent-encode the JSON quotes.
                 let toc_url = if js.has("ruleBookInfo.tocUrl") {
@@ -1718,7 +1712,7 @@ pub async fn fetch_detail_with_priority(
                 } else if toc_raw.is_empty() {
                     (page.final_url.clone(), None)
                 } else {
-                    (resolve_url(&page.final_url, &toc_raw), None)
+                    (rule_address(&source.url, &page.final_url, source.book_info.toc_url.as_ref(), &toc_raw), None)
                 };
                 Ok((
                     name,
@@ -1830,6 +1824,7 @@ pub(crate) async fn fetch_toc_with_priority(
     } else {
         super::legado::clean_request_url(toc_url)
     };
+    let cleaned_url = source_address(&source.url, &cleaned_url).unwrap_or(cleaned_url);
     let toc_url = cleaned_url.as_str();
     let started = Instant::now();
     let mut current = toc_url.to_string();
@@ -1919,7 +1914,7 @@ pub(crate) async fn fetch_toc_with_priority(
             ));
         }
         for (title,raw_url) in list {
-            let url = storage_url(resolve_url(&page.final_url, &raw_url), &ctx.scheduler.consent, "章节").await?;
+            let url = storage_url(rule_address(&source.url, &page.final_url, source.toc.url.as_ref(), &raw_url), &ctx.scheduler.consent, "章节").await?;
             if url.is_empty() || url.starts_with("javascript") || url=="#" || !seen_urls.insert(url.clone()){continue;}
             let title=if title.is_empty(){format!("第 {} 章",chapters.len()+1)}else{title};
             chapters.push(Chapter{idx:chapters.len() as i64,title,url});
@@ -1930,7 +1925,7 @@ pub(crate) async fn fetch_toc_with_priority(
             }
             continue;
         }
-        let next = resolve_url(&page.final_url, &next_raw);
+        let next = rule_address(&source.url, &page.final_url, source.toc.next_url.as_ref(), &next_raw);
         // 末页的「下一页」常是 javascript:void(0) 之类的假链接，必须过滤，否则会当成地址去请求
         if next.is_empty()
             || next.starts_with("javascript")
@@ -2275,6 +2270,8 @@ pub async fn fetch_content_with_priority(
     title_hint: &str,
     priority: Priority,
 ) -> Result<FetchedContent, String> {
+    let resolved = source_address(&source.url, chapter_url);
+    let chapter_url = resolved.as_deref().unwrap_or(chapter_url);
     if let Some(_cfg) = &source.front_guard {
         // FrontGuard 流程内部会连续发多个请求：整段持有该站点许可，保证同站不并发、章节间仍有间隔
         check_script_target(ctx,source,chapter_url,"GET").await?;
@@ -2345,7 +2342,7 @@ pub async fn fetch_content_with_priority(
         let mut next_raw = first.next_raw;
         let mut visited: Vec<String> = vec![current_url.clone()];
         for _ in 1..MAX_CONTENT_PAGES {
-            let next = resolve_url(&current_url, &next_raw);
+            let next = rule_address(&source.url, &current_url, source.content.next_url.as_ref(), &next_raw);
             if next.is_empty()
                 || next.starts_with("javascript")
                 || next == "#"
@@ -2819,6 +2816,23 @@ pub fn headers_placeholder() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_appends_paths_to_book_source_directory() {
+        for base in ["https://example.org:8443/books", "https://example.org:8443/books/"] {
+            let path = render_template("search?q={{key}}&page={{page}}", "A&B", Some("1"));
+            assert_eq!(
+                static_search_url(base, path).unwrap(),
+                "https://example.org:8443/books/search?q=A%26B&page=1"
+            );
+        }
+        assert_eq!(
+            static_search_url("https://example.org/search", "?q=title".into()).unwrap(),
+            "https://example.org/search?q=title"
+        );
+        let full = "https://api.example.org/search";
+        assert_eq!(static_search_url("https://example.org", full.into()).unwrap(), full);
+    }
 
     #[test]
     fn static_search_resolves_relative_paths_only_on_source_site() {
