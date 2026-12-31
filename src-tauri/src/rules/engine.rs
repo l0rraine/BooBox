@@ -70,6 +70,44 @@ fn page_json(page: &FetchedPage) -> Option<Value> {
     }
 }
 
+// 支持两类递归列表。不执行 JSONPath 内的脚本或任意表达式。
+fn descendant_rows<'a>(root: &'a Value, path: &str) -> Option<Vec<Row<'a>>> {
+    static FILTER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^\[\?\(\s*@\.([\w-]+)\s*&&\s*@\.([\w-]+)\s*!=\s*(?:'([^']*)'|"([^"]*)")\s*\)\]$"#).unwrap()
+    });
+    let array = path.strip_suffix("[*]").filter(|key| {
+        !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    });
+    let filter = FILTER.captures(path);
+    if array.is_none() && filter.is_none() {
+        return None;
+    }
+    let mut result = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if let Some(key) = array {
+                    if let Some(Value::Array(list)) = map.get(key) {
+                        result.extend(list.iter().map(Row::Json));
+                    }
+                } else if let Some(cond) = &filter {
+                    let excluded = cond.get(3).or_else(|| cond.get(4)).unwrap().as_str();
+                    if map.get(&cond[1]).is_some_and(|v| !v.is_null())
+                        && map.get(&cond[2]).and_then(Value::as_str) != Some(excluded)
+                    {
+                        result.push(Row::Json(node));
+                    }
+                }
+                stack.extend(map.values().rev());
+            }
+            Value::Array(list) => stack.extend(list.iter().rev()),
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
 fn rows<'a>(doc: &'a Html, json: Option<&'a Value>, selector: &str) -> Vec<Row<'a>> {
     if selector.contains("||") {
         for alt in selector.split("||") {
@@ -79,6 +117,11 @@ fn rows<'a>(doc: &'a Html, json: Option<&'a Value>, selector: &str) -> Vec<Row<'
         return vec![];
     }
     if let Some(path) = selector.strip_prefix("json:").or_else(|| json.map(|_| selector)) {
+        if let (Some(root), Some(expr)) = (json, path.strip_prefix("$..")) {
+            if let Some(found) = descendant_rows(root, expr) {
+                return found;
+            }
+        }
         let mut values: Vec<_> = json.into_iter().collect();
         // A trailing [*] marks the final array; each additional [*] selects
         // one more nested array level. Drop only the trailing empty split
@@ -3237,6 +3280,10 @@ mod tests {
         assert_eq!(first.name,field(&info.name));
         assert_eq!(first.author,field(&info.author));
         assert!(!first.author.is_empty() && !field(&info.intro).is_empty());
+        if std::env::var_os("BOOBOX_REPLAY_THROUGH_DETAIL").is_some() {
+            println!("verified static search and detail only");
+            return;
+        }
         let url = field(&info.toc_url);
         let mut next = if url.is_empty() {detail.final_url} else {resolve_url(&detail.final_url, &url)};
         let mut links = HashSet::new();
@@ -3335,6 +3382,31 @@ mod tests {
             super::super::extract::chapter_text(&rule, &doc),
             "开头\n结尾"
         );
+    }
+
+    #[test]
+    fn recursive_json_lists_match_book_filters_and_nested_chapters() {
+        let doc = Html::parse_document("");
+        let raw = serde_json::json!({
+            "bookSourceName":"demo","bookSourceUrl":"https://example.org",
+            "searchUrl":"/s?q={{key}}",
+            "ruleSearch":{"bookList":"$..[?(@.bid && @.first_category_name != '听书')]",
+                "name":"$.title","bookUrl":"https://example.org/book/{{$.bid}}.html"},
+            "ruleToc":{"chapterList":"$..volumeList[*]","chapterName":"$.chapterName"}
+        });
+        let (source, _) = super::super::legado::convert_legado(&raw).unwrap();
+        let data = serde_json::json!({"aladdin":{"bid":1,"title":"甲"},"data":[
+            {"bid":2,"first_category_name":"听书"},{"bid":3,"title":"乙"},{"title":"无链接"}
+        ]});
+        let results = rows(&doc, Some(&data), &source.search.list);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1].field(&source.search.name, &doc, ""), "乙");
+        assert_eq!(results[1].field(&source.search.book_url, &doc, ""), "https://example.org/book/3.html");
+        let toc = serde_json::json!({"data":[{"volumeList":[{"chapterName":"一"}]},
+            {"volumeList":[{"chapterName":"二"}]}]});
+        let chapters = rows(&doc, Some(&toc), &source.toc.list);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[1].field(&source.toc.name, &doc, ""), "二");
     }
 
     #[test]
