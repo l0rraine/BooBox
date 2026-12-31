@@ -16,13 +16,30 @@ Windows 运行 BooBox 客户端 Rust 校验流程，关键词「逆旅」。测�
 
 ## 当前实现
 
-书源的转换、兼容检查与阅读均在 BooBox 内完成。规则模型见 [models.rs](../src-tauri/src/models.rs)，交付检查见 [delivery.rs](../src-tauri/src/rules/delivery.rs)，回归方式见[本地联调](source-rules.md#本地联调)。当前本地导入器版本为 `boobox/v1-js8`，内置兼容层为 `1.1.1`。早期[协议 0.1](source-protocol/README.md)保留样本基线。下文的第一轮能力表记录项目起点，运行边界以[书源规则](source-rules.md)为准。
+书源的转换、兼容检查与阅读均在 BooBox 内完成。规则模型见 [models.rs](../src-tauri/src/models.rs)，交付检查见 [delivery.rs](../src-tauri/src/rules/delivery.rs)，回归方式见[本地联调](source-rules.md#本地联调)。当前本地导入器版本为 `boobox/v1-js9`，内置兼容层为 `1.1.1`。早期[协议 0.1](source-protocol/README.md)保留样本基线。下文的第一轮能力表记录项目起点，运行边界以[书源规则](source-rules.md)为准。
 
 - 通用行为优先由 Rust 实现。原生静态规则不启动 JS。现有 `legado-compat` 负责旧脚本的接口转换，单站特例随该规则的 `runtime.patches` 分发，不改公共 JS。
 - [单站绑定](../src-tauri/src/rules/site_shim.rs)在交付复检、无头内核、阅读和登录时生效。旧的自由格式补丁 ID 需重新生成。绑定摘要只防错配，不证明作者可信。含单站垫片的包需复核。
 - 同一项适配跨独立站点反复出现时，先比较语义、错误和访问权限。把验证过的通用部分移入 Rust，随 APP 发布，登记最低 ABI。重新转换时新版走内核，旧版保留精确匹配的单站代码。已保存的规则不会自动改写。
 - 当前内核 ABI 1.1，基础兼容层 1.1.0。App 随安装包提供兼容脚本，启动时仅校验已有本地缓存，不联网更新。未配置发布公钥时只认内置同版同哈希内容。
 - 参考运行时的诊断、交付结构、Rust 四阶段运行和实际设备阅读分别记录。未完成真机验收时，不能用结构候选率推算成功率。
+
+### 2027-01-01 书源兼容整理回归（js9）
+
+本轮只改 BooBox，不访问转换站或线上站点。本地转换器升为 `boobox/v1-js9`。验证状态按离线回归、客户端交互和线上实测分列：
+
+- **离线回归（已通过）**：`cargo test --lib` 270 项通过、14 项忽略；`npm.cmd run test:frontend` 194 项通过；`npm.cmd run test:aggregate` 1 项通过，使用本机回环 fixture，不联网；`npm.cmd run build` 与 `cargo check --lib` 通过；`git diff --check` 无问题。Windows 上运行 Rust 测试和聚合测试前需设置 `CC_x86_64_pc_windows_msvc=cl.exe`、`CXX_x86_64_pc_windows_msvc=cl.exe`。
+- **客户端交互（未实测）**：未在桌面界面或 Android 真机上点击验证登录面板返回、后台入口、切线按钮及原生授权弹窗。登录与切线的通过项来自 Rust 状态机和前端用例，不代表真实界面行为。
+- **线上实测（未进行）**：未对光遇真实账号登录、后台和切线做线上验证；未对起点、得奇、书海阁三站做线上搜索、详情、目录、正文验证；未验证书海阁真实 FrontGuard 接口，也未验证得奇真实 POST 参数、等待选择器、滚动和多页响应。
+- **尚未验证的项目**：桌面登录窗口返回后的状态恢复；Android 返回键、登录页底部“获取登录状态”按钮和真实登录 WebView；光遇原版书源的真实账号登录、用户后台和切线；起点内置规则的线上搜索、详情、目录、正文；得奇内置规则的真实 POST、滚动和分页正文；书海阁显式 `frontGuard` 在真实接口下的目录与正文；登录过程中跨站重定向的真实网络路径。
+
+本轮变更：
+
+- **光遇登录与切线**：删除 `isGuangyuSource`、固定域名、线路键、路径拼接和专属文案。存在登录或检查脚本时保留 `jsLib` 进入沙箱；静态登录地址、手填地址和脚本动态打开的地址都按当前书源实际授权和最新线路校验。用例见 `tests/fixtures/login-source.json`、`tests/frontend/sourceLogin.test.mjs` 和 `rules/script.rs`，覆盖原版样本、改名换域样本、静态/动态登录、切线、取消、拒绝授权、跨域重定向、注销和不同书源会话隔离。
+- **旧版特判迁移**：普通 Legado 导入不再按站名或选择器片段自动改写规则。内置规则 [qidian.json](../src-tauri/src/rules/qidian.json)、[deqi.json](../src-tauri/src/rules/deqi.json)、[washai.json](../src-tauri/src/rules/washai.json) 都是可独立导入的完整 Legado 书源。旧版自动适配生成的存量记录在打开详情、校验或启动修复时一次性把新版规则写回 `raw_json`，保留用户改过的规则分组以及其他字段（登录、Cookie、请求头、超时等）；重复执行不回退、不覆盖。直接导入旧版失效规则只给出更新提示，不自动修正。同域自定义规则不会被改写，也不会被启用 FrontGuard。
+- **FrontGuard**：只能由规则显式 `frontGuard` 开启；导入时校验 `baseUrl` 为 HTTP(S) 且与书源网址同站，跨站或格式错误会警告并忽略。保存、重新加载和重新转换都会保留声明。
+- **正文分页**：`pageInfo` 路径逐页核对页码、总页数和重复页；首页必须为第 1 页，后续页异常、缺页、串章或为空时整章报错，不保存半章。`nextContentUrl` 拼接一次，遇到循环即停止。
+- **清理**：`legacy_sites.rs` 已删除；番茄的登录地址、试读与付费识别保留在 [fanqie.rs](../src-tauri/src/rules/fanqie.rs)，未转移到前端或 JS 桥。[builtin_rules.rs](../src-tauri/src/rules/builtin_rules.rs) 只用于存量迁移和旧版规则提示。
 
 ### 2026-12-31 百度小说公开目录验收
 
