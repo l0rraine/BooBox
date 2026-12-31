@@ -1015,6 +1015,23 @@ pub async fn run_guard(
     }
 }
 
+// WebView 的 eval 异步排队，执行时可能已经从站点切回应用。
+#[cfg(any(not(desktop), test))]
+fn mobile_guard_script(host: &str, script: &str) -> String {
+    format!("if (location.hostname === {}) {{\n{script}\n}}", json!(host))
+}
+
+#[cfg(not(desktop))]
+struct GuardBanner<'a>(&'a tauri::Webview);
+
+#[cfg(not(desktop))]
+impl Drop for GuardBanner<'_> {
+    fn drop(&mut self) {
+        // 轮询被取消、超时或正常结束时都要清理，不能依赖页面一定会重新加载。
+        let _ = self.0.eval("document.getElementById('bb-guard-banner')?.remove()");
+    }
+}
+
 /// Android / 移动端：Tauri 不支持多窗口，把主 webview 临时导航到登录 / 验证页，完成后导航回应用。
 #[cfg(not(desktop))]
 pub async fn run_guard(
@@ -1037,6 +1054,9 @@ pub async fn run_guard(
         .map(|u| u.to_string())
         .unwrap_or_else(|_| "http://tauri.localhost/".to_string());
     let app_host = host_of(&return_url);
+    if let Ok(mut probe) = rt.probe.lock() {
+        *probe = None;
+    }
 
     let title = match kind {
         GuardKind::Login => format!("登录 - {}", host),
@@ -1066,24 +1086,30 @@ pub async fn run_guard(
     let mut cleared_at: Option<std::time::Instant> = None;
     let mut last_banner: Option<std::time::Instant> = None;
     let mut last_login_script_url = String::new();
+    let banner = GuardBanner(view);
+    let mut visited_site = false;
 
     let result: Result<Vec<SavedCookie>, String> = loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let cur = view.url().map(|u| u.to_string()).unwrap_or_default();
         let cur_host = host_of(&cur);
-        if kind == GuardKind::Login {
+        let on_site = !cur_host.is_empty() && cur_host != app_host;
+        visited_site |= on_site;
+        let back_in_app = cur_host == app_host
+            && (visited_site || started.elapsed() > Duration::from_millis(1800));
+        if on_site && kind == GuardKind::Login {
             // 登录页只注入一次说明和缩放控件。验证码弹出后不要再反复改 DOM，
             // 否则拖拽中的滑块可能被重排或重复执行的脚本打断。
             if same_site_host(&cur_host, &host) && cur != last_login_script_url {
-                let _ = view.eval(LOGIN_PAGE_SCRIPT);
-                let _ = view.eval(login_banner_script(
+                let _ = view.eval(mobile_guard_script(&cur_host, LOGIN_PAGE_SCRIPT));
+                let _ = view.eval(mobile_guard_script(&cur_host, &login_banner_script(
                     "完成登录后点右侧按钮（或按返回键）",
-                ));
+                )));
                 last_login_script_url = cur.clone();
                 last_banner = Some(std::time::Instant::now());
             }
-        } else if last_banner.map(|t| t.elapsed() > Duration::from_millis(1400)).unwrap_or(true) {
+        } else if on_site && last_banner.map(|t| t.elapsed() > Duration::from_millis(1400)).unwrap_or(true) {
             // 定时注入浮动提示条（页面跳转后会丢失，所以循环注入）
             let msg = match kind {
                 GuardKind::Cloudflare => {
@@ -1094,11 +1120,11 @@ pub async fn run_guard(
                 }
                 GuardKind::Login => unreachable!(),
             };
-            let _ = view.eval(format!("{}", banner_script(msg)));
+            let _ = view.eval(mobile_guard_script(&cur_host, &banner_script(msg)));
             last_banner = Some(std::time::Instant::now());
         }
 
-        if matches!(kind, GuardKind::Cloudflare | GuardKind::Site) {
+        if on_site && matches!(kind, GuardKind::Cloudflare | GuardKind::Site) {
             // 在 Android WebView 当前页执行一次探针，上报标题 / 是否挑战页 / Turnstile 位置。
             // 主 WebView 导航到远程站点后没有初始化脚本，需要每轮主动注入。
             let _ = view.eval(
@@ -1120,10 +1146,12 @@ pub async fn run_guard(
                 snapshot_site_cookies(view, &host, &parsed, kind),
             );
         }
-        let back_in_app = cur_host == app_host && started.elapsed() > Duration::from_millis(1800);
 
         match kind {
             GuardKind::Cloudflare | GuardKind::Site => {
+                if back_in_app && cleared_at.is_none() {
+                    break Err("站点验证未完成（已返回应用）".into());
+                }
                 let probe = rt.probe.lock().ok().and_then(|p| p.clone());
                 let landed = probe_landed(&probe, &host);
                 let fresh = has_fresh_cf_clearance(&snapshot, &baseline_cf);
@@ -1142,8 +1170,6 @@ pub async fn run_guard(
                     if t.elapsed() > Duration::from_millis(900) {
                         break Ok(snapshot.clone());
                     }
-                } else if back_in_app {
-                    break Err("站点验证未完成（已返回应用）".into());
                 }
             }
             GuardKind::Login => {
@@ -1172,13 +1198,16 @@ pub async fn run_guard(
         }
     };
 
-    // 回到应用页面（保留原来的 hash 路由）
-    if let Ok(back) = Url::parse(&return_url) {
-        let _ = view.navigate(back);
-    } else {
-        let _ = view.navigate(Url::parse("http://tauri.localhost/").unwrap());
+    drop(banner);
+    // 系统后退已回到应用时，不再重载页面或覆盖用户刚切换的路由。
+    if !view.url().is_ok_and(|u| host_of(u.as_str()) == app_host) {
+        if let Ok(back) = Url::parse(&return_url) {
+            let _ = view.navigate(back);
+        } else {
+            let _ = view.navigate(Url::parse("http://tauri.localhost/").unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    tokio::time::sleep(Duration::from_millis(400)).await;
 
     match result {
         Ok(cookies) => {
@@ -1621,6 +1650,19 @@ fn login_banner_script(msg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_mobile_banner_only_runs_on_the_verification_host() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let script = mobile_guard_script("verify.example.org", "shown = true;");
+        ctx.with(|ctx| {
+            for (host, expected) in [("tauri.localhost", false), ("verify.example.org", true)] {
+                let js = format!("var location = {{hostname: '{}'}}; var shown = false; {script}; shown", host);
+                assert_eq!(ctx.eval::<bool, _>(js).unwrap(), expected);
+            }
+        });
+    }
 
     #[test]
     fn domain_match_rules() {
