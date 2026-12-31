@@ -194,6 +194,7 @@ struct Inner {
     global: Arc<Limit>,
     js: Arc<Limit>,
     web: Arc<Limit>,
+    recent: Mutex<std::collections::VecDeque<(String, String)>>,
     script_permissions: Mutex<(Vec<String>, Vec<crate::models::ScriptGrant>)>,
     /// 书源脚本运行时状态的内存镜像（键：source\0scope\0key），跨阶段/页面共享
     kv_mem: Mutex<HashMap<String, String>>,
@@ -207,6 +208,7 @@ const MAX_KV_MEM: usize = 4096;
 pub struct HostScheduler {
     inner: Arc<Inner>,
     pub(crate) consent: super::consent::Consent,
+    pub(crate) headless: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -277,9 +279,30 @@ fn jitter_ms(base: u64, pct: u64) -> u64 {
 }
 
 impl HostScheduler {
+    // Keep origins only, never paths, query strings, request bodies or headers.
+    pub(super) fn note_target(&self, id: &str, url: &url::Url) {
+        if !matches!(url.scheme(), "http" | "https") { return; }
+        let item = (id.to_owned(), url.origin().ascii_serialization());
+        let mut recent = lock(&self.inner.recent);
+        recent.retain(|entry| entry != &item);
+        recent.push_front(item);
+        recent.truncate(512);
+    }
+
+    pub(crate) fn recent_targets(&self, id: &str) -> Vec<String> {
+        lock(&self.inner.recent).iter().filter(|(key, _)| key == id)
+            .take(12).map(|(_, origin)| origin.clone()).collect()
+    }
+
+    pub(crate) fn forget_source(&self, id: &str) {
+        lock(&self.inner.recent).retain(|(key, _)| key != id);
+        lock(&self.inner.kv_mem).retain(|key, _| key.split('\0').next() != Some(id));
+    }
+
     pub fn foreground(&self, app: &tauri::AppHandle, rule: &crate::models::BookSource) -> Self {
         Self {
             inner: self.inner.clone(),
+            headless: self.headless,
             consent: super::consent::Consent::foreground(app, &rule.name).bind(self.inner.db.as_ref(), rule),
         }
     }
@@ -287,6 +310,7 @@ impl HostScheduler {
     pub fn background(&self, rule: &crate::models::BookSource) -> Self {
         Self {
             inner: self.inner.clone(),
+            headless: self.headless,
             consent: super::consent::Consent::default().bind(self.inner.db.as_ref(), rule),
         }
     }
@@ -302,11 +326,12 @@ impl HostScheduler {
             global: Limit::new(cfg.max_global_concurrency),
             js: Limit::new(2),
             web: Limit::new(1),
+            recent: Mutex::default(),
             script_permissions: Mutex::default(),
             kv_mem: Mutex::new(HashMap::new()),
             db,
         });
-        let scheduler = Self { inner, consent: Default::default() };
+        let scheduler = Self { inner, consent: Default::default(), headless: false };
         if let Some(db) = &scheduler.inner.db {
             if let Ok(rows) = db.load_host_states() {
                 for row in rows {
@@ -364,7 +389,9 @@ impl HostScheduler {
 
     pub fn apply_settings(&self, settings: &crate::models::AppSettings) {
         self.apply_mode(settings.engine_mode);
-        *lock(&self.inner.script_permissions) = (settings.script_get_sources.clone(), settings.script_grants.clone());
+        if self.headless {
+            *lock(&self.inner.script_permissions) = (settings.script_get_sources.clone(), settings.script_grants.clone());
+        }
     }
     // ---------- 书源脚本运行时状态（跨阶段共享，按书源隔离） ----------
     /// 读取脚本状态。`source`/`cookie`/`loginInfo`/`loginHeader`/`book`/`cache` 落在内存镜像与数据库；
@@ -423,15 +450,23 @@ impl HostScheduler {
         }
     }
 
-    pub(super) fn allows_script_get(&self, id: &str) -> bool {
-        lock(&self.inner.script_permissions).0.iter().any(|s| s == id)
+    /// 删除某个书源在指定 scope 下的全部状态（如清除登录 Cookie）。
+    pub fn store_clear_scope(&self, source_id: &str, scope: &str) {
+        let prefix = format!("{source_id}\u{0}{scope}\u{0}");
+        lock(&self.inner.kv_mem).retain(|key, _| !key.starts_with(&prefix));
+        if scope != "cacheMem" {
+            if let Some(db) = &self.inner.db {
+                let _ = db.runtime_kv_clear_scope(source_id, scope);
+            }
+        }
     }
 
+    /// 无界面内核/命令行通过设置显式给出的脚本补充请求预置许可；前台阅读不依赖它。
     pub(super) fn script_permitted(&self, id: &str, source: &str, url: &url::Url, method: &str) -> bool {
-        if url.scheme() != "https" { return false; }
+        if !self.headless || url.scheme() != "https" || method != "GET" { return false; }
         let permissions = lock(&self.inner.script_permissions);
         if !permissions.0.iter().any(|s| s == id) { return false; }
-        if method == "GET" && url::Url::parse(source).is_ok_and(|site| super::consent::same_source_site(&site, url)) {
+        if method == "GET" && url::Url::parse(source).is_ok_and(|site| site.origin() == url.origin()) {
             return true;
         }
         let origin = url.origin().ascii_serialization();
@@ -915,6 +950,21 @@ mod tests {
             batch_cooldown_min_ms: 20,
             batch_cooldown_max_ms: 40,
         }
+    }
+
+    #[test]
+    fn recent_origins_are_bounded_redacted_and_scoped() {
+        let scheduler = HostScheduler::new(None);
+        for n in 0..15 {
+            let url = url::Url::parse(&format!("https://s{n}.example.org/private?token=secret")).unwrap();
+            scheduler.note_target("book", &url);
+        }
+        let entries = scheduler.recent_targets("book");
+        assert_eq!(entries.len(), 12);
+        assert_eq!(entries[0], "https://s14.example.org");
+        assert!(scheduler.recent_targets("other").is_empty());
+        scheduler.forget_source("book");
+        assert!(scheduler.recent_targets("book").is_empty());
     }
 
     #[test]

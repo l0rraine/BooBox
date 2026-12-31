@@ -9,11 +9,21 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 pub(crate) struct Access {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     revision: String,
+    #[serde(skip_deserializing, default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_targets: Vec<String>,
     pub all_sites: bool,
     pub origins: BTreeSet<String>,
+    // Older reading approvals never imply consent to run script requests.
+    #[serde(default)]
+    pub script_sites: BTreeSet<String>,
+    #[serde(default)]
+    pub all_script_sites: bool,
     // A supplemental request grant is narrower than full access to a site.
     #[serde(default)]
     pub requests: BTreeSet<(String, String)>,
+    // 携带 Cookie、Authorization 或自定义请求头的同站点同类请求，授权单独记录。
+    #[serde(default)]
+    pub sensitive_requests: BTreeSet<(String, String)>,
 }
 
 pub(crate) fn revision(rule: &BookSource) -> String {
@@ -115,7 +125,12 @@ fn current(conn: &Connection, id: &str) -> Result<String, String> {
 }
 
 fn save(conn: &Connection, id: &str, access: &Access) -> Result<(), String> {
-    if !access.all_sites && access.origins.is_empty() && access.requests.is_empty() {
+    if !access.all_sites
+        && access.origins.is_empty()
+        && !access.all_script_sites && access.script_sites.is_empty()
+        && access.requests.is_empty()
+        && access.sensitive_requests.is_empty()
+    {
         return clear(conn, id);
     }
     let file = path(conn, id).ok_or("当前环境不能保存授权")?;
@@ -137,16 +152,26 @@ impl Db {
             return false;
         };
         access.revision == rev
-            && (access.all_sites || access.origins.contains(target))
+            && (access.all_sites || access.origins.contains(target)
+                || access.all_script_sites || access.script_sites.contains(target))
             && current(&conn, id).is_ok_and(|v| v == rev)
     }
 
-    pub(crate) fn permits_request(&self, id: &str, rev: &str, target: &str, method: &str) -> bool {
+    pub(crate) fn permits_request(
+        &self,
+        id: &str,
+        rev: &str,
+        target: &str,
+        method: &str,
+        sensitive: bool,
+    ) -> bool {
         self.source_access(id).is_ok_and(|access| {
+            let key = (target.to_owned(), method.to_owned());
             access.revision == rev
-                && access
-                    .requests
-                    .contains(&(target.to_owned(), method.to_owned()))
+                && (access.all_script_sites
+                    || access.script_sites.contains(target)
+                    || (sensitive && access.sensitive_requests.contains(&key))
+                    || (!sensitive && access.requests.contains(&key)))
         })
     }
 
@@ -167,17 +192,36 @@ impl Db {
         })
     }
 
+    pub(crate) fn trust_script(&self, id: &str, rev: &str, origin: Option<&str>) -> Result<(), String> {
+        self.update_access(id, rev, |access| {
+            if let Some(origin) = origin {
+                access.script_sites.insert(origin.to_string());
+            } else {
+                access.all_script_sites = true;
+                access.script_sites.clear();
+                access.origins.clear();
+                access.requests.clear();
+                access.sensitive_requests.clear();
+            }
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn allow_request(
         &self,
         id: &str,
         rev: &str,
         target: &str,
         method: &str,
+        sensitive: bool,
     ) -> Result<(), String> {
         self.update_access(id, rev, |access| {
-            access
-                .requests
-                .insert((target.to_owned(), method.to_owned()));
+            let key = (target.to_owned(), method.to_owned());
+            if sensitive {
+                access.sensitive_requests.insert(key);
+            } else {
+                access.requests.insert(key);
+            }
         })
     }
 
@@ -217,7 +261,11 @@ impl Db {
         if let Some(origin) = origin {
             let mut access = load(&conn, id)?;
             access.origins.remove(origin);
+            access.script_sites.remove(origin);
             access.requests.retain(|(site, _)| site != origin);
+            access
+                .sensitive_requests
+                .retain(|(site, _)| site != origin);
             save(&conn, id, &access)
         } else {
             clear(&conn, id)

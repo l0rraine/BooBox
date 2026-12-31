@@ -1725,6 +1725,32 @@ impl Db {
         Ok(())
     }
 
+    pub fn runtime_kv_has_nonempty(&self, source_id: &str, scope: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_kv WHERE source_id = ?1 AND scope = ?2 AND length(trim(value)) > 0)",
+            params![source_id, scope],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+            != 0
+    }
+
+    pub fn runtime_kv_clear_scope(&self, source_id: &str, scope: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁失败")?;
+        conn.execute(
+            "DELETE FROM runtime_kv WHERE source_id = ?1 AND scope = ?2",
+            params![source_id, scope],
+        )
+        .map_err(|e| format!("清除书源运行时状态失败: {e}"))?;
+        Ok(())
+    }
+
     pub fn runtime_kv_del(&self, source_id: &str, scope: &str, key: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败".to_string())?;
         conn.execute(

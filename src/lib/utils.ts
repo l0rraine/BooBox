@@ -63,9 +63,9 @@ export function webPreviewMessage(err: unknown): string | null {
 }
 
 const scriptNetworkHints: Record<string, string> = {
-  DISABLED: "书源联网权限未开启，请手动校验并按提示允许访问。",
+  DISABLED: "脚本补充请求未获授权，请在校验时按弹窗提示允许访问。",
   BLOCKED: "补充请求被拦截。请核对目标站点、请求方法和请求头。",
-  LIMIT: "已达到脚本补充请求上限。",
+  LIMIT: "本次脚本补充请求超过 16 次上限。",
   TIMEOUT: "脚本补充请求超时。",
   FAILED: "脚本补充请求失败，请检查网络或站点状态。",
 };
@@ -81,9 +81,9 @@ export function cleanError(err: unknown): string {
 }
 
 const sourceNetworkHints: Record<string, string> = {
-  DISABLED: "书源未获联网许可，可重新校验。",
+  DISABLED: "书源脚本联网未获授权，请重新校验并按弹窗提示允许。",
   BLOCKED: "这次访问未获允许，书源无法继续获取数据。",
-  LIMIT: "书源请求次数过多，请换个书源试试。",
+  LIMIT: "书源脚本本次补充请求超过 16 次上限，请稍后重试。",
   TIMEOUT: "网站响应超时，请稍后重试。",
   FAILED: "暂时无法从网站获取数据，请稍后重试。",
 };

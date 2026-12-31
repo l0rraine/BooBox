@@ -221,8 +221,14 @@ pub static DETECTORS: &[Detector] = &[
         name: "响应体过短",
         desc: "期望拿到列表或正文，响应体却不足 512 字节（边缘直接返回的短拦截页）",
         check: |p| {
-            let len = p.body.trim().len();
-            if p.expects_content && len < 512 {
+            let trimmed = p.body.trim();
+            let len = trimmed.len();
+            // JSON 接口的小响应（空搜索结果、短错误对象等）是正常数据，不是边缘拦截页。
+            if p.expects_content
+                && len < 512
+                && !(matches!(trimmed.as_bytes().first(), Some(b'{') | Some(b'['))
+                    && serde_json::from_str::<serde_json::Value>(trimmed).is_ok())
+            {
                 Some(format!("响应体仅 {} 字节", len))
             } else {
                 None
@@ -538,6 +544,21 @@ mod tests {
 
         p.expects_content = false;
         assert!(detect(&p, &["short-body".to_string()], &[]).is_none());
+
+        // JSON 接口的小响应不是拦截页，尤其是书源内部 data: JSON 交接页（常常只有一两百字节）
+        let mut json = probe(200, &h, r#"{"source":"番茄小说","tab":"novel","book_id":"1"}"#);
+        json.expects_content = true;
+        assert!(detect(&json, &["short-body".to_string()], &[]).is_none());
+        let mut tiny_array = probe(200, &h, "[]");
+        tiny_array.expects_content = true;
+        assert!(detect(&tiny_array, &["short-body".to_string()], &[]).is_none());
+        // 看起来像 JSON 但解析失败的短拦截页仍要命中
+        let mut broken = probe(200, &h, "{bad json");
+        broken.expects_content = true;
+        assert_eq!(
+            detect(&broken, &["short-body".to_string()], &[]).unwrap().detector_id,
+            "short-body"
+        );
     }
 
     #[test]

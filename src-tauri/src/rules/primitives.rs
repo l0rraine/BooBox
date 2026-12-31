@@ -1,6 +1,6 @@
 //! 内核原语 ABI v1 与规则运行时的加载骨架。
 //!
-//! 规范见 `legado-rule-converter/manifest/v1/legado-js.md`：
+//! 规范见 `docs/source-rules.md`：
 //! 内核只提供这里登记的原语（按能力命名），Legado JS API 名称（`java.*`、`Packages.*`、
 //! `source`/`cookie`/`cache`/`book`）全部由网站发布的兼容垫片与单源补丁在沙箱内实现。
 //! 规则通过 `runtime` 字段声明 ABI、兼容垫片范围和所需原语；不满足时明确拒绝，不静默降级。

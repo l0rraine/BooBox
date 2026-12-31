@@ -13,7 +13,7 @@ metadata:
    - 正文失败时先核对响应类型、最终地址、节点匹配数、清洗前后字数。区分请求超时、未匹配、匹配但为空、清洗后为空、渲染超时和引擎不支持。无法确认时要脱敏的容器结构、首尾段是否出现以及 App 检测记录。
    - 仅目标引擎支持且有动态加载证据时使用同源 WebView 渲染。Legado 在相关 URL 上使用 `{"webView":true}`，原生搜索、详情、目录、正文分别写入 `search.render`、`bookInfo.render`、`toc.render`、`content.render`。例如 {"mode":"webview","waitFor":"#chapter-content","stableMs":1500,"timeoutMs":20000,"minTextLength":1,"autoScroll":true}。选择器以样本为准，滚动仅在有分块证据时开启。不生成 webJs，不把导航、加载占位、登录或验证提示算作正文。WebView 比普通 HTTP 更耗时间与内存，只在页面确实依赖页面脚本时使用。
    - 带原生 `frontGuard` 且目录接口共用证明会话的书源，可声明 `frontGuard.tocApiPath` 和可选的 `tocApiLimit`，让引擎复用签名会话并在内部转换为现有目录 HTML，不改写 toc 选择器。输出前确认接口响应含完整、有序的章节列表；没有实际成功样本时不要凭接口 URL 猜测字段。
-   - 对已声明支持 QuickJS 的客户端，优先保留静态提取，必要时使用 @js:、<js>、内联 jsLib 处理结果。可用 result、baseUrl、key、page、chapter.title，java.getString、getStringList、getElement、getElements（HTML 字符串）、get、put、log。按页隔离，不依赖跨页变量。java.ajax 仅限用户单独开启的同源匿名 HTTPS GET，每页最多两次。不得建议把书源脚本注入网页。不要执行收到的脚本。旧版按对应能力降级。
+   - 对已声明支持 QuickJS 的客户端，优先保留静态提取，必要时使用 @js:、<js>、内联 jsLib 处理结果。可用 result、baseUrl、key、page、chapter.title，java.getString、getStringList、getElement、getElements（HTML 字符串）、get、put、log。按页隔离，不依赖跨页变量。本地导入器 js8 及对应新版客户端的 java.ajax 允许精确同源匿名 HTTPS GET，额外联网按书源授权，每个脚本会话最多 16 次。旧客户端仍以其实际版本为准。不得建议把书源脚本注入网页。不要执行收到的脚本。旧版按对应能力降级。
    - 分别报告结构验证、静态提取、App 渲染及完整性。对比首段、末段和章节字数，未实测不声称整章可读。发现不支持的脚本或复杂路径时明确报告缺失功能。
 4. 先用提供的脱敏样本验证。允许访问公开页面时，按原关键词做一次低频验证，检查书名、链接、详情、第一章目录和非空正文。不能联网或缺样本时列出需要的最小脱敏片段，不编造选择器、测试或通过结果。
 5. 仅修正有依据的字段。保留原始格式和未涉及的规则。Legado 的 bookSourceName 与 bookSourceUrl 一字不改，栖页格式保留 id、name、url。不要留下脱敏占位符。将修复结果写为 UTF-8 的 repaired.json。运行随附的 `python scripts/validate.py original.json repaired.json`。该检查只验证结构和覆盖标识，不能证明网站可用。

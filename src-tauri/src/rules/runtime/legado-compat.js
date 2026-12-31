@@ -1,5 +1,5 @@
 /*!
- * legado-compat 1.1.0 — Legado JS 兼容垫片
+ * legado-compat 1.1.1 — Legado JS 兼容垫片
  * 运行在内核原语 ABI 1.0（globalThis.__bb）之上，规范见 manifest/v1/legado-js.md。
  *
  * 约束：
@@ -287,15 +287,17 @@
 
   function toRequestOptions(url, parsedOpts, extra) {
     var src = parsedOpts || {};
+    var method = asText(extra && extra.method || src.method || 'GET').toUpperCase();
     var o = {
       url: asText(url),
-      method: asText(extra && extra.method || src.method || 'GET').toUpperCase(),
+      method: method,
     };
     var headers = src.headers || (extra && extra.headers) || null;
     if (headers) o.headers = headers;
     var body = src.body;
     if (body === undefined && extra && extra.body !== undefined) body = extra.body;
-    if (body !== undefined && body !== null) o.body = toStr(body);
+    // Legado/OkHttp 对 GET/HEAD 不发送正文；部分书源会统一构造 {method, body:'{}'}，GET 时须忽略。
+    if (method !== 'GET' && method !== 'HEAD' && body !== undefined && body !== null) o.body = toStr(body);
     var charset = src.charset || (extra && extra.charset);
     if (charset) o.charset = asText(charset);
     if (src.timeout) o.timeoutMs = Number(src.timeout);
@@ -1477,7 +1479,7 @@
 
   // 供补丁/调试读取
   defineGlobal('__legadoCompat', {
-    version: '1.1.0', abi: '1.0',
+    version: '1.1.1', abi: '1.0',
     packages: PACKAGES,
     unsupported: unsupported,
     interaction: interaction,

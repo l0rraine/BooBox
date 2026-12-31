@@ -1,6 +1,6 @@
 //! Headless 内核入口：用与客户端完全相同的 `rules` 引擎执行书源验证。
 //!
-//! 命令行 `boobox-kernel` 与转换服务都通过 [`handle_request`] 调用：
+//! 命令行 `boobox-kernel` 通过 [`handle_request`] 调用：
 //! stdin 一段 JSON，stdout 一段 JSON。协议：
 //!
 //! 请求：
@@ -49,7 +49,7 @@ struct KernelRequest {
     /// 是否给该源开启脚本补充请求（对应客户端「书源详情开启脚本联网」）
     #[serde(default)]
     script_get: bool,
-    /// 仅由受信的 CLI 调用方提供，转换服务只授予已配置的精确 GET 目标。
+    /// 仅由受信的 CLI 调用方提供，仅授予已配置的精确 GET 目标。
     #[serde(default)]
     script_get_origins: Vec<String>,
     /// login-action：loginUi 按钮的 action 表达式
@@ -194,7 +194,8 @@ async fn login_action(req: KernelRequest) -> String {
     let settings = script_settings(&req, &source);
     let action = req.action.unwrap_or_default();
     let values = req.values.unwrap_or_else(|| serde_json::json!({}));
-    let scheduler = HostScheduler::new(None);
+    let mut scheduler = HostScheduler::new(None);
+    scheduler.headless = true;
     scheduler.apply_settings(&settings);
     match crate::rules::script::run_login_action(&scheduler, &source, &action, values, None).await {
         Ok(out) => serde_json::json!({
@@ -261,7 +262,8 @@ async fn verify(req: KernelRequest) -> String {
         Err(e) => return error_json("CLIENT_ERROR", &e),
     };
     let guard = GuardState::new(jar);
-    let scheduler = HostScheduler::new(None);
+    let mut scheduler = HostScheduler::new(None);
+    scheduler.headless = true;
     scheduler.apply_settings(&settings);
     let ctx = EngineContext {
         client: &client,

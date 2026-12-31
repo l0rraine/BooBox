@@ -35,27 +35,106 @@ pub(super) fn same_source_site(site: &url::Url, target: &url::Url) -> bool {
 static DIALOG: Mutex<()> = Mutex::const_new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    /// 跨站请求：同意此地址 / 同意所有地址 / 拒绝
     Request,
-    RequestDetails,
-    Scope,
-    AllSites,
-    Once,
+    /// 脚本补充请求：同意此地址 / 同意所有地址 / 拒绝
     Supplement,
-    SupplementDetails,
-    OnceDetails,
-    AllDetails,
+    /// 一次性确认（转发敏感数据、保存本地地址）：允许 / 取消
+    Confirm,
+}
+/// 一次脚本补充请求（java.ajax 等）的可披露信息。只含请求头名称，不含地址路径、查询值和头值。
+pub(super) struct ScriptAccess<'a> {
+    pub origin: &'a str,
+    pub method: &'a str,
+    /// 需在弹窗中逐条列出的附加请求头：(显示名, 是否属于需单独授权的敏感头)
+    pub headers: &'a [(String, bool)],
+    pub body: bool,
+    pub insecure: bool,
+    pub same_site: bool,
 }
 
-impl Step {
-    fn message(self, text: &str) -> &str {
-        match self {
-            Self::Request | Self::Once | Self::Supplement | Self::AllSites => text
-                .split_once("\n\n")
-                .map_or(text, |(question, _)| question),
-            _ => text,
-        }
+// Only unit tests run authored HTTP fixtures on a loopback port.
+pub(super) fn test_loopback(origin: &str) -> bool {
+    cfg!(test) && origin.starts_with("http://127.0.0.1:")
+}
+
+fn header_notice(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "cookie" => "可能含登录状态或设备标识",
+        "authorization" | "proxy-authorization" => "可能含登录凭据",
+        "referer" | "origin" => "会告知来源页面地址",
+        "x-forwarded-for" | "x-real-ip" | "forwarded" => "可能暴露本机网络信息",
+        _ => "自定义字段，可能含令牌、账号或设备信息",
     }
 }
+
+fn summarize(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first, second] => format!("{first}、{second}"),
+        [first, second, ..] => format!("{first}、{second} 等"),
+    }
+}
+
+/// 弹窗第一段是问题，`\n\n` 之后是完整展示的逐条风险说明（无折叠、无「更多」）。
+fn script_warning(access: &ScriptAccess<'_>, source: &str) -> String {
+    let credential: Vec<&str> = access
+        .headers
+        .iter()
+        .filter(|(_, sensitive)| *sensitive)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut question = format!(
+        "是否允许书源脚本向 {} 发起 {} 请求",
+        access.origin, access.method
+    );
+    if !credential.is_empty() {
+        question.push_str(&format!("，并附带 {} 请求头", summarize(&credential)));
+    } else if access.body {
+        question.push_str("，并提交请求正文");
+    }
+    if access.insecure {
+        question.push_str("（未加密连接）");
+    }
+    question.push('？');
+
+    let site = url::Url::parse(source)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|| "名称型书源，无固定站点".to_string());
+    let target_line = if access.same_site {
+        format!("· 目标站点：{}（属于书源站点）", access.origin)
+    } else {
+        format!("· 目标站点：{}（书源站点为 {site}，属于站外额外联网）", access.origin)
+    };
+    let method_line = match (access.method, access.body) {
+        ("POST", true) => "· 请求方式：POST，会提交请求正文，正文可能含搜索词、账号或设备信息".to_string(),
+        ("POST", false) => "· 请求方式：POST，提交数据".to_string(),
+        ("HEAD", _) => "· 请求方式：HEAD，检查站点是否可用".to_string(),
+        (method, _) => format!("· 请求方式：{method}，获取数据"),
+    };
+    let headers_line = if access.headers.is_empty() {
+        "· 附带请求头：无额外请求头".to_string()
+    } else {
+        let list = access
+            .headers
+            .iter()
+            .map(|(name, _)| format!("{name}（{}）", header_notice(name)))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!("· 附带请求头：{list}")
+    };
+    let mut lines = vec![target_line, method_line, headers_line];
+    if access.insecure {
+        lines.push("· 连接方式：未加密的 HTTP，传输内容可能被截获或篡改".into());
+    }
+    lines.push(format!("· 发起方：书源脚本（java.ajax 等），每个脚本会话最多 {} 次补充请求", super::script::MAX_SCRIPT_REQUESTS));
+    lines.push("· 数据去向：目标站点会收到本次请求内容，可能包括搜索词、书籍标识、账号或设备信息".into());
+    lines.push("· 授权范围：「同意此地址」始终允许当前书源版本访问该站点（包括后台、POST、脚本补充请求及 HTTPS 认证头）；「同意所有地址」始终允许当前书源版本访问任意站点并替换已有的单站授权。脚本更新后需重新确认，可在书源详情「已授权访问」撤销".into());
+    format!("{question}\n\n{}", lines.join("\n"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Primary,
@@ -77,11 +156,40 @@ pub(crate) struct Consent {
     binding: Option<Arc<Binding>>,
     changed: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     local_addresses: Arc<OnceCell<bool>>,
+    #[cfg(test)]
+    pub(super) fixture_scope: Option<Arc<FixtureScope>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct FixtureScope {
+    pub domains: Vec<String>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl FixtureScope {
+    pub fn new(domains: Vec<String>) -> Self { Self { domains, ..Default::default() } }
+    pub fn check(&self, target: &url::Url) -> Result<(), String> {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) { return Err("FIXTURE_STOPPED".into()); }
+        if target.scheme() == "https" && target.port_or_known_default() == Some(443)
+            && target.username().is_empty() && target.password().is_none()
+            && target.domain().is_some_and(|h| self.domains.iter().any(|d|
+                !d.is_empty() && (h == d || h.strip_suffix(d.as_str()).is_some_and(|p| p.ends_with('.'))))) {
+            Ok(())
+        } else { Err("FIXTURE_SCOPE_DENIED".into()) }
+    }
+    pub fn observe(&self, status: u16) {
+        println!("sample HTTP {status}");
+        if matches!(status, 401 | 403 | 407 | 429) {
+            self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl Consent {
     pub fn bind(mut self, db: Option<&Db>, rule: &BookSource) -> Self {
-        if let Some(db) = db.filter(|_| rule.scripts.is_some() || rule.login.is_some()) {
+        if let Some(db) = db {
             self.binding = Some(Arc::new(Binding {
                 db: db.clone(),
                 id: rule.id.clone(),
@@ -107,15 +215,10 @@ impl Consent {
                 let _ = events.emit_to("main", "source-access-changed", id);
             })),
             prompt: Some(Arc::new(move |warning, step, reply| {
+                // 只提供两种长期授权：始终允许单个地址、始终允许所有地址；不再提供一次性放行。
                 let (primary, other) = match step {
-                    Step::Request | Step::Supplement => ("允许一次", Some("？ 更多")),
-                    Step::Once => ("允许一次", Some("？")),
-                    Step::RequestDetails => ("允许一次", Some("始终允许…")),
-                    Step::Scope => ("始终允许该站", Some("所有站点…")),
-                    Step::AllSites => ("允许所有站点", Some("？")),
-                    Step::AllDetails => ("允许所有站点", None),
-                    Step::OnceDetails => ("允许一次", None),
-                    Step::SupplementDetails => ("允许一次", Some("始终允许")),
+                    Step::Request | Step::Supplement => ("同意此地址", Some("同意所有地址")),
+                    Step::Confirm => ("允许", None),
                 };
                 let buttons = match other {
                     Some(label) => MessageDialogButtons::YesNoCancelCustom(
@@ -126,13 +229,9 @@ impl Consent {
                     None => MessageDialogButtons::OkCancelCustom(primary.into(), "取消".into()),
                 };
                 app.dialog()
-                    .message(step.message(&warning).to_owned())
+                    .message(warning)
                     .title(format!("书源「{name}」"))
-                    .kind(if matches!(step, Step::AllSites | Step::AllDetails) {
-                        MessageDialogKind::Warning
-                    } else {
-                        MessageDialogKind::Info
-                    })
+                    .kind(MessageDialogKind::Info)
                     .buttons(buttons)
                     .show_with_result(move |result| {
                         let answer = match result {
@@ -169,11 +268,7 @@ impl Consent {
         }
         let _wait = VerificationWait::waiting_for("书源授权");
         let _guard = DIALOG.lock().await;
-        match self.question(Step::Once, warning.clone()).await {
-            Choice::Primary => true,
-            Choice::Other => self.question(Step::OnceDetails, warning).await == Choice::Primary,
-            Choice::Deny => false,
-        }
+        self.question(Step::Confirm, warning).await == Choice::Primary
     }
 
     async fn authorize(
@@ -199,31 +294,10 @@ impl Consent {
         if permitted() {
             return Ok(true);
         }
-        match self.question(Step::Request, warning.clone()).await {
-            Choice::Primary => return Ok(true),
-            Choice::Deny => return Ok(false),
-            Choice::Other => {}
-        }
-        match self.question(Step::RequestDetails, warning).await {
-            Choice::Primary => return Ok(true),
-            Choice::Deny => return Ok(false),
-            Choice::Other => {}
-        }
-        let scope = format!("是否始终允许此书源访问 {target}？");
-        let origin = match self.question(Step::Scope, scope).await {
-            Choice::Deny => return Ok(false),
+        let origin = match self.question(Step::Request, warning).await {
             Choice::Primary => Some(target),
-            Choice::Other => {
-                let warning = format!("是否始终允许此书源访问任意站点并发送可能含账号信息的数据？\n\n当前站点为 {target}。此设置也允许后台访问新站点和未加密地址，会替换已有的单站授权。");
-                let choice = self.question(Step::AllSites, warning.clone()).await;
-                if choice != Choice::Primary
-                    && !(choice == Choice::Other
-                        && self.question(Step::AllDetails, warning).await == Choice::Primary)
-                {
-                    return Ok(false);
-                }
-                None
-            }
+            Choice::Other => None,
+            Choice::Deny => return Ok(false),
         };
         binding
             .db
@@ -234,16 +308,11 @@ impl Consent {
         Ok(true)
     }
 
-    pub(super) fn site_allowed(&self, target: &str) -> bool {
-        self.binding
-            .as_ref()
-            .is_some_and(|b| b.db.permits_site(&b.id, &b.revision, target))
-    }
-
-    pub(super) fn request_allowed(&self, target: &str, method: &str) -> bool {
-        self.binding
-            .as_ref()
-            .is_some_and(|b| b.db.permits_request(&b.id, &b.revision, target, method))
+    pub(super) fn request_allowed(&self, target: &str, method: &str, sensitive: bool) -> bool {
+        self.binding.as_ref().is_some_and(|b| {
+            b.db
+                .permits_request(&b.id, &b.revision, target, method, sensitive)
+        })
     }
 
     // Only called after validation of the destination, method, body and headers.
@@ -251,14 +320,24 @@ impl Consent {
     pub(super) async fn request_permission(
         &self,
         source: &str,
-        target: &str,
-        method: &str,
+        access: &ScriptAccess<'_>,
     ) -> Result<bool, String> {
         let denied = "未允许此次访问";
         if self.binding.as_ref().is_some_and(|b| b.site != source) {
             return Err(denied.into());
         }
-        if self.request_allowed(target, method) {
+        let sensitive = access.headers.iter().any(|(_, sensitive)| *sensitive);
+        let target = access.origin;
+        if sensitive && (access.insecure || !target.starts_with("https:")) && !test_loopback(target) {
+            return Err("禁止通过 HTTP 发送脚本凭据，请使用 HTTPS".into());
+        }
+        let method = access.method;
+        #[cfg(test)]
+        if let Some(scope) = &self.fixture_scope {
+            scope.check(&url::Url::parse(target).map_err(|_| denied)?)?;
+            return Ok(false);
+        }
+        if self.request_allowed(target, method, sensitive) {
             return Ok(true);
         }
         if self.prompt.is_none() {
@@ -266,33 +345,31 @@ impl Consent {
         }
         let _wait = VerificationWait::waiting_for("书源授权");
         let _guard = DIALOG.lock().await;
-        if self.request_allowed(target, method) {
+        if self.request_allowed(target, method, sensitive) {
             return Ok(true);
         }
-        let action = match method {
-            "POST" => format!("向 {target} 提交数据"),
-            "HEAD" => format!("检查 {target} 是否可用"),
-            _ => format!("从 {target} 获取数据"),
+        let text = script_warning(access, source);
+        if self.binding.is_none() {
+            return match self.question(Step::Supplement, text).await {
+                Choice::Deny => Err(denied.into()),
+                _ => Ok(false),
+            };
+        }
+        let persist = |this: &Self, origin: Option<&str>| -> Result<bool, String> {
+            let binding = this.binding.as_ref().ok_or(denied)?;
+            binding
+                .db
+                .trust_script(&binding.id, &binding.revision, origin)?;
+            if let Some(changed) = &this.changed {
+                changed(&binding.id);
+            }
+            Ok(true)
         };
-        let text = format!("是否允许书源{action}？\n\n书源需要额外联网（{method}），可能发送搜索词、书名等信息。始终允许仅适用于该站点的此类操作，包括后台请求。可在书源详情撤销。");
-        match self.question(Step::Supplement, text.clone()).await {
-            Choice::Primary => return Ok(false),
-            Choice::Deny => return Err(denied.into()),
-            Choice::Other => {}
+        match self.question(Step::Supplement, text).await {
+            Choice::Primary => persist(self, Some(target)),
+            Choice::Other => persist(self, None),
+            Choice::Deny => Err(denied.into()),
         }
-        match self.question(Step::SupplementDetails, text).await {
-            Choice::Primary => return Ok(false),
-            Choice::Deny => return Err(denied.into()),
-            Choice::Other => {}
-        }
-        let binding = self.binding.as_ref().ok_or(denied)?;
-        binding
-            .db
-            .allow_request(&binding.id, &binding.revision, target, method)?;
-        if let Some(changed) = &self.changed {
-            changed(&binding.id);
-        }
-        Ok(true)
     }
 
     /// Only the scheme, domain and effective port are shown, never paths, query values or headers.
@@ -314,6 +391,11 @@ impl Consent {
                 })
         };
         let target = origin(raw).ok_or("脚本目标地址无效，无法确认")?;
+        #[cfg(test)]
+        if let Some(scope) = &self.fixture_scope {
+            if force || !matches!(method, "GET" | "POST" | "HEAD") { return Err("FIXTURE_SCOPE_DENIED".into()); }
+            return scope.check(&target);
+        }
         let site = origin(source);
         if !force && site.as_ref().is_some_and(|u| same_source_site(u, &target)) {
             return Ok(());
@@ -337,7 +419,7 @@ impl Consent {
         } else {
             format!("访问 {target}")
         };
-        let warning = format!("是否允许书源{action}？\n\n{purpose}\n原站为 {site}，请求方式为 {method}。{transport}目标站点可能收到搜索词、书籍标识或账号信息。长期授权也适用于后台和其他请求方式，可在书源详情撤销。");
+        let warning = format!("是否允许书源{action}？\n\n{purpose}\n原站为 {site}，请求方式为 {method}。{transport}目标站点可能收到搜索词、书籍标识或账号信息。「同意此地址」仅始终允许访问该站点；「同意所有地址」允许任意站点（含后台和未加密地址）并替换已有单站授权。此授权仅用于阅读，不包含脚本补充请求或跨站认证头。两种授权均可在书源详情撤销。");
         let allowed = match &self.binding {
             Some(binding) if binding.site != source => {
                 return Err("书源地址已变化，请重新发起请求".into())
@@ -369,6 +451,26 @@ impl Consent {
             ..Default::default()
         }
     }
+
+    /// 测试用：绑定数据库并统计弹窗次数；answers 逐次应答，true 为「同意此地址」，缺省为拒绝。
+    #[cfg(test)]
+    pub(super) fn counted(
+        db: &Db,
+        rule: &BookSource,
+        answers: Vec<bool>,
+        prompts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        Self {
+            prompt: Some(Arc::new(move |_, _, reply| {
+                prompts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let yes = answers.lock().unwrap().next().unwrap_or(false);
+                let _ = reply.send(if yes { Choice::Primary } else { Choice::Deny });
+            })),
+            ..Default::default()
+        }
+        .bind(Some(db), rule)
+    }
 }
 
 #[cfg(test)]
@@ -392,9 +494,6 @@ mod tests {
                 assert!(!msg.contains("PRIVATE"));
                 let (expected, answer) = steps.lock().unwrap().next().expect("unexpected question");
                 assert_eq!(step, expected);
-                if step == Step::AllSites {
-                    assert!(msg.contains("任意站点") && msg.contains("账号信息"));
-                }
                 let _ = reply.send(answer);
             })),
             ..Default::default()
@@ -429,69 +528,186 @@ mod tests {
         }
     }
 
+    fn access<'a>(origin: &'a str, method: &'a str, headers: &'a [(String, bool)]) -> ScriptAccess<'a> {
+        ScriptAccess {
+            origin,
+            method,
+            headers,
+            body: method == "POST",
+            insecure: false,
+            same_site: false,
+        }
+    }
+
+    #[test]
+    fn isolated_acceptance_scope_rejects_other_sites_and_stops_on_auth() {
+        let scope = FixtureScope::new(vec!["example.org".into()]);
+        let valid = url::Url::parse("https://api.example.org/path").unwrap();
+        assert!(scope.check(&valid).is_ok());
+        for target in ["http://example.org", "https://notexample.org", "https://example.org.evil.test", "https://example.org:9443"] {
+            assert!(scope.check(&url::Url::parse(target).unwrap()).is_err());
+        }
+        scope.observe(401);
+        assert!(scope.check(&valid).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_credentials_are_denied_even_with_global_trust() {
+        let (_dir, db, rule) = fixture();
+        db.trust_script(&rule.id, &revision(&rule), None).unwrap();
+        let bg = Consent::default().bind(Some(&db), &rule);
+        let headers = [("Authorization".to_owned(), true)];
+        assert!(bg.request_permission(&rule.url, &access("http://api.example.org", "GET", &headers)).await.is_err());
+        assert!(bg.request_permission(&rule.url, &access("https://api.example.org", "GET", &headers)).await.unwrap());
+        db.revoke_access(&rule.id, None).unwrap();
+        assert!(!bg.request_allowed("https://api.example.org", "GET", true));
+    }
+
     #[tokio::test]
     async fn request_consent_is_scoped_and_revocable() {
         let (_dir, db, rule) = fixture();
         let target = "https://example.org";
+        let empty: [(String, bool); 0] = [];
         let c = scripted(
             &db,
             &rule,
             vec![
                 (Step::Supplement, Choice::Deny),
                 (Step::Supplement, Choice::Primary),
-                (Step::Supplement, Choice::Other),
-                (Step::SupplementDetails, Choice::Other),
             ],
         );
         assert!(c
-            .request_permission(&rule.url, target, "GET")
+            .request_permission(&rule.url, &access(target, "GET", &empty))
             .await
             .is_err());
-        assert!(!c
-            .request_permission(&rule.url, target, "GET")
-            .await
-            .unwrap());
-        assert!(!c.request_allowed(target, "GET"));
+        // 同意此地址：始终允许当前书源版本访问该站点，之后该站点的脚本补充请求不再询问
         assert!(c
-            .request_permission(&rule.url, target, "GET")
+            .request_permission(&rule.url, &access(target, "GET", &empty))
             .await
             .unwrap());
         let bg = Consent::default().bind(Some(&db), &rule);
         assert!(bg
-            .request_permission(&rule.url, target, "GET")
+            .request_permission(&rule.url, &access(target, "POST", &empty))
             .await
             .unwrap());
-        assert!(!bg.request_allowed(target, "POST"));
-        assert!(!bg.site_allowed(target));
+        assert!(bg.request_allowed(target, "POST", false));
+        assert!(bg.request_allowed(target, "GET", true));
         assert!(bg
-            .request_permission(&rule.url, "https://other.example", "GET")
+            .request_permission(&rule.url, &access("https://other.example", "GET", &empty))
             .await
             .is_err());
         db.revoke_access(&rule.id, Some(target)).unwrap();
-        assert!(!c.request_allowed(target, "GET"));
+        assert!(!c.request_allowed(target, "GET", false));
     }
 
-    #[test]
-    fn details_are_hidden_until_requested() {
-        let text = "是否允许访问 example.org？\n\n详细说明";
-        for step in [Step::Request, Step::Once, Step::Supplement, Step::AllSites] {
-            assert_eq!(step.message(text), "是否允许访问 example.org？");
+    #[tokio::test]
+    async fn all_addresses_grant_covers_every_origin_without_more_prompts() {
+        let (_dir, db, rule) = fixture();
+        let empty: [(String, bool); 0] = [];
+        let c = scripted(&db, &rule, vec![(Step::Supplement, Choice::Other)]);
+        // 同意所有地址：一次授权后该源访问 v1/v2/v3 等任何地址都不再弹窗
+        assert!(c
+            .request_permission(&rule.url, &access("https://v1.example", "GET", &empty))
+            .await
+            .unwrap());
+        assert!(db.source_access(&rule.id).unwrap().all_script_sites);
+        let bg = Consent::default().bind(Some(&db), &rule);
+        for origin in [
+            "https://v2.example",
+            "https://v3.example",
+            "http://v4.example",
+            "https://api.example.org",
+        ] {
+            assert!(bg
+                .request_permission(&rule.url, &access(origin, "POST", &empty))
+                .await
+                .unwrap());
         }
-        assert_eq!(Step::SupplementDetails.message(text), text);
+    }
+
+    #[tokio::test]
+    async fn script_warning_lists_each_risk_and_grants_site_wide() {
+        let (_dir, db, rule) = fixture();
+        let target = "https://api.example.org";
+        let headers = vec![
+            ("Cookie".to_string(), true),
+            ("X-Token".to_string(), true),
+            ("Referer".to_string(), false),
+        ];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let steps = std::sync::Mutex::new([(Step::Supplement, Choice::Primary)].into_iter());
+        let c = Consent {
+            prompt: Some(Arc::new(move |msg, step, reply| {
+                assert!(!msg.contains("PRIVATE"));
+                log.lock().unwrap().push(msg.clone());
+                let (expected, answer) = steps.lock().unwrap().next().expect("unexpected question");
+                assert_eq!(step, expected);
+                let _ = reply.send(answer);
+            })),
+            ..Default::default()
+        }
+        .bind(Some(&db), &rule);
+        let access = ScriptAccess {
+            origin: target,
+            method: "POST",
+            headers: &headers,
+            body: true,
+            insecure: false,
+            same_site: false,
+        };
+        let sensitive = c
+            .request_permission(&rule.url, &access)
+            .await
+            .unwrap();
+        assert!(sensitive);
+        let texts = seen.lock().unwrap().clone();
+        assert_eq!(texts.len(), 1, "所有风险和选项应在一次弹窗内说完");
+        let details = &texts[0];
+        assert!(details.starts_with(
+            "是否允许书源脚本向 https://api.example.org 发起 POST 请求，并附带 Cookie、X-Token 请求头？\n\n· 目标站点："
+        ));
+        for line in [
+            "· 目标站点：https://api.example.org（书源站点为 https://example.org，属于站外额外联网）",
+            "· 请求方式：POST，会提交请求正文",
+            "· 附带请求头：Cookie（可能含登录状态或设备标识）、X-Token（自定义字段，可能含令牌、账号或设备信息）、Referer（会告知来源页面地址）",
+            "· 发起方：书源脚本（java.ajax 等），每个脚本会话最多 16 次补充请求",
+            "· 授权范围：「同意此地址」始终允许当前书源版本访问该站点",
+            "「同意所有地址」始终允许当前书源版本访问任意站点并替换已有的单站授权",
+        ] {
+            assert!(details.contains(line), "missing {line:?} in:\n{details}");
+        }
+        let rev = revision(&rule);
+        assert!(db.permits_request(&rule.id, &rev, target, "POST", true));
+        assert!(db.permits_request(&rule.id, &rev, target, "POST", false));
+        assert!(db.permits_request(&rule.id, &rev, target, "GET", true));
+        // 不带敏感头的长期授权不能放行后来携带 Cookie 的请求
+        let plain = ScriptAccess {
+            origin: "https://plain.example",
+            method: "GET",
+            headers: &[],
+            body: false,
+            insecure: false,
+            same_site: false,
+        };
+        db.allow_request(&rule.id, &rev, "https://plain.example", "GET", false)
+            .unwrap();
+        let cookie = vec![("Cookie".to_string(), true)];
+        let with_cookie = ScriptAccess {
+            headers: &cookie,
+            ..plain
+        };
+        let bg = Consent::default().bind(Some(&db), &rule);
+        assert!(bg.request_permission(&rule.url, &plain).await.unwrap());
+        assert!(bg.request_permission(&rule.url, &with_cookie).await.is_err());
+        db.revoke_access(&rule.id, Some(target)).unwrap();
+        assert!(!db.permits_request(&rule.id, &rev, target, "POST", true));
     }
 
     #[tokio::test]
     async fn exact_site_survives_restart_and_revocation_is_immediate() {
         let (dir, db, rule) = fixture();
-        let c = scripted(
-            &db,
-            &rule,
-            vec![
-                (Step::Request, Choice::Other),
-                (Step::RequestDetails, Choice::Other),
-                (Step::Scope, Choice::Primary),
-            ],
-        );
+        let c = scripted(&db, &rule, vec![(Step::Request, Choice::Primary)]);
         assert!(visit(&c, TARGET).await);
         assert!(c
             .network(
@@ -527,23 +743,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_sites_needs_extra_confirmation_and_preserves_other_guards() {
+    async fn all_sites_grant_covers_unknown_and_insecure_sites_and_preserves_other_guards() {
         let (_dir, db, rule) = fixture();
-        for answer in [Choice::Deny, Choice::Primary] {
-            let c = scripted(
-                &db,
-                &rule,
-                vec![
-                    (Step::Request, Choice::Other),
-                    (Step::RequestDetails, Choice::Other),
-                    (Step::Scope, Choice::Other),
-                    (Step::AllSites, answer),
-                ],
-            );
-            assert_eq!(visit(&c, TARGET).await, answer == Choice::Primary);
+        for answer in [Choice::Deny, Choice::Other] {
+            let c = scripted(&db, &rule, vec![(Step::Request, answer)]);
+            assert_eq!(visit(&c, TARGET).await, answer == Choice::Other);
             assert_eq!(
                 db.source_access(&rule.id).unwrap().all_sites,
-                answer == Choice::Primary
+                answer == Choice::Other
             );
         }
         let c = Consent::default().bind(Some(&db), &rule);
@@ -558,29 +765,26 @@ mod tests {
         assert!(!visit(&Consent::default().bind(Some(&db), &other), TARGET).await);
         let scheduler =
             crate::rules::scheduler::HostScheduler::new(Some(db.clone())).background(&rule);
-        assert!(!scheduler.allows_script_get(&rule.id));
+        assert!(!scheduler.consent.request_allowed(TARGET, "POST", true));
+        assert!(!scheduler.consent.request_allowed(TARGET, "GET", false));
+        // 阅读侧的整站授权不会替代脚本补充请求的预置授权
+        assert!(!scheduler.script_permitted(&rule.id, &rule.url, &url::Url::parse(TARGET).unwrap(), "GET"));
         assert!(visit(&scheduler.consent, TARGET).await);
         db.revoke_access(&rule.id, None).unwrap();
         assert!(!visit(&c, TARGET).await);
     }
 
     #[tokio::test]
-    async fn one_time_denial_and_cancellation_never_persist() {
+    async fn denial_and_cancellation_never_persist() {
         let (_dir, db, rule) = fixture();
         let c = scripted(
             &db,
             &rule,
-            vec![
-                (Step::Request, Choice::Primary),
-                (Step::Request, Choice::Deny),
-                (Step::Request, Choice::Other),
-                (Step::RequestDetails, Choice::Other),
-                (Step::Scope, Choice::Deny),
-            ],
+            vec![(Step::Request, Choice::Deny), (Step::Request, Choice::Deny)],
         );
-        assert!(visit(&c, TARGET).await);
         assert!(!visit(&c, TARGET).await);
         assert!(!visit(&c, TARGET).await);
+        assert!(!visit(&Consent::default().bind(Some(&db), &rule), TARGET).await);
         assert_eq!(db.source_access(&rule.id).unwrap(), Default::default());
     }
 

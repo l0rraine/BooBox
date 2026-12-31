@@ -212,6 +212,8 @@ pub struct AppState {
     pub(crate) startup_migration: Arc<Mutex<Option<MigrationOutcome>>>,
     /// 前端上报的 `Date#getTimezoneOffset()`，用来把「每天一个备份文件」切在本地零点。
     pub(crate) tz_offset_minutes: Arc<Mutex<i32>>,
+    /// 书源登录动作请求的本地 HTML 页面（设置页等）：内核等待前端页面返回编辑后的 HTML。
+    pub(crate) html_dialog: Arc<Mutex<Option<(String, std::sync::mpsc::Sender<Result<String, String>>)>>>,
 }
 
 impl AppState {
@@ -340,6 +342,13 @@ async fn verify_for_error(
     let Some((_host, url, _detail)) = siteguard::parse_site_error(err) else {
         return Err("不是站点验证错误".into());
     };
+    // 验证窗口只能打开真实的 http(s) 页面；本地 data: 或名称型地址直接拒绝，避免 WebView 报 ERR_INVALID_URL。
+    let Ok(target) = url::Url::parse(&url) else {
+        return Err("验证地址无效".into());
+    };
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("验证地址无效".into());
+    }
     let kind = if siteguard::parse_cf_error(err).is_some() {
         GuardKind::Cloudflare
     } else {
@@ -863,7 +872,9 @@ fn remove_obsolete_config(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn source_access(state: State<'_, AppState>, id: String) -> Result<db::source_access::Access, String> {
-    state.db.source_access(&id)
+    let mut access = state.db.source_access(&id)?;
+    access.recent_targets = state.scheduler.recent_targets(&id);
+    Ok(access)
 }
 
 #[tauri::command]
@@ -873,7 +884,10 @@ fn revoke_source_access(state: State<'_, AppState>, id: String, origin: Option<S
 
 #[tauri::command]
 fn delete_source(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.delete_source(&id)
+    state.db.delete_source(&id)?;
+    state.guard.forget_source(&id);
+    state.scheduler.forget_source(&id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -4839,6 +4853,9 @@ async fn browser_await_page(
             )?;
             // 共享 Jar 同步新 Cookie，同一操作内后续引擎请求立即带上
             siteguard::jar_store_cookies(jar, url, &outcome.cookies);
+            if kind == GuardKind::Login {
+                let _ = app.emit("source-login-updated", serde_json::json!({"sourceId": source_id}));
+            }
         }
     }
     if !refetch {
@@ -4927,6 +4944,119 @@ async fn browser_await_page(
     .to_string())
 }
 
+/// 解析书源脚本生成的 `data:text/html` 页面（设置页用），不访问网络。
+fn decode_html_data_url(raw: &str) -> Result<String, String> {
+    let rest = raw
+        .strip_prefix("data:")
+        .ok_or_else(|| "仅支持网页地址或本地 HTML".to_string())?;
+    let comma = rest.find(',').ok_or_else(|| "本地 HTML 地址无效".to_string())?;
+    let meta = rest[..comma].to_ascii_lowercase();
+    if !meta.starts_with("text/html") {
+        return Err("仅支持显示书源提供的 HTML 页面".into());
+    }
+    let payload = &rest[comma + 1..];
+    let bytes = if meta.contains(";base64") {
+        use base64::Engine;
+        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(cleaned.as_bytes()))
+            .map_err(|_| "本地 HTML 解码失败".to_string())?
+    } else {
+        let raw = payload.as_bytes();
+        let hex = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'%' && i + 2 < raw.len() {
+                if let (Some(hi), Some(lo)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(raw[i]);
+            i += 1;
+        }
+        out
+    };
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("本地 HTML 过大".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "本地 HTML 编码无效".into())
+}
+
+/// 把脚本生成的本地 HTML 页交给前端 WebView 显示，等待用户点右上角√后返回编辑后的 HTML。
+fn show_script_html_dialog(
+    app: &tauri::AppHandle,
+    slot: &Arc<Mutex<Option<(String, std::sync::mpsc::Sender<Result<String, String>>)>>>,
+    raw: &str,
+    title: &str,
+) -> Result<String, String> {
+    let html = decode_html_data_url(raw)?;
+    let id = format!(
+        "html-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let mut guard = slot.lock().map_err(|_| "页面会话状态异常".to_string())?;
+        *guard = Some((id.clone(), tx));
+    }
+    let title = if title.trim().is_empty() { "书源页面" } else { title.trim() };
+    let _ = app.emit(
+        "source-html-dialog",
+        serde_json::json!({"id": id, "title": title, "html": html}),
+    );
+    let received = rx.recv_timeout(std::time::Duration::from_secs(600));
+    {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(cur, _)| cur == &id) {
+            *guard = None;
+        }
+    }
+    match received {
+        Ok(result) => result,
+        Err(_) => Err("等待页面操作超时".into()),
+    }
+}
+
+/// 前端关闭/确认书源 HTML 页面后回传结果；`html=None` 表示取消。
+#[tauri::command]
+fn source_html_dialog_result(
+    state: State<'_, AppState>,
+    id: String,
+    html: Option<String>,
+) -> Result<(), String> {
+    let mut guard = state
+        .html_dialog
+        .lock()
+        .map_err(|_| "页面会话状态异常".to_string())?;
+    let Some((current, tx)) = guard.take() else {
+        return Err("没有待处理的页面".into());
+    };
+    if current != id {
+        *guard = Some((current, tx));
+        return Err("页面会话已过期".into());
+    }
+    drop(guard);
+    let _ = tx.send(match html {
+        Some(text) => Ok(text),
+        None => Err("已取消页面操作".into()),
+    });
+    Ok(())
+}
+
 /// 登录面板动作的 UI 原语桥：toast/longToast 收集并推送事件；startBrowserAwait / reLoginView 打开
 /// 网页窗口并采集 Cookie；非阻塞浏览器动作后台打开；其余交互返回 INTERACTION_REQUIRED。
 fn login_ui_handler(
@@ -4941,7 +5071,8 @@ fn login_ui_handler(
     let handle = tokio::runtime::Handle::current();
     let guard_rt = state.siteguard.clone();
     let db = state.db.clone();
-    let jar = state.guard.jar.clone();
+    let jar = state.guard.for_source(&source_id, &source_url).jar.clone();
+    let html_dialog = state.html_dialog.clone();
     Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
         let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
         let first = || -> String {
@@ -4969,6 +5100,15 @@ fn login_ui_handler(
                 Ok(String::new())
             }
             "startBrowserAwait" | "reLoginView" => {
+                let raw = first();
+                if raw.starts_with("data:") {
+                    let title = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                    let body = show_script_html_dialog(&app, &html_dialog, &raw, title)?;
+                    return Ok(serde_json::json!({
+                        "ok": true, "code": 200, "url": "", "headers": {}, "body": body
+                    })
+                    .to_string());
+                }
                 let url = browser_url()?;
                 let refetch = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -4997,6 +5137,13 @@ fn login_ui_handler(
                     .map_err(|_| "等待网页窗口超时".to_string())?
             }
             "startBrowser" | "startBrowserDp" | "showBrowser" | "showReadingBrowser" => {
+                let raw = first();
+                if raw.starts_with("data:") {
+                    let title = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                    // 非等待式浏览器调用不消费结果，用户取消也不当作失败。
+                    let _ = show_script_html_dialog(&app, &html_dialog, &raw, title);
+                    return Ok(String::new());
+                }
                 let url = browser_url()?;
                 let app = app.clone();
                 let guard_rt = guard_rt.clone();
@@ -5047,7 +5194,7 @@ fn reading_ui_handler(
     let handle = tokio::runtime::Handle::current();
     let guard_rt = state.siteguard.clone();
     let db = state.db.clone();
-    let jar = state.guard.jar.clone();
+    let jar = state.guard.for_source(&source_id, &source_url).jar.clone();
     Arc::new(move |name: &str, args_json: &str| -> Result<String, String> {
         let args: Vec<serde_json::Value> = serde_json::from_str(args_json).unwrap_or_default();
         let first = || -> String {
@@ -5135,6 +5282,7 @@ async fn run_source_login_action(
         messages.clone(),
     );
     let values = values.unwrap_or_else(|| serde_json::json!({}));
+    let saved_fields = values.clone();
     let outcome = crate::rules::script::run_login_action(
         &scheduler,
         &rec.rule,
@@ -5143,6 +5291,22 @@ async fn run_source_login_action(
         Some(ui),
     )
     .await?;
+    // 账号密码等表单值独立于脚本保存，脚本不调用 putLoginInfo 时重新打开面板仍能回填。
+    if let Some(fields) = saved_fields.as_object() {
+        let existing = scheduler.store_get(&source_id, "loginInfo", "");
+        let mut info = serde_json::from_str::<serde_json::Value>(&existing)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        for (key, value) in fields {
+            if value.is_string() || value.is_number() || value.is_boolean() {
+                info.insert(key.clone(), value.clone());
+            }
+        }
+        if let Ok(saved) = serde_json::to_string(&serde_json::Value::Object(info)) {
+            let _ = scheduler.store_set(&source_id, "loginInfo", "", &saved);
+        }
+    }
     let collected = messages.lock().map(|m| m.clone()).unwrap_or_default();
     Ok(LoginActionResult {
         value: outcome.value,
@@ -5167,6 +5331,13 @@ fn check_source_delivery(
     ))
 }
 
+/// 读取书源脚本写入的源变量（source.setVariable / source.getVariable），
+/// 用于前端推断登录页所在线路等默认值。
+#[tauri::command]
+fn source_variable(state: State<'_, AppState>, source_id: String) -> String {
+    state.scheduler.store_get(&source_id, "source", "")
+}
+
 /// 读取已保存的登录信息（source.putLoginInfo），供登录面板预填表单。
 #[tauri::command]
 fn source_login_info(state: State<'_, AppState>, source_id: String) -> serde_json::Value {
@@ -5177,7 +5348,27 @@ fn source_login_info(state: State<'_, AppState>, source_id: String) -> serde_jso
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-/// 清除书源的登录态 / Cloudflare 放行 Cookie。kind 为 None 时清除全部，Some("login") 只清登录态。
+/// 是否已保存该 IP 的登录态（网页登录 Cookie、脚本登录请求头或脚本写入的 Cookie）。
+#[tauri::command]
+fn source_login_state(state: State<'_, AppState>, source_id: String) -> bool {
+    let Ok(Some(rec)) = state.db.get_source(&source_id) else {
+        return false;
+    };
+    if rec.rule.cookies.iter().any(|c| c.origin == "login") {
+        return true;
+    }
+    if !state
+        .scheduler
+        .store_get(&source_id, "loginHeader", "")
+        .trim()
+        .is_empty()
+    {
+        return true;
+    }
+    state.db.runtime_kv_has_nonempty(&source_id, "cookie")
+}
+
+/// 清除书源的登录态 / Cloudflare 放行 Cookie。kind 为 None 时清除全部；Some("login") 只清登录态。
 #[tauri::command]
 fn clear_source_cookies(
     state: State<'_, AppState>,
@@ -5195,7 +5386,11 @@ fn clear_source_cookies(
         .filter(|s| !s.is_empty())
     {
         Some(k) => rule.cookies.retain(|c| c.origin != k),
-        None => rule.cookies.clear(),
+        None => {
+            rule.cookies.clear();
+            state.scheduler.store_del(&source_id, "loginHeader", "");
+            state.scheduler.store_clear_scope(&source_id, "cookie");
+        }
     }
     state.db.update_source_rule(&source_id, &rule)?;
     state
@@ -5308,6 +5503,7 @@ pub fn run() {
                 fanqie_app: fanqie_app::Manager::new(data_dir.join("fanqie_app")),
                 startup_migration,
                 tz_offset_minutes: Arc::new(Mutex::new(0)),
+                html_dialog: Arc::new(Mutex::new(None)),
             });
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
@@ -5406,7 +5602,10 @@ pub fn run() {
             delete_custom_font,
             start_source_login,
             run_source_login_action,
+            source_html_dialog_result,
             source_login_info,
+            source_login_state,
+            source_variable,
             check_source_delivery,
             clear_source_cookies,
             refresh_shelf,
@@ -5478,6 +5677,23 @@ mod integration_tests {
     use super::*;
     use crate::rules::engine::{run_source_test, EngineContext};
     use crate::rules::legado::convert_legado;
+
+    #[test]
+    fn html_data_url_decodes_base64_and_plain() {
+        use base64::Engine;
+        let html = "<html><body>设置</body></html>";
+        let url = format!(
+            "data:text/html;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(html.as_bytes())
+        );
+        assert_eq!(super::decode_html_data_url(&url).unwrap(), html);
+        assert_eq!(
+            super::decode_html_data_url("data:text/html,%3Cb%3Eok%3C%2Fb%3E").unwrap(),
+            "<b>ok</b>"
+        );
+        assert!(super::decode_html_data_url("data:image/png;base64,AAAA").is_err());
+        assert!(super::decode_html_data_url("javascript:alert(1)").is_err());
+    }
 
     #[test]
     fn reader_paper_theme_only_keeps_light_papers_and_migrates_legacy_night() {

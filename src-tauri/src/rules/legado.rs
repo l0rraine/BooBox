@@ -304,32 +304,6 @@ fn looks_like_js(raw: &str) -> bool {
     t.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("@js:")) || t.starts_with("<js>") || t.starts_with("<JS>") || t.starts_with("<Js>")
 }
 
-fn css_selector_from_alt(alt: &str, field_path: &str, report: &mut ConversionReport) -> Option<(String, Option<String>, Vec<String>)> {
-    let (selector_raw, attr) = split_selector_attr(alt.trim());
-    let mut selector = selector_raw;
-    let mut notes = Vec::new();
-    if let Some((css, warns)) = legacy_selector_to_css(&selector) {
-        selector = css;
-        notes.extend(warns);
-    } else if looks_like_css(&selector) {
-        // 直接按 CSS 处理
-    } else if selector.starts_with('@') {
-        selector = String::new();
-    } else if !selector
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
-        report.warnings.push(format!(
-            "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
-            field_path, alt.trim()
-        ));
-    }
-    if selector.is_empty() {
-        selector = "body".to_string();
-    }
-    Some((selector, attr, notes))
-}
-
 /// 从 Legado `<js>` 列表脚本中提取内嵌的 Legado 选择器字面量，例如
 /// `var LR = "class.newbox@tag.li"`。
 fn extract_legacy_selector_from_js(raw: &str, field_path: &str, report: &mut ConversionReport) -> Option<String> {
@@ -368,6 +342,36 @@ fn normalize_legado_body(raw: &str) -> String {
         return s;
     };
     re.replace_all(&s, "{{key}}").to_string()
+}
+
+// Split only at the outer level. Filters, templates and quoted attributes can contain operators.
+pub(super) fn field_parts<'a>(input: &'a str, op: &str) -> Vec<&'a str> {
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, ch) in input.char_indices() {
+        if i < start { continue; }
+        if escaped { escaped = false; continue; }
+        if ch == '\\' { escaped = true; continue; }
+        if quote.is_some() {
+            if quote == Some(ch) { quote = None; }
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '\u{60}' => quote = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && input[i..].starts_with(op) => {
+                result.push(input[start..i].trim());
+                start = i + op.len();
+            }
+            _ => {}
+        }
+    }
+    result.push(input[start..].trim());
+    result
 }
 
 /// 解析单个 Legado 字段规则为 BooBox FieldRule。
@@ -435,6 +439,40 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
         });
     }
 
+    for (op, kind, limit) in [
+        ("||", ExtractKind::Fallback, 12),
+        ("&&", ExtractKind::Concat, 32),
+        ("%%", ExtractKind::Interleave, 32),
+    ] {
+        if !clean.contains(op) { continue; }
+        let branches = field_parts(&clean, op);
+        if branches.len() == 1 { continue; }
+        let mut branch_report = ConversionReport::default();
+        let mut parts = Vec::new();
+        if branches.len() <= limit {
+            for branch in &branches {
+                if looks_like_js(branch) { break; }
+                let Some(part) = parse_field_rule(branch, field_path, &mut branch_report) else { break; };
+                if part.kind == ExtractKind::Const && part.expr.is_empty() { break; }
+                parts.push(part);
+            }
+        }
+        report.warnings.extend(branch_report.warnings);
+        if parts.len() != branches.len() {
+            report.warnings.push(format!("{field_path} 组合字段 {op} 分支无效或超过 {limit} 项，未做部分转换"));
+            report.field_mappings.push(FieldMapping {
+                field: field_path.into(), original: raw.into(), converted: String::new(),
+                status: "unsupported".into(), note: "组合字段无法完整转换".into(),
+            });
+            return None;
+        }
+        let field = FieldRule { kind, parts, expr: String::new(), attr: None, regex: None, replacement: None };
+        report.field_mappings.push(FieldMapping {
+            field: field_path.into(), original: raw.into(), converted: describe_rule(&field),
+            status: "converted".into(), note: format!("组合字段 {op}，按分支分别提取和清洗"),
+        });
+        return Some(field);
+    }
     let mut lower = clean.as_str();
     let xpath;
     if let Some(mapped) = simple_xpath(lower, true) {
@@ -535,7 +573,7 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             return None;
         }
     }
-    let mut field = match kind {
+    let field = match kind {
         ExtractKind::Template => FieldRule {
             parts: Vec::new(),
             kind, expr: selector_part_raw.to_owned(), attr: None, regex, replacement,
@@ -558,94 +596,55 @@ pub fn parse_field_rule(raw: &str, field_path: &str, report: &mut ConversionRepo
             }
         }
         _ => {
-            if !is_css_prefix && selector_part_raw.contains("||") {
-                let mut css_parts: Vec<String> = Vec::new();
-                let mut attr: Option<String> = None;
-                for alt in selector_part_raw.split("||") {
-                    if alt.trim().is_empty() {
-                        continue;
-                    }
-                    if let Some((css, a, extra_notes)) = css_selector_from_alt(alt, field_path, report) {
-                        if !css_parts.contains(&css) {
-                            css_parts.push(css);
-                        }
-                        if attr.is_none() {
-                            attr = a;
-                        }
-                        notes.extend(extra_notes);
-                    }
-                }
-                if css_parts.is_empty() {
-                    report.warnings.push(format!(
-                        "{} 规则 `{}` 含有 || 备选但均无法识别，已回退 body",
-                        field_path, raw
-                    ));
-                    css_parts.push("body".into());
-                } else {
-                    notes.push("已支持 Legado || 备选选择器（按顺序尝试）".into());
-                }
-                let selector = css_parts.join("||");
-                notes.extend(selector_warnings(&selector));
-                FieldRule {
-                    parts: Vec::new(),
-                    kind: ExtractKind::Css,
-                    expr: selector,
-                    attr: attr.or_else(|| Some("text".into())),
-                    regex,
-                    replacement,
-                }
+            let own_attr = !is_css_prefix && matches!(selector_part_raw, "href" | "src" | "text" | "textNodes" | "html");
+            let (selector_raw, attr) = if own_attr {
+                (String::new(), Some(selector_part_raw.to_string()))
             } else {
-                let own_attr = !is_css_prefix && matches!(selector_part_raw, "href" | "src" | "text" | "textNodes" | "html");
-                let (selector_raw, attr) = if own_attr {
-                    (String::new(), Some(selector_part_raw.to_string()))
-                } else {
-                    split_selector_attr(selector_part_raw)
-                };
-                let mut selector = selector_raw;
+                split_selector_attr(selector_part_raw)
+            };
+            let mut selector = selector_raw;
 
-                if !is_css_prefix {
-                    if let Some((css, warns)) = legacy_selector_to_css(&selector) {
-                        selector = css;
-                        notes.extend(warns);
-                    } else if looks_like_css(&selector) {
-                        // 直接按 CSS 处理
-                    } else if selector.starts_with('@') {
-                        // 例如 @text
-                        selector = String::new();
+            if !is_css_prefix {
+                if let Some((css, warns)) = legacy_selector_to_css(&selector) {
+                    selector = css;
+                    notes.extend(warns);
+                } else if looks_like_css(&selector) {
+                    // 直接按 CSS 处理
+                } else if selector.starts_with('@') {
+                    // 例如 @text
+                    selector = String::new();
+                } else {
+                    // 最后尝试当作 CSS 标签选择器（如 h1）
+                    if selector
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                    {
+                        // 当作 tag/class 近似
                     } else {
-                        // 最后尝试当作 CSS 标签选择器（如 h1）
-                        if selector
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-                        {
-                            // 当作 tag/class 近似
-                        } else {
-                            report.warnings.push(format!(
-                                "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
-                                field_path, raw
-                            ));
-                        }
+                        report.warnings.push(format!(
+                            "{} 规则 `{}` 无法识别，已按原样作为 CSS 选择器尝试",
+                            field_path, raw
+                        ));
                     }
                 }
-                if selector.is_empty() && attr.is_none() {
-                    selector = "body".to_string();
-                }
-                notes.extend(selector_warnings(&selector));
-                FieldRule {
-                    parts: Vec::new(),
-                    kind: ExtractKind::Css,
-                    expr: selector,
-                    attr: attr.or_else(|| Some("text".into())),
-                    regex,
-                    replacement,
-                }
+            }
+            if selector.is_empty() && attr.is_none() {
+                selector = "body".to_string();
+            }
+            notes.extend(selector_warnings(&selector));
+            FieldRule {
+                parts: Vec::new(),
+                kind: ExtractKind::Css,
+                expr: selector,
+                attr: attr.or_else(|| Some("text".into())),
+                regex,
+                replacement,
             }
         }
     };
-    let _ = &mut field;
 
     if field.kind == ExtractKind::Css && !field.expr.is_empty() && !field.expr.contains(":contains(")
-        && !field.expr.split("||").all(crate::rules::extract::valid_selector) {
+        && !crate::rules::extract::valid_selector(&field.expr) {
         report.warnings.push(format!("{field_path} 含有无法解析的 CSS，需核对原规则"));
     }
     let mut status = "converted";
@@ -938,9 +937,17 @@ fn split_script(raw: &str) -> Option<ScriptStep> {
         .into_iter()
         .flatten()
         .min()?;
+    let tagged = lower[at..].starts_with("<js>");
     let mut code = rule[at + 4..].trim();
-    if code.to_ascii_lowercase().ends_with("</js>") {
-        code = code[..code.len() - 5].trim();
+    let mut path = None;
+    if tagged {
+        if let Some(end) = code.to_ascii_lowercase().find("</js>") {
+            let trailing = code[end + 5..].trim();
+            code = code[..end].trim();
+            if trailing.starts_with('$') {
+                path = Some(trailing.to_owned());
+            }
+        }
     }
     if code.is_empty() {
         return None;
@@ -948,17 +955,20 @@ fn split_script(raw: &str) -> Option<ScriptStep> {
     Some(ScriptStep {
         code: code.to_owned(),
         use_raw: at == 0,
-        path: None,
+        path,
     })
 }
 
 fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPlan> {
     let mut plan = ScriptPlan::default();
-    if let Some(step) = split_script(&req_str(source, "searchUrl")) {
+    if let Some(mut step) = split_script(&req_str(source, "searchUrl")) {
+        // 搜索地址脚本返回的是地址，不接 JSONPath 抽取
+        step.path = None;
         plan.fields.insert("searchUrl".into(), step);
     }
     // 动态请求头：每次请求前由内核执行脚本并合并返回的 JSON 对象
-    if let Some(step) = split_script(&req_str(source, "header")) {
+    if let Some(mut step) = split_script(&req_str(source, "header")) {
+        step.path = None;
         plan.fields.insert("header".into(), step);
     }
     for (section, keys) in [
@@ -979,6 +989,7 @@ fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPl
         (
             "ruleBookInfo",
             &[
+                "init",
                 "name",
                 "author",
                 "intro",
@@ -1057,46 +1068,10 @@ fn rule_object(value: &Value, key: &str) -> Value {
     }
 }
 
-pub const CONVERTER_VERSION: &str = "boobox/v1-js5";
+pub const CONVERTER_VERSION: &str = "boobox/v1-js8";
 
-pub fn old_chapter_render(url: &str, cfg: &RenderOptions) -> bool {
-    url.trim_end_matches('/') == "https://www.deqixss.com"
-        && cfg.mode == "webview" && cfg.wait_for == "#chapter-content"
-        && cfg.page_info.is_none() && cfg.timeout_ms == 45000
-        && matches!(cfg.stable_ms, 2000 | 2500) && cfg.min_text_length == 20
-}
-
-// Only match the legacy layouts with known broken extraction chains. Keep
-// the imported JSON untouched and never replace a user's CSS or render config.
-fn legacy_layout(value: &Value) -> Option<&'static str> {
-    let url = value.get("bookSourceUrl")?.as_str()?.trim_end_matches('/');
-    let search = value.get("ruleSearch")?;
-    let toc = value.get("ruleToc")?;
-    let content = value.get("ruleContent")?;
-    if content.get("render").is_some() {return None;}
-    match url {
-        "https://m.qidian.com"
-            if search["bookList"] == r#"//*[@class="y-list__item"]"#
-                && search["bookUrl"] == r"{{@@a.0@href##chapter##book}}##\/0\/##.html"
-                && toc["chapterList"] == ".y-list__item@a"
-                && content["content"] == ".content@p@textNodes" =>
-            Some(include_str!("qidian.json")),
-        "https://www.deqixss.com"
-            if search["bookList"] == "class.bookbox"
-                && search["bookUrl"] == "class.bookname@a@href"
-                && toc["chapterList"] == "#list-chapterAll@dd@a"
-                && content["content"].as_str()?.contains("/scripts/chapter.js.php")
-                && value["searchUrl"].as_str()?.starts_with("https://www.deqixss.com/modules/article/search.php,") =>
-        {
-            let (_, opts) = strip_legado_options(value["searchUrl"].as_str()?);
-            let opts = opts?;
-            if opts["method"] == "POST" && opts["body"] == "searchkey={{key}}&searchtype=all" {
-                Some(include_str!("deqi.json"))
-            } else { None }
-        }
-        _ => None,
-    }
-}
+pub use super::legacy_sites::old_chapter_render;
+use super::legacy_sites::legacy_layout;
 
 pub fn needs_selector_upgrade(raw: &Value) -> bool {
     if raw.get("bookSourceName").is_none() || raw.get("bookSourceUrl").is_none() {
@@ -1247,7 +1222,10 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let selector = raw_init.trim();
     let init = if selector.is_empty() {
         None
-    } else if looks_like_js(selector) || ["@js:", "<js", "@put:", "@get:", "{{", "##", "||", "&&", "%%", "[*]"]
+    } else if split_script(selector).is_some() {
+        // JS init（如按 data:detailsUrl 现场请求详情接口）由 scripts.fields["ruleBookInfo.init"] 执行
+        None
+    } else if ["@put:", "@get:", "{{", "##", "||", "&&", "%%", "[*]"]
         .iter().any(|token| selector.to_ascii_lowercase().contains(token))
     {
         report.warnings.push("ruleBookInfo.init 暂不支持动态或组合规则，详情需人工核对".into());
@@ -1307,13 +1285,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         ),
     };
     // Legado ruleContent.replaceRegex：整章正文的全局替换，格式 ##pattern##replacement
-    if let Some(cfg) = content.render.as_mut().filter(|cfg| old_chapter_render(&base, cfg)) {
-        cfg.auto_scroll = true;
-        cfg.page_info = Some("h1.pt10".into());
-        cfg.stable_ms = 900;
-        cfg.min_text_length = 1;
-        report.summary.push("动态正文按页滚动加载，并根据章名中的页数合并。".into());
-    }
+    super::legacy_sites::upgrade_render(&base, &mut content, &mut report);
     let replace_raw = req_str(&content_val, "replaceRegex");
     if looks_like_js(&replace_raw) {
         report.warnings.push("ruleContent.replaceRegex 使用 JS，将在正文提取后清洗".into());
@@ -1487,58 +1459,12 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         }
     }
 
-    let mut front_guard: Option<FrontGuardConfig> = None;
-    let host = url::Url::parse(&base)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()))
-        .unwrap_or_default();
-    if host.contains("washai.net") {
-        // 书海阁：正文由 FrontGuard 适配接口获取
-        content = ContentRule {
-            render: None,
-            title: Some(FieldRule {
-                parts: Vec::new(),
-                kind: ExtractKind::Json,
-                expr: "data.bookIndex.indexName".into(),
-                attr: None,
-                regex: None,
-                replacement: None,
-            }),
-            content: FieldRule {
-                parts: Vec::new(),
-                kind: ExtractKind::Json,
-                expr: "data.contentHtml".into(),
-                attr: None,
-                regex: None,
-                replacement: None,
-            },
-            next_url: None,
-        };
-        front_guard = Some(FrontGuardConfig {
-            base_url: base.clone(),
-            ..Default::default()
-        });
-        report.summary.push("检测到书海阁（book.washai.net）：已启用内置 FrontGuard 原生适配，正文通过 /book/queryReadPage 接口获取（含浏览器证明与滑块验证码自动处理）".into());
-        report.field_mappings.push(FieldMapping {
-            field: "ruleContent.content".into(),
-            original: req_str(&content_val, "content"),
-            converted: "json: data.contentHtml（POST/GET /book/queryReadPage）".into(),
-            status: "adapted".into(),
-            note: "由 FrontGuard 原生适配替换".into(),
-        });
-        report.field_mappings.push(FieldMapping {
-            field: "ruleContent.title".into(),
-            original: req_str(&content_val, "title"),
-            converted: "json: data.bookIndex.indexName".into(),
-            status: "adapted".into(),
-            note: "由 FrontGuard 原生适配替换".into(),
-        });
-    }
+    let front_guard = super::legacy_sites::front_guard_layout(&base, &mut content, &content_val, &mut report);
 
     let raw_search = req_str(value, "searchUrl").trim().to_ascii_lowercase();
     let scripted = raw_search.starts_with("<js>") || raw_search.starts_with("@js:");
     if scripted {
-        report.warnings.insert(0, "搜索入口使用 JavaScript，仅支持同源 URL 计算。无有效站点地址时默认停用。".into());
+        report.warnings.insert(0, "搜索入口使用 JavaScript，联网按当前书源的授权范围执行。".into());
     }
     let scripts=script_plan(value,&mut report);
     if let Some(plan)=&scripts {
@@ -1557,10 +1483,10 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
         id,
         name,
         url: base,
-        enabled: !(scripted && url::Url::parse(&url).is_err()) && value
+        enabled: value
             .get("enabled")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true),
+            .unwrap_or(!scripted || url::Url::parse(&url).is_ok()),
         header: parse_headers(value),
         timeout_ms: None,
         max_retries: None,
@@ -1868,6 +1794,17 @@ mod tests {
     }
 
     #[test]
+    fn grouped_fields_respect_filters_quotes_and_precedence() {
+        let mut report = ConversionReport::default();
+        let rule = parse_field_rule(r#"a[data-x='a||b']@text&&i@text||$.items[?(@.a && @.b)]"#, "name", &mut report).unwrap();
+        assert_eq!(rule.kind, ExtractKind::Fallback);
+        assert_eq!(rule.parts[0].kind, ExtractKind::Concat);
+        assert_eq!(rule.parts[1].kind, ExtractKind::Json);
+        assert!(parse_field_rule("a@text||", "name", &mut report).is_none());
+        assert!(parse_field_rule(&["a"; 13].join("||"), "name", &mut report).is_none());
+    }
+
+    #[test]
     fn relative_login_path_keeps_source_directory() {
         let raw = serde_json::json!({
             "bookSourceName": "relative", "bookSourceUrl": "https://example.org/books",
@@ -1888,6 +1825,36 @@ mod tests {
         assert!(!rule.enabled && rule.login_url.is_none());
         assert_eq!(rule.search.list, ".books");
         assert!(report.warnings[0].contains("JavaScript"));
+    }
+
+    #[test]
+    fn js_list_script_keeps_trailing_json_path() {
+        let raw = serde_json::json!({
+            "bookSourceName": "聚合示例", "bookSourceUrl": "聚合示例",
+            "searchUrl": "<js>\nreturn 'data:;base64,e30=';\n</js>",
+            "ruleSearch": {
+                "bookList": "<js>\nconst res = JSON.parse(java.hexDecodeToString(result));\nrequest(res.url);\n</js>\n$.data",
+                "name": "$.name", "bookUrl": "$.url"
+            }
+        });
+        let (source, _) = convert_legado(&raw).unwrap();
+        let fields = &source.scripts.as_ref().expect("scripts").fields;
+        let list = &fields["ruleSearch.bookList"];
+        assert_eq!(list.path.as_deref(), Some("$.data"));
+        assert!(list.code.ends_with("request(res.url);"), "code={:?}", list.code);
+        assert!(!list.code.contains("</js>"));
+        assert!(list.use_raw);
+        assert_eq!(fields["searchUrl"].path, None);
+    }
+
+    #[test]
+    fn plain_tagged_script_has_no_path() {
+        let step = split_script("<js>return 1;</js>").unwrap();
+        assert_eq!(step.code, "return 1;");
+        assert_eq!(step.path, None);
+        let step = split_script("<js>return 1;</js>\n##x##y").unwrap();
+        assert_eq!(step.code, "return 1;");
+        assert_eq!(step.path, None);
     }
 
     #[test]
@@ -2023,8 +1990,12 @@ mod tests {
         assert_eq!(source.search.kind.as_ref().unwrap().expr, ".labelbox label:not(:nth-of-type(1))");
         assert_eq!(source.book_info.intro.as_ref().unwrap().expr, ".navtxt p");
         assert_eq!(source.book_info.intro.as_ref().unwrap().attr.as_deref(), Some("textNodes"));
-        assert_eq!(source.book_info.toc_url.as_ref().unwrap().expr, ".more-btn||.addbtn a:eq(0)");
-        assert_eq!(source.book_info.toc_url.as_ref().unwrap().attr.as_deref(), Some("href"));
+        let toc = source.book_info.toc_url.as_ref().unwrap();
+        assert_eq!(toc.kind, ExtractKind::Fallback);
+        assert_eq!(toc.parts.len(), 2);
+        assert_eq!(toc.parts[0].expr, ".more-btn");
+        assert_eq!(toc.parts[1].expr, ".addbtn a:eq(0)");
+        assert!(toc.parts.iter().all(|p| p.attr.as_deref() == Some("href")));
         assert_eq!(source.toc.list, "#catalog li");
         assert!(source.toc.reverse);
         assert_eq!(source.content.content.attr.as_deref(), Some("textNodes"));

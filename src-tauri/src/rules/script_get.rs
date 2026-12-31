@@ -1,6 +1,6 @@
-//! Opt-in, anonymous script HTTP requests (`java.ajax` / `__bb.net.request`).
-//! Never reuses the reader's authenticated HTTP client or cookie jar: no cookies are attached,
-//! no redirects followed, every connection pinned to one public address.
+//! Script-initiated HTTP requests (`java.ajax` / `__bb.net.request`).
+//! 不复用阅读器已登录的 HTTP 客户端或 Cookie 罐：不附带阅读 Cookie、不跟随跳转、每次连接固定到一个公网地址。
+//! 同源匿名只读直接放行；跨站、提交数据、携带 Cookie/Authorization 等请求头或未加密连接由前台弹窗逐条说明后授权。
 use super::scheduler::{HostScheduler, Priority, RequestOutcome};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -47,6 +47,7 @@ pub(super) fn is_public_ip(ip: std::net::IpAddr) -> bool {
 /// 代理占位地址（fake-IP）：系统 DNS 被 TUN 接管时常见，此时改用 DoH 查询真实公网地址。
 async fn doh_lookup(host: &str) -> Vec<std::net::IpAddr> {
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
     {
@@ -88,7 +89,7 @@ async fn doh_lookup(host: &str) -> Vec<std::net::IpAddr> {
     Vec::new()
 }
 
-async fn resolve_public_ip(host: &str, port: u16) -> Result<std::net::IpAddr, String> {
+pub(super) async fn resolve_public_ip(host: &str, port: u16) -> Result<std::net::IpAddr, String> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return if is_public_ip(ip) {
             Ok(ip)
@@ -97,8 +98,13 @@ async fn resolve_public_ip(host: &str, port: u16) -> Result<std::net::IpAddr, St
         };
     }
     if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        if let Some(ip) = addrs.map(|a| a.ip()).find(|ip| is_public_ip(*ip)) {
-            return Ok(ip);
+        let ips: Vec<_> = addrs.map(|a| a.ip()).collect();
+        if !ips.is_empty() && ips.iter().all(|ip| is_public_ip(*ip)) {
+            return Ok(ips[0]);
+        }
+        // Only proxy placeholder ranges may fall back to a fresh public lookup.
+        if ips.iter().any(|ip| !matches!(ip, std::net::IpAddr::V4(v4) if matches!(v4.octets(), [198, 18..=19, ..]))) {
+            return Err("域名解析包含非公网地址".into());
         }
     }
     // DoH 结果缓存 5 分钟，避免每次脚本请求都重新解析（TUN/fake-IP 环境下 System DNS 不可用）
@@ -144,13 +150,13 @@ fn resolve_target(base: &str, raw: &str) -> Result<Url, String> {
         Url::parse(base).and_then(|b| b.join(raw))
     }
     .map_err(|_| "脚本请求地址无效".to_string())?;
-    if url.scheme() != "https"
+    if !matches!(url.scheme(), "http" | "https")
         || url.password().is_some()
         || !url.username().is_empty()
         || url.host_str().is_none()
         || url.as_str().len() > MAX_URL
     {
-        return Err("脚本请求仅支持匿名 HTTPS 地址".into());
+        return Err("脚本请求仅支持匿名 HTTP(S) 地址".into());
     }
     if let Some(host) = url.host_str() {
         let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -163,27 +169,64 @@ fn resolve_target(base: &str, raw: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap, String> {
+/// 连接与报文边界由 HTTP 客户端接管，脚本不能改写这些头。
+fn reserved_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "upgrade"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "expect"
+    )
+}
+
+/// 基础头之外、需要在授权弹窗中列出的请求头；其中 Cookie/Authorization/自定义头视为敏感头，单独授权。
+fn noted_header(lower: &str) -> Option<bool> {
+    if super::search_request::allowed_header(lower) {
+        return None;
+    }
+    Some(!matches!(lower, "referer" | "origin"))
+}
+
+struct ScriptHeaders {
+    map: reqwest::header::HeaderMap,
+    /// (显示名称, 是否敏感)
+    noted: Vec<(String, bool)>,
+}
+
+fn parse_headers(headers: &[(String, String)]) -> Result<ScriptHeaders, String> {
     let mut map = reqwest::header::HeaderMap::new();
+    let mut noted = Vec::new();
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        let forbidden = !super::search_request::allowed_header(&lower)
-            && !matches!(lower.as_str(), "referer" | "origin");
-        if forbidden
+        if reserved_header(&lower)
             || name.is_empty()
             || name.len() > 64
             || value.len() > MAX_HEADER_VALUE
             || value.contains(['\r', '\n'])
         {
-            return Err(format!("脚本请求头不允许或非法: {name}"));
+            return Err(format!("脚本请求头不允许修改或非法: {name}"));
+        }
+        // Legado 书源常用空 Cookie 占位，直接省略
+        if lower == "cookie" && value.trim().is_empty() {
+            continue;
         }
         let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("脚本请求头名称无效: {name}"))?;
         let header_value = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| format!("脚本请求头值无效: {name}"))?;
         map.append(header_name, header_value);
+        if let Some(sensitive) = noted_header(&lower) {
+            noted.push((name.clone(), sensitive));
+        }
     }
-    Ok(map)
+    Ok(ScriptHeaders { map, noted })
 }
 
 pub(super) struct ScriptResponse {
@@ -191,7 +234,17 @@ pub(super) struct ScriptResponse {
     pub body: String,
 }
 
-/// 执行一次匿名补充请求，仅回传真实状态和解码后的正文。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// 同源匿名只读，与普通阅读一致
+    Silent,
+    /// 无界面内核/命令行显式预置授权
+    Preauthorized,
+    /// 本机长期授权
+    Saved,
+}
+
+/// 执行一次脚本补充请求，仅回传真实状态和解码后的正文。
 pub(super) async fn request(
     scheduler: &HostScheduler,
     id: &str,
@@ -199,13 +252,14 @@ pub(super) async fn request(
     base: &str,
     req: &ScriptRequest,
 ) -> Result<ScriptResponse, String> {
-    let enabled = scheduler.allows_script_get(id);
     let base = if super::local_data::is_local_data(base) {
         source
     } else {
         base
     };
     let url = resolve_target(base, &req.url)?;
+    #[cfg(test)]
+    if let Some(scope) = &scheduler.consent.fixture_scope { scope.check(&url)?; }
     let method = if req.method.trim().is_empty() {
         "GET".to_string()
     } else {
@@ -214,37 +268,56 @@ pub(super) async fn request(
     if !matches!(method.as_str(), "GET" | "POST" | "HEAD") {
         return Err(format!("脚本请求方法不支持: {method}"));
     }
-    let permitted = scheduler.script_permitted(id, source, &url, &method);
     if method != "POST" && req.body.is_some() {
         return Err("脚本请求不允许携带正文".into());
     }
     if req.body.as_ref().is_some_and(|b| b.len() > MAX_BODY) {
         return Err("脚本请求正文超过 256 KiB".into());
     }
-    let headers = header_map(&req.headers)?;
-    let same = Url::parse(source).is_ok_and(|site| super::consent::same_source_site(&site, &url));
+    let headers = parse_headers(&req.headers)?;
+    let same = Url::parse(source).is_ok_and(|site| site.origin() == url.origin());
+    let insecure = url.scheme() == "http";
+    let sensitive = headers.noted.iter().any(|(_, sensitive)| *sensitive);
+    let has_body = req.body.is_some();
     let target = url.origin().ascii_serialization();
-    let legacy = enabled
-        && (if same {
-            permitted
-        } else {
-            scheduler.consent.site_allowed(&target)
-        });
-    let saved = if legacy {
-        false
+    // 同源 HTTPS 的匿名只读请求不询问；其余请求都在弹窗里逐条说明后由用户决定。
+    let silent =
+        !scheduler.headless && !insecure && same && headers.noted.is_empty() && matches!(method.as_str(), "GET" | "HEAD") && !sensitive && !has_body;
+    // 预置授权来自无界面内核/命令行的显式开关，只覆盖安全传输且不带敏感头的请求。
+    let preauthorized = !insecure
+        && !sensitive
+        && scheduler.script_permitted(id, source, &url, &method);
+    if insecure && (sensitive || has_body || url.query_pairs().any(|(k, _)| super::local_data::credential_key(&k))) {
+        return Err("脚本请求禁止通过 HTTP 发送凭据或正文".into());
+    }
+    if scheduler.headless && !preauthorized {
+        return Err("无界面内核未授权脚本补充请求".into());
+    }
+    let gate = if silent {
+        Gate::Silent
+    } else if preauthorized {
+        Gate::Preauthorized
     } else {
-        scheduler
+        match scheduler
             .consent
-            .request_permission(source, &target, &method)
+            .request_permission(
+                source,
+                &super::consent::ScriptAccess {
+                    origin: &target,
+                    method: &method,
+                    headers: &headers.noted,
+                    body: has_body,
+                    insecure,
+                    same_site: same,
+                },
+            )
             .await
-            .map_err(|_| {
-                if enabled {
-                    "脚本请求不允许访问该站点"
-                } else {
-                    "脚本补充请求未开启"
-                }
-                .to_string()
-            })?
+        {
+            Ok(true) => Gate::Saved,
+            #[cfg(test)]
+            Ok(false) if scheduler.consent.fixture_scope.is_some() => Gate::Silent,
+            _ => return Err("脚本请求未获授权".to_string()),
+        }
     };
     tokio::time::timeout(Duration::from_secs(12), async {
         let host = url.host_str().ok_or("脚本请求地址缺少主机")?.to_string();
@@ -259,13 +332,17 @@ pub(super) async fn request(
         let address = resolve_public_ip(&host_bare, port)
             .await
             .map_err(|e| e.to_string())?;
-        if (saved && !scheduler.consent.request_allowed(&target, &method))
-            || (legacy
-                && (!scheduler.allows_script_get(id)
-                    || (same && !scheduler.script_permitted(id, source, &url, &method))
-                    || (!same && !scheduler.consent.site_allowed(&target))))
-        {
-            return Err("脚本请求不允许访问该站点".into());
+        let still_allowed = match gate {
+            Gate::Silent => true,
+            Gate::Preauthorized => {
+                !insecure
+                    && !sensitive
+                    && scheduler.script_permitted(id, source, &url, &method)
+            }
+            Gate::Saved => scheduler.consent.request_allowed(&target, &method, sensitive),
+        };
+        if !still_allowed {
+            return Err("脚本请求未获授权".into());
         }
         let mut builder = reqwest::Client::builder()
             .no_proxy()
@@ -281,10 +358,13 @@ pub(super) async fn request(
             "HEAD" => client.head(url.clone()),
             _ => client.get(url.clone()),
         };
-        request = request.headers(headers);
+        request = request.headers(headers.map);
         if let Some(body) = &req.body {
             request = request.body(body.clone());
         }
+        #[cfg(test)]
+        if let Some(scope) = &scheduler.consent.fixture_scope { scope.check(&url)?; }
+        scheduler.note_target(id, &url);
         let response = request.send().await.map_err(|e| {
             if e.is_timeout() {
                 "脚本补充请求超时"
@@ -292,6 +372,8 @@ pub(super) async fn request(
                 "脚本补充请求失败"
             }
         })?;
+        #[cfg(test)]
+        if let Some(scope) = &scheduler.consent.fixture_scope { scope.observe(response.status().as_u16()); }
         let result = read_response(response).await?;
         permit.finish(RequestOutcome::Success {
             status: result.status,
@@ -342,26 +424,39 @@ async fn script_http_preserves_status_and_hides_error_body() {
     );
 }
 
+#[tokio::test]
+async fn headless_denies_implicit_same_origin_requests_before_dns() {
+    let mut scheduler = HostScheduler::new(None);
+    scheduler.headless = true;
+    let site = "https://fixture.invalid/";
+    for method in ["GET", "HEAD"] {
+        let req = ScriptRequest { method: method.into(), url: site.into(), ..Default::default() };
+        let result = request(&scheduler, "demo", site, site, &req).await;
+        assert!(matches!(result, Err(ref e) if e.contains("未授权")));
+    }
+}
+
 #[test]
 fn exact_grants_do_not_follow_the_page_or_cross_sources() {
-    let scheduler = HostScheduler::new(None);
+    let mut scheduler = HostScheduler::new(None);
+    scheduler.headless = true;
     let mut settings = crate::models::AppSettings::default();
     settings.script_get_sources = vec!["a".into(), "b".into()];
     settings.script_grants.push(crate::models::ScriptGrant {
         source_id: "a".into(),
         origin: "https://api.example.org".into(),
-        method: "POST".into(),
+        method: "GET".into(),
     });
     scheduler.apply_settings(&settings);
     let site = "https://example.org/";
     let api = Url::parse("https://api.example.org/read").unwrap();
     assert!(scheduler.script_permitted("a", site, &Url::parse(site).unwrap(), "GET"));
     let www = Url::parse("https://www.example.org/search").unwrap();
-    assert!(scheduler.script_permitted("a", site, &www, "GET"));
+    assert!(!scheduler.script_permitted("a", site, &www, "GET"));
     assert!(!scheduler.script_permitted("a", site, &www, "POST"));
-    assert!(!scheduler.script_permitted("a", site, &api, "GET"));
-    assert!(scheduler.script_permitted("a", "名称型来源", &api, "POST"));
-    assert!(!scheduler.script_permitted("b", site, &api, "POST"));
+    assert!(scheduler.script_permitted("a", site, &api, "GET"));
+    assert!(!scheduler.script_permitted("a", "名称型来源", &api, "POST"));
+    assert!(!scheduler.script_permitted("b", site, &api, "GET"));
     assert!(!scheduler.script_permitted(
         "a",
         site,
@@ -373,39 +468,45 @@ fn exact_grants_do_not_follow_the_page_or_cross_sources() {
 }
 
 #[tokio::test]
-async fn saved_cross_origin_grant_still_needs_a_live_confirmation() {
+async fn missing_authorization_fails_before_network() {
     let scheduler = HostScheduler::new(None);
-    let mut settings = crate::models::AppSettings::default();
-    settings.script_get_sources.push("a".into());
-    settings.script_grants.push(crate::models::ScriptGrant {
-        source_id: "a".into(),
-        origin: "https://api.example.org".into(),
-        method: "POST".into(),
-    });
-    scheduler.apply_settings(&settings);
     let req = ScriptRequest {
-        url: "/query".into(),
-        method: "POST".into(),
+        url: "https://api.example.org/query".into(),
         ..Default::default()
     };
     let result = request(
         &scheduler,
         "a",
         "https://example.org",
-        "https://api.example.org/book",
+        "https://example.org/",
         &req,
     )
     .await;
-    assert_eq!(result.err().as_deref(), Some("脚本请求不允许访问该站点"));
+    assert_eq!(result.err().as_deref(), Some("脚本请求未获授权"));
+    // 同源匿名只读免询问，但携带 Cookie 的请求仍需弹窗授权，不会自动放行
+    let req = ScriptRequest {
+        url: "/query".into(),
+        headers: vec![("Cookie".into(), "sid=PRIVATE".into())],
+        ..Default::default()
+    };
+    let result = request(
+        &scheduler,
+        "a",
+        "https://example.org",
+        "https://example.org/",
+        &req,
+    )
+    .await;
+    assert_eq!(result.err().as_deref(), Some("脚本请求未获授权"));
 }
 
 #[test]
-fn anonymous_only() {
+fn only_acceptable_targets_and_headers() {
     let site = "https://example.org";
     assert!(resolve_target(site, "/list").is_ok());
     assert!(resolve_target(site, "https://api.example.net/v1/search").is_ok());
+    assert!(resolve_target(site, "http://api.example.net/v1/search").is_ok());
     for bad in [
-        "http://example.org/",
         "https://127.0.0.1/",
         "file:///etc/passwd",
         "javascript:alert(1)",
@@ -415,18 +516,36 @@ fn anonymous_only() {
     ] {
         assert!(resolve_target(site, bad).is_err(), "{bad}");
     }
-    assert!(header_map(&[("User-Agent".into(), "ua".into())]).is_ok());
+    let plain = parse_headers(&[("User-Agent".into(), "ua".into())]).unwrap();
+    assert!(plain.noted.is_empty());
     for name in ["xss", "xst", "data-decrypt"] {
-        assert!(header_map(&[(name.into(), "sample".into())]).is_ok());
+        let parsed = parse_headers(&[(name.into(), "sample".into())]).unwrap();
+        assert!(parsed.noted.is_empty(), "{name}");
+    }
+    let referer = parse_headers(&[("Referer".into(), "https://example.org/".into())]).unwrap();
+    assert_eq!(referer.noted, vec![("Referer".to_string(), false)]);
+    let cookie = parse_headers(&[("Cookie".into(), "sid=x".into())]).unwrap();
+    assert_eq!(cookie.noted, vec![("Cookie".to_string(), true)]);
+    assert!(cookie.map.contains_key("cookie"));
+    // 空 Cookie 占位符省略，不进入弹窗也不发送
+    let empty = parse_headers(&[("cookie".into(), "  ".into())]).unwrap();
+    assert!(empty.noted.is_empty() && empty.map.is_empty());
+    for (name, sensitive) in [
+        ("Authorization", true),
+        ("Proxy-Authorization", true),
+        ("X-Token", true),
+        ("Origin", false),
+    ] {
+        let parsed = parse_headers(&[(name.into(), "x".into())]).unwrap();
+        assert_eq!(parsed.noted, vec![(name.to_string(), sensitive)], "{name}");
     }
     for bad in [
-        ("Cookie".into(), "x".into()),
-        ("Authorization".into(), "x".into()),
-        ("X-Token".into(), "x".into()),
-        ("Host".to_string(), "x".to_string()),
-        ("X-Evil".to_string(), "a\r\nb".to_string()),
-        ("Proxy-Authorization".to_string(), "x".to_string()),
+        ("Host", "x"),
+        ("Content-Length", "1"),
+        ("Transfer-Encoding", "chunked"),
+        ("Connection", "close"),
+        ("X-Evil", "a\r\nb"),
     ] {
-        assert!(header_map(&[bad]).is_err());
+        assert!(parse_headers(&[(bad.0.into(), bad.1.into())]).is_err(), "{}", bad.0);
     }
 }

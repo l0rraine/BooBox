@@ -180,6 +180,7 @@ pub fn cookie_header_for(jar: &Jar, source: &BookSource, url: &Url) -> String {
 pub(super) fn cookie_header_with(
     jar: &Jar, source: &BookSource, url: &Url, headers: &BTreeMap<String, String>,
 ) -> String {
+    if url.scheme() != "https" { return String::new(); }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let mut pairs: Vec<(String, String)> = Vec::new();
     // 1) 未带域名的 Cookie 仅能发回书源 HTTPS 原站。

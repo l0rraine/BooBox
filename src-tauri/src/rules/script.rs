@@ -208,6 +208,9 @@ fn codec_op(op: &str, payload: &str) -> Result<String, String> {
     }
 }
 
+/// 每个脚本会话允许的补充请求上限（覆盖聚合源的多线路重试与书架同步）。
+pub(super) const MAX_SCRIPT_REQUESTS: u8 = 16;
+
 /// `__bb.device` 原语：服务端/验证环境的稳定设备值。
 fn device_value(name: &str) -> String {
     match name {
@@ -400,7 +403,7 @@ impl<'a> Session<'a> {
                     let id = source.id.clone();
                     let base = page.final_url.clone();
                     let site = source.url.clone();
-                    let mut remaining = 2u8;
+                    let mut remaining = MAX_SCRIPT_REQUESTS;
                     let waited = waited.clone();
                     let callback = rquickjs::function::MutFn::from(move |opts_json: String| -> rquickjs::Result<String> {
                         let fail = |code: &str, error: String| -> String {
@@ -426,10 +429,10 @@ impl<'a> Session<'a> {
                             }
                         }
                         let Some((scheduler, mut stop)) = network.clone() else {
-                            return Ok(fail("SCRIPT_AJAX_DISABLED", "请在书源页手动校验并允许访问".into()));
+                            return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本联网需要授权，请在书源校验时按弹窗提示允许".into()));
                         };
                         if remaining == 0 {
-                            return Ok(fail("SCRIPT_AJAX_LIMIT", "每个脚本会话最多两次补充请求".into()));
+                            return Ok(fail("SCRIPT_AJAX_LIMIT", format!("每个脚本会话最多 {MAX_SCRIPT_REQUESTS} 次补充请求")));
                         }
                         remaining -= 1;
                         let before = Instant::now();
@@ -452,7 +455,10 @@ impl<'a> Session<'a> {
                                 }
                                 let code = if err.contains("超时") {
                                     "SCRIPT_AJAX_TIMEOUT"
-                                } else if err.contains("未开启") || err.contains("已关闭") {
+                                } else if err.contains("未获授权")
+                                    || err.contains("未开启")
+                                    || err.contains("已关闭")
+                                {
                                     "SCRIPT_AJAX_DISABLED"
                                 } else if err.contains("不允许") || err.contains("仅支持") || err.contains("无效") || err.contains("超过") || err.contains("不支持") || err.contains("缺少主机") {
                                     "SCRIPT_AJAX_BLOCKED"
@@ -726,7 +732,7 @@ impl<'a> Session<'a> {
                     if !detail.is_empty() {
                         format!("执行失败：{detail}")
                     } else if step.code.contains("java.ajax") {
-                        "请在书源页手动校验并允许访问".to_string()
+                        "脚本联网需要授权，请在书源校验时按弹窗提示允许".to_string()
                     } else if ["java.post", "java.connect", "java.webView"]
                         .iter()
                         .any(|v| step.code.contains(v))
@@ -966,6 +972,16 @@ mod tests {
     }
 
     #[test]
+    fn statement_block_ending_with_branch_returns_mutated_result() {
+        let (source, page) = sample("let n = 2; result = 'out:' + result; if (n > 5) { result = 'never'; }");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "out:abc");
+        let (source, page) = sample("if (false) { java.put('k', 'v'); }");
+        let js = Session::new(&source, &page, "searchUrl", "abc", true, None).unwrap();
+        assert_eq!(js.field("searchUrl", String::new()).unwrap(), "");
+    }
+
+    #[test]
     fn restrict_urls() {
         for (code, expected) in [
             ("'/search?q='+key+'&p='+page", true),
@@ -984,7 +1000,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_is_opt_in_and_checks_origin_before_io() {
+    async fn ajax_without_authorization_is_denied_without_io() {
         let (source, page) = sample("java.ajax('https://other.invalid/x')");
         let scheduler = HostScheduler::new(None);
         let run =
@@ -994,10 +1010,17 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("SCRIPT_AJAX_DISABLED"), "{err}");
-        let mut settings = AppSettings::default();
-        settings.script_get_sources.push(source.id.clone());
-        scheduler.apply_settings(&settings);
-        let (_, page) = sample("");
+        // GET 携带的 body 选项被忽略，不会在授权检查前被判为非法正文
+        let (source, page) = sample(
+            "java.ajax('https://other.invalid/x,{\"method\":\"GET\",\"body\":\"{}\"}')",
+        );
+        let err = parse(&scheduler, &source, "searchUrl", page, "", run)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("SCRIPT_AJAX_DISABLED"), "{err}");
+        // 非公网地址仍直接拦截，不进入授权弹窗
+        let (source, page) = sample("java.ajax('https://127.0.0.1/x')");
         let err = parse(&scheduler, &source, "searchUrl", page, "", run)
             .await
             .err()
@@ -1030,7 +1053,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ajax_from_local_pages_keeps_anonymous_grants_and_limits() {
+    async fn ajax_sensitive_headers_need_authorization_and_limit_still_applies() {
         let (source, mut page) = sample(r#"
             var endpoint='https://books.invalid/read';
             function run(headers) {
@@ -1039,18 +1062,21 @@ mod tests {
                     return 'unexpected';
                 } catch(e) { return e.code; }
             }
-            [run(JSON.stringify({Cookie:'private'})),run({Authorization:'private'}),run({})].join('|')
+            var codes=[run(JSON.stringify({Cookie:'private'})),run({Authorization:'private'})];
+            for (var i=2;i<17;i++) codes.push(run({}));
+            codes.join('|')
         "#);
         page.final_url="data:;base64,e30=".into();
         let scheduler=HostScheduler::new(None);
         let mut settings=AppSettings::default();
         settings.script_get_sources.push(source.id.clone());
-        settings.script_grants.push(crate::models::ScriptGrant{
-            source_id:source.id.clone(),origin:"https://books.invalid".into(),method:"POST".into()
-        });
         scheduler.apply_settings(&settings);
         let (_,output) = parse(&scheduler,&source,"searchUrl",page,"",|_,_,js| js.field("searchUrl",String::new())).await.unwrap();
-        assert_eq!(output,"SCRIPT_AJAX_BLOCKED|SCRIPT_AJAX_BLOCKED|SCRIPT_AJAX_LIMIT");
+        // 无前台弹窗时带敏感头一律拒绝而不是静默拦截；超出会话上限后返回 LIMIT
+        let codes: Vec<&str> = output.split('|').collect();
+        assert_eq!(codes.len(), 17);
+        assert!(codes[..16].iter().all(|c| *c == "SCRIPT_AJAX_DISABLED"), "{output}");
+        assert_eq!(codes[16], "SCRIPT_AJAX_LIMIT");
     }
 
     #[test]

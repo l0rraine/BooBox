@@ -1,0 +1,132 @@
+[
+  {
+    "bookSourceName": "标准 HTML 样本",
+    "bookSourceUrl": "https://test.invalid/",
+    "searchUrl": "/r?x7={{key}}",
+    "ruleSearch": {
+      "bookList": "li",
+      "name": "b@text",
+      "bookUrl": "a@href"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "a@href"
+    },
+    "ruleToc": {
+      "chapterList": "a",
+      "chapterName": "text",
+      "chapterUrl": "href"
+    },
+    "ruleContent": {
+      "content": "#body@text"
+    }
+  },
+  {
+    "bookSourceName": "标准 JSON 样本",
+    "bookSourceUrl": "https://test.invalid",
+    "searchUrl": "/r,{\"method\":\"POST\",\"body\":\"q={{key}}\"}",
+    "ruleSearch": {
+      "bookList": "$.items",
+      "name": "$.title",
+      "bookUrl": "$.url"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "$.catalog"
+    },
+    "ruleToc": {
+      "chapterList": "$.chapters",
+      "chapterName": "$.title",
+      "chapterUrl": "$.url"
+    },
+    "ruleContent": {
+      "content": "$.text"
+    }
+  },
+  {
+    "bookSourceName": "标准 HTML 样本组合",
+    "bookSourceUrl": "https://test.invalid/",
+    "searchUrl": "/r?x7={{key}}",
+    "ruleSearch": {
+      "bookList": "li",
+      "name": "b@title||b@text",
+      "bookUrl": "a@href",
+      "intro": "i@text&&em@text"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "a@title||a@href"
+    },
+    "ruleToc": {
+      "chapterList": "a",
+      "chapterName": "text",
+      "chapterUrl": "title||href"
+    },
+    "ruleContent": {
+      "content": "b@text%%i@text"
+    }
+  },
+  {
+    "bookSourceName": "标准 JSON 样本组合",
+    "bookSourceUrl": "https://test.invalid",
+    "searchUrl": "/r,{\"method\":\"POST\",\"body\":\"q={{key}}\"}",
+    "ruleSearch": {
+      "bookList": "$.items",
+      "name": "$.missing||$.title",
+      "bookUrl": "$.url",
+      "intro": "$.a&&$.b"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "$.missing||$.catalog"
+    },
+    "ruleToc": {
+      "chapterList": "$.chapters",
+      "chapterName": "$.title",
+      "chapterUrl": "$.missing||$.url"
+    },
+    "ruleContent": {
+      "content": "$.a%%$.b"
+    }
+  },
+  {
+    "bookSourceName": "标准 HTML 样本详情定位",
+    "bookSourceUrl": "https://test.invalid/",
+    "searchUrl": "/r?x7={{key}}",
+    "ruleSearch": {
+      "bookList": "li",
+      "name": "b@text",
+      "bookUrl": "a@href"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "a@href",
+      "init": "#info"
+    },
+    "ruleToc": {
+      "chapterList": "a",
+      "chapterName": "text",
+      "chapterUrl": "href"
+    },
+    "ruleContent": {
+      "content": "#body@text"
+    }
+  },
+  {
+    "bookSourceName": "标准 JSON 样本详情定位",
+    "bookSourceUrl": "https://test.invalid",
+    "searchUrl": "/r,{\"method\":\"POST\",\"body\":\"q={{key}}\"}",
+    "ruleSearch": {
+      "bookList": "$.items",
+      "name": "$.title",
+      "bookUrl": "$.url"
+    },
+    "ruleBookInfo": {
+      "tocUrl": "$.catalog",
+      "init": "$.data.book"
+    },
+    "ruleToc": {
+      "chapterList": "$.chapters",
+      "chapterName": "$.title",
+      "chapterUrl": "$.url"
+    },
+    "ruleContent": {
+      "content": "$.text"
+    }
+  }
+]

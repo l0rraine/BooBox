@@ -1,7 +1,7 @@
 //! 兼容垫片（legado-compat）本地加载。
 //!
 //! 优先级：已有本地缓存（通过 manifest 校验 sha256 / minAbi / 版本格式）→ APP 内置垫片。
-//! 规范见 `legado-rule-converter/manifest/v1/legado-js.md` §5.7：
+//! 规范见 `docs/source-rules.md`：
 //! - 垫片是纯 JS，只依赖 `__bb` 原语，与作者脚本同一沙箱、同一信任边界；
 //! - 全局兼容层只接受内置同版同内容或受信发布签名。单站适配见 site_shim。
 //! - 离线或缓存损坏时回落到内置版本，不阻塞书源使用。
@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// APP 内置垫片版本，与 `runtime/legado-compat.js` 文件头及 converter 的 `runtime/manifest.json` 一致。
-pub const BUILTIN_VERSION: &str = "1.1.0";
+/// 与内置 runtime/legado-compat.js 的版本保持一致。
+pub const BUILTIN_VERSION: &str = "1.1.1";
 const BUILTIN_MIN_ABI: &str = "1.0";
 const BUILTIN_CODE: &str = include_str!("runtime/legado-compat.js");
 

@@ -16,7 +16,7 @@ test("supplementary request failures keep the field and code without suggesting 
   const failure = "ruleToc.chapterList JS SCRIPT_AJAX_DISABLED";
   const message = cleanError(failure);
   assert.ok(message.startsWith(failure));
-  assert.match(message, /未开启/);
+  assert.match(message, /未获授权.*弹窗/);
   assert.equal(cleanError(message), message);
   assert.match(cleanError("ruleBookInfo.init JS SCRIPT_AJAX_HTTP:429"), /返回 HTTP 429/);
   assert.match(cleanError("SCRIPT_AJAX_BLOCKED"), /请求头/);

@@ -109,7 +109,7 @@ pub(super) fn credential_key(name: &str) -> bool {
     .any(|suffix| key.ends_with(suffix))
 }
 
-fn has_credentials(data: &serde_json::Value) -> bool {
+pub(super) fn has_credentials(data: &serde_json::Value) -> bool {
     use serde_json::Value;
     match data {
         Value::Object(map) => map

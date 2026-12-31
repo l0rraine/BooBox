@@ -1,3 +1,4 @@
+mod legacy_sites;
 pub mod captcha;
 pub mod cjk;
 pub(crate) mod consent;

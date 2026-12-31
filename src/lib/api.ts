@@ -1,3 +1,4 @@
+import type { SourceAccess } from "./sourceAccess";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AddBookInput,
@@ -58,7 +59,7 @@ export const api = {
   deleteSource: (id: string) => call<void>("delete_source", { id }),
   hasObsoleteConfig: () => call<boolean>("has_obsolete_config"),
   removeObsoleteConfig: () => call<void>("remove_obsolete_config"),
-  sourceAccess: (id: string) => call<{ allSites: boolean; origins: string[]; requests?: [string, string][] }>("source_access", { id }),
+  sourceAccess: (id: string) => call<SourceAccess>("source_access", { id }),
   revokeSourceAccess: (id: string, origin?: string) => call<void>("revoke_source_access", { id, origin: origin ?? null }),
   setSourceEnabled: (id: string, enabled: boolean) =>
     call<void>("set_source_enabled", { id, enabled }),
@@ -171,9 +172,18 @@ export const api = {
   /** 执行登录面板按钮的 action（如 login(true)），表单值作为 result 传入 */
   runSourceLoginAction: (sourceId: string, action: string, values: Record<string, string>) =>
     call<LoginActionResult>("run_source_login_action", { sourceId, action, values }),
+  /** 确认或取消书源脚本生成的本地 HTML 设置页，返回编辑后的页面内容 */
+  sourceHtmlDialogResult: (id: string, html: string | null) =>
+    call<void>("source_html_dialog_result", { id, html }),
   /** 读取已保存的登录信息（用于登录面板预填） */
   sourceLoginInfo: (sourceId: string) =>
     call<Record<string, unknown>>("source_login_info", { sourceId }),
+  /** 是否已保存该书源的登录态（网页登录 Cookie、脚本登录请求头或脚本 Cookie） */
+  sourceLoginState: (sourceId: string) =>
+    call<boolean>("source_login_state", { sourceId }),
+  /** 读取书源脚本写入的源变量（JSON 字符串） */
+  sourceVariable: (sourceId: string) =>
+    call<string>("source_variable", { sourceId }),
   /** 按当前内核 ABI 与生效的兼容垫片复检交付状态 */
   checkSourceDelivery: (sourceId: string) =>
     call<Delivery>("check_source_delivery", { sourceId }),

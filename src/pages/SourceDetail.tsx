@@ -1,3 +1,4 @@
+import { describeSourceAccess } from "@/lib/sourceAccess";
 import {selectWord,deleteWord,keywordFor,lastTest,useTests,verifySource} from "@/store/sourceTests";
 import {repairPrompt} from "@/lib/repairPrompt";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -11,6 +12,7 @@ import {
   CircleHelp,
   ChevronDown,
   Loader2,
+  LogIn,
   Minus,
   Play,
   RefreshCw,
@@ -157,29 +159,11 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
     return () => { active = false; void subscription.then(off => off(), () => {}); };
   }, [id, source.updatedAt, refresh]);
 
-  const settings = useAppStore(s => s.settings);
-  const persist = useAppStore(s => s.persistSettings);
-  const legacy = settings.scriptGetSources?.includes(id);
-  const grants = (settings.scriptGrants ?? []).filter(g => g.sourceId === id);
-  let home = "";
-  try { home = new URL(source.url).origin; } catch { /* 名称型书源没有默认站点 */ }
-  const sites = new Set(access?.origins ?? []);
-  for (const [site] of access?.requests ?? []) sites.add(site);
-  if (legacy && home) sites.add(home);
-  if (legacy) for (const grant of grants) sites.add(grant.origin);
   const revoke = async (origin?: string) => {
     if (busy) return;
     setBusy(true);
     try {
       await api.revokeSourceAccess(id, origin);
-      if (legacy || grants.length) {
-        const clearLegacy = !origin || origin === home;
-        await persist({
-          scriptGetSources: (settings.scriptGetSources ?? []).filter(item => item !== id || !clearLegacy),
-          scriptGrants: (settings.scriptGrants ?? []).filter(g =>
-            g.sourceId !== id || (!clearLegacy && g.origin !== origin)),
-        });
-      }
     } catch (e) { toast.error("撤销失败", cleanSourceError(e)); }
     finally { setBusy(false); setRefresh(n => n + 1); }
   };
@@ -188,18 +172,26 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
       aria-label={origin ? `撤销对 ${origin} 的授权` : label}
       className="shrink-0 px-2 py-2 text-xs font-medium text-[var(--ux-accent)] disabled:opacity-50">{label}</button>
   );
-  if (!error && !access?.allSites && !sites.size && !legacy) return null;
-  return <section className="mt-3 rounded-xl bg-[var(--ux-surface-2)] px-3 py-1">
+  const { sites, globalTrust, anyTrust, recent } = describeSourceAccess(access);
+  if (!error && !anyTrust && !recent.length) return null;
+  return <section className="mt-3 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2">
     <div className="flex min-h-8 items-center justify-between gap-3">
       <h3 className="flex items-center gap-1.5 text-xs font-medium"><ShieldCheck size={15}/>
-        {access?.allSites ? "已允许访问所有站点" : "已授权访问"}
+        {globalTrust ? "信任此书源的所有公网地址" : access?.allSites ? "允许全部阅读地址" : anyTrust ? "已授权访问" : "联网记录"}
       </h3>
-      {(error || access?.allSites || sites.size > 1 || (legacy && !home)) && revokeButton("撤销全部")}
+      {(error || globalTrust || access?.allSites || sites.length > 1) && revokeButton("撤销全部")}
     </div>
     {error && <p role="alert" className="text-xs text-amber-600">{error}</p>}
-    {!access?.allSites && [...sites].map(site => <div key={site} className="flex items-center justify-between gap-2 text-xs">
-      <span className="break-all">{site}</span>{revokeButton("撤销", site)}
+    {globalTrust && <p className="text-xs text-[var(--ux-ink-2)]">含脚本补充请求、HTTPS 认证头和后台访问</p>}
+    {sites.map(([site, scope]) => <div key={site} className="flex items-center justify-between gap-2 py-1 text-xs">
+      <div className="min-w-0"><span className="break-all">{site}</span>
+        <p className="mt-0.5 text-[var(--ux-ink-2)]">{scope}</p>
+      </div>{revokeButton("撤销", site)}
     </div>)}
+    {recent.length > 0 && <details className="py-1 text-xs text-[var(--ux-ink-2)]">
+      <summary className="cursor-pointer">本次启动后最近请求的站点（{recent.length}）</summary>
+      <ul className="mt-2 space-y-1">{recent.map(site => <li className="break-all" key={site}>{site}</li>)}</ul>
+    </details>}
   </section>;
 }
 
@@ -277,9 +269,24 @@ export function SourceDetailPage() {
 
   useEffect(() => {
     setChoices(false); setExpanded(false); setKeyword(keywordFor(id ?? "")); setTestRes(null);
+    if (id) {
+      try {
+        if (localStorage.getItem(`boobox.loginOpen.${id}`) === "1") setLoginOpen(true);
+      } catch { /* 忽略存储异常 */ }
+    }
     void load();
   }, [load,id]);
   useEffect(()=>{ if (id && activeId===id) setExpanded(true); },[id,activeId]);
+  useEffect(() => {
+    if (!id) return;
+    let off: (() => void) | undefined;
+    void listen<{ sourceId?: string }>("source-login-updated", (event) => {
+      if (event.payload?.sourceId !== id) return;
+      void load();
+      void refreshSources();
+    }).then((unlisten) => { off = unlisten; });
+    return () => { off?.(); };
+  }, [id, load, refreshSources]);
   const live = sources.find(s=>s.id===id);
   useEffect(() => {
     if (!live || testing) return;
@@ -499,6 +506,7 @@ export function SourceDetailPage() {
   const mode: GuardMode = source.rule.guardMode ?? "inherit";
   const globalLabel = { auto: "自动识别", ask: "询问", off: "关闭" }[settings.globalGuardMode ?? "auto"];
   const rule = source.rule;
+  const cookieCount = rule.cookies?.length ?? 0;
   const fmtField = (f: unknown): string => {
     if (f == null) return "";
     if (typeof f === "string") return f;
@@ -590,9 +598,8 @@ export function SourceDetailPage() {
         </div>
 
         {showHelp && <div className="mt-2 space-y-2 rounded-xl bg-[var(--ux-surface-2)] p-3 text-xs leading-relaxed text-[var(--ux-ink-2)] [overflow-wrap:anywhere]">
-          <p>普通搜索、封面和章节请求可跨站访问。脚本额外联网、打开其他站点的动态网页或跨站发送可能含登录信息的数据时，会按授权情况询问你。点「？ 更多」可查看用途和长期授权选项。</p>
-          <p>长期授权仅在本机生效，后台也能使用。可以在这里撤销。脚本更新后需重新确认新授权。</p>
-          {source.report?.engine === "legado-rule-converter/v1" && <p>{source.report.summary?.[0]}</p>}
+          <p>普通阅读和脚本联网分开授权。脚本请求授权可选「同意此地址」或「同意所有地址」，允许该版本书源在对应公网范围内发送 POST 和 HTTPS 认证头，后台也可使用。所有地址包括未来新增站点，请只对可信书源开启。脚本更新后需要重新确认。撤销不影响普通的匿名阅读。</p>
+          {source.report?.engine === "legado-rule-converter/v1" && <p>历史转换报告 · {source.report.summary?.[0]}</p>}
           {delivery && <p>规则版本 {delivery.version} · 最低支持版本 {delivery.minimumVersion}
             {delivery.reasons.map((r,i) => <span key={i} className="block">{r.code} {r.field}</span>)}
           </p>}
@@ -600,6 +607,25 @@ export function SourceDetailPage() {
           <SourceLoginNotice raw={source.raw} resolvedLoginUrl={source.rule.loginUrl} />
         </div>}
         {(rule.scripts || rule.login?.script) && <NetworkAccess key={source.id} source={source} />}
+
+        <button
+          type="button"
+          onClick={() => setLoginOpen(true)}
+          className="mt-4 flex w-full items-center justify-between gap-3 rounded-xl bg-[var(--ux-surface-2)] px-3.5 py-3 text-left transition-colors hover:bg-[var(--ux-surface-3)]"
+        >
+          <span className="flex min-w-0 items-center gap-2.5">
+            <LogIn size={16} className="shrink-0 text-[var(--ux-accent)]" />
+            <span className="min-w-0">
+              <span className="block text-[14px] font-medium text-[var(--ux-ink)]">
+                {(rule.login?.ui?.length ?? 0) > 0 ? "账号登录" : isGuangyuSource(source.raw) ? "光遇用户后台" : "网页登录 / Cookie"}
+              </span>
+              <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
+                {cookieCount > 0 ? `已保存 ${cookieCount} 条会话凭证` : "管理账号登录状态"}
+              </span>
+            </span>
+          </span>
+          <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">管理 ›</span>
+        </button>
 
         <div className="@container mt-5 flex min-w-0 items-center gap-1.5 whitespace-nowrap @min-[400px]:gap-3">
           <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)] @min-[340px]:text-sm">使用</span>
@@ -778,7 +804,7 @@ export function SourceDetailPage() {
             </span>
             <span className="min-w-0">
               <span className="block text-[15px] font-semibold text-[var(--ux-ink)]">高级设置</span>
-              <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">超时 · 人机验证 · 登录 · 规则</span>
+              <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">超时 · 人机验证 · 规则</span>
             </span>
           </span>
           <ChevronDown className={cn("h-4 w-4 shrink-0 text-[var(--ux-ink-3)] transition-transform", advancedOpen && "rotate-180")} />
@@ -834,19 +860,6 @@ export function SourceDetailPage() {
                 options={GUARD_MODES}
               />
             </div>
-            <button
-              type="button"
-              onClick={() => setLoginOpen(true)}
-              className="flex w-full items-center justify-between gap-3 border-t border-[var(--ux-line)] px-5 py-4 text-left transition-colors hover:bg-[var(--ux-surface-2)] md:px-6"
-            >
-              <span className="min-w-0">
-                <span className="block text-[14px] font-medium text-[var(--ux-ink)]">{(source.rule.login?.ui?.length ?? 0) > 0 ? "账号登录 / 网页登录" : isGuangyuSource(source.raw) ? "光遇用户后台 · 应用内登录" : "网页登录 / Cookie"}</span>
-                <span className="mt-0.5 block text-xs text-[var(--ux-ink-2)]">
-                  已保存 {(source.rule.cookies ?? []).length} 条会话凭证
-                </span>
-              </span>
-              <span className="shrink-0 text-xs text-[var(--ux-ink-3)]">管理 ›</span>
-            </button>
             <button
               type="button"
               aria-expanded={showRules}

@@ -81,8 +81,8 @@ fn indexed_result<'a>(items:Vec<ElementRef<'a>>, index:i32, tail:&str) -> Vec<El
 }
 
 fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
-    if selector.contains("||") {
-        for alt in selector.split("||") {
+    if let Some(parts) = selector.contains("||").then(|| super::legado::field_parts(selector, "||")).filter(|p| p.len() > 1) {
+        for alt in parts {
             let found = select_elements(root, alt.trim());
             if !found.is_empty() {
                 return found;
@@ -120,8 +120,8 @@ fn select_elements<'a>(root: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'
 }
 
 fn select_doc_elements<'a>(doc: &'a Html, selector: &str) -> Vec<ElementRef<'a>> {
-    if selector.contains("||") {
-        for alt in selector.split("||") {
+    if let Some(parts) = selector.contains("||").then(|| super::legado::field_parts(selector, "||")).filter(|p| p.len() > 1) {
+        for alt in parts {
             let found = select_doc_elements(doc, alt.trim());
             if !found.is_empty() {
                 return found;

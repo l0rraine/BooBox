@@ -1,4 +1,4 @@
-//! Cross-repository regression for authored fixtures only. No user accounts or public sites.
+//! Local regression for authored fixtures only. No user accounts or public sites.
 use super::{add_to_shelf, cache_key, restored, Store};
 use crate::rules::{
     engine::*, front_guard::GuardState, legado::reader_book_url, scheduler::HostScheduler,
@@ -27,10 +27,11 @@ async fn check_chapter(
 }
 
 #[tokio::test]
-#[ignore = "run npm run check:boobox from legado-rule-converter"]
+#[ignore = "run npm run test:aggregate"]
 async fn converter_aggregate_contract() {
     let bytes = std::fs::read(std::env::var_os("BOOBOX_AGGREGATE_CONTRACT").unwrap()).unwrap();
-    let sources: Vec<BookSource> = serde_json::from_slice(&bytes).unwrap();
+    let raw: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let sources: Vec<_> = raw.iter().map(|v| crate::rules::legado::convert_legado(v).unwrap().0).collect();
     assert_eq!(sources.len(), 3);
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("shelf.db");

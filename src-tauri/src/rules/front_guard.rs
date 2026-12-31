@@ -51,13 +51,32 @@ impl FrontGuardSession {
 pub struct GuardState {
     pub session: Mutex<Option<FrontGuardSession>>,
     pub jar: Arc<Jar>,
+    sources: std::sync::Mutex<std::collections::HashMap<(String, String), Arc<GuardState>>>,
     pub(super) reading_client: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl GuardState {
+    // Never share a cookie jar or authenticated connection between two book sources.
+    pub(crate) fn for_source(&self, id: &str, url: &str) -> Arc<Self> {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (id.to_owned(), url.to_owned());
+        if let Some(existing) = sources.get(&key) { return existing.clone(); }
+        if sources.len() >= 128 {
+            if let Some(old) = sources.iter().find(|(_, v)| Arc::strong_count(v) == 1).map(|(k, _)| k.clone()) {
+                sources.remove(&old);
+            }
+        }
+        sources.entry(key).or_insert_with(|| Arc::new(Self::new(Arc::new(Jar::default())))).clone()
+    }
+
+    pub(crate) fn forget_source(&self, id: &str) {
+        self.sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|(key, _), _| key != id);
+    }
+
     pub fn new(jar: Arc<Jar>) -> Self {
         Self {
             session: Mutex::new(None),
+            sources: Default::default(),
             reading_client: std::sync::OnceLock::new(),
             jar,
         }
