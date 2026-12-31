@@ -871,6 +871,77 @@ function TtsSection() {
 
 /* ============================== 正文与缓存 ============================== */
 
+function SourceServerSection() {
+  const [saved, setSaved] = useState<import("@/lib/api").SourceServerSettings | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [base, setBase] = useState("");
+  const [token, setToken] = useState("");
+  const [clear, setClear] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    void api.sourceServerSettings().then(s => {
+      setSaved(s);
+      setBase(s.base);
+      setEnabled(s.enabled);
+    }).catch(e => setError(cleanError(e)));
+  }, []);
+  const same = saved?.base === base.trim().replace(/\/+$/, "");
+  const keep = same && saved?.hasToken && !clear;
+  const save = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await api.saveSourceServer(enabled, base, keep && !token.trim() ? null : token);
+      setSaved(next);
+      setBase(next.base);
+      setToken("");
+      setClear(false);
+      toast.success(enabled ? "测试转换成功，已启用服务器" : "已切换为本机转换");
+    } catch (e) {
+      setError(cleanError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const field = "mt-2 h-10 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none focus:border-[var(--ux-accent)]";
+  return (
+    <section className="paper-card mb-5 px-5 py-4">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-sm font-medium text-[var(--ux-ink)]">书源校验服务器</h3>
+        <Switch checked={enabled} onCheckedChange={setEnabled} disabled={busy || (!saved && !error)} />
+      </div>
+      <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
+        启用后，导入的 Legado 规则会发送到服务器做静态校验与转换。请勿导入含私密参数的规则。可读性仍在本机校验。
+      </p>
+      <fieldset disabled={busy || (!saved && !error)} className="mt-3 min-w-0 text-xs">
+        <label>服务地址
+          <input className={field} type="url" value={base} placeholder="https://1jia.life:8787"
+            onChange={e => { setBase(e.target.value); setToken(""); }} />
+        </label>
+        <label className="mt-3 block">API Token · 仅保存在本机
+          <input className={field} type="password" autoComplete="new-password" value={token}
+            placeholder={keep ? "已保存，留空沿用" : "未配置，按需填写"}
+            onChange={e => setToken(e.target.value)} />
+        </label>
+        {saved?.hasToken && same && !token && (
+          <button type="button" className="mt-2 text-[var(--ux-accent)]" onClick={() => setClear(!clear)}>
+            {clear ? "保存时将清除 Token，点击撤销" : "清除已保存的 Token"}
+          </button>
+        )}
+        <div className="mt-3 flex items-center justify-between gap-2">
+          <span className="text-[var(--ux-ink-2)]">{saved ? (saved.enabled ? "当前使用服务器" : "当前使用本机") : ""}</span>
+          <button type="button" onClick={() => void save()}
+            className="h-10 rounded-full bg-[var(--ux-accent)] px-4 font-medium text-[var(--ux-on-accent)] disabled:opacity-60">
+            {busy ? "保存中…" : enabled ? "测试并保存" : "保存设置"}
+          </button>
+        </div>
+      </fieldset>
+      {error && <p role="alert" className="mt-2 text-xs text-red-500">{error}</p>}
+    </section>
+  );
+}
+
 function StorageSection() {
   const settings = useAppStore((s) => s.settings);
   const persistSettings = useAppStore((s) => s.persistSettings);
@@ -969,6 +1040,8 @@ function StorageSection() {
           <Switch checked={settings.prefetchWifiOnly ?? true} onCheckedChange={prefetchWifiOnly=>save({prefetchWifiOnly})}/>
         </div>}
       </section>
+
+      <SourceServerSection />
 
       {/* 兼容垫片 */}
       <section className="paper-card mb-5 px-5 py-4">

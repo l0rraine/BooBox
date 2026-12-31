@@ -86,6 +86,10 @@ let listPosition: {
 const sourceScrollByStatus: Record<number, number> = {};
 
 export function SourcesPage() {
+  const [serverBase, setServerBase] = useState("");
+  useEffect(() => {
+    void api.sourceServerSettings().then(s => setServerBase(s.enabled ? s.base : "")).catch(() => setServerBase(""));
+  }, []);
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);
   const sourcesLoaded = useAppStore((s) => s.sourcesLoaded);
@@ -547,7 +551,7 @@ export function SourcesPage() {
           if (!busy) { setScanning(false); setImportOpen(false); }
         }}
         title={IMPORT_TITLES[mode]}
-        description={IMPORT_DESCS[mode]}
+        description={IMPORT_DESCS[mode] + (serverBase ? ` Legado 规则将发送至 ${serverBase} 转换。` : "")}
       >
         {mode === "paste" && (
           <div>

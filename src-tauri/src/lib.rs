@@ -5,6 +5,7 @@ mod preview;
 mod db;
 mod fanqie_app;
 mod models;
+mod source_server;
 mod online_fonts;
 mod rules;
 pub mod kernel;
@@ -365,7 +366,7 @@ fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
 
 /// Rebuild only imported Legado rules. Preserve runtime state and keep raw_json for the next upgrade.
 fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
-    if rec.report.engine == legado::CONVERTER_VERSION
+    if rec.report.engine == source_server::ENGINE || rec.report.engine == legado::CONVERTER_VERSION
         || !rec.raw.get("bookSourceUrl").is_some_and(|v| v.is_string())
         || !rec.raw.get("bookSourceName").is_some_and(|v| v.is_string()) {
         return Ok(rec);
@@ -668,7 +669,7 @@ async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: 
 }
 
 #[tauri::command]
-fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>) -> Result<ImportResult, String> {
+async fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>, app: AppHandle) -> Result<ImportResult, String> {
     // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
     let cleaned: String = payload
         .trim_start_matches('\u{feff}')
@@ -723,6 +724,10 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
         }
     };
 
+    let mut remote = match source_server::active(&app)? {
+        Some(server) => server.convert(&list).await?,
+        None => Default::default(),
+    };
     let mut result = ImportResult {
         imported: Vec::new(),
         skipped: Vec::new(),
@@ -789,7 +794,7 @@ fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: 
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match legado::convert_legado(&item) {
+        match remote.remove(&idx).unwrap_or_else(|| legado::convert_legado(&item)) {
             Ok((mut source, mut report)) => {
                 // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie、手动填写的登录地址与本地改名；
                 // 保留的 Legado 原规则里的 bookSourceName 也要与本地名称保持一致。
@@ -5355,6 +5360,8 @@ pub fn run() {
             get_source,
             create_source,
             import_legado_source,
+            source_server::source_server_settings,
+            source_server::save_source_server,
             import_legado_backup,
             rename_source,
             runtime_shim_status,
