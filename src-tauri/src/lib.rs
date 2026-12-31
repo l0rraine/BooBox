@@ -5,7 +5,6 @@ mod preview;
 mod db;
 mod fanqie_app;
 mod models;
-mod source_server;
 mod online_fonts;
 mod rules;
 pub mod kernel;
@@ -366,7 +365,7 @@ fn humanize_site_error(msg: &str, verify_err: Option<&str>) -> String {
 
 /// Rebuild only imported Legado rules. Preserve runtime state and keep raw_json for the next upgrade.
 fn current_source(db: &Db, rec: SourceRecord) -> Result<SourceRecord, String> {
-    if rec.report.engine == source_server::ENGINE || rec.report.engine == legado::CONVERTER_VERSION
+    if rec.report.engine == "legado-rule-converter/v1" || rec.report.engine == legado::CONVERTER_VERSION
         || !rec.raw.get("bookSourceUrl").is_some_and(|v| v.is_string())
         || !rec.raw.get("bookSourceName").is_some_and(|v| v.is_string()) {
         return Ok(rec);
@@ -669,7 +668,7 @@ async fn import_legado_backup(app: AppHandle, state: State<'_, AppState>, path: 
 }
 
 #[tauri::command]
-async fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>, app: AppHandle, progress: tauri::ipc::Channel<(usize,usize)>) -> Result<ImportResult, String> {
+async fn import_legado_source(state: State<'_, AppState>, payload: String, overwrite: Option<bool>) -> Result<ImportResult, String> {
     // 复制粘贴来的 JSON 常带 BOM、零宽字符或全角空格，先清洗再解析
     let cleaned: String = payload
         .trim_start_matches('\u{feff}')
@@ -724,24 +723,7 @@ async fn import_legado_source(state: State<'_, AppState>, payload: String, overw
         }
     };
 
-    let (mut remote, local_fallback) = match source_server::active(&app)? {
-        Some(server) => {
-            // Confirm known conflicts before starting slow online checks.
-            if !overwrite.unwrap_or(false) && !list.iter().any(|(_,item)| is_boobox_source(item)) {
-                let mut names = Vec::new();
-                for id in list.iter().filter_map(|(_,item)| server.public_id(item)) {
-                    if let Some(record) = state.db.get_source(&id)? { names.push(record.name); }
-                }
-                if !names.is_empty() {
-                    return Err(format!("OVERWRITE:{} 个书源已存在，包括 {}", names.len(), names.into_iter().take(3).collect::<Vec<_>>().join("、")));
-                }
-            }
-            server.convert(&list, true, Some(&progress)).await?
-        },
-        None => Default::default(),
-    };
     let mut result = ImportResult {
-        local_fallback,
         imported: Vec::new(),
         skipped: Vec::new(),
         errors: Vec::new(),
@@ -807,7 +789,7 @@ async fn import_legado_source(state: State<'_, AppState>, payload: String, overw
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        match remote.remove(&idx).unwrap_or_else(|| legado::convert_legado(&item)) {
+        match legado::convert_legado(&item) {
             Ok((mut source, mut report)) => {
                 // 重新导入同一书源时保留已采集的登录 / Cloudflare Cookie、手动填写的登录地址与本地改名；
                 // 保留的 Legado 原规则里的 bookSourceName 也要与本地名称保持一致。
@@ -855,6 +837,28 @@ async fn import_legado_source(state: State<'_, AppState>, payload: String, overw
         }
     }
     Ok(result)
+}
+
+// Old builds stored a token here. Never return the contents or take a path from the UI.
+fn obsolete_config_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path().app_data_dir().map(|p| p.join("source-server.json")).map_err(|_| "无法定位应用目录".into())
+}
+
+#[tauri::command]
+fn has_obsolete_config(app: AppHandle) -> Result<bool, String> {
+    let path = obsolete_config_path(&app)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("无法检查旧版配置".into()),
+    }
+}
+
+#[tauri::command]
+fn remove_obsolete_config(app: AppHandle) -> Result<(), String> {
+    let path = obsolete_config_path(&app)?;
+    if !has_obsolete_config(app)? { return Ok(()); }
+    std::fs::remove_file(path).map_err(|_| "无法清理旧版配置".into())
 }
 
 #[tauri::command]
@@ -5328,8 +5332,8 @@ pub fn run() {
             get_source,
             create_source,
             import_legado_source,
-            source_server::source_server_settings,
-            source_server::save_source_server,
+            has_obsolete_config,
+            remove_obsolete_config,
             import_legado_backup,
             rename_source,
             fetch_source_text,
@@ -5489,6 +5493,22 @@ mod integration_tests {
         let clean = sanitize_settings(legacy);
         assert_eq!(clean.reader_theme, "paper");
         assert_eq!(clean.theme, "dark");
+    }
+
+    #[test]
+    fn detection_preserves_historical_server_rules() {
+        let db = Db::open_memory().unwrap();
+        let raw = serde_json::json!({"bookSourceName":"历史书源","bookSourceUrl":"https://test.invalid/",
+            "ruleSearch":{"bookList":"li","name":"b@text","bookUrl":"a@href"}});
+        let (mut rule, mut report) = convert_legado(&raw).unwrap();
+        rule.search.list = "#saved".into();
+        report.engine = "legado-rule-converter/v1".into();
+        let saved = db.save_source(&rule, &report, &raw).unwrap();
+        let record = current_source(&db, saved).unwrap();
+        assert_eq!(record.raw, raw);
+        assert_eq!(record.rule.search.list, "#saved");
+        assert_eq!(record.report.engine, report.engine);
+        assert_eq!(db.get_source(&rule.id).unwrap().unwrap().rule.search.list, "#saved");
     }
 
     #[test]

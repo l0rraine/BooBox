@@ -40,12 +40,8 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
-export type SourceServerSettings = { public: boolean; publicBase: string; enabled: boolean; base: string; hasToken: boolean };
 
 export const api = {
-  sourceServerSettings: () => call<SourceServerSettings>("source_server_settings"),
-  saveSourceServer: (enabled: boolean, usePublic: boolean, base: string, token: string | null) =>
-    call<SourceServerSettings>("save_source_server", { enabled, public: usePublic, base, token }),
   listSources: () => call<SourceRecord[]>("list_sources"),
   getSource: (id: string) => call<SourceRecord>("get_source", { id }),
   /** 新建一个空的 boobox/v1 书源，之后在详情页补选择器 */
@@ -55,14 +51,13 @@ export const api = {
   importLegadoBackup: (path: string) => call<{
     books: number; groups: number; sources: number; unmatched: number; skipped: number; issues: string[];
   }>("import_legado_backup", { path }),
-  importLegadoSource: (payload: string, overwrite=false, onProgress?: (value: [number, number]) => void) => {
-    const progress = new Channel<[number, number]>();
-    if (onProgress) progress.onmessage = onProgress;
-    return call<ImportResult>("import_legado_source", { payload, overwrite, progress });
-  },
+  importLegadoSource: (payload: string, overwrite=false) =>
+    call<ImportResult>("import_legado_source", { payload, overwrite }),
   /** 从网址拉取书源 JSON 文本（远程书源列表） */
   fetchSourceText: (url: string) => call<string>("fetch_source_text", { url }),
   deleteSource: (id: string) => call<void>("delete_source", { id }),
+  hasObsoleteConfig: () => call<boolean>("has_obsolete_config"),
+  removeObsoleteConfig: () => call<void>("remove_obsolete_config"),
   sourceAccess: (id: string) => call<{ allSites: boolean; origins: string[]; requests?: [string, string][] }>("source_access", { id }),
   revokeSourceAccess: (id: string, origin?: string) => call<void>("revoke_source_access", { id, origin: origin ?? null }),
   setSourceEnabled: (id: string, enabled: boolean) =>

@@ -871,94 +871,30 @@ function TtsSection() {
 
 /* ============================== 正文与缓存 ============================== */
 
-function SourceServerSection() {
-  const [usePublic, setUsePublic] = useState(true);
-  const [saved, setSaved] = useState<import("@/lib/api").SourceServerSettings | null>(null);
-  const [enabled, setEnabled] = useState(false);
-  const [base, setBase] = useState("");
-  const [token, setToken] = useState("");
-  const [clear, setClear] = useState(false);
+function ObsoleteConfigCleanup() {
+  const [available, setAvailable] = useState(false);
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
   useEffect(() => {
-    void api.sourceServerSettings().then(s => {
-      setSaved(s);
-      setUsePublic(s.public);
-      setBase(s.base);
-      setEnabled(s.enabled);
-    }).catch(e => setError(cleanError(e)));
+    void api.hasObsoleteConfig().then(setAvailable).catch(() => {});
   }, []);
-  const same = saved?.base === base.trim().replace(/\/+$/, "");
-  const keep = same && saved?.hasToken && !clear;
-  const save = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      const next = await api.saveSourceServer(enabled, usePublic, usePublic ? saved?.base ?? "" : base,
-        usePublic && saved ? null : keep && !token.trim() ? null : token);
-      setSaved(next);
-      setBase(next.base);
-      setToken("");
-      setClear(false);
-      toast.success(enabled ? "测试转换成功，已启用服务器" : "已切换为本机转换");
-    } catch (e) {
-      setError(cleanError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const field = "mt-2 h-10 w-full rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface-2)] px-3.5 text-sm outline-none focus:border-[var(--ux-accent)]";
-  return (
-    <section className="paper-card mb-5 px-5 py-4">
-      <div className="flex items-center justify-between gap-3">
-        <h3 className="text-sm font-medium text-[var(--ux-ink)]">书源校验服务器</h3>
-        <Switch checked={enabled} onCheckedChange={setEnabled} disabled={busy || (!saved && !error)} />
-      </div>
-      <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-        启用后，Legado 规则将发送到服务器。{usePublic ? "公共服务器逐个转换并匿名联网校验搜索、详情、目录和正文，结果见书源详情。" : "自定义服务器使用静态转换。"}请勿提交含私密参数的规则。
-      </p>
-      <fieldset disabled={busy || (!saved && !error)} className="mt-3 min-w-0 text-xs">
-        <SegmentedControl
-          ariaLabel="书源校验服务器类型"
-          value={usePublic ? "public" : "custom"}
-          onChange={mode => setUsePublic(mode === "public")}
-          options={[
-            { value: "public", label: "公共服务器" },
-            { value: "custom", label: "自定义服务器" },
-          ]}
-        />
-        {usePublic ? (
-          <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-3">
-            <p className="text-sm">{saved?.publicBase ?? "https://rule.1jia.life"}</p>
-            <p className="mt-1 text-[var(--ux-ink-2)]">已内置公共 API Key。默认用「诡秘之主」校验，本机可另选书名复核。</p>
-          </div>
-        ) : <div className="mt-3">
-        <label>服务地址
-          <input className={field} type="url" value={base} placeholder="https://你的服务器地址"
-            onChange={e => { setBase(e.target.value); setToken(""); }} />
-        </label>
-        <label className="mt-3 block">API Token · 仅保存在本机
-          <input className={field} type="password" autoComplete="new-password" value={token}
-            placeholder={keep ? "已保存，留空沿用" : "未配置，按需填写"}
-            onChange={e => setToken(e.target.value)} />
-        </label>
-        {saved?.hasToken && same && !token && (
-          <button type="button" className="mt-2 text-[var(--ux-accent)]" onClick={() => setClear(!clear)}>
-            {clear ? "保存时将清除 Token，点击撤销" : "清除已保存的 Token"}
-          </button>
-        )}
-        </div>}
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <span className="text-[var(--ux-ink-2)]">{saved ? (saved.enabled ? (saved.public ? "当前使用公共服务器" : "当前使用自定义服务器") : "当前使用本机") : ""}</span>
-          <button type="button" onClick={() => void save()}
-            className="h-10 rounded-full bg-[var(--ux-accent)] px-4 font-medium text-[var(--ux-on-accent)] disabled:opacity-60">
-            {busy ? "保存中…" : enabled ? "测试并保存" : "保存设置"}
-          </button>
-        </div>
-      </fieldset>
-      {error && <p role="alert" className="mt-2 text-xs text-red-500">{error}</p>}
-    </section>
-  );
+  if (!available) return null;
+  return <section className="paper-card mb-5 p-4">
+    <h3 className="text-sm font-medium">旧版书源转换配置</h3>
+    <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">本机转换已不再使用该文件，其中可能保留明文 API Token。</p>
+    <button className="mt-2 py-2 text-sm font-medium text-[var(--ux-accent)]" onClick={() => setOpen(true)}>清理旧配置</button>
+    <ConfirmDialog open={open} onOpenChange={setOpen} title="删除旧版转换配置？"
+      description="将永久移除旧服务器地址和 Token，不影响书源、登录状态与书架。使用旧版应用时需要重新配置。"
+      confirmLabel="删除" danger loading={busy} onConfirm={async () => {
+        setBusy(true);
+        try {
+          await api.removeObsoleteConfig();
+          setAvailable(false);
+          toast.success("已清理旧版转换配置");
+        } catch (e) { toast.error("清理失败", cleanError(e)); }
+        finally { setBusy(false); }
+      }}/>
+  </section>;
 }
 
 function StorageSection() {
@@ -1033,8 +969,8 @@ function StorageSection() {
         </div>}
       </section>
 
-      <SourceServerSection />
 
+      <ObsoleteConfigCleanup />
       {/* 请求策略 */}
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">请求策略</p>
       <section className="paper-card mb-5 divide-y divide-[var(--ux-line)]">
