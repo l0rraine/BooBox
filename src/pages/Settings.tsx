@@ -929,7 +929,7 @@ function SourceServerSection() {
         />
         {usePublic ? (
           <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-3">
-            <p className="text-sm">{saved?.publicBase ?? "https://1jia.life:8787"}</p>
+            <p className="text-sm">{saved?.publicBase ?? "https://rule.1jia.life"}</p>
             <p className="mt-1 text-[var(--ux-ink-2)]">已内置公共 API Key，无需填写。</p>
           </div>
         ) : <div className="mt-3">

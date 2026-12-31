@@ -9,7 +9,7 @@ use std::{collections::HashMap, time::Duration};
 pub const ENGINE: &str = "legado-rule-converter/v1";
 
 // Shared application credential. Only use it with the fixed public endpoint.
-const PUBLIC_BASE: &str = "https://1jia.life:8787";
+const PUBLIC_BASE: &str = "https://rule.1jia.life";
 const PUBLIC_TOKEN: &str = "7771159bb026fc9c5081f8fd3c0b89a48bc955bfc514849356c6d2fb8daee9bd";
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -155,6 +155,8 @@ impl Server {
             match response.status().as_u16() {
                 200 => (),
                 401 | 403 => return Err("书源校验服务器认证失败，请检查 API Token".into()),
+                429 => return Err("书源服务器请求过于频繁，请稍后重试或切回本机转换".into()),
+                502..=504 => return Err("书源服务器暂时繁忙，请稍后重试或切回本机转换".into()),
                 code => return Err(format!("书源校验服务器请求失败（HTTP {code}）")),
             }
             let mut bytes = Vec::new();
@@ -206,7 +208,9 @@ fn read(app: &tauri::AppHandle) -> Result<Server, String> {
             let mut server: Server =
                 serde_json::from_slice(&data).map_err(|_| "书源服务器配置损坏，请重新保存")?;
             // Recognize the original preset without changing other custom servers.
-            if server.base == PUBLIC_BASE && server.token == PUBLIC_TOKEN {
+            if matches!(server.base.as_str(), PUBLIC_BASE | "https://1jia.life:8787")
+                && server.token == PUBLIC_TOKEN
+            {
                 server.public = true;
                 server.base.clear();
                 server.token.clear();
