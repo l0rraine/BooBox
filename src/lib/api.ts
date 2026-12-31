@@ -41,12 +41,12 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
-export type SourceServerSettings = { enabled: boolean; base: string; hasToken: boolean };
+export type SourceServerSettings = { public: boolean; publicBase: string; enabled: boolean; base: string; hasToken: boolean };
 
 export const api = {
   sourceServerSettings: () => call<SourceServerSettings>("source_server_settings"),
-  saveSourceServer: (enabled: boolean, base: string, token: string | null) =>
-    call<SourceServerSettings>("save_source_server", { enabled, base, token }),
+  saveSourceServer: (enabled: boolean, usePublic: boolean, base: string, token: string | null) =>
+    call<SourceServerSettings>("save_source_server", { enabled, public: usePublic, base, token }),
   listSources: () => call<SourceRecord[]>("list_sources"),
   getSource: (id: string) => call<SourceRecord>("get_source", { id }),
   /** 新建一个空的 boobox/v1 书源，之后在详情页补选择器 */

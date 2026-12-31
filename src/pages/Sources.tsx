@@ -88,7 +88,7 @@ const sourceScrollByStatus: Record<number, number> = {};
 export function SourcesPage() {
   const [serverBase, setServerBase] = useState("");
   useEffect(() => {
-    void api.sourceServerSettings().then(s => setServerBase(s.enabled ? s.base : "")).catch(() => setServerBase(""));
+    void api.sourceServerSettings().then(s => setServerBase(s.enabled ? (s.public ? s.publicBase : s.base) : "")).catch(() => setServerBase(""));
   }, []);
   const navigate = useNavigate();
   const sources = useAppStore((s) => s.sources);

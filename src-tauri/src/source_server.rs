@@ -8,8 +8,14 @@ use std::{collections::HashMap, time::Duration};
 
 pub const ENGINE: &str = "legado-rule-converter/v1";
 
-#[derive(Deserialize, serde::Serialize)]
+// Shared application credential. Only use it with the fixed public endpoint.
+const PUBLIC_BASE: &str = "https://1jia.life:8787";
+const PUBLIC_TOKEN: &str = "7771159bb026fc9c5081f8fd3c0b89a48bc955bfc514849356c6d2fb8daee9bd";
+
+#[derive(Clone, Deserialize, serde::Serialize)]
 pub struct Server {
+    #[serde(default)]
+    public: bool,
     enabled: bool,
     base: String,
     #[serde(default)]
@@ -197,11 +203,20 @@ fn path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
 fn read(app: &tauri::AppHandle) -> Result<Server, String> {
     match std::fs::read(path(app)?) {
         Ok(data) => {
-            serde_json::from_slice(&data).map_err(|_| "书源服务器配置损坏，请重新保存".into())
+            let mut server: Server =
+                serde_json::from_slice(&data).map_err(|_| "书源服务器配置损坏，请重新保存")?;
+            // Recognize the original preset without changing other custom servers.
+            if server.base == PUBLIC_BASE && server.token == PUBLIC_TOKEN {
+                server.public = true;
+                server.base.clear();
+                server.token.clear();
+            }
+            Ok(server)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Server {
             enabled: false,
-            base: "https://1jia.life:8787".into(),
+            public: true,
+            base: String::new(),
             token: String::new(),
         }),
         Err(_) => Err("无法读取书源服务器配置".into()),
@@ -210,12 +225,26 @@ fn read(app: &tauri::AppHandle) -> Result<Server, String> {
 
 pub fn active(app: &tauri::AppHandle) -> Result<Option<Server>, String> {
     let server = read(app)?;
-    Ok(server.enabled.then_some(server))
+    Ok(server.enabled.then(|| server.resolved()))
 }
 
 impl Server {
+    fn resolved(&self) -> Self {
+        if self.public {
+            Self {
+                public: true,
+                enabled: self.enabled,
+                base: PUBLIC_BASE.into(),
+                token: PUBLIC_TOKEN.into(),
+            }
+        } else {
+            self.clone()
+        }
+    }
+
     fn public_settings(&self) -> Value {
-        json!({"enabled":self.enabled,"base":self.base,"hasToken":!self.token.is_empty()})
+        json!({"enabled": self.enabled, "public": self.public, "publicBase": PUBLIC_BASE,
+            "base": self.base, "hasToken": !self.token.is_empty()})
     }
 }
 
@@ -228,6 +257,7 @@ pub fn source_server_settings(app: tauri::AppHandle) -> Result<Value, String> {
 pub async fn save_source_server(
     app: tauri::AppHandle,
     enabled: bool,
+    public: bool,
     base: String,
     token: Option<String>,
 ) -> Result<Value, String> {
@@ -237,12 +267,13 @@ pub async fn save_source_server(
         None => read(&app)?.token_for(&base),
     };
     let server = Server {
+        public,
         enabled,
         base,
         token,
     };
     if enabled {
-        test_source_server(&server).await?;
+        test_source_server(&server.resolved()).await?;
     }
     let dest = path(&app)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().ok_or("应用目录无效")?)
@@ -268,6 +299,7 @@ mod tests {
     fn sample_server() -> Server {
         Server {
             enabled: true,
+            public: false,
             base: "https://example.org/path/".into(),
             token: "secret".into(),
         }
@@ -313,11 +345,24 @@ mod tests {
         assert!(decode(&raw, item).unwrap_err().contains("完整转换"));
     }
 
+    #[test]
+    fn public_mode_is_pinned_and_preserves_custom_settings() {
+        let mut config = sample_server();
+        config.public = true;
+        let public = config.resolved();
+        assert_eq!(public.base, PUBLIC_BASE);
+        assert!(public.token == PUBLIC_TOKEN && !public.token.is_empty());
+        assert!(!config.public_settings().to_string().contains(PUBLIC_TOKEN));
+        config.public = false;
+        assert_eq!(config.resolved().token, "secret");
+        assert_eq!(config.resolved().base, "https://example.org/path/");
+    }
+
     #[tokio::test]
-    #[ignore = "requires an explicitly configured live service"]
+    #[ignore = "requires access to the public server"]
     async fn live_conversion() {
-        let config = std::fs::read(std::env::var("BOOBOX_SERVER_CONFIG").unwrap()).unwrap();
-        let server: Server = serde_json::from_slice(&config).unwrap();
-        test_source_server(&server).await.unwrap();
+        let mut config = sample_server();
+        config.public = true;
+        test_source_server(&config.resolved()).await.unwrap();
     }
 }

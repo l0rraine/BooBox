@@ -872,6 +872,7 @@ function TtsSection() {
 /* ============================== 正文与缓存 ============================== */
 
 function SourceServerSection() {
+  const [usePublic, setUsePublic] = useState(true);
   const [saved, setSaved] = useState<import("@/lib/api").SourceServerSettings | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [base, setBase] = useState("");
@@ -882,6 +883,7 @@ function SourceServerSection() {
   useEffect(() => {
     void api.sourceServerSettings().then(s => {
       setSaved(s);
+      setUsePublic(s.public);
       setBase(s.base);
       setEnabled(s.enabled);
     }).catch(e => setError(cleanError(e)));
@@ -892,7 +894,8 @@ function SourceServerSection() {
     setBusy(true);
     setError("");
     try {
-      const next = await api.saveSourceServer(enabled, base, keep && !token.trim() ? null : token);
+      const next = await api.saveSourceServer(enabled, usePublic, usePublic ? saved?.base ?? "" : base,
+        usePublic && saved ? null : keep && !token.trim() ? null : token);
       setSaved(next);
       setBase(next.base);
       setToken("");
@@ -915,8 +918,23 @@ function SourceServerSection() {
         启用后，导入的 Legado 规则会发送到服务器做静态校验与转换。请勿导入含私密参数的规则。可读性仍在本机校验。
       </p>
       <fieldset disabled={busy || (!saved && !error)} className="mt-3 min-w-0 text-xs">
+        <SegmentedControl
+          ariaLabel="书源校验服务器类型"
+          value={usePublic ? "public" : "custom"}
+          onChange={mode => setUsePublic(mode === "public")}
+          options={[
+            { value: "public", label: "公共服务器" },
+            { value: "custom", label: "自定义服务器" },
+          ]}
+        />
+        {usePublic ? (
+          <div className="mt-3 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-3">
+            <p className="text-sm">{saved?.publicBase ?? "https://1jia.life:8787"}</p>
+            <p className="mt-1 text-[var(--ux-ink-2)]">已内置公共 API Key，无需填写。</p>
+          </div>
+        ) : <div className="mt-3">
         <label>服务地址
-          <input className={field} type="url" value={base} placeholder="https://1jia.life:8787"
+          <input className={field} type="url" value={base} placeholder="https://你的服务器地址"
             onChange={e => { setBase(e.target.value); setToken(""); }} />
         </label>
         <label className="mt-3 block">API Token · 仅保存在本机
@@ -929,8 +947,9 @@ function SourceServerSection() {
             {clear ? "保存时将清除 Token，点击撤销" : "清除已保存的 Token"}
           </button>
         )}
+        </div>}
         <div className="mt-3 flex items-center justify-between gap-2">
-          <span className="text-[var(--ux-ink-2)]">{saved ? (saved.enabled ? "当前使用服务器" : "当前使用本机") : ""}</span>
+          <span className="text-[var(--ux-ink-2)]">{saved ? (saved.enabled ? (saved.public ? "当前使用公共服务器" : "当前使用自定义服务器") : "当前使用本机") : ""}</span>
           <button type="button" onClick={() => void save()}
             className="h-10 rounded-full bg-[var(--ux-accent)] px-4 font-medium text-[var(--ux-on-accent)] disabled:opacity-60">
             {busy ? "保存中…" : enabled ? "测试并保存" : "保存设置"}
