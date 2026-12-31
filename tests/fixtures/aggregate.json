@@ -1,0 +1,78 @@
+[
+  {
+    "bookSourceName": "离线聚合-local",
+    "bookSourceUrl": "聚合-local",
+    "searchUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify({key:key,page:1,source:'丙'})) + ',{\"type\":\"local_search\"}'",
+    "ruleSearch": {
+      "bookList": "<js>var p=JSON.parse(java.hexDecodeToString(result)); JSON.stringify({data:p.page===1?[{book_id:p.key,title:p.key,source:p.source,author:'山人'}]:[]})</js>$.data",
+      "name": "$.title",
+      "author": "$.author",
+      "bookUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"local_details\"}'"
+    },
+    "ruleBookInfo": {
+      "init": "<js>JSON.stringify({data:JSON.parse(java.hexDecodeToString(result))})</js>$.data",
+      "name": "$.title",
+      "author": "$.author",
+      "tocUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify({book_id:result.book_id,source:result.source})) + ',{\"type\":\"local_catalog\"}'"
+    },
+    "ruleToc": {
+      "chapterList": "<js>var p=JSON.parse(java.hexDecodeToString(result)); JSON.stringify({data:[0,1,2].map(function(i){\n        return {book_id:p.book_id,source:p.source,item_id:i,title:'第'+i+'章',is_volume:i===0};\n      })})</js>$.data",
+      "chapterName": "$.title",
+      "chapterUrl": "@js:result.is_volume ? \"\" : 'data:;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"local_content\"}'"
+    },
+    "ruleContent": {
+      "content": "<js>var p=JSON.parse(java.hexDecodeToString(result)); var text=p.book_id+p.source+p.item_id+'开头。'+'山路向北，行人过桥。'.repeat(60)+p.item_id+'结尾。';JSON.stringify({content:text})</js>$.content"
+    }
+  },
+  {
+    "bookSourceName": "离线聚合-scoped",
+    "bookSourceUrl": "聚合-scoped",
+    "searchUrl": "@js:var p=key.split('@'); 'http://127.0.0.1:FIXTURE_PORT/scoped?q=' + encodeURIComponent(p[0]) + '&source=' + encodeURIComponent(p[1]) + ',{\"method\":\"GET\",\"headers\":{\"cookie\":\"\",\"Accept\":\"application/json\"}}'",
+    "ruleSearch": {
+      "bookList": "$.data",
+      "name": "$.title",
+      "author": "$.author",
+      "bookUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"scoped_details\"}'"
+    },
+    "ruleBookInfo": {
+      "init": "<js>JSON.stringify({data:JSON.parse(java.hexDecodeToString(result))})</js>$.data",
+      "name": "$.title",
+      "author": "$.author",
+      "tocUrl": "@js:'data:;base64,' + java.base64Encode(JSON.stringify({book_id:result.book_id,source:result.source})) + ',{\"type\":\"scoped_catalog\"}'"
+    },
+    "ruleToc": {
+      "chapterList": "<js>var p=JSON.parse(java.hexDecodeToString(result)); JSON.stringify({data:[0,1,2].map(function(i){\n        return {book_id:p.book_id,source:p.source,item_id:i,title:'第'+i+'章',is_volume:i===0};\n      })})</js>$.data",
+      "chapterName": "$.title",
+      "chapterUrl": "@js:result.is_volume ? \"\" : 'data:;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"scoped_content\"}'"
+    },
+    "ruleContent": {
+      "content": "<js>var p=JSON.parse(java.hexDecodeToString(result)); var text=p.book_id+p.source+p.item_id+'开头。'+'山路向北，行人过桥。'.repeat(60)+p.item_id+'结尾。';JSON.stringify({content:text})</js>$.content"
+    }
+  },
+  {
+    "bookSourceName": "离线聚合-typed",
+    "bookSourceUrl": "http://127.0.0.1:FIXTURE_PORT",
+    "searchUrl": "@js:var q=java.t2s(key);\n          q==='汉字'\n            ? 'http://127.0.0.1:FIXTURE_PORT/typed,' + JSON.stringify({method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},\n                body:JSON.stringify({q:q,page:1,filters:[{},{}]})})\n            : 'http://127.0.0.1:FIXTURE_PORT/typed?q=' + encodeURIComponent(q) + ',{\"headers\":{\"Accept\":\"application/json\"}}'",
+    "header": "<js>JSON.stringify({'X-Fixture':'ready'})</js>",
+    "ruleSearch": {
+      "bookList": "<js>java.s2t(result)</js>$.data.list",
+      "name": "$.title",
+      "author": "$.author",
+      "bookUrl": "@js:'data:detailsUrl;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"typed_details\"}'"
+    },
+    "ruleBookInfo": {
+      "init": "<js>JSON.stringify({data:JSON.parse(java.hexDecodeToString(result))})</js>$.data",
+      "name": "$.title",
+      "author": "$.author",
+      "tocUrl": "@js:'data:catalogUrl;base64,' + java.base64Encode(JSON.stringify({book_id:result.book_id,source:result.source})) + ',{\"type\":\"typed_catalog\"}'"
+    },
+    "ruleToc": {
+      "chapterList": "<js>var p=JSON.parse(java.hexDecodeToString(result)); JSON.stringify({data:[0,1,2].map(function(i){\n        return {book_id:p.book_id,source:p.source,item_id:i,title:'第'+i+'章',is_volume:i===0};\n      })})</js>$.data",
+      "chapterName": "$.title",
+      "chapterUrl": "@js:result.is_volume ? \"\" : 'data:contentUrl;base64,' + java.base64Encode(JSON.stringify(result)) + ',{\"type\":\"typed_content\"}'"
+    },
+    "ruleContent": {
+      "content": "@js:var p=JSON.parse(java.hexDecodeToString(result)); var text=p.book_id+p.source+p.item_id+'开头。'+'山路向北，行人过桥。'.repeat(60)+p.item_id+'结尾。';text"
+    }
+  }
+]
