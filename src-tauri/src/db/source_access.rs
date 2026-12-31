@@ -11,6 +11,9 @@ pub(crate) struct Access {
     revision: String,
     pub all_sites: bool,
     pub origins: BTreeSet<String>,
+    // A supplemental request grant is narrower than full access to a site.
+    #[serde(default)]
+    pub requests: BTreeSet<(String, String)>,
 }
 
 pub(crate) fn revision(rule: &BookSource) -> String {
@@ -112,7 +115,7 @@ fn current(conn: &Connection, id: &str) -> Result<String, String> {
 }
 
 fn save(conn: &Connection, id: &str, access: &Access) -> Result<(), String> {
-    if !access.all_sites && access.origins.is_empty() {
+    if !access.all_sites && access.origins.is_empty() && access.requests.is_empty() {
         return clear(conn, id);
     }
     let file = path(conn, id).ok_or("当前环境不能保存授权")?;
@@ -138,12 +141,51 @@ impl Db {
             && current(&conn, id).is_ok_and(|v| v == rev)
     }
 
+    pub(crate) fn permits_request(&self, id: &str, rev: &str, target: &str, method: &str) -> bool {
+        self.source_access(id).is_ok_and(|access| {
+            access.revision == rev
+                && access
+                    .requests
+                    .contains(&(target.to_owned(), method.to_owned()))
+        })
+    }
+
     // Mutations and rule updates share one lock. A stale dialog cannot grant a replacement script access.
     pub(crate) fn allow_site(
         &self,
         id: &str,
         rev: &str,
         origin: Option<&str>,
+    ) -> Result<(), String> {
+        self.update_access(id, rev, |access| {
+            if let Some(origin) = origin {
+                access.origins.insert(origin.into());
+            } else {
+                access.all_sites = true;
+                access.origins.clear();
+            }
+        })
+    }
+
+    pub(crate) fn allow_request(
+        &self,
+        id: &str,
+        rev: &str,
+        target: &str,
+        method: &str,
+    ) -> Result<(), String> {
+        self.update_access(id, rev, |access| {
+            access
+                .requests
+                .insert((target.to_owned(), method.to_owned()));
+        })
+    }
+
+    fn update_access(
+        &self,
+        id: &str,
+        rev: &str,
+        update: impl FnOnce(&mut Access),
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁失败")?;
         if current(&conn, id)? != rev {
@@ -156,12 +198,7 @@ impl Db {
                 ..Default::default()
             };
         }
-        if let Some(origin) = origin {
-            access.origins.insert(origin.into());
-        } else {
-            access.all_sites = true;
-            access.origins.clear();
-        }
+        update(&mut access);
         save(&conn, id, &access)
     }
 
@@ -180,6 +217,7 @@ impl Db {
         if let Some(origin) = origin {
             let mut access = load(&conn, id)?;
             access.origins.remove(origin);
+            access.requests.retain(|(site, _)| site != origin);
             save(&conn, id, &access)
         } else {
             clear(&conn, id)

@@ -426,11 +426,8 @@ impl<'a> Session<'a> {
                             }
                         }
                         let Some((scheduler, mut stop)) = network.clone() else {
-                            return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
+                            return Ok(fail("SCRIPT_AJAX_DISABLED", "请在书源页手动校验并允许访问".into()));
                         };
-                        if !scheduler.allows_script_get(&id) {
-                            return Ok(fail("SCRIPT_AJAX_DISABLED", "脚本补充请求未在书源详情开启".into()));
-                        }
                         if remaining == 0 {
                             return Ok(fail("SCRIPT_AJAX_LIMIT", "每个脚本会话最多两次补充请求".into()));
                         }
@@ -729,7 +726,7 @@ impl<'a> Session<'a> {
                     if !detail.is_empty() {
                         format!("执行失败：{detail}")
                     } else if step.code.contains("java.ajax") {
-                        "补充请求需开启并确认目标站点".to_string()
+                        "请在书源页手动校验并允许访问".to_string()
                     } else if ["java.post", "java.connect", "java.webView"]
                         .iter()
                         .any(|v| step.code.contains(v))

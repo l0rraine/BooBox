@@ -2871,7 +2871,7 @@ mod tests {
         let base = format!("http://{}", home.local_addr().unwrap());
         let target = format!("http://{}/PRIVATE", other.local_addr().unwrap());
         let (source, _) = crate::rules::legado::convert_legado(&serde_json::json!({
-            "bookSourceName":"demo","bookSourceUrl":base,"searchUrl":"@js:'/search'"
+            "bookSourceName":"demo","bookSourceUrl":base,"searchUrl":r#"@js:'/search,' + JSON.stringify({headers:{xss:'sample', xst:123, 'data-decrypt':'false'}})"#
         }))
         .unwrap();
         let jar = Arc::new(Jar::default());
@@ -2886,7 +2886,11 @@ mod tests {
         let handler = tokio::spawn(async move {
             let (mut sock, _) = home.accept().await.unwrap();
             let mut buf = [0; 4096];
-            sock.read(&mut buf).await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap();
+            let sent = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            for value in ["xss: sample", "xst: 123", "data-decrypt: false"] {
+                assert!(sent.contains(value), "missing {value}");
+            }
             sock.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         });
         let err = search_source(&ctx, &source, "test").await.unwrap_err();

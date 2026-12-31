@@ -63,7 +63,7 @@ export function webPreviewMessage(err: unknown): string | null {
 }
 
 const scriptNetworkHints: Record<string, string> = {
-  DISABLED: "脚本补充请求未开启。可在书源详情核对站点和授权。",
+  DISABLED: "书源联网权限未开启，请手动校验并按提示允许访问。",
   BLOCKED: "补充请求被拦截。请核对目标站点、请求方法和请求头。",
   LIMIT: "已达到脚本补充请求上限。",
   TIMEOUT: "脚本补充请求超时。",
@@ -78,6 +78,30 @@ export function cleanError(err: unknown): string {
     ? `补充请求返回 HTTP ${match[2]}。`
     : scriptNetworkHints[match[1]];
   return hint ? `${message} · ${hint}` : message;
+}
+
+const sourceNetworkHints: Record<string, string> = {
+  DISABLED: "书源未获联网许可，可重新校验。",
+  BLOCKED: "这次访问未获允许，书源无法继续获取数据。",
+  LIMIT: "书源请求次数过多，请换个书源试试。",
+  TIMEOUT: "网站响应超时，请稍后重试。",
+  FAILED: "暂时无法从网站获取数据，请稍后重试。",
+};
+
+export function cleanSourceError(err: unknown): string {
+  const message = loginRequiredMessage(err) ?? webPreviewMessage(err) ?? (errorText(err) || "未知错误");
+  if (message.includes("SCRIPT_ORIGIN_CONFIRMATION_REQUIRED")) return "未允许书源访问该网站，请手动校验后重试。";
+  if (message.includes("SCRIPT_SEARCH_ADDRESS") || message.includes("动态搜索不能传入凭据")) {
+    return /凭据|受限|不允许/.test(message)
+      ? "这个书源要求发送不允许的信息，请更换书源或联系作者。"
+      : "这个书源的搜索方式暂不支持，请更换书源或联系作者。";
+  }
+  const match = /\bSCRIPT_AJAX_([A-Z]+)(?::(\d{3}))?\b/.exec(message);
+  if (!match) return message;
+  const hint = match[1] === "HTTP" && match[2]
+    ? `网站暂时无法提供数据（HTTP ${match[2]}）。`
+    : sourceNetworkHints[match[1]];
+  return hint ?? message;
 }
 
 export function clamp(n: number, min: number, max: number): number {

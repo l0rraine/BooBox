@@ -5,7 +5,21 @@ use std::collections::BTreeMap;
 use url::Url;
 
 const INVALID: &str = "SCRIPT_SEARCH_ADDRESS 搜索请求选项无效或不受支持";
-const BLOCKED: &str = "SCRIPT_SEARCH_ADDRESS 动态搜索不能传入凭据或受限请求头";
+const BLOCKED: &str = "SCRIPT_SEARCH_ADDRESS 这个书源要求发送不允许的信息，请更换书源或联系作者。";
+
+// Keep the same narrow list for dynamic search, catalog and anonymous script requests.
+pub(super) fn allowed_header(key: &str) -> bool {
+    matches!(
+        key,
+        "accept"
+            | "accept-language"
+            | "content-type"
+            | "user-agent"
+            | "xss"
+            | "xst"
+            | "data-decrypt"
+    )
+}
 
 #[derive(Clone, Default, Debug)]
 pub(super) struct Options {
@@ -95,12 +109,7 @@ impl Options {
             .map(headers)
             .transpose()?
             .unwrap_or_default();
-        if headers.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "accept" | "accept-language" | "content-type" | "user-agent"
-            )
-        }) {
+        if headers.keys().any(|k| !allowed_header(k)) {
             return Err(BLOCKED.into());
         }
         Ok((
@@ -113,12 +122,7 @@ impl Options {
         ))
     }
 
-    pub fn check(
-        &self,
-        target: &str,
-        method: &str,
-        render: bool,
-    ) -> Result<(), String> {
+    pub fn check(&self, target: &str, method: &str, render: bool) -> Result<(), String> {
         if is_local_data(target) {
             return if method == "GET" && !render && self.body.is_none() {
                 Ok(())
@@ -143,6 +147,30 @@ impl Options {
 mod tests {
     use super::*;
     #[test]
+    fn accepts_site_search_fields_without_allowing_credentials() {
+        let (_, opts) = Options::split(
+            r#"/search,{"headers":{"Xss":"sample","xst":123,"data-decrypt":"false"}}"#,
+        )
+        .unwrap();
+        assert_eq!(opts.headers["xss"], "sample");
+        assert_eq!(opts.headers["xst"], "123");
+        assert_eq!(opts.headers["data-decrypt"], "false");
+        for key in [
+            "Cookie",
+            "X-Token",
+            "Authorization",
+            "Host",
+            "X-Forwarded-For",
+        ] {
+            let raw = format!(
+                "/search,{}",
+                serde_json::json!({"headers":{"xss":"sample", (key):"secret"}})
+            );
+            assert_eq!(Options::split(&raw).unwrap_err(), BLOCKED);
+        }
+    }
+
+    #[test]
     fn search_options_are_bounded_and_never_echo_values() {
         for raw in [
             r#"/q,{"method":"DELETE"}"#,
@@ -161,8 +189,12 @@ mod tests {
         assert_eq!(url, "/q");
         assert_eq!(opts.headers.len(), 1);
         assert_eq!(opts.body.as_deref(), Some("[{},{}]"));
-        assert!(opts.check("https://books.example/search", "POST", false).is_ok());
-        assert!(opts.check("https://user@books.example", "POST", false).is_err());
+        assert!(opts
+            .check("https://books.example/search", "POST", false)
+            .is_ok());
+        assert!(opts
+            .check("https://user@books.example", "POST", false)
+            .is_err());
         assert!(opts.check("https://books.example", "GET", false).is_err());
         assert!(opts.check("https://books.example", "POST", true).is_err());
         let data = r#"data:;base64,e30=,{"type":"local"}"#;

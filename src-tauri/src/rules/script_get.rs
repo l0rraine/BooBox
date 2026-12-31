@@ -167,10 +167,8 @@ fn header_map(headers: &[(String, String)]) -> Result<reqwest::header::HeaderMap
     let mut map = reqwest::header::HeaderMap::new();
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        let forbidden = !matches!(
-            lower.as_str(),
-            "accept" | "accept-language" | "content-type" | "user-agent" | "referer" | "origin"
-        );
+        let forbidden = !super::search_request::allowed_header(&lower)
+            && !matches!(lower.as_str(), "referer" | "origin");
         if forbidden
             || name.is_empty()
             || name.len() > 64
@@ -201,9 +199,7 @@ pub(super) async fn request(
     base: &str,
     req: &ScriptRequest,
 ) -> Result<ScriptResponse, String> {
-    if !scheduler.allows_script_get(id) {
-        return Err("脚本补充请求未开启".into());
-    }
+    let enabled = scheduler.allows_script_get(id);
     let base = if super::local_data::is_local_data(base) {
         source
     } else {
@@ -226,18 +222,30 @@ pub(super) async fn request(
         return Err("脚本请求正文超过 256 KiB".into());
     }
     let headers = header_map(&req.headers)?;
-    // Unapproved methods at the original site and cross-site grants have separate scopes.
-    scheduler
-        .consent
-        .network(
-            source,
-            url.as_str(),
-            &method,
-            "脚本申请发送补充请求",
-            !permitted && Url::parse(source).is_ok_and(|site| site.origin() == url.origin()),
-        )
-        .await
-        .map_err(|_| "脚本请求不允许访问该站点".to_string())?;
+    let same = Url::parse(source).is_ok_and(|site| site.origin() == url.origin());
+    let target = url.origin().ascii_serialization();
+    let legacy = enabled
+        && (if same {
+            permitted
+        } else {
+            scheduler.consent.site_allowed(&target)
+        });
+    let saved = if legacy {
+        false
+    } else {
+        scheduler
+            .consent
+            .request_permission(source, &target, &method)
+            .await
+            .map_err(|_| {
+                if enabled {
+                    "脚本请求不允许访问该站点"
+                } else {
+                    "脚本补充请求未开启"
+                }
+                .to_string()
+            })?
+    };
     tokio::time::timeout(Duration::from_secs(12), async {
         let host = url.host_str().ok_or("脚本请求地址缺少主机")?.to_string();
         let host_bare = host
@@ -248,14 +256,14 @@ pub(super) async fn request(
             .port_or_known_default()
             .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
         let permit = scheduler.acquire(url.as_str(), Priority::Prefetch).await?;
-        if !scheduler.allows_script_get(id) {
-            return Err("脚本补充请求已关闭".into());
-        }
         let address = resolve_public_ip(&host_bare, port)
             .await
             .map_err(|e| e.to_string())?;
-        if !scheduler.allows_script_get(id)
-            || (permitted && !scheduler.script_permitted(id, source, &url, &method))
+        if (saved && !scheduler.consent.request_allowed(&target, &method))
+            || (legacy
+                && (!scheduler.allows_script_get(id)
+                    || (same && !scheduler.script_permitted(id, source, &url, &method))
+                    || (!same && !scheduler.consent.site_allowed(&target))))
         {
             return Err("脚本请求不允许访问该站点".into());
         }
@@ -405,6 +413,9 @@ fn anonymous_only() {
         assert!(resolve_target(site, bad).is_err(), "{bad}");
     }
     assert!(header_map(&[("User-Agent".into(), "ua".into())]).is_ok());
+    for name in ["xss", "xst", "data-decrypt"] {
+        assert!(header_map(&[(name.into(), "sample".into())]).is_ok());
+    }
     for bad in [
         ("Cookie".into(), "x".into()),
         ("Authorization".into(), "x".into()),

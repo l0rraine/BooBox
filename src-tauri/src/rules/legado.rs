@@ -1023,7 +1023,7 @@ fn script_plan(source: &Value, report: &mut ConversionReport) -> Option<ScriptPl
             }
             if step.code.contains("java.ajax(") {
                 report.warnings.push(format!(
-                    "{path} 需要补充请求，默认关闭，可在书源详情单独开启"
+                    "{path} 需要联网，使用时会询问"
                 ));
             }
             plan.fields.insert(path, step);
@@ -1551,7 +1551,7 @@ pub fn convert_legado(value: &Value) -> Result<(BookSource, ConversionReport), S
     let scripts=script_plan(value,&mut report);
     if let Some(plan)=&scripts {
         if plan.fields.values().any(|s|s.code.contains("java.ajax")) || plan.library.contains("java.ajax") {
-            report.summary.push("脚本补充请求默认关闭，仅支持同源匿名 HTTPS GET".into());
+            report.summary.push("需要额外联网时会询问".into());
         }
     }
     if layout.is_some() {

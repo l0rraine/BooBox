@@ -15,9 +15,25 @@ static DIALOG: Mutex<()> = Mutex::const_new(());
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Request,
+    RequestDetails,
     Scope,
     AllSites,
     Once,
+    Supplement,
+    SupplementDetails,
+    OnceDetails,
+    AllDetails,
+}
+
+impl Step {
+    fn message(self, text: &str) -> &str {
+        match self {
+            Self::Request | Self::Once | Self::Supplement | Self::AllSites => text
+                .split_once("\n\n")
+                .map_or(text, |(question, _)| question),
+            _ => text,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
@@ -71,10 +87,14 @@ impl Consent {
             })),
             prompt: Some(Arc::new(move |warning, step, reply| {
                 let (primary, other) = match step {
-                    Step::Request => ("本次允许", Some("长期授权…")),
-                    Step::Scope => ("始终允许此站点", Some("始终允许此书源")),
-                    Step::AllSites => ("确认允许所有站点", None),
-                    Step::Once => ("本次允许", None),
+                    Step::Request | Step::Supplement => ("允许一次", Some("？ 更多")),
+                    Step::Once => ("允许一次", Some("？")),
+                    Step::RequestDetails => ("允许一次", Some("始终允许…")),
+                    Step::Scope => ("始终允许该站", Some("所有站点…")),
+                    Step::AllSites => ("允许所有站点", Some("？")),
+                    Step::AllDetails => ("允许所有站点", None),
+                    Step::OnceDetails => ("允许一次", None),
+                    Step::SupplementDetails => ("允许一次", Some("始终允许")),
                 };
                 let buttons = match other {
                     Some(label) => MessageDialogButtons::YesNoCancelCustom(
@@ -85,15 +105,13 @@ impl Consent {
                     None => MessageDialogButtons::OkCancelCustom(primary.into(), "取消".into()),
                 };
                 app.dialog()
-                    .message(format!(
-                        "书源「{name}」\n\n{warning}\n\n仅在信任该书源时允许。"
-                    ))
-                    .title(if step == Step::AllSites {
-                        "高风险 · 允许访问任意站点"
+                    .message(step.message(&warning).to_owned())
+                    .title(format!("书源「{name}」"))
+                    .kind(if matches!(step, Step::AllSites | Step::AllDetails) {
+                        MessageDialogKind::Warning
                     } else {
-                        "书源风险确认"
+                        MessageDialogKind::Info
                     })
-                    .kind(MessageDialogKind::Warning)
                     .buttons(buttons)
                     .show_with_result(move |result| {
                         let answer = match result {
@@ -130,7 +148,11 @@ impl Consent {
         }
         let _wait = VerificationWait::waiting_for("书源授权");
         let _guard = DIALOG.lock().await;
-        self.question(Step::Once, warning).await == Choice::Primary
+        match self.question(Step::Once, warning.clone()).await {
+            Choice::Primary => true,
+            Choice::Other => self.question(Step::OnceDetails, warning).await == Choice::Primary,
+            Choice::Deny => false,
+        }
     }
 
     async fn authorize(
@@ -156,18 +178,27 @@ impl Consent {
         if permitted() {
             return Ok(true);
         }
-        match self.question(Step::Request, warning).await {
+        match self.question(Step::Request, warning.clone()).await {
             Choice::Primary => return Ok(true),
             Choice::Deny => return Ok(false),
             Choice::Other => {}
         }
-        let scope = format!("此站点　{target}\n仅此书源访问该站点时免确认，包括不同路径和请求方法。\n\n此书源　所有站点\n以后访问任何新站点都不再询问。\n\n授权也适用于后台请求，可在书源详情中撤销。脚本更新后需重新确认。");
+        match self.question(Step::RequestDetails, warning).await {
+            Choice::Primary => return Ok(true),
+            Choice::Deny => return Ok(false),
+            Choice::Other => {}
+        }
+        let scope = format!("是否始终允许此书源访问 {target}？");
         let origin = match self.question(Step::Scope, scope).await {
             Choice::Deny => return Ok(false),
             Choice::Primary => Some(target),
             Choice::Other => {
-                let warning = format!("当前目标　{target}\n\n该书源今后可以直接访问任意站点，包括未知站点和未加密的 HTTP 地址。搜索词、阅读记录和账号信息可能被发送给第三方。\n\n此操作会替换该书源已有的单站授权。可在书源详情中撤销。");
-                if self.question(Step::AllSites, warning).await != Choice::Primary {
+                let warning = format!("是否始终允许此书源访问任意站点并发送可能含账号信息的数据？\n\n当前站点为 {target}。此设置也允许后台访问新站点和未加密地址，会替换已有的单站授权。");
+                let choice = self.question(Step::AllSites, warning.clone()).await;
+                if choice != Choice::Primary
+                    && !(choice == Choice::Other
+                        && self.question(Step::AllDetails, warning).await == Choice::Primary)
+                {
                     return Ok(false);
                 }
                 None
@@ -178,6 +209,67 @@ impl Consent {
             .allow_site(&binding.id, &binding.revision, origin)?;
         if let Some(changed) = &self.changed {
             changed(&binding.id)
+        }
+        Ok(true)
+    }
+
+    pub(super) fn site_allowed(&self, target: &str) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.db.permits_site(&b.id, &b.revision, target))
+    }
+
+    pub(super) fn request_allowed(&self, target: &str, method: &str) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.db.permits_request(&b.id, &b.revision, target, method))
+    }
+
+    // Only called after validation of the destination, method, body and headers.
+    // true means this request relies on a revocable saved grant.
+    pub(super) async fn request_permission(
+        &self,
+        source: &str,
+        target: &str,
+        method: &str,
+    ) -> Result<bool, String> {
+        let denied = "未允许此次访问";
+        if self.binding.as_ref().is_some_and(|b| b.site != source) {
+            return Err(denied.into());
+        }
+        if self.request_allowed(target, method) {
+            return Ok(true);
+        }
+        if self.prompt.is_none() {
+            return Err(denied.into());
+        }
+        let _wait = VerificationWait::waiting_for("书源授权");
+        let _guard = DIALOG.lock().await;
+        if self.request_allowed(target, method) {
+            return Ok(true);
+        }
+        let action = match method {
+            "POST" => format!("向 {target} 提交数据"),
+            "HEAD" => format!("检查 {target} 是否可用"),
+            _ => format!("从 {target} 获取数据"),
+        };
+        let text = format!("是否允许书源{action}？\n\n书源需要额外联网（{method}），可能发送搜索词、书名等信息。始终允许仅适用于该站点的此类操作，包括后台请求。可在书源详情撤销。");
+        match self.question(Step::Supplement, text.clone()).await {
+            Choice::Primary => return Ok(false),
+            Choice::Deny => return Err(denied.into()),
+            Choice::Other => {}
+        }
+        match self.question(Step::SupplementDetails, text).await {
+            Choice::Primary => return Ok(false),
+            Choice::Deny => return Err(denied.into()),
+            Choice::Other => {}
+        }
+        let binding = self.binding.as_ref().ok_or(denied)?;
+        binding
+            .db
+            .allow_request(&binding.id, &binding.revision, target, method)?;
+        if let Some(changed) = &self.changed {
+            changed(&binding.id);
         }
         Ok(true)
     }
@@ -213,7 +305,18 @@ impl Consent {
         } else {
             ""
         };
-        let warning = format!("{purpose}\n书源原站　{site}\n访问目标　{target}\n操作　{method}\n\n{transport}目标站点可能收到搜索词、书籍标识、脚本参数或账号信息。");
+        let action = if force && method == "POST" {
+            format!("向 {target} 转发可能含登录信息的数据")
+        } else if purpose.contains("封面") {
+            format!("从 {target} 加载封面")
+        } else if matches!(method, "浏览器" | "WebView") {
+            format!("打开 {target} 的网页")
+        } else if method == "POST" {
+            format!("向 {target} 提交数据")
+        } else {
+            format!("访问 {target}")
+        };
+        let warning = format!("是否允许书源{action}？\n\n{purpose}\n原站为 {site}，请求方式为 {method}。{transport}目标站点可能收到搜索词、书籍标识或账号信息。长期授权也适用于后台和其他请求方式，可在书源详情撤销。");
         let allowed = match &self.binding {
             Some(binding) if binding.site != source => {
                 return Err("书源地址已变化，请重新发起请求".into())
@@ -232,7 +335,7 @@ impl Consent {
 
     pub async fn local(&self, action: &str) -> bool {
         *self.local_addresses.get_or_init(|| self.ask(format!(
-            "{action}的本地地址可能含登录凭据。允许后，本次操作中的这类地址可能随搜索缓存、书架、目录或备份保存和同步。取得这些数据的人可能使用你的登录身份。\n\n取消会跳过有风险的搜索结果，或停止当前书籍操作。"
+            "是否允许保存和同步可能含登录信息的{action}地址？\n\n允许后，本次操作中的这类地址可能随搜索缓存、书架、目录或备份保存和同步。取得这些数据的人可能使用你的登录身份。\n\n取消会跳过有风险的搜索结果，或停止当前书籍操作。"
         ))).await
     }
 
@@ -286,6 +389,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_consent_is_scoped_and_revocable() {
+        let (_dir, db, rule) = fixture();
+        let target = "https://example.org";
+        let c = scripted(
+            &db,
+            &rule,
+            vec![
+                (Step::Supplement, Choice::Deny),
+                (Step::Supplement, Choice::Primary),
+                (Step::Supplement, Choice::Other),
+                (Step::SupplementDetails, Choice::Other),
+            ],
+        );
+        assert!(c
+            .request_permission(&rule.url, target, "GET")
+            .await
+            .is_err());
+        assert!(!c
+            .request_permission(&rule.url, target, "GET")
+            .await
+            .unwrap());
+        assert!(!c.request_allowed(target, "GET"));
+        assert!(c
+            .request_permission(&rule.url, target, "GET")
+            .await
+            .unwrap());
+        let bg = Consent::default().bind(Some(&db), &rule);
+        assert!(bg
+            .request_permission(&rule.url, target, "GET")
+            .await
+            .unwrap());
+        assert!(!bg.request_allowed(target, "POST"));
+        assert!(!bg.site_allowed(target));
+        assert!(bg
+            .request_permission(&rule.url, "https://other.example", "GET")
+            .await
+            .is_err());
+        db.revoke_access(&rule.id, Some(target)).unwrap();
+        assert!(!c.request_allowed(target, "GET"));
+    }
+
+    #[test]
+    fn details_are_hidden_until_requested() {
+        let text = "是否允许访问 example.org？\n\n详细说明";
+        for step in [Step::Request, Step::Once, Step::Supplement, Step::AllSites] {
+            assert_eq!(step.message(text), "是否允许访问 example.org？");
+        }
+        assert_eq!(Step::SupplementDetails.message(text), text);
+    }
+
+    #[tokio::test]
     async fn exact_site_survives_restart_and_revocation_is_immediate() {
         let (dir, db, rule) = fixture();
         let c = scripted(
@@ -293,6 +447,7 @@ mod tests {
             &rule,
             vec![
                 (Step::Request, Choice::Other),
+                (Step::RequestDetails, Choice::Other),
                 (Step::Scope, Choice::Primary),
             ],
         );
@@ -339,6 +494,7 @@ mod tests {
                 &rule,
                 vec![
                     (Step::Request, Choice::Other),
+                    (Step::RequestDetails, Choice::Other),
                     (Step::Scope, Choice::Other),
                     (Step::AllSites, answer),
                 ],
@@ -377,6 +533,7 @@ mod tests {
                 (Step::Request, Choice::Primary),
                 (Step::Request, Choice::Deny),
                 (Step::Request, Choice::Other),
+                (Step::RequestDetails, Choice::Other),
                 (Step::Scope, Choice::Deny),
             ],
         );

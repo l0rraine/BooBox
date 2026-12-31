@@ -22,7 +22,7 @@ import { SourceStatusIcon } from "@/components/SourceStatus";
 import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/controls";
 import { api } from "@/lib/api";
-import { cleanError, cn } from "@/lib/utils";
+import { cleanSourceError, cn } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { toast } from "@/store/toast";
 import type { ImportResult, SourceRecord } from "@/lib/types";
@@ -233,7 +233,7 @@ export function SourcesPage() {
       await refreshSources();
       toast.success(`${s.name} 已${enabled ? "启用" : "停用"}`);
     } catch (e) {
-      toast.error("操作失败", cleanError(e));
+      toast.error("操作失败", cleanSourceError(e));
     } finally {
       setTogglingId(null);
     }
@@ -257,7 +257,7 @@ export function SourcesPage() {
         body = await api.fetchSourceText(text);
       }
       const res = await api.importLegadoSource(body,overwrite,setServerProgress).catch(e=>{
-        const msg = cleanError(e);
+        const msg = cleanSourceError(e);
         if (!msg.startsWith("OVERWRITE:")) throw e;
         setPending({body,message:msg.slice(10)}); return null;
       });
@@ -283,12 +283,12 @@ export function SourcesPage() {
         setUrl("");
         setQrText("");
       } else if (res.errors.length > 0) {
-        toast.error("导入失败", res.errors[0]);
+        toast.error("导入失败", cleanSourceError(res.errors[0]));
       } else {
         toast.info("没有可导入的书源", res.skipped[0] ?? "内容已存在或被跳过");
       }
     } catch (e) {
-      toast.error("导入失败", cleanError(e));
+      toast.error("导入失败", cleanSourceError(e));
     } finally {
       setBusy(false);
       setServerProgress(null);
@@ -343,7 +343,7 @@ export function SourcesPage() {
         else setQrNote("未识别到二维码，请换一张更清晰的图片。");
       } finally { bitmap.close(); }
     } catch (e) {
-      setQrNote(cleanError(e));
+      setQrNote(cleanSourceError(e));
     } finally { setBusy(false); }
   };
 

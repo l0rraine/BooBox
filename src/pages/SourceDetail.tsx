@@ -8,6 +8,7 @@ import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  CircleHelp,
   ChevronDown,
   Loader2,
   Minus,
@@ -28,7 +29,7 @@ import { SourceStatusIcon } from "@/components/SourceStatus";
 import { api } from "@/lib/api";
 import { truncateTestWord, verifyResultLabel } from "@/lib/sourceTestLabels";
 import { storageSteps, timeoutLabel } from "@/lib/storageSteps";
-import { cleanError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
+import { cleanSourceError, cn, formatMs, formatRelativeTime } from "@/lib/utils";
 import { useAppStore } from "@/store/app";
 import { enqueueBackgroundTask, isActiveBackgroundTask, useBackgroundTasks } from "@/store/backgroundTasks";
 import { revealIntro, toggleProgress } from "@/store/backgroundTips";
@@ -100,6 +101,7 @@ function TestLogRow({
   message?: string;
   details?: string[];
 }) {
+  const [showDetails, setShowDetails] = useState(false);
   return (
     <div data-log-step={label} className="flex items-start gap-2.5">
       {pending ? (
@@ -112,10 +114,14 @@ function TestLogRow({
       <div className="min-w-0 flex-1">
         <p className="flex items-center gap-2 text-xs font-medium text-[var(--ux-ink)]">
           {label}
+          {!!details.length && <button type="button" aria-label={label + "详情"} aria-expanded={showDetails}
+            onClick={() => setShowDetails(!showDetails)} className="grid size-7 place-items-center text-[var(--ux-ink-2)]">
+            <CircleHelp size={15}/>
+          </button>}
           {ms != null && <span className="text-[10px] font-normal tabular-nums text-[var(--ux-ink-3)]">{formatMs(ms)}</span>}
         </p>
-        {message && <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{ok || pending ? message : cleanError(message)}</p>}
-        {details.slice(0, 3).map((detail, index) => (
+        {message && <p className="mt-0.5 break-words text-[11px] leading-relaxed text-[var(--ux-ink-2)]">{ok || pending ? message : cleanSourceError(message)}</p>}
+        {showDetails && details.map((detail, index) => (
           <p key={index} className="mt-0.5 [overflow-wrap:anywhere] text-[11px] text-[var(--ux-ink-3)]">{detail}</p>
         ))}
       </div>
@@ -140,7 +146,7 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
         const result = await api.sourceAccess(id);
         if (active && index === request) { setAccess(result); setError(""); }
       } catch (e) {
-        if (active && index === request) { setAccess(undefined); setError(cleanError(e)); }
+        if (active && index === request) { setAccess(undefined); setError(cleanSourceError(e)); }
       }
     };
     const subscription = listen<string>("source-access-changed", event => {
@@ -151,98 +157,50 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
     return () => { active = false; void subscription.then(off => off(), () => {}); };
   }, [id, source.updatedAt, refresh]);
 
+  const settings = useAppStore(s => s.settings);
+  const persist = useAppStore(s => s.persistSettings);
+  const legacy = settings.scriptGetSources?.includes(id);
+  const grants = (settings.scriptGrants ?? []).filter(g => g.sourceId === id);
+  let home = "";
+  try { home = new URL(source.url).origin; } catch { /* 名称型书源没有默认站点 */ }
+  const sites = new Set(access?.origins ?? []);
+  for (const [site] of access?.requests ?? []) sites.add(site);
+  if (legacy && home) sites.add(home);
+  if (legacy) for (const grant of grants) sites.add(grant.origin);
   const revoke = async (origin?: string) => {
     if (busy) return;
     setBusy(true);
     try {
       await api.revokeSourceAccess(id, origin);
-      setRefresh(n => n + 1);
-    } catch (e) { toast.error("撤销失败", cleanError(e)); }
-    finally { setBusy(false); }
+      if (legacy || grants.length) {
+        const clearLegacy = !origin || origin === home;
+        await persist({
+          scriptGetSources: (settings.scriptGetSources ?? []).filter(item => item !== id || !clearLegacy),
+          scriptGrants: (settings.scriptGrants ?? []).filter(g =>
+            g.sourceId !== id || (!clearLegacy && g.origin !== origin)),
+        });
+      }
+    } catch (e) { toast.error("撤销失败", cleanSourceError(e)); }
+    finally { setBusy(false); setRefresh(n => n + 1); }
   };
   const revokeButton = (label: string, origin?: string) => (
     <button type="button" disabled={busy} onClick={() => void revoke(origin)}
       aria-label={origin ? `撤销对 ${origin} 的授权` : label}
       className="shrink-0 px-2 py-2 text-xs font-medium text-[var(--ux-accent)] disabled:opacity-50">{label}</button>
   );
-  return <section className="space-y-1 border-b border-[var(--ux-line)] pb-3">
+  if (!error && !access?.allSites && !sites.size && !legacy) return null;
+  return <section className="mt-3 rounded-xl bg-[var(--ux-surface-2)] px-3 py-1">
     <div className="flex min-h-8 items-center justify-between gap-3">
-      <h3 className="flex items-center gap-1.5 text-sm font-medium"><ShieldCheck size={16}/>跨站访问</h3>
-      {(error || (access && access.origins.length > 1)) && revokeButton("撤销全部")}
+      <h3 className="flex items-center gap-1.5 text-xs font-medium"><ShieldCheck size={15}/>
+        {access?.allSites ? "已允许访问所有站点" : "已授权访问"}
+      </h3>
+      {(error || access?.allSites || sites.size > 1 || (legacy && !home)) && revokeButton("撤销全部")}
     </div>
     {error && <p role="alert" className="text-xs text-amber-600">{error}</p>}
-    {access?.allSites && <div className="flex items-center justify-between gap-2">
-      <span className="text-sm font-medium text-amber-700 dark:text-amber-400">已允许此书源访问任意站点</span>
-      {revokeButton("撤销")}
-    </div>}
-    {access?.origins.map(site => <div key={site} className="flex items-center justify-between gap-2 text-xs">
+    {!access?.allSites && [...sites].map(site => <div key={site} className="flex items-center justify-between gap-2 text-xs">
       <span className="break-all">{site}</span>{revokeButton("撤销", site)}
     </div>)}
-    <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-      {access?.allSites ? "新站点也可直接接收搜索词和账号信息。" : "访问未授权站点时会询问。子域名、协议或端口不同视为不同站点。"}
-      可在访问提示中选择“长期授权”。授权仅在本机生效，包含后台请求和所有支持的请求方法。书源脚本更新后需重新确认。
-    </p>
   </section>;
-}
-
-function ScriptAccess({ source }: { source: SourceRecord }) {
-  const settings = useAppStore(s => s.settings);
-  const persist = useAppStore(s => s.persistSettings);
-  const [method, setMethod] = useState("POST");
-  const origin = (() => {
-    try {
-      const site = new URL(source.url);
-      return site.protocol === "https:" && !site.username && !site.password ? site.origin : "";
-    } catch { return ""; }
-  })();
-  const [saving, setSaving] = useState(false);
-  const grants = settings.scriptGrants ?? [];
-  const enabled = settings.scriptGetSources?.includes(source.id) ?? false;
-  const save = async (patch: Parameters<typeof persist>[0]) => {
-    setSaving(true);
-    try { await persist(patch); }
-    catch (e) { toast.error("授权保存失败", cleanError(e)); }
-    finally { setSaving(false); }
-  };
-  const add = () => {
-    if (!origin || grants.some(g => g.sourceId === source.id && g.origin === origin && g.method === method)) return;
-    void save({ scriptGrants: [...grants, { sourceId: source.id, origin, method }] });
-  };
-  const patches = source.rule.runtime?.patches ?? [];
-  return <div className="mt-4 space-y-3 rounded-xl bg-[var(--ux-surface-2)] px-4 py-3">
-    {!!patches.length && <p className="break-all text-xs text-[var(--ux-ink-2)]">
-      单站垫片 · {patches.map(p => p.id.split(":")[1] || p.id).join("、")}
-    </p>}
-    <NetworkAccess source={source}/>
-    <div className="flex items-center justify-between gap-4">
-      <div>
-        <p className="text-sm font-medium">允许脚本补充请求</p>
-        <p className="mt-1 text-xs leading-relaxed text-[var(--ux-ink-2)]">
-          开启后，原站 HTTPS GET 可直接发送。每个脚本会话最多两次，不自动携带登录凭据。覆盖同一书源后开关仍有效。
-        </p>
-      </div>
-      <Switch checked={enabled} onCheckedChange={next => {
-        if (saving) return;
-        const ids = new Set(settings.scriptGetSources ?? []);
-        if (next) ids.add(source.id); else ids.delete(source.id);
-        void save({ scriptGetSources: [...ids] });
-      }}/>
-    </div>
-    {enabled && <>
-      <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">原站其他方法可预先授权或单次确认。旧版跨站记录不能替代上方的长期授权。</p>
-      {grants.filter(g => g.sourceId === source.id).map(g => <div key={g.method + g.origin} className="flex items-center justify-between gap-2 text-xs">
-        <span className="break-all">{g.origin !== origin ? "旧版记录 · " : ""}{g.method} {g.origin}</span>
-        <button className="shrink-0 p-2" disabled={saving} onClick={() => void save({ scriptGrants: grants.filter(row => row !== g) })}>撤销</button>
-      </div>)}
-      {origin && <div className="flex items-center gap-2 text-xs">
-        <select aria-label="原站请求方法" className="rounded-lg bg-[var(--ux-surface)] p-2" value={method} onChange={e => setMethod(e.target.value)}>
-          {["HEAD", "POST"].map(m => <option key={m}>{m}</option>)}
-        </select>
-        <span className="min-w-0 flex-1 break-all">{origin}</span>
-        <button className="shrink-0 p-2 font-medium text-[var(--ux-accent)]" disabled={saving || grants.some(g => g.sourceId === source.id && g.origin === origin && g.method === method)} onClick={add}>授权原站</button>
-      </div>}
-    </>}
-  </div>;
 }
 
 export function SourceDetailPage() {
@@ -274,6 +232,7 @@ export function SourceDetailPage() {
   const [guardBusy, setGuardBusy] = useState(false);
   const [newName, setNewName] = useState<string | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
 
   const [booksOpen, setBooksOpen] = useState(false);
@@ -310,7 +269,7 @@ export function SourceDetailPage() {
       setDelivery(record?.report?.delivery ?? null);
       void api.checkSourceDelivery(id).then(setDelivery).catch(() => {});
     } catch (e) {
-      setError(cleanError(e));
+      setError(cleanSourceError(e));
     } finally {
       setLoading(false);
     }
@@ -336,7 +295,7 @@ export function SourceDetailPage() {
       await refreshSources();
       toast.success(enabled ? "书源已启用" : "书源已停用", source.name);
     } catch (e) {
-      toast.error("操作失败", cleanError(e));
+      toast.error("操作失败", cleanSourceError(e));
     }
   };
 
@@ -352,10 +311,10 @@ export function SourceDetailPage() {
       const res = await verifySource(source.id,word);
       setTestRes(res);
       if (res.ok) toast.success("校验通过", res.summary);
-      else toast.error("校验失败", cleanError(res.summary));
+      else toast.error("校验失败", cleanSourceError(res.summary));
       void refreshSources().catch(e=>console.warn("刷新书源失败",e));
     } catch (e) {
-      const summary = cleanError(e);
+      const summary = cleanSourceError(e);
       setTestRes({ ok:false, keyword, summary, totalMs:0, steps:[], sampleCover:null, sampleAuthor:null, sampleIntro:null, chapterSample:null });
       toast.error("校验失败", summary);
     } finally {
@@ -379,7 +338,7 @@ export function SourceDetailPage() {
       await refreshSources();
       toast.success("网站人机验证已更新", GUARD_MODES.find((m) => m.value === mode)?.label);
     } catch (e) {
-      toast.error("设置失败", cleanError(e));
+      toast.error("设置失败", cleanSourceError(e));
     } finally {
       setGuardBusy(false);
     }
@@ -394,7 +353,7 @@ export function SourceDetailPage() {
       setSource(next);
       await refreshSources();
     } catch (e) {
-      toast.error("超时设置保存失败", cleanError(e));
+      toast.error("超时设置保存失败", cleanSourceError(e));
     } finally {
       setTimeoutBusy(false);
     }
@@ -433,7 +392,7 @@ export function SourceDetailPage() {
       toast.success(`已为 ${n} 本书更换书源归属`, `目标书源：${targetName}（不重新搜索、不刷新目录）`);
       setBooksOpen(false);
     } catch (e) {
-      toast.error("批量换源失败", cleanError(e));
+      toast.error("批量换源失败", cleanSourceError(e));
     } finally {
       setSourceChangeBusy(false);
     }
@@ -506,7 +465,7 @@ export function SourceDetailPage() {
       if (location.state?.fromSourceList) navigate(-1);
       else navigate("/sources", { replace: true });
     } catch (e) {
-      toast.error("删除失败", cleanError(e));
+      toast.error("删除失败", cleanSourceError(e));
     } finally {
       setDeleting(false);
     }
@@ -621,36 +580,26 @@ export function SourceDetailPage() {
                 <Switch checked={source.enabled} onCheckedChange={(v) => void toggleEnabled(v)} />
               </span>
             </div>
-            <p className="text-[11px] text-[var(--ux-ink-3)]">导入于 {new Date(source.createdAt).toLocaleString()}</p>
-            {source.report?.engine === "legado-rule-converter/v1" && source.report.summary?.[0] && (
-              <p className="mt-2 text-xs leading-relaxed text-[var(--ux-ink-2)]">{source.report.summary[0]}</p>
-            )}
-            {delivery && (
-              <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--ux-ink-3)]">
-                <span className={cn(
-                  "rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                  delivery.status === "candidate"
-                    ? "bg-[rgb(var(--ux-mint-rgb)/0.12)] text-[var(--ux-mint)]"
-                    : delivery.status === "review"
-                      ? "bg-[rgb(var(--ux-warn-rgb)/0.12)] text-[var(--ux-warn)]"
-                      : "bg-[rgb(var(--ux-danger-rgb)/0.12)] text-[var(--ux-danger)]",
-                )}>
-                  交付标准 {delivery.status === "candidate" ? "可试跑" : delivery.status === "review" ? "需复核" :
-                    delivery.reasons.every(r => r.code === "RUNTIME_UNDECLARED") ? "未声明运行环境" : "未通过"}
-                </span>
-                <span>契约 {delivery.version} · 最低 {delivery.minimumVersion}</span>
-                {delivery.reasons.length > 0 && (
-                  <span title={delivery.reasons.map((r) => `${r.code}${r.field ? `:${r.field}` : ""}`).join("\n")}>
-                    {delivery.reasons.slice(0, 3).map((r) => r.code).join("、")}
-                    {delivery.reasons.length > 3 ? ` 等 ${delivery.reasons.length} 项` : ""}
-                  </span>
-                )}
-              </p>
-            )}
+            <div className="flex items-center gap-1 text-[11px] text-[var(--ux-ink-3)]">
+              <span>导入于 {new Date(source.createdAt).toLocaleString()}</span>
+              <button type="button" aria-label="书源与授权说明" aria-expanded={showHelp}
+                className="grid size-8 place-items-center text-[var(--ux-ink-2)]"
+                onClick={() => setShowHelp(!showHelp)}><CircleHelp size={16}/></button>
+            </div>
           </div>
         </div>
 
-        {(rule.scripts || rule.login?.script) && <ScriptAccess key={source.id} source={source} />}
+        {showHelp && <div className="mt-2 space-y-2 rounded-xl bg-[var(--ux-surface-2)] p-3 text-xs leading-relaxed text-[var(--ux-ink-2)] [overflow-wrap:anywhere]">
+          <p>书源需要访问其他网站或额外获取数据时，会先询问你。点「？ 更多」可查看用途和长期授权选项。拒绝后，该步骤可能无法完成。</p>
+          <p>长期授权仅在本机生效，后台也能使用。可以在这里撤销。脚本更新后需重新确认新授权。</p>
+          {source.report?.engine === "legado-rule-converter/v1" && <p>{source.report.summary?.[0]}</p>}
+          {delivery && <p>规则版本 {delivery.version} · 最低支持版本 {delivery.minimumVersion}
+            {delivery.reasons.map((r,i) => <span key={i} className="block">{r.code} {r.field}</span>)}
+          </p>}
+          {!!rule.runtime?.patches?.length && <p>站点适配 · {rule.runtime.patches.map(p => p.id).join("、")}</p>}
+          <SourceLoginNotice raw={source.raw} resolvedLoginUrl={source.rule.loginUrl} />
+        </div>}
+        {(rule.scripts || rule.login?.script) && <NetworkAccess key={source.id} source={source} />}
 
         <div className="@container mt-5 flex min-w-0 items-center gap-1.5 whitespace-nowrap @min-[400px]:gap-3">
           <span className="shrink-0 text-[13px] text-[var(--ux-ink-2)] @min-[340px]:text-sm">使用</span>
@@ -779,7 +728,7 @@ export function SourceDetailPage() {
                     onClick={() => {
                       void copyText(repairPrompt(source, repairResult))
                         .then(() => toast.success("已复制完整修复提示词", "分享前请检查规则内是否还有隐私信息"))
-                        .catch((e) => toast.error("复制失败", cleanError(e)));
+                        .catch((e) => toast.error("复制失败", cleanSourceError(e)));
                     }}
                     className="mt-4 inline-flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[var(--ux-accent)] px-4 text-sm font-semibold text-[var(--ux-on-accent)] shadow-sm transition-opacity hover:opacity-90"
                   >
@@ -885,7 +834,6 @@ export function SourceDetailPage() {
                 options={GUARD_MODES}
               />
             </div>
-            <SourceLoginNotice raw={source.raw} resolvedLoginUrl={source.rule.loginUrl} />
             <button
               type="button"
               onClick={() => setLoginOpen(true)}
@@ -926,7 +874,7 @@ export function SourceDetailPage() {
                   </dl>
                 )}
                 <p className="mt-4 text-[11px] text-[var(--ux-ink-3)]">
-                  最近检测：{source.testMsg || "尚未检测"}
+                  最近检测：{source.testMsg ? cleanSourceError(source.testMsg) : "尚未检测"}
                   {source.updatedAt > 0 ? ` · 更新于 ${formatRelativeTime(source.updatedAt)}` : ""}
                 </p>
               </div>
@@ -955,7 +903,7 @@ export function SourceDetailPage() {
             setSource(await api.renameSource(source.id, newName.trim()));
             setNewName(null);
             await Promise.all([refreshSources(), refreshBookshelf()]);
-          } catch (e) { toast.error("改名失败", cleanError(e)); }
+          } catch (e) { toast.error("改名失败", cleanSourceError(e)); }
         }} />
       <LoginDialog
         open={loginOpen}
@@ -1122,7 +1070,7 @@ function SourceLoginNotice({ raw, resolvedLoginUrl }: { raw: unknown; resolvedLo
   } catch { /* 部分书源使用非 JSON 的表单 */ }
   return <div className="border-t border-[var(--ux-line)] px-5 py-3 text-xs leading-relaxed [overflow-wrap:anywhere]">
     <strong>脚本兼容性</strong>
-    {scriptedSearch && <p>搜索脚本可计算同源地址。请校验书源，确认所需接口是否可用。</p>}
+    {scriptedSearch && <p>这个书源会在搜索时生成访问地址。</p>}
     {scriptedLogin && (actions.length > 0
       ? <p>登录表单与登录脚本随规则保留，可在上方「账号登录」面板按需执行（匿名阅读不依赖登录）{extractedWebLogin ? "；也可使用其中的网页登录地址完成网页登录。" : "。"}</p>
       : extractedWebLogin

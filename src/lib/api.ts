@@ -63,7 +63,7 @@ export const api = {
   /** 从网址拉取书源 JSON 文本（远程书源列表） */
   fetchSourceText: (url: string) => call<string>("fetch_source_text", { url }),
   deleteSource: (id: string) => call<void>("delete_source", { id }),
-  sourceAccess: (id: string) => call<{ allSites: boolean; origins: string[] }>("source_access", { id }),
+  sourceAccess: (id: string) => call<{ allSites: boolean; origins: string[]; requests?: [string, string][] }>("source_access", { id }),
   revokeSourceAccess: (id: string, origin?: string) => call<void>("revoke_source_access", { id, origin: origin ?? null }),
   setSourceEnabled: (id: string, enabled: boolean) =>
     call<void>("set_source_enabled", { id, enabled }),
