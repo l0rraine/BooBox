@@ -27,7 +27,7 @@ export class PageStrip {
   private origin = 0;
   private padding = 0;
   private sheet: HTMLElement | null = null;
-  private mirroredPage: HTMLElement | null = null;
+  private flap?: HTMLElement;
   private fold: PaperFold | null = null;
   private touchY = 0.85;
   private dragActive = false;
@@ -270,8 +270,8 @@ export class PageStrip {
     const surface = this.layer.ownerDocument.createElement("div");
     surface.className = "absolute inset-0 will-change-transform";
     // 排版时准备一次透字层，翻页时只同步页偏移。
-    this.mirroredPage = copy.cloneNode(true) as HTMLElement;
     surface.appendChild(copy);
+    this.flap = PaperFold.prepareFlap(surface, copy.cloneNode(true));
     sheet.appendChild(surface);
     host.appendChild(sheet);
     this.sheet = sheet;
@@ -288,8 +288,9 @@ export class PageStrip {
     const face = surface.firstElementChild as HTMLElement;
     face.style.transform = `translate3d(${-(dir > 0 ? from : next)}px, 0, 0)`;
     sheet.style.opacity = "1";
-    if (this.mirroredPage) this.mirroredPage.style.transform = face.style.transform;
-    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY, surface, this.mirroredPage);
+    const ink = this.flap!.firstElementChild as HTMLElement;
+    ink.style.transform = face.style.transform;
+    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY, surface, this.flap);
   }
 
   private settleFold(commit: boolean, total: number) {
@@ -341,7 +342,7 @@ export class PageStrip {
     this.cancel();
     this.sheet?.remove();
     this.sheet = null;
-    this.mirroredPage = null;
+    this.flap = undefined;
     this.layer.style.transform = "";
     this.article.style.transform = "";
     this.layer.style.left = "";

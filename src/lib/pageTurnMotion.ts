@@ -11,11 +11,12 @@
  */
 export const TAP_SLIDE_MS = 185;
 export const SLIDE_MS = 220;
+const SWIPE_MAX_MS = 135;
 
 /** 按手势平均速度估算整屏时间，PageStrip 再按剩余距离折算。 */
 export function swipeDurationMs(distance: number, width: number, elapsed: number) {
-  if (elapsed <= 0 || width <= 0 || Math.abs(distance) < TURN_DIRECTION_SLOP) return SLIDE_MS;
-  return Math.max(125, Math.min(SLIDE_MS, Math.round(elapsed * width / Math.abs(distance))));
+  if (elapsed <= 0 || width <= 0 || Math.abs(distance) < TURN_DIRECTION_SLOP) return SWIPE_MAX_MS;
+  return Math.max(90, Math.min(SWIPE_MAX_MS, Math.round(elapsed * width / Math.abs(distance))));
 }
 export const SLIDE_TURN_MS = 300;
 export const KEY_TURN_MS = 100;

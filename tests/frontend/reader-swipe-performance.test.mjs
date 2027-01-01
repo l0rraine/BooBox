@@ -105,7 +105,7 @@ test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", ()
   assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
   assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);
   assert.match(reader, /if \(action==="cancel"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*return;/);
-  assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir\);\s*return;/);
+  assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir, swipeMs\);\s*return;/);
   assert.match(reader, /const dir=pageSwipe\(dx,dy,e\.timeStamp-start\.at,paged\);[\s\S]*?Math\.abs\(dx\)<=EDGE_BOUNDARY_DISTANCE/);
   assert.match(reader, /advancePage\(-1, KEY_TURN_MS\);/);
   assert.match(reader, /advancePage\(1, KEY_TURN_MS\);/);
@@ -269,4 +269,48 @@ test("Android 悬浮球使用独立 Surface，翻页期间继续取音频帧", (
   assert.ok(ball.includes("bridge.listeningLevels(data.levels, audio.currentTime)"));
   assert.ok(read("src/lib/wavSpectrum.worker.ts").includes("levels: btoa(binary)"));
   assert.doesNotMatch(ball, /btoa\(binary\)|envelope\.levels/);
+});
+
+test("仿真正反翻页复用已挂载的透字层，离开章节时一起释放", t => {
+  let clones = 0;
+  const doc = {
+    addEventListener() {}, removeEventListener() {},
+    createElement: () => ({
+      ownerDocument: doc, children: [], style: {}, classList: { add() {}, remove() {} },
+      setAttribute() {}, removeAttribute() {},
+      get firstElementChild() { return this.children[0]; },
+      cloneNode() { clones++; return doc.createElement(); },
+      appendChild(child) {
+        assert.ok(!child.parentElement, "不重复挂载正文");
+        child.parentElement = this;
+        this.children.push(child);
+      },
+      remove() {
+        this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+        this.parentElement = null;
+      },
+    }),
+  };
+  globalThis.document = doc;
+  globalThis.window = { matchMedia: () => ({ matches: false }) };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const host = doc.createElement(), layer = doc.createElement();
+  host.appendChild(layer);
+  const strip = new PageStrip(layer, doc.createElement(), 400, "curl", 0, {
+    pageWidth: 380, height: 700, gap: 20, cols: 1,
+  });
+  const surface = host.children[1].firstElementChild;
+  const flap = surface.children[1], ink = flap.firstElementChild;
+  for (const [page, dir] of [[1, 1], [2, 1], [1, -1], [0, -1]]) {
+    strip.beginDrag(.8);
+    strip.dragTo(-150 * dir, dir);
+    assert.equal(ink.style.transform, surface.firstElementChild.style.transform);
+    strip.moveTo(page * 400, 0);
+    assert.equal(surface.children[1], flap);
+    assert.equal(flap.firstElementChild, ink);
+    assert.equal(host.children.length, 2);
+  }
+  assert.equal(clones, 2);
+  strip.destroy();
+  assert.equal(host.children.length, 1);
 });

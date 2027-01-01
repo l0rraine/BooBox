@@ -4,6 +4,7 @@ import {
   ReaderTurnDrag,
   SLIDE_TURN_MS,
   swipeDurationMs,
+  TAP_SLIDE_MS,
   KEY_TURN_MS,
   TURN_DIRECTION_SLOP,
   EDGE_BOUNDARY_DISTANCE,
@@ -141,10 +142,11 @@ test("线性补间时长按位移比例四舍五入，零剩余为零", () => {
 
 test("平移快甩缩短补间，慢拖不拖长，正反向用相同节奏", () => {
   for (const dir of [-1, 1]) {
-    assert.equal(swipeDurationMs(dir * 200, 400, 300), 220);
-    assert.equal(swipeDurationMs(dir * 200, 400, 85), 170);
-    assert.equal(swipeDurationMs(dir * 200, 400, 20), 125);
-    assert.equal(swipeDurationMs(dir * 200, 400, 0), 220);
-    assert.equal(settleMs(0.5, 1, swipeDurationMs(dir * 200, 400, 85)), 85);
+    assert.ok(swipeDurationMs(dir * 12, 400, 160) <= TAP_SLIDE_MS - 50);
+    assert.equal(swipeDurationMs(dir * 200, 400, 300), 135);
+    assert.equal(swipeDurationMs(dir * 200, 400, 55), 110);
+    assert.equal(swipeDurationMs(dir * 200, 400, 20), 90);
+    assert.equal(swipeDurationMs(dir * 200, 400, 0), 135);
+    assert.equal(settleMs(0.5, 1, swipeDurationMs(dir * 200, 400, 55)), 55);
   }
 });

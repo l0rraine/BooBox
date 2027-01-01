@@ -219,7 +219,7 @@ type SpeechSource = {
 };
 type SpeechTrack = SpeechSource & { config: TtsConfig };
 type ChapterSheet = { content: ChapterContent; paragraphs: string[] };
-type LeavingSheet = ChapterSheet & { page: number; destination: ChapterContent };
+type LeavingSheet = ChapterSheet & { page: number; destination: ChapterContent; slideMs?: number };
 let keepAliveUsers = 0;
 
 export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
@@ -298,7 +298,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
   // slide 翻页的方向锁/回退滞回/回弹判定全部在纯状态机里，拖动期间不写 React state。
   const turnDragRef = useRef<ReaderTurnDrag | null>(null);
-  const pendingSwipe = useRef<{dir:number; token:number; at:number} | null>(null);
+  const pendingSwipe = useRef<{dir:number; token:number; at:number; slideMs?:number} | null>(null);
   const touchMovedRef = useRef(false);
   // 滑动结束后浏览器若仍补发一次 click，用它把这次点击挡掉，避免「滑一页又翻一页」
   const suppressTapRef = useRef(0);
@@ -517,6 +517,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       landAtEnd = false,
       restore: { page: number; scrollPct: number; pageRatio?: number } | null = null,
       fromPlayback = false,
+      slideMs?: number,
     ) => {
       if (!bookId) return;
       const list = chaptersRef.current;
@@ -548,7 +549,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         // 请求成功才交接。按章节 key 保留旧页的 DOM，直到新章完成排版并滑入。
         const old = activeSheet.current;
         setLeaving(old && !restore && !force && old.content.bookId === bookId && Math.abs(old.content.idx - target) === 1
-          ? { ...old, page: pageIdxRef.current, destination: res } : null);
+          ? { ...old, page: pageIdxRef.current, destination: res, slideMs } : null);
         setWaitingForPosition(landAtEnd || !!restore);
         landAtEndRef.current = landAtEnd;
         restoreProgressRef.current = restore;
@@ -756,14 +757,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
 
   // ---------- 章节切换 ----------
   const goRelative = useCallback(
-    (delta: number, continuous = false) => {
+    (delta: number, continuous = false, slideMs?: number) => {
       if (contentLoading) return;
       const list = chaptersRef.current;
       const target = currentIdxRef.current + delta;
       if (target < 0 || target >= list.length) return;
       setTocOpen(false);
       setSettingsOpen(false);
-      void loadChapter(target, false, continuous && delta < 0);
+      void loadChapter(target, false, continuous && delta < 0, null, false, slideMs);
     },
     [contentLoading, loadChapter],
   );
@@ -1188,7 +1189,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       };
     }
     const at = (x: number) => ({ transform: `translate3d(${x}px, 0, 0)` });
-    const timing = { duration: SLIDE_MS, easing: "linear", fill: "both" } as const;
+    const timing = { duration: leaving.slideMs ?? SLIDE_MS, easing: "linear", fill: "both" } as const;
     const outgoing = from.animate([at(0), at(-distance)], timing);
     const incoming = to.animate([at(distance), at(0)], timing);
     chapterAnimation.current = incoming;
@@ -1240,11 +1241,11 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (chapterAnimation.current) setLeaving(null);
       const next = pageIdxRef.current + dir * colsPerView;
       if (next < 0) {
-        if (hasPrev) goRelative(-1, true);
+        if (hasPrev) goRelative(-1, true, durationMs);
         return;
       }
       if (next >= pageCount) {
-        if (hasNext) goRelative(1);
+        if (hasNext) goRelative(1, false, durationMs);
         else toast.info("已读完全部章节");
         return;
       }
@@ -1310,7 +1311,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     const frame=requestAnimationFrame(()=>{
       if (pendingSwipe.current!==intent) return;
       pendingSwipe.current=null;
-      if (intent.token===requestTokenRef.current && performance.now()-intent.at<=700) advancePage(intent.dir);
+      if (intent.token===requestTokenRef.current && performance.now()-intent.at<=700) advancePage(intent.dir, intent.slideMs);
     });
     return ()=>cancelAnimationFrame(frame);
   },[contentLoading,waitingForPosition,visible,paged,content,contentError,advancePage]);
@@ -2190,14 +2191,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             }
             if (contentLoading || waitingForPosition) {
               pageStrip.current?.cancelDrag();
-              if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now()};
+              if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now(),slideMs:swipeMs};
               return;
             }
             pendingSwipe.current=null;
             if (action==="boundary") {
               // 章界纸页全程未动；推进超过 32px 才接上一章/下一章。
               pageStrip.current?.cancelDrag();
-              advancePage(dir);
+              advancePage(dir, swipeMs);
               return;
             }
             // commit：保留 dragActive 与当前 dragOffset，紧接着的 moveTo 从手指位置补完剩余位移。
@@ -2212,7 +2213,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           }
           if (contentLoading || waitingForPosition) {
             pageStrip.current?.cancelDrag();
-            if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now()};
+            if (paged && content) pendingSwipe.current={dir,token:requestTokenRef.current,at:performance.now(),slideMs:swipeMs};
             return;
           }
           pendingSwipe.current=null;
@@ -2222,7 +2223,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             if (next < 0 || next >= pageCount) {
               pageStrip.current?.cancelDrag();
               if (turnMode==="slide" && Math.abs(dx)<=EDGE_BOUNDARY_DISTANCE) return;
-              advancePage(dir);
+              advancePage(dir, swipeMs);
               return;
             }
           }

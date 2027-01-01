@@ -34,7 +34,17 @@ export class PaperFold {
   private readonly touchY: number;
   private animations: Animation[] = [];
 
-  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement, mirroredPage?: HTMLElement | null) {
+  static prepareFlap(parent: HTMLElement, ink: Node) {
+    const flap = parent.ownerDocument.createElement("div");
+    flap.className = "paper-fold-flap";
+    flap.inert = true;
+    flap.setAttribute("aria-hidden", "true");
+    flap.appendChild(ink);
+    parent.appendChild(flap);
+    return flap;
+  }
+
+  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement, preparedFlap?: HTMLElement) {
     this.front = front;
     this.surface = surface;
     this.aspect = width / Math.max(1, height);
@@ -45,17 +55,11 @@ export class PaperFold {
     this.stage.setAttribute("aria-hidden", "true");
     const { left, top } = front.style;
     Object.assign(this.stage.style, { left: left || "0", top: top || "0", width: width + "px", height: height + "px" });
-    this.flap = doc.createElement("div");
-    this.flap.className = "paper-fold-flap";
-    // 章内复用预排版正文。跨章时复制已定位的图层，保留末页偏移。
-    this.flap.inert = true;
-    this.flap.setAttribute("aria-hidden", "true");
-    const ink = mirroredPage ?? front.firstElementChild?.cloneNode(true);
-    if (ink) this.flap.appendChild(ink);
+    // 章内纸背始终挂在隐藏纸面上。跨章时才复制已定位的图层。
+    this.flap = preparedFlap ?? PaperFold.prepareFlap(surface ?? front, front.firstElementChild!.cloneNode(true));
     this.back = doc.createElement("div");
     this.back.className = "paper-fold-back";
     // 纸背与正文共用裁切边界。章内通过反向变换固定文字，不在拖动时重绘多边形遮罩。
-    (surface ?? front).appendChild(this.flap);
     this.stage.appendChild(this.back);
     front.classList.add("paper-fold-front");
     front.parentElement!.appendChild(this.stage);
@@ -100,7 +104,7 @@ export class PaperFold {
       this.surface.style.transform = "";
     }
     this.front.style.clipPath = "";
-    this.flap.remove();
+    if (!this.surface) this.flap.remove();
     this.stage.remove();
   }
 }
