@@ -370,7 +370,7 @@ export function ZonosStyle({ params, save, voices }: {
               disabled={!embedding}
               display={embedding ? p.controlsCfgScale.toFixed(2) : "仅音色设计"}
               onChange={controlsCfgScale => save({ controlsCfgScale })}
-              hint="加强风格控制向量的效果，只在音色设计模式下生效；1 = 关闭。" />
+              hint="加强风格控制向量的效果，只在音色设计模式下生效；1 = 关闭。与 LACI 同开时必须为 1。" />
             <ConditionRow label="响度 loudness" unit="LUFS" value={p.conditionValues.loudness}
               min={-35} max={-10} step={0.5}
               onChange={v => setCondition("loudness", v)} />
