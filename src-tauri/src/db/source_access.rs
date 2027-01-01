@@ -11,6 +11,8 @@ pub(crate) struct Access {
     revision: String,
     #[serde(skip_deserializing, default, skip_serializing_if = "Vec::is_empty")]
     pub recent_targets: Vec<String>,
+    #[serde(skip_deserializing, default, skip_serializing_if = "Option::is_none")]
+    pub last_prefetch_denial: Option<String>,
     pub all_sites: bool,
     pub origins: BTreeSet<String>,
     // Older reading approvals never imply consent to run script requests.
@@ -176,6 +178,8 @@ impl Db {
     }
 
     // Mutations and rule updates share one lock. A stale dialog cannot grant a replacement script access.
+    // 仅用于模拟旧版只读授权，新授权统一使用 trust_script。
+    #[cfg(test)]
     pub(crate) fn allow_site(
         &self,
         id: &str,

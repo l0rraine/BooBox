@@ -195,6 +195,7 @@ struct Inner {
     js: Arc<Limit>,
     web: Arc<Limit>,
     recent: Mutex<std::collections::VecDeque<(String, String)>>,
+    prefetch_denials: Mutex<std::collections::VecDeque<(String, String)>>,
     script_permissions: Mutex<(Vec<String>, Vec<crate::models::ScriptGrant>)>,
     /// 书源脚本运行时状态的内存镜像（键：source\0scope\0key），跨阶段/页面共享
     kv_mem: Mutex<HashMap<String, String>>,
@@ -296,6 +297,7 @@ impl HostScheduler {
 
     pub(crate) fn forget_source(&self, id: &str) {
         lock(&self.inner.recent).retain(|(key, _)| key != id);
+        lock(&self.inner.prefetch_denials).retain(|(key, _)| key != id);
         lock(&self.inner.kv_mem).retain(|key, _| key.split('\0').next() != Some(id));
     }
 
@@ -305,6 +307,25 @@ impl HostScheduler {
             headless: self.headless,
             consent: super::consent::Consent::foreground(app, &rule.name).bind(self.inner.db.as_ref(), rule),
         }
+    }
+
+    pub(crate) fn last_prefetch_denial(&self, id: &str) -> Option<String> {
+        lock(&self.inner.prefetch_denials).iter()
+            .find(|(key, _)| key == id).map(|(_, notice)| notice.clone())
+    }
+
+    pub(crate) fn prefetch(&self, rule: &crate::models::BookSource) -> Self {
+        let mut scheduler = self.background(rule);
+        let inner = self.inner.clone();
+        let id = rule.id.clone();
+        // 在授权检查处记录，避免脚本捕获异常后丢失原因。仅保留站点和固定说明。
+        scheduler.consent.blocked = Some(Arc::new(move |origin, reason| {
+            let mut denials = lock(&inner.prefetch_denials);
+            denials.retain(|(key, _)| key != &id);
+            denials.push_front((id.clone(), format!("{origin}（{reason}）")));
+            denials.truncate(128);
+        }));
+        scheduler
     }
 
     pub fn background(&self, rule: &crate::models::BookSource) -> Self {
@@ -327,6 +348,7 @@ impl HostScheduler {
             js: Limit::new(2),
             web: Limit::new(1),
             recent: Mutex::default(),
+            prefetch_denials: Mutex::default(),
             script_permissions: Mutex::default(),
             kv_mem: Mutex::new(HashMap::new()),
             db,

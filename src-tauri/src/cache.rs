@@ -720,7 +720,7 @@ pub fn spawn_prefetch(
                     client: &state.client,
                     guard: &state.guard,
                     settings: &settings,
-                    scheduler: &state.scheduler.background(&source.rule),
+                    scheduler: &state.scheduler.prefetch(&source.rule),
                 };
                 let f = tokio::select! {
                     biased;

@@ -954,6 +954,7 @@ fn remove_obsolete_config(app: AppHandle) -> Result<(), String> {
 fn source_access(state: State<'_, AppState>, id: String) -> Result<db::source_access::Access, String> {
     let mut access = state.db.source_access(&id)?;
     access.recent_targets = state.scheduler.recent_targets(&id);
+    access.last_prefetch_denial = state.scheduler.last_prefetch_denial(&id);
     Ok(access)
 }
 

@@ -5,6 +5,7 @@ export type SourceAccess = {
   allScriptSites?: boolean;
   scriptSites?: string[];
   recentTargets?: string[];
+  lastPrefetchDenial?: string;
   requests?: [string, string][];
   sensitiveRequests?: [string, string][];
 };

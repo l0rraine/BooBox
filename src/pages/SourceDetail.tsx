@@ -173,7 +173,7 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
       className="shrink-0 px-2 py-2 text-xs font-medium text-[var(--ux-accent)] disabled:opacity-50">{label}</button>
   );
   const { sites, globalTrust, anyTrust, recent } = describeSourceAccess(access);
-  if (!error && !anyTrust && !recent.length) return null;
+  if (!error && !anyTrust && !recent.length && !access?.lastPrefetchDenial) return null;
   return <section className="mt-3 rounded-xl bg-[var(--ux-surface-2)] px-3 py-2">
     <div className="flex min-h-8 items-center justify-between gap-3">
       <h3 className="flex items-center gap-1.5 text-xs font-medium"><ShieldCheck size={15}/>
@@ -182,6 +182,9 @@ function NetworkAccess({ source }: { source: SourceRecord }) {
       {(error || globalTrust || access?.allSites || sites.length > 1) && revokeButton("撤销全部")}
     </div>
     {error && <p role="alert" className="text-xs text-amber-600">{error}</p>}
+    {access?.lastPrefetchDenial && <p className="break-all text-xs text-[var(--ux-ink-2)]">
+      本次启动后最近一次预读受阻于 {access.lastPrefetchDenial}。可单独校验书源或手动打开对应章节确认权限。
+    </p>}
     {globalTrust && <p className="text-xs text-[var(--ux-ink-2)]">含脚本补充请求、HTTPS 认证头和后台访问</p>}
     {sites.map(([site, scope]) => <div key={site} className="flex items-center justify-between gap-2 py-1 text-xs">
       <div className="min-w-0"><span className="break-all">{site}</span>
@@ -598,7 +601,7 @@ export function SourceDetailPage() {
         </div>
 
         {showHelp && <div className="mt-2 space-y-2 rounded-xl bg-[var(--ux-surface-2)] p-3 text-xs leading-relaxed text-[var(--ux-ink-2)] [overflow-wrap:anywhere]">
-          <p>普通阅读和脚本联网分开授权。脚本请求授权可选「同意此地址」或「同意所有地址」，允许该版本书源在对应公网范围内发送 POST 和 HTTPS 认证头，后台也可使用。所有地址包括未来新增站点，请只对可信书源开启。脚本更新后需要重新确认。撤销不影响普通的匿名阅读。</p>
+          <p>普通阅读与脚本联网共用新授权。「同意此地址」仅限当前站点，「同意所有地址」包括今后新增的公网站点。两者都允许发送 POST 和 HTTPS 认证头，搜索、校验、预读和缓存共用。请只对可信书源授权。旧版仅阅读授权保持原范围。脚本更新后需重新确认，转发敏感数据和保存敏感地址仍会单独询问。</p>
           {source.report?.engine === "legado-rule-converter/v1" && <p>历史转换报告 · {source.report.summary?.[0]}</p>}
           {delivery && <p>规则版本 {delivery.version} · 最低支持版本 {delivery.minimumVersion}
             {delivery.reasons.map((r,i) => <span key={i} className="block">{r.code} {r.field}</span>)}

@@ -77,6 +77,8 @@ fn summarize(names: &[&str]) -> String {
     }
 }
 
+const GRANT_NOTICE: &str = "· 授权范围：「同意此地址」始终允许当前书源版本访问该站点。「同意所有地址」始终允许当前书源版本访问任意站点并替换已有的单站授权，包括今后新增的公网地址。\n· 两种选择都允许普通阅读、脚本联网、POST 和 HTTPS 认证头，搜索、校验和后台预读共享授权。脚本可能向授权站点发送账号令牌。仅对可信书源授权。脚本更新后需重新确认，可在书源详情撤销。";
+
 /// 弹窗第一段是问题，`\n\n` 之后是完整展示的逐条风险说明（无折叠、无「更多」）。
 fn script_warning(access: &ScriptAccess<'_>, source: &str) -> String {
     let credential: Vec<&str> = access
@@ -131,7 +133,6 @@ fn script_warning(access: &ScriptAccess<'_>, source: &str) -> String {
     }
     lines.push(format!("· 发起方：书源脚本（java.ajax 等），每个脚本会话最多 {} 次补充请求", super::script::MAX_SCRIPT_REQUESTS));
     lines.push("· 数据去向：目标站点会收到本次请求内容，可能包括搜索词、书籍标识、账号或设备信息".into());
-    lines.push("· 授权范围：「同意此地址」始终允许当前书源版本访问该站点（包括后台、POST、脚本补充请求及 HTTPS 认证头）；「同意所有地址」始终允许当前书源版本访问任意站点并替换已有的单站授权。脚本更新后需重新确认，可在书源详情「已授权访问」撤销".into());
     format!("{question}\n\n{}", lines.join("\n"))
 }
 
@@ -156,6 +157,7 @@ pub(crate) struct Consent {
     binding: Option<Arc<Binding>>,
     changed: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     local_addresses: Arc<OnceCell<bool>>,
+    pub(super) blocked: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
     #[cfg(test)]
     pub(super) fixture_scope: Option<Arc<FixtureScope>>,
 }
@@ -275,17 +277,17 @@ impl Consent {
         &self,
         binding: &Binding,
         target: &str,
-        warning: String,
+        step: Step,
+        permitted: impl Fn() -> bool,
+        warning: impl FnOnce() -> String,
     ) -> Result<bool, String> {
-        let permitted = || {
-            binding
-                .db
-                .permits_site(&binding.id, &binding.revision, target)
-        };
         if permitted() {
             return Ok(true);
         }
         if self.prompt.is_none() {
+            if let Some(report) = &self.blocked {
+                report(target, if step == Step::Supplement { "脚本联网未授权" } else { "站点未授权" });
+            }
             return Ok(false);
         }
         let _wait = VerificationWait::waiting_for("书源授权");
@@ -294,14 +296,15 @@ impl Consent {
         if permitted() {
             return Ok(true);
         }
-        let origin = match self.question(Step::Request, warning).await {
+        let text = format!("{}\n{GRANT_NOTICE}", warning());
+        let origin = match self.question(step, text).await {
             Choice::Primary => Some(target),
             Choice::Other => None,
             Choice::Deny => return Ok(false),
         };
         binding
             .db
-            .allow_site(&binding.id, &binding.revision, origin)?;
+            .trust_script(&binding.id, &binding.revision, origin)?;
         if let Some(changed) = &self.changed {
             changed(&binding.id)
         }
@@ -337,39 +340,23 @@ impl Consent {
             scope.check(&url::Url::parse(target).map_err(|_| denied)?)?;
             return Ok(false);
         }
-        if self.request_allowed(target, method, sensitive) {
-            return Ok(true);
-        }
-        if self.prompt.is_none() {
-            return Err(denied.into());
-        }
-        let _wait = VerificationWait::waiting_for("书源授权");
-        let _guard = DIALOG.lock().await;
-        if self.request_allowed(target, method, sensitive) {
-            return Ok(true);
-        }
-        let text = script_warning(access, source);
-        if self.binding.is_none() {
-            return match self.question(Step::Supplement, text).await {
-                Choice::Deny => Err(denied.into()),
-                _ => Ok(false),
+        let Some(binding) = self.binding.as_deref() else {
+            // 无本地书源记录时不能写入长期授权。
+            let warning = script_warning(access, source);
+            return if self.ask(format!("{warning}\n仅允许本次操作，不会保存授权。")).await {
+                Ok(false)
+            } else {
+                Err(denied.into())
             };
-        }
-        let persist = |this: &Self, origin: Option<&str>| -> Result<bool, String> {
-            let binding = this.binding.as_ref().ok_or(denied)?;
-            binding
-                .db
-                .trust_script(&binding.id, &binding.revision, origin)?;
-            if let Some(changed) = &this.changed {
-                changed(&binding.id);
-            }
-            Ok(true)
         };
-        match self.question(Step::Supplement, text).await {
-            Choice::Primary => persist(self, Some(target)),
-            Choice::Other => persist(self, None),
-            Choice::Deny => Err(denied.into()),
-        }
+        let allowed = self.authorize(
+            binding,
+            target,
+            Step::Supplement,
+            || self.request_allowed(target, method, sensitive),
+            || script_warning(access, source),
+        ).await?;
+        if allowed { Ok(true) } else { Err(denied.into()) }
     }
 
     /// Only the scheme, domain and effective port are shown, never paths, query values or headers.
@@ -419,13 +406,24 @@ impl Consent {
         } else {
             format!("访问 {target}")
         };
-        let warning = format!("是否允许书源{action}？\n\n{purpose}\n原站为 {site}，请求方式为 {method}。{transport}目标站点可能收到搜索词、书籍标识或账号信息。「同意此地址」仅始终允许访问该站点；「同意所有地址」允许任意站点（含后台和未加密地址）并替换已有单站授权。此授权仅用于阅读，不包含脚本补充请求或跨站认证头。两种授权均可在书源详情撤销。");
+        let warning = format!("是否允许书源{action}？\n\n{purpose}\n原站为 {site}，请求方式为 {method}。{transport}目标站点可能收到搜索词、书籍标识或账号信息。");
         let allowed = match &self.binding {
             Some(binding) if binding.site != source => {
                 return Err("书源地址已变化，请重新发起请求".into())
             }
-            Some(binding) if !force => self.authorize(binding, &target, warning).await?,
-            _ => self.ask(warning).await,
+            Some(binding) if !force => self.authorize(
+                binding,
+                &target,
+                Step::Request,
+                || binding.db.permits_site(&binding.id, &binding.revision, &target),
+                || warning,
+            ).await?,
+            _ => {
+                if let Some(report) = &self.blocked {
+                    report(&target, "需要前台单独确认");
+                }
+                self.ask(format!("{warning}\n仅允许本次操作，不会保存授权。")).await
+            }
         };
         if allowed {
             Ok(())
@@ -494,6 +492,9 @@ mod tests {
                 assert!(!msg.contains("PRIVATE"));
                 let (expected, answer) = steps.lock().unwrap().next().expect("unexpected question");
                 assert_eq!(step, expected);
+                if step != Step::Confirm {
+                    assert!(msg.contains(GRANT_NOTICE));
+                }
                 let _ = reply.send(answer);
             })),
             ..Default::default()
@@ -643,6 +644,9 @@ mod tests {
                 log.lock().unwrap().push(msg.clone());
                 let (expected, answer) = steps.lock().unwrap().next().expect("unexpected question");
                 assert_eq!(step, expected);
+                if step != Step::Confirm {
+                    assert!(msg.contains(GRANT_NOTICE));
+                }
                 let _ = reply.send(answer);
             })),
             ..Default::default()
@@ -705,6 +709,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn old_read_grant_requires_explicit_upgrade_and_prefetch_reports_only_origin() {
+        let (_dir, db, rule) = fixture();
+        let origin = "https://api.example.org";
+        let scheduler = crate::rules::scheduler::HostScheduler::new(Some(db.clone()));
+        let bg = scheduler.prefetch(&rule);
+        assert!(!visit(&bg.consent, TARGET).await);
+        assert_eq!(scheduler.last_prefetch_denial(&rule.id).unwrap(), "https://api.example.org（站点未授权）");
+        db.allow_site(&rule.id, &revision(&rule), Some(origin)).unwrap();
+        assert!(visit(&bg.consent, TARGET).await);
+        let headers = [("Authorization".to_string(), true)];
+        let request = access(origin, "POST", &headers);
+        assert!(bg.consent.request_permission(&rule.url, &request).await.is_err());
+        assert_eq!(scheduler.last_prefetch_denial(&rule.id).unwrap(), "https://api.example.org（脚本联网未授权）");
+        let fg = scripted(&db, &rule, vec![(Step::Supplement, Choice::Primary)]);
+        assert!(fg.request_permission(&rule.url, &request).await.unwrap());
+        assert!(bg.consent.request_permission(&rule.url, &request).await.unwrap());
+        scheduler.forget_source(&rule.id);
+        assert!(scheduler.last_prefetch_denial(&rule.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn reading_and_script_prompts_share_one_decision() {
+        let (_dir, db, rule) = fixture();
+        let c = scripted(&db, &rule, vec![(Step::Request, Choice::Primary)]);
+        let request = access("https://api.example.org", "POST", &[]);
+        let (read, script) = tokio::join!(biased; visit(&c, TARGET), c.request_permission(&rule.url, &request));
+        assert!(read && script.unwrap());
+        let fresh = scripted(&db, &rule, vec![]);
+        assert!(fresh.request_permission(&rule.url, &request).await.unwrap());
+        assert!(visit(&fresh, TARGET).await);
+    }
+
+    #[tokio::test]
     async fn exact_site_survives_restart_and_revocation_is_immediate() {
         let (dir, db, rule) = fixture();
         let c = scripted(&db, &rule, vec![(Step::Request, Choice::Primary)]);
@@ -724,6 +761,7 @@ mod tests {
         let db = Db::open(&dir.path().join("test.db")).unwrap();
         let c = Consent::default().bind(Some(&db), &rule);
         assert!(visit(&c, TARGET).await);
+        assert!(c.request_allowed("https://api.example.org", "POST", true));
         for url in [
             "https://api.example.org:8443",
             "http://api.example.org",
@@ -731,15 +769,17 @@ mod tests {
             "https://api.example.org.evil.invalid",
         ] {
             assert!(!visit(&c, url).await);
+            assert!(!c.request_allowed(url, "GET", false));
         }
         let access = db.source_access(&rule.id).unwrap();
         assert_eq!(
-            access.origins.into_iter().collect::<Vec<_>>(),
+            access.script_sites.into_iter().collect::<Vec<_>>(),
             vec!["https://api.example.org"]
         );
         db.revoke_access(&rule.id, Some("https://api.example.org"))
             .unwrap();
         assert!(!visit(&c, TARGET).await);
+        assert!(!c.request_allowed("https://api.example.org", "POST", true));
     }
 
     #[tokio::test]
@@ -749,7 +789,7 @@ mod tests {
             let c = scripted(&db, &rule, vec![(Step::Request, answer)]);
             assert_eq!(visit(&c, TARGET).await, answer == Choice::Other);
             assert_eq!(
-                db.source_access(&rule.id).unwrap().all_sites,
+                db.source_access(&rule.id).unwrap().all_script_sites,
                 answer == Choice::Other
             );
         }
@@ -765,9 +805,9 @@ mod tests {
         assert!(!visit(&Consent::default().bind(Some(&db), &other), TARGET).await);
         let scheduler =
             crate::rules::scheduler::HostScheduler::new(Some(db.clone())).background(&rule);
-        assert!(!scheduler.consent.request_allowed(TARGET, "POST", true));
-        assert!(!scheduler.consent.request_allowed(TARGET, "GET", false));
-        // 阅读侧的整站授权不会替代脚本补充请求的预置授权
+        assert!(scheduler.consent.request_allowed("https://new.example.org", "POST", true));
+        assert!(scheduler.consent.request_allowed("https://api.example.org", "GET", false));
+        // 客户端统一授权不改变无界面内核的预置授权
         assert!(!scheduler.script_permitted(&rule.id, &rule.url, &url::Url::parse(TARGET).unwrap(), "GET"));
         assert!(visit(&scheduler.consent, TARGET).await);
         db.revoke_access(&rule.id, None).unwrap();
