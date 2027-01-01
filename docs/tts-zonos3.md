@@ -1,0 +1,87 @@
+# ZONOS3-Mini 本地朗读（WebGPU）
+
+栖页把 [zyphra/zonos3-mini](https://github.com/zyphra/zonos3-mini) 的浏览器内服务器（`servers/web` 的预构建产物
+`engine.js` / `worker.js` / `codec-worker.js`）接成第四个朗读引擎 `zonos3`。合成在 WebView 的 WebGPU Worker 里完成，
+Rust 只负责模型文件管理和一个本机回环文件服务。
+
+## 最小集（约 880 MB）
+
+| 保留 | 内容 | 大小 |
+| --- | --- | --- |
+| `backbone/` | Q4_0 专家 + Q8_0 混合量化骨干（manifest + 11 个分片） | 643.8 MiB |
+| `zac/` | 默认 keep2 解码器（manifest + 5 个分片） | 234.2 MiB |
+| `companions/steer.gguf` | 39 个风格控制项（角色 / 口音 / 质感 / 空间 / 表达 / 情绪） | 0.2 MiB |
+| `laci/` | `index.json` + 43 个语种对齐头 | 0.3 MiB |
+| `voices/` | 裁剪后的 `voices.json` + 2 个中文预置音色（codes + embedding + 预览） | 1.1 MiB |
+| **合计** | 纯 TTS，开箱即用 | **879.6 MiB（922,311,964 B）** |
+
+剔除：`encoder/`、`teacher/`、`spk/`（现场克隆用，−2.7 GB）、`edit/`、`aligner/`（语音编辑，−0.64 GB）、
+`zac-full_mr/`（全尺寸解码器，−1.17 GB）、其余 23 个预置音色。
+
+引擎里这些都是懒加载：`spk` / `encoder` / `teacher` 只在从音频现场克隆时加载；`edit` / `aligner` / `zac-full_mr`
+的 manifest 不存在时自动跳过。因此最小集只提供预置音色与自备音色，界面里没有克隆和编辑入口。
+
+## 架构
+
+```
+WebView 页面 / Worker (WebGPU)
+  ├─ /web-engine/engine.js + worker.js + codec-worker.js   ← public/web-engine/（约 1 MB，打进安装包）
+  ├─ invoke("zonos_server") → http://127.0.0.1:<随机端口>/models/
+  │     Rust 只读回环 HTTP 服务，根目录 = app_data_dir/models/zonos3/
+  └─ invoke("zonos_model_download" / "zonos_import" / "zonos_voice_import")
+        Rust 负责下载 / 导入 / 音色管理，模型不放进 APK
+```
+
+* 引擎默认 `cache: false`：每次启动直接从本机回环读分片，不再往浏览器 Cache Storage 复制第二份（省约 0.9 GB）。
+  设置里可打开「缓存模型分片到浏览器」，首次加载后写入 Cache Storage，之后启动更快，代价是再占约 0.9 GB。
+* 回环服务只监听 `127.0.0.1` 随机端口，只响应 `GET` / `HEAD` / `OPTIONS`，拒绝 `..` 和越界路径；
+  响应带 `Access-Control-Allow-Origin: *` 与 `Cache-Control: no-store`，避免 WebView HTTP 缓存再存一份。
+* APK / 安装包只带页面和引擎加载器（约 1 MB 增量），模型由应用内下载（hf-mirror）或导入（桌面文件夹、双端 zip）。
+
+## 模型来源与导入
+
+* **应用内下载**：`设置 → 朗读 → ZONOS3-Mini → 下载模型`，从 `hf-mirror.com/Zyphra/ZONOS3-Mini` 拉取上述最小集，
+  已存在文件跳过，可断点续下。
+* **导入文件夹（桌面）**：选包含 `backbone/`、`zac/`、`companions/`、`laci/`、`voices/` 的目录（或它的上级目录），
+  只复制最小集需要的文件，自动剔除 `encoder/teacher/spk/edit/aligner/zac-full_mr`。
+* **导入 ZIP（双端）**：Android 用系统文件选择器选 zip（支持 `content://`），同样只落盘最小集。
+* **导入克隆音色（桌面）**：`设置 → 朗读 → ZONOS3-Mini → 导入克隆音色`，选一个文件夹，里面放
+  `*.codes.npy`（参考音频编码）和 `*.embedding.npy`（192 维音色嵌入），可选一条 `wav/mp3/ogg/flac/m4a` 预览音频。
+  音色名取文件夹名，会写进 `voices/voices.json`；导入后重启应用生效。
+  Android 可把克隆好的音色放进模型文件夹，连同 `voices.json` 一起打成 zip 导入。
+
+## 可调参数
+
+界面里所有参数都写进设置的 `ttsZonos`（Rust 侧 `AppSettings::tts_zonos`，启动时做范围校验），
+构造 `/v2/generate` 请求时一一对应：
+
+| 分类 | 参数 | 说明 |
+| --- | --- | --- |
+| 采样 | `temperature` / `topK` / `topP` / `minP` | 官方默认 0.75 / 80 / 0.69 / 0 |
+| 采样 | `repetitionPenalty` / `repetitionWindow` / `repetitionCodebooks` | 官方默认 2.4 / 96 / 6 |
+| 采样 | `seed` | 0–4294967295；「换一种读法」只加 1 |
+| 生成 | `maxTokens` | 0 = 引擎默认 2000 帧（15 帧/秒，约 133 秒） |
+| 生成 | `silencePrefillFrames` | 0–30，默认 3；`startImmediately` 且保持 3 时交给引擎自动清零 |
+| 生成 | `startImmediately` / `shortText` / `laci` | 立即起读 / 短文本保护 auto·off / 对齐保护（默认开） |
+| 生成 | `decodeContext` / `decodeContextFrames` | 参考上下文解码，默认 30 帧（最多 450） |
+| 音色 | `speakerMode` | `reference` 精确克隆（参考码）/ `embedding` 音色设计（192 维嵌入） |
+| 音色 | `speakerCfgScale` / `controlsCfgScale` | 参考 CFG / 风格 CFG；后者仅 embedding 模式 |
+| 音色 | `blendVoiceA` / `blendVoiceB` / `blendT` | 双音色球面插值（仅 embedding 模式，A/B 都选且不同时生效） |
+| 音色 | `conditionValues` | `loudness`（LUFS）/ `fmax`（Hz）/ `speakingRate`（bytes/s），各自可设自动 |
+| 输出 | `headroomDb` / `fadeOutMs` | 输出余量（null = 解码器默认 3 dB）/ 尾部淡出 |
+| 流式 | `stream` / `streamDecode` / `streamCodebooks` / `streamCodebooksScope` | 默认关闭（整段解码最稳）；开启后可用前缀流式 |
+| 控制 | `controlValues` → `controls` | 39 个风格控制项（界面项 → 原始 `set.direction` 剂量，自动按音色模式过滤 raw 方向） |
+| 控制 | `steerHold` / `steerOnsetSeconds` / `steerRampSeconds` | 当前 `steer.gguf` 没有 `steer_release`，`steerHold` 小于 1 会被引擎拒绝 |
+| 语言 | `language` | 44 个服务端语言，默认 `cmn` |
+| 引擎 | `cache` | 是否缓存分片到 Cache Storage，默认关，重启生效 |
+
+通用「语速」倍率在拿到 PCM 后做线性重采样（和 Hojo 一样会同时改变音调），与原生 `delivery.tempo` / `speaking_rate` 独立。
+
+## 已知边界
+
+* 引擎是 WebGPU 实现，需要 `navigator.gpu` 且 `requestAdapter()` 成功（Windows WebView2 / Android WebView 121+，
+  具体取决于设备和驱动）。不可用时设置页会明确提示，不会下载模型。
+* 最小集不含 `encoder/teacher/spk`，不能在应用内从音频现场克隆；克隆请在电脑上用官方 studio 完成后再导入。
+* 最小集不含 `edit/aligner`，没有语音编辑；不含 `zac-full_mr`，解码器固定为 `keep2_plain`。
+* 引擎自带分词与文本处理，但不做数字 / 日期口语化规范化（官方 web 端同样关闭）；多音字仍走栖页的列表 / 语义纠错。
+* 删除模型会同时清掉 `zonos3-web-models-*` 的 Cache Storage；如果引擎已经加载过，会自动刷新页面释放 GPU 显存。

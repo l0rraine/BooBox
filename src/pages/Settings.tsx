@@ -6,6 +6,8 @@ import { waveNames } from "@/lib/wavePainter";
 import { WaveStylePicker } from "@/components/WaveStylePicker";
 import { AppUpdate } from "@/components/AppUpdate";
 import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ReadingRules } from "@/components/ReadingRules";
 import { ReadingAssist, SemanticEngine, sampleText } from "@/components/ReadingAssist";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -27,6 +29,8 @@ import {
   Database,
   Download,
   Eye,
+  FileArchive,
+  FolderOpen,
   EyeOff,
   HardDriveDownload,
   Info,
@@ -48,13 +52,16 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { notify, syncWithCloud } from "@/lib/cloudSync";
 import { Sheet } from "@/components/ui/sheet";
 import { SpeechSpeed, SpeechPitch, SpeechStyle } from "@/components/SpeechControls";
+import { ZonosStyle } from "@/components/ZonosStyle";
 import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { adjacentStep, engineLimits, storageSteps, timeoutLabel } from "@/lib/storageSteps";
 import { api } from "@/lib/api";
 import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo } from "@/lib/systemTts";
 import { buildSpeakItems, createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
-import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams } from "@/lib/types";
+import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams, type ZonosParams } from "@/lib/types";
+import { mergeZonosParams } from "@/lib/zonosCore";
+import { clearZonosCache, zonosEngineReady, zonosWebGpuAvailable, ZONOS_STATE_EVENT, type ZonosEngineState } from "@/lib/zonos";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -83,6 +90,8 @@ function providerLabel(id: string): string {
       return "Hojo 80M";
     case "mimo":
       return "MiMo 在线";
+    case "zonos3":
+      return "ZONOS3-Mini";
     case "system":
       return "系统 TTS";
     default:
@@ -331,6 +340,8 @@ function voiceTagOf(label: string, value: string): "女声" | "男声" | "旁白
 function TtsSection() {
   const settings = useAppStore((s) => s.settings);
   const persistSettings = useAppStore((s) => s.persistSettings);
+  const updateSettingsLocal = useAppStore((s) => s.updateSettingsLocal);
+  const zonosSaveTimer = useRef<number | undefined>(undefined);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -347,8 +358,40 @@ function TtsSection() {
   const [mimoKey, setMimoKey] = useState(settings.ttsMimoKey ?? "");
   const [mimoStyle,setMimoStyle] = useState(settings.ttsStyle ?? "");
   useEffect(()=>setMimoStyle(settings.ttsStyle ?? ""),[settings.ttsStyle]);
+  const [zonosState, setZonosState] = useState<ZonosEngineState | null>(null);
+  const [dlPercent, setDlPercent] = useState<number | null>(null);
+  const [importPercent, setImportPercent] = useState<number | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [voiceImporting, setVoiceImporting] = useState(false);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   const sysAvail = systemTtsAvailable();
+  const webgpu = zonosWebGpuAvailable();
+  const zonosParams = useMemo(() => mergeZonosParams(settings.ttsZonos), [settings.ttsZonos]);
+
+  useEffect(() => {
+    const onState = (event: Event) => {
+      setZonosState((event as CustomEvent<ZonosEngineState>).detail);
+    };
+    window.addEventListener(ZONOS_STATE_EVENT, onState);
+    return () => window.removeEventListener(ZONOS_STATE_EVENT, onState);
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const offs: Promise<() => void>[] = [];
+    offs.push(listen<{ model: string; percent: number }>("tts-download", (event) => {
+      if (alive && event.payload.model === "zonos3") setDlPercent(event.payload.percent);
+    }).catch(() => () => {}));
+    offs.push(listen<{ percent: number }>("zonos-import", (event) => {
+      if (alive) setImportPercent(event.payload.percent);
+    }).catch(() => () => {}));
+    offs.push(listen("tts-download-done", () => { if (alive) setDlPercent(null); }).catch(() => () => {}));
+    offs.push(listen("zonos-import-done", () => { if (alive) setImportPercent(null); }).catch(() => () => {}));
+    return () => {
+      alive = false;
+      for (const off of offs) void off.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
 
   const refreshInfo = useCallback(async () => {
     try {
@@ -426,6 +469,7 @@ function TtsSection() {
     apiKey: mimoKey.trim(),
     style: mimoStyle.trim(),
     params: (settings.ttsModelParams ?? {})[provider],
+    zonos: zonosParams,
   });
 
   const pickProvider = async (id: string) => {
@@ -496,6 +540,7 @@ function TtsSection() {
 
   const download = async (model: string) => {
     setDownloading(model);
+    if (model === "zonos3") setDlPercent(0);
     try {
       await ttsDownload(model);
       toast.success("模型下载完成");
@@ -504,14 +549,65 @@ function TtsSection() {
       toast.error("下载失败", cleanError(e));
     } finally {
       setDownloading(null);
+      if (model === "zonos3") setDlPercent(null);
+    }
+  };
+
+  const importModel = async () => {
+    if (importing) return;
+    try {
+      const android = isAndroid();
+      const picked = await open({
+        directory: !android,
+        multiple: false,
+        title: android ? "选择 ZONOS3-Mini 模型压缩包（zip）" : "选择 ZONOS3-Mini 模型文件夹（含 backbone / zac / laci / voices）",
+        ...(android ? { filters: [{ name: "ZIP", extensions: ["zip"] }] } : {}),
+      });
+      if (!picked || Array.isArray(picked)) return;
+      stopAudition();
+      setImporting(true);
+      setImportPercent(0);
+      await invoke("zonos_import", { source: picked });
+      toast.success("模型导入完成");
+      await refreshInfo();
+      if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 800);
+    } catch (e) {
+      toast.error("导入失败", cleanError(e));
+    } finally {
+      setImporting(false);
+      setImportPercent(null);
+    }
+  };
+
+  const importVoice = async () => {
+    if (voiceImporting) return;
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        title: "选择克隆音色文件夹（含 .codes.npy 与 .embedding.npy，可选预览音频）",
+      });
+      if (!picked || Array.isArray(picked)) return;
+      stopAudition();
+      setVoiceImporting(true);
+      await invoke<string[]>("zonos_voice_import", { folder: picked });
+      toast.success("音色已导入", "新音色需要重启应用后生效");
+      await refreshInfo();
+      if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 900);
+    } catch (e) {
+      toast.error("导入音色失败", cleanError(e));
+    } finally {
+      setVoiceImporting(false);
     }
   };
 
   const removeModel = async (model: string) => {
     try {
       await ttsDelete(model);
+      if (model === "zonos3") await clearZonosCache();
       toast.success("已删除模型文件");
       await refreshInfo();
+      if (model === "zonos3" && zonosEngineReady()) window.setTimeout(() => window.location.reload(), 800);
     } catch (e) {
       toast.error("删除失败", cleanError(e));
     }
@@ -528,8 +624,29 @@ function TtsSection() {
     }
   };
 
+  const saveZonos = (patch: Partial<ZonosParams>) => {
+    stopAudition();
+    const base = mergeZonosParams(useAppStore.getState().settings.ttsZonos);
+    const next: ZonosParams = {
+      ...base,
+      ...patch,
+      conditionValues: patch.conditionValues
+        ? { ...base.conditionValues, ...patch.conditionValues }
+        : base.conditionValues,
+      controlValues: patch.controlValues ?? base.controlValues,
+    };
+    if (patch.cache === false && base.cache) void clearZonosCache();
+    // 滑块拖动会连续触发，先乐观更新界面，停手 250ms 后再落盘。
+    updateSettingsLocal({ ttsZonos: next });
+    window.clearTimeout(zonosSaveTimer.current);
+    zonosSaveTimer.current = window.setTimeout(() => {
+      void persistSettings({ ttsZonos: next }).catch((e) => toast.error("保存失败", cleanError(e)));
+    }, 250);
+  };
+
   const KNOWN: Record<string, { name: string; desc: string }> = {
     hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读" },
+    zonos3: { name: "ZONOS3-Mini 本地", desc: "WebGPU 多语种，约 880MB" },
     mimo: { name: "MiMo 2.5 在线", desc: "在线合成，使用 API 额度" },
     system: { name: "系统 TTS", desc: "跟随手机的语音服务，可调音调" },
   };
@@ -538,7 +655,8 @@ function TtsSection() {
     .map(id => ({ id, ...(KNOWN[id] ?? { name:providerLabel(id), desc:"本地语音模型" }) }));
 
   const isLocal = provider !== "mimo" && provider !== SYSTEM_TTS_ID;
-  const previewHint = isLocal && !currentModel?.installed ? "请先下载所选模型。"
+  const previewHint = provider === "zonos3" && !webgpu ? "当前设备 WebView 不支持 WebGPU，无法使用 ZONOS3-Mini。"
+    : isLocal && !currentModel?.installed ? (provider === "zonos3" ? "请先下载或导入 ZONOS3-Mini 模型。" : "请先下载所选模型。")
     : provider === "mimo" && !mimoKey.trim() ? "请先填写 MiMo 密钥。"
     : provider === SYSTEM_TTS_ID && !sysAvail ? "当前设备不支持系统语音服务。"
     : "";
@@ -561,7 +679,7 @@ function TtsSection() {
       <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">默认引擎</p>
       <section className="mb-6 flex flex-col gap-2.5">
         {providerCards.map((p) => {
-          const unavailable = p.id === SYSTEM_TTS_ID && !sysAvail;
+          const unavailable = (p.id === SYSTEM_TTS_ID && !sysAvail) || (p.id === "zonos3" && !webgpu);
           const locked = p.id === "mimo" && !settings.ttsMimoKey?.trim();
           const active = !unavailable && selectedProvider === p.id;
         
@@ -587,7 +705,11 @@ function TtsSection() {
                     )}
                   </span>
                   <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                    {unavailable ? "仅 Android 可用" : locked ? "点击填写 API Key 后即可启用" : p.id === "hojo40" && models.find(m => m.id === p.id)?.installed ? "已下载，可离线朗读" : p.desc}
+                    {p.id === "zonos3" && !webgpu ? "当前设备不支持 WebGPU"
+                      : unavailable ? "仅 Android 可用"
+                      : locked ? "点击填写 API Key 后即可启用"
+                      : (p.id === "hojo40" || p.id === "zonos3") && models.find(m => m.id === p.id)?.installed ? "已下载，可离线朗读"
+                      : p.desc}
                   </span>
                 </span>
               </button>
@@ -647,13 +769,30 @@ function TtsSection() {
           {auditioning === null && <Play size={15}/>}
           {auditioning !== null ? "停止试听" : "试听当前设置"}
         </button>}>
-        {isLocal && !currentModel?.installed && <section className="paper-card mb-4 flex items-center justify-between gap-2 px-4 py-2 text-sm">
-          <span>{currentModel ? "离线模型 · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
-          <button type="button" disabled={!!downloading} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
-              onClick={()=>currentModel ? void download(currentModel.id) : void refreshInfo()}>
-              {downloading ? <Loader2 className="animate-spin" size={15}/> : <Download size={15}/>}
-              {downloading ? "下载中…" : currentModel ? "下载模型" : "重试"}
-          </button>
+        {isLocal && !currentModel?.installed && <section className="paper-card mb-4 px-4 py-3 text-sm">
+          <div className="flex items-center justify-between gap-2">
+            <span>{currentModel ? "离线模型 · "+formatBytes(currentModel.bytes) : "暂未获取模型信息"}</span>
+            <div className="flex items-center gap-3">
+              {provider === "zonos3" && (
+                <button type="button" disabled={!!downloading || importing} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
+                  onClick={()=>void importModel()}>
+                  {importing ? <Loader2 className="animate-spin" size={15}/> : isAndroid() ? <FileArchive size={15}/> : <FolderOpen size={15}/>}
+                  {importing ? `导入中 ${Math.round(importPercent ?? 0)}%` : isAndroid() ? "导入 ZIP" : "导入文件夹"}
+                </button>
+              )}
+              <button type="button" disabled={!!downloading || importing || (provider === "zonos3" && !webgpu)} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
+                  onClick={()=>currentModel ? void download(currentModel.id) : void refreshInfo()}>
+                  {downloading ? <Loader2 className="animate-spin" size={15}/> : <Download size={15}/>}
+                  {downloading ? (currentModel?.id === "zonos3" ? `下载中 ${Math.round(dlPercent ?? 0)}%` : "下载中…") : currentModel ? "下载模型" : "重试"}
+              </button>
+            </div>
+          </div>
+          {provider === "zonos3" && (
+            <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+              精简最小集约 880MB：量化骨干 + keep2 解码器 + 风格控制参数 + 43 语种对齐头 + 2 个中文预置音色；
+              不含现场克隆和语音编辑。也可把模型文件夹（桌面）或 zip（双端）放到本机后导入。
+            </p>
+          )}
         </section>}
         {provider === "mimo" && (
             <details className="paper-card mb-4 px-4 py-3.5" open={!settings.ttsMimoKey?.trim()}>
@@ -713,7 +852,9 @@ function TtsSection() {
                 onClick={() => savePlayback(provider === SYSTEM_TTS_ID ? {speed:1, ttsPitch:1} : {speed:1})}>
                 {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
               </button>}
-            {isLocal && <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>}
+            {isLocal && (provider === "zonos3"
+              ? <ZonosStyle params={zonosParams} save={saveZonos} voices={currentModel?.voices ?? []}/>
+              : <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>)}
             {provider === "mimo" && <label className="block text-sm font-medium">朗读风格
               <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
                 placeholder="轻声讲述，人物对白更有起伏"
@@ -729,14 +870,42 @@ function TtsSection() {
         {(previewHint || provider === "mimo") && <p className="mt-2 px-1 text-xs text-[var(--ux-ink-2)]">
           {previewHint || "试听会使用 MiMo 在线额度。"}
         </p>}
+        {provider === "zonos3" && zonosState?.phase === "loading" && (
+          <p className="mt-2 px-1 text-xs text-[var(--ux-ink-2)]">
+            {zonosState.total && (zonosState.loaded ?? 0) >= zonosState.total
+              ? "正在预热 WebGPU 引擎…"
+              : zonosState.total
+                ? `正在加载 ZONOS3-Mini 模型 ${Math.round(((zonosState.loaded ?? 0) / zonosState.total) * 100)}%`
+                : "正在启动 ZONOS3-Mini WebGPU 引擎…"}
+          </p>
+        )}
+        {provider === "zonos3" && zonosState?.phase === "error" && zonosState.message && (
+          <p className="mt-2 px-1 text-xs leading-relaxed text-[var(--ux-danger)]">{zonosState.message}</p>
+        )}
         {isLocal && currentModel?.installed &&
-          <div className="mt-4 flex items-center justify-between px-1 text-xs text-[var(--ux-ink-2)]">
-            离线模型 · {formatBytes(currentModel.bytes)}
-            <button type="button" className="flex min-h-11 items-center gap-1 text-[var(--ux-danger)]"
-              onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
-              <Trash2 size={15}/>删除模型
-            </button>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--ux-ink-2)]">
+            <span>离线模型 · {formatBytes(currentModel.bytes)}</span>
+            <span className="flex items-center gap-3">
+              {currentModel.id === "zonos3" && !isAndroid() && (
+                <button type="button" disabled={voiceImporting} className="flex min-h-11 items-center gap-1 text-[var(--ux-accent)] disabled:opacity-50"
+                  onClick={()=>void importVoice()}>
+                  {voiceImporting ? <Loader2 className="animate-spin" size={15}/> : <FolderOpen size={15}/>}
+                  {voiceImporting ? "导入中…" : "导入克隆音色"}
+                </button>
+              )}
+              <button type="button" className="flex min-h-11 items-center gap-1 text-[var(--ux-danger)]"
+                onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
+                <Trash2 size={15}/>删除模型
+              </button>
+            </span>
           </div>}
+        {currentModel?.id === "zonos3" && currentModel.installed && (
+          <p className="mt-1 px-1 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
+            {isAndroid()
+              ? "自定义克隆音色：在电脑上用官方 studio 克隆后，把 .codes.npy / .embedding.npy 放进模型 voices/ 并登记 voices.json，再整体导入 zip。"
+              : "克隆音色：导入含 .codes.npy 与 .embedding.npy（可选一条预览音频）的文件夹即可，音色名取文件夹名；导入后重启生效。"}
+          </p>
+        )}
       </Sheet>
 
       <MimoSetupSheet open={mimoOpen} onClose={() => setMimoOpen(false)} />
@@ -745,7 +914,9 @@ function TtsSection() {
         open={deleteModelId !== null}
         onOpenChange={(v) => !v && setDeleteModelId(null)}
         title="删除本地语音模型？"
-        description={`将删除 ${deleteModelId ? providerLabel(deleteModelId) : "模型"} 离线文件，删除后需重新下载才能离线朗读。`}
+        description={deleteModelId === "zonos3"
+          ? "将删除 ZONOS3-Mini 离线模型（约 880MB）及浏览器里的模型缓存（如果开启过缓存），删除后需重新下载或导入才能离线朗读。"
+          : `将删除 ${deleteModelId ? providerLabel(deleteModelId) : "模型"} 离线文件，删除后需重新下载才能离线朗读。`}
         confirmLabel="删除"
         danger
         onConfirm={async () => {

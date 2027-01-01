@@ -58,7 +58,7 @@ export function SpeechSpeed({provider, value, onChange}: {
   const hint = value === 1 ? "原速"
     : value < 1 ? "比原速慢，适合细听。" : "比原速快，听不清时可以调低。";
   return <StepControl label="语速" min={0.5} max={2} step={0.05} value={value}
-    hint={provider.startsWith("hojo") ? "加速时音调升高，减速时音调降低。" : hint}
+    hint={provider.startsWith("hojo") || provider === "zonos3" ? "加速时音调升高，减速时音调降低。" : hint}
     display={speedLabel(provider, value)} onChange={onChange}/>;
 }
 

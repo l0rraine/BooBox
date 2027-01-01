@@ -460,6 +460,97 @@ export const TTS_PARAMS_DEFAULT: TtsModelParams = {
   seed: 42,
 };
 
+/** ZONOS3-Mini 的声学条件；null = 自动（模型按未知桶处理） */
+export interface ZonosConditions {
+  loudness: number | null;
+  fmax: number | null;
+  speakingRate: number | null;
+}
+
+/** ZONOS3-Mini（WebGPU 引擎）的合成参数，字段与 `/v2/generate` 请求一一对应 */
+export interface ZonosParams {
+  // 采样
+  temperature: number;
+  topK: number;
+  topP: number;
+  minP: number;
+  repetitionPenalty: number;
+  repetitionWindow: number;
+  repetitionCodebooks: number;
+  seed: number;
+  // 生成长度 / 静音 / 防跳读
+  maxTokens: number;
+  silencePrefillFrames: number;
+  startImmediately: boolean;
+  decodeContext: boolean;
+  decodeContextFrames: number;
+  laci: boolean;
+  shortText: "auto" | "off";
+  // 音色
+  speakerMode: "reference" | "embedding";
+  speakerCfgScale: number;
+  controlsCfgScale: number;
+  /** 双音色混合（仅 embedding 模式，且 A/B 都已选时生效） */
+  blendVoiceA: string;
+  blendVoiceB: string;
+  blendT: number;
+  conditionValues: ZonosConditions;
+  // 输出
+  headroomDb: number | null;
+  fadeOutMs: number;
+  // 流式解码
+  stream: boolean;
+  streamDecode: "prefix" | "whole";
+  streamCodebooks: number;
+  streamCodebooksScope: "first" | "all";
+  // 语言与风格控制
+  language: string;
+  controlValues: Record<string, number>;
+  steerHold: number;
+  steerOnsetSeconds: number | null;
+  steerRampSeconds: number | null;
+  // 浏览器 Cache Storage 缓存（默认关：省约 0.9GB）
+  cache: boolean;
+}
+
+/** 官方 generation.json / openapi.yaml 的默认值 */
+export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
+  temperature: 0.75,
+  topK: 80,
+  topP: 0.69,
+  minP: 0,
+  repetitionPenalty: 2.4,
+  repetitionWindow: 96,
+  repetitionCodebooks: 6,
+  seed: 42,
+  maxTokens: 0,
+  silencePrefillFrames: 3,
+  startImmediately: false,
+  decodeContext: false,
+  decodeContextFrames: 30,
+  laci: true,
+  shortText: "auto",
+  speakerMode: "reference",
+  speakerCfgScale: 1,
+  controlsCfgScale: 1,
+  blendVoiceA: "",
+  blendVoiceB: "",
+  blendT: 0.5,
+  conditionValues: { loudness: null, fmax: null, speakingRate: null },
+  headroomDb: null,
+  fadeOutMs: 0,
+  stream: false,
+  streamDecode: "prefix",
+  streamCodebooks: 1,
+  streamCodebooksScope: "first",
+  language: "cmn",
+  controlValues: {},
+  steerHold: 1,
+  steerOnsetSeconds: null,
+  steerRampSeconds: null,
+  cache: false,
+};
+
 export interface AppSettings {
   scriptGetSources?: string[];
   scriptGrants?: { sourceId: string; origin: string; method: string }[];
@@ -524,6 +615,8 @@ export interface AppSettings {
   ttsWaveStyle: "bars" | "wave" | "aurora" | "dots" | "random" | "off";
   /** 每个本地模型各自的采样参数，键为模型 id；缺省用 TTS_PARAMS_DEFAULT */
   ttsModelParams?: Record<string, TtsModelParams>;
+  /** ZONOS3-Mini（WebGPU 引擎）的合成参数 */
+  ttsZonos?: ZonosParams;
 
   /** 自定义书架分组 */
   shelfGroups: string[];

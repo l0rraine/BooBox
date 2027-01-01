@@ -626,6 +626,178 @@ impl Default for TtsModelParams {
     }
 }
 
+/// ZONOS3-Mini 的声学条件（loudness / fmax / speaking_rate），None = 自动（模型按未知桶处理）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ZonosConditions {
+    pub loudness: Option<f32>,
+    pub fmax: Option<f32>,
+    pub speaking_rate: Option<f32>,
+}
+
+impl Default for ZonosConditions {
+    fn default() -> Self {
+        Self { loudness: None, fmax: None, speaking_rate: None }
+    }
+}
+
+impl ZonosConditions {
+    pub fn sanitize(&mut self) {
+        if let Some(v) = self.loudness {
+            self.loudness = Some(if v.is_finite() { v.clamp(-60.0, 0.0) } else { -21.0 });
+        }
+        if let Some(v) = self.fmax {
+            self.fmax = Some(if v.is_finite() { v.clamp(1000.0, 24000.0) } else { 15000.0 });
+        }
+        if let Some(v) = self.speaking_rate {
+            self.speaking_rate = Some(if v.is_finite() { v.clamp(1.0, 60.0) } else { 12.0 });
+        }
+    }
+}
+
+/// ZONOS3-Mini（WebGPU 引擎）的合成参数，存在设置的 ttsZonos 里。
+/// 字段与 `/v2/generate` 请求一一对应，缺省值对齐官方 generation.json / openapi.yaml。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ZonosParams {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub repetition_window: u32,
+    pub repetition_codebooks: u32,
+    pub seed: u32,
+    /// 0 = 自动（引擎默认 2000 帧，约 133 秒）
+    pub max_tokens: u32,
+    pub silence_prefill_frames: u32,
+    pub start_immediately: bool,
+    pub decode_context: bool,
+    pub decode_context_frames: u32,
+    pub laci: bool,
+    pub short_text: String,
+    pub speaker_mode: String,
+    pub speaker_cfg_scale: f32,
+    pub controls_cfg_scale: f32,
+    /// 双音色混合（仅 embedding 模式，A/B 都非空且不同时生效）
+    pub blend_voice_a: String,
+    pub blend_voice_b: String,
+    pub blend_t: f32,
+    pub condition_values: ZonosConditions,
+    pub headroom_db: Option<f32>,
+    pub fade_out_ms: f32,
+    pub stream: bool,
+    pub stream_decode: String,
+    pub stream_codebooks: u32,
+    pub stream_codebooks_scope: String,
+    pub language: String,
+    /// 风格控制界面项 id → 数值（`accent:<id>` 表示口音项）
+    pub control_values: std::collections::BTreeMap<String, f32>,
+    pub steer_hold: f32,
+    pub steer_onset_seconds: Option<f32>,
+    pub steer_ramp_seconds: Option<f32>,
+    /// 把模型分片缓存到浏览器 Cache Storage（默认关：省约 0.9GB，每次启动从本机回环读）
+    pub cache: bool,
+}
+
+impl Default for ZonosParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.75,
+            top_k: 80,
+            top_p: 0.69,
+            min_p: 0.0,
+            repetition_penalty: 2.4,
+            repetition_window: 96,
+            repetition_codebooks: 6,
+            seed: 42,
+            max_tokens: 0,
+            silence_prefill_frames: 3,
+            start_immediately: false,
+            decode_context: false,
+            decode_context_frames: 30,
+            laci: true,
+            short_text: "auto".into(),
+            speaker_mode: "reference".into(),
+            speaker_cfg_scale: 1.0,
+            controls_cfg_scale: 1.0,
+            blend_voice_a: String::new(),
+            blend_voice_b: String::new(),
+            blend_t: 0.5,
+            condition_values: ZonosConditions::default(),
+            headroom_db: None,
+            fade_out_ms: 0.0,
+            stream: false,
+            stream_decode: "prefix".into(),
+            stream_codebooks: 1,
+            stream_codebooks_scope: "first".into(),
+            language: "cmn".into(),
+            control_values: Default::default(),
+            steer_hold: 1.0,
+            steer_onset_seconds: None,
+            steer_ramp_seconds: None,
+            cache: false,
+        }
+    }
+}
+
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+impl ZonosParams {
+    pub fn sanitize(&mut self) {
+        self.temperature = finite_or(self.temperature, 0.75).clamp(0.0, 2.0);
+        self.top_k = self.top_k.clamp(1, 1024);
+        self.top_p = finite_or(self.top_p, 0.69).clamp(0.0, 1.0);
+        self.min_p = finite_or(self.min_p, 0.0).clamp(0.0, 1.0);
+        self.repetition_penalty = finite_or(self.repetition_penalty, 2.4).clamp(0.5, 4.0);
+        self.repetition_window = self.repetition_window.min(512);
+        self.repetition_codebooks = self.repetition_codebooks.min(10);
+        self.max_tokens = self.max_tokens.min(2000);
+        self.silence_prefill_frames = self.silence_prefill_frames.min(30);
+        self.decode_context_frames = self.decode_context_frames.clamp(1, 450);
+        if !matches!(self.short_text.as_str(), "auto" | "off") {
+            self.short_text = "auto".into();
+        }
+        if !matches!(self.speaker_mode.as_str(), "reference" | "embedding") {
+            self.speaker_mode = "reference".into();
+        }
+        self.speaker_cfg_scale = finite_or(self.speaker_cfg_scale, 1.0).clamp(0.0, 10.0);
+        self.controls_cfg_scale = finite_or(self.controls_cfg_scale, 1.0).clamp(0.0, 10.0);
+        self.blend_voice_a = self.blend_voice_a.trim().to_string();
+        self.blend_voice_b = self.blend_voice_b.trim().to_string();
+        self.blend_t = finite_or(self.blend_t, 0.5).clamp(0.0, 1.0);
+        self.condition_values.sanitize();
+        if let Some(v) = self.headroom_db {
+            self.headroom_db = Some(finite_or(v, 3.0).clamp(0.0, 24.0));
+        }
+        self.fade_out_ms = finite_or(self.fade_out_ms, 0.0).clamp(0.0, 5000.0);
+        if !matches!(self.stream_decode.as_str(), "prefix" | "whole") {
+            self.stream_decode = "prefix".into();
+        }
+        self.stream_codebooks = self.stream_codebooks.clamp(1, 10);
+        if !matches!(self.stream_codebooks_scope.as_str(), "first" | "all") {
+            self.stream_codebooks_scope = "first".into();
+        }
+        if !crate::tts::zonos::is_language(&self.language) {
+            self.language = "cmn".into();
+        }
+        self.control_values
+            .retain(|k, v| !k.trim().is_empty() && v.is_finite() && v.abs() > 0.0);
+        for v in self.control_values.values_mut() {
+            *v = v.clamp(-30.0, 30.0);
+        }
+        self.steer_hold = finite_or(self.steer_hold, 1.0).clamp(0.0, 1.0);
+        if let Some(v) = self.steer_onset_seconds {
+            self.steer_onset_seconds = Some(finite_or(v, 0.0).clamp(0.0, 600.0));
+        }
+        if let Some(v) = self.steer_ramp_seconds {
+            self.steer_ramp_seconds = Some(finite_or(v, 0.0).clamp(0.0, 600.0));
+        }
+    }
+}
+
 /// 授权只保存在用户设置里，书源包和单站垫片无权自行声明。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -735,6 +907,9 @@ pub struct AppSettings {
     /// 每个本地模型各自的采样参数（键 = 模型 id，缺省用官方默认）
     #[serde(default)]
     pub tts_model_params: std::collections::BTreeMap<String, TtsModelParams>,
+    /// ZONOS3-Mini（WebGPU 引擎）的合成参数
+    #[serde(default)]
+    pub tts_zonos: ZonosParams,
 
 
     // ---- 书架 / 站点守卫 / 朗读扩展 / 备份 ----
@@ -885,6 +1060,7 @@ impl Default for AppSettings {
             tts_highlight: true,
             tts_wave_style: default_wave_style(),
             tts_model_params: Default::default(),
+            tts_zonos: ZonosParams::default(),
 
             shelf_groups: Vec::new(),
             hide_all_group: false,
@@ -1050,4 +1226,88 @@ pub struct BackupFileInfo {
     /// 本地文件的完整路径；云端条目为空
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zonos_params_sanitize_and_camel_case_roundtrip() {
+        let mut p = ZonosParams::default();
+        p.temperature = 99.0;
+        p.top_k = 0;
+        p.top_p = f32::NAN;
+        p.min_p = -1.0;
+        p.repetition_penalty = 99.0;
+        p.repetition_window = 9999;
+        p.repetition_codebooks = 99;
+        p.max_tokens = 99999;
+        p.silence_prefill_frames = 99;
+        p.decode_context_frames = 0;
+        p.short_text = "bad".into();
+        p.speaker_mode = "bad".into();
+        p.controls_cfg_scale = -5.0;
+        p.condition_values.loudness = Some(f32::INFINITY);
+        p.condition_values.fmax = Some(1.0);
+        p.headroom_db = Some(99.0);
+        p.fade_out_ms = -1.0;
+        p.stream_decode = "bad".into();
+        p.stream_codebooks = 0;
+        p.stream_codebooks_scope = "bad".into();
+        p.language = "xx".into();
+        p.control_values.insert("".into(), 1.0);
+        p.control_values.insert("happy".into(), 99.0);
+        p.control_values.insert("zero".into(), 0.0);
+        p.steer_hold = 2.0;
+        p.steer_onset_seconds = Some(-1.0);
+        p.sanitize();
+
+        assert_eq!(p.temperature, 2.0);
+        assert_eq!(p.top_k, 1);
+        assert_eq!(p.top_p, 0.69);
+        assert_eq!(p.min_p, 0.0);
+        assert_eq!(p.repetition_penalty, 4.0);
+        assert_eq!(p.repetition_window, 512);
+        assert_eq!(p.repetition_codebooks, 10);
+        assert_eq!(p.max_tokens, 2000);
+        assert_eq!(p.silence_prefill_frames, 30);
+        assert_eq!(p.decode_context_frames, 1);
+        assert_eq!(p.short_text, "auto");
+        assert_eq!(p.speaker_mode, "reference");
+        assert_eq!(p.controls_cfg_scale, 0.0);
+        assert_eq!(p.condition_values.loudness, Some(-21.0));
+        assert_eq!(p.condition_values.fmax, Some(1000.0));
+        assert_eq!(p.headroom_db, Some(24.0));
+        assert_eq!(p.fade_out_ms, 0.0);
+        assert_eq!(p.stream_decode, "prefix");
+        assert_eq!(p.stream_codebooks, 1);
+        assert_eq!(p.stream_codebooks_scope, "first");
+        assert_eq!(p.language, "cmn");
+        assert_eq!(p.control_values.get("happy"), Some(&30.0));
+        assert!(!p.control_values.contains_key("zero"));
+        assert!(!p.control_values.contains_key(""));
+        assert_eq!(p.steer_hold, 1.0);
+        assert_eq!(p.steer_onset_seconds, Some(0.0));
+
+        let json = serde_json::to_value(&p).unwrap();
+        assert!(json.get("topK").is_some());
+        assert!(json.get("conditionValues").is_some());
+        assert!(json["conditionValues"].get("speakingRate").is_some());
+        assert!(json.get("controlValues").is_some());
+        let back: ZonosParams = serde_json::from_value(json).unwrap();
+        assert_eq!(back.language, "cmn");
+        assert_eq!(back.temperature, 2.0);
+    }
+
+    #[test]
+    fn old_settings_without_zonos_params_use_defaults() {
+        let mut v = serde_json::to_value(AppSettings::default()).unwrap();
+        v.as_object_mut().unwrap().remove("ttsZonos");
+        let parsed: AppSettings = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.tts_zonos.temperature, 0.75);
+        assert_eq!(parsed.tts_zonos.language, "cmn");
+        assert!(parsed.tts_zonos.laci);
+        assert!(!parsed.tts_zonos.cache);
+    }
 }

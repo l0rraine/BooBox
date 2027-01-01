@@ -75,6 +75,7 @@ import { watchPrefetchAvailability } from "@/lib/readerPrefetch";
 import { prefetchForMode } from "@/lib/storageSteps";
 import { openingText, startAtPage, type SpeakItem } from "@/lib/ttsChunks";
 import { buildSpeakItems, createTtsPlayer, readerTtsConfig, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
+import { ZONOS_STATE_EVENT, type ZonosEngineState } from "@/lib/zonos";
 
 import {
   cssFamilyOf,
@@ -442,6 +443,17 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (e.payload === trackRef.current?.config.provider) setStartingModel(false);
     }).catch(() => undefined);
     return () => { void listener.then(off => off?.()); };
+  }, []);
+  useEffect(() => {
+    const onZonos = (event: Event) => {
+      const detail = (event as CustomEvent<ZonosEngineState>).detail;
+      if (detail.phase === "loading") setLoadingModel("zonos3");
+      else if (detail.phase === "ready" || detail.phase === "error") {
+        setLoadingModel(current => (current === "zonos3" ? "" : current));
+      }
+    };
+    window.addEventListener(ZONOS_STATE_EVENT, onZonos);
+    return () => window.removeEventListener(ZONOS_STATE_EVENT, onZonos);
   }, []);
   const [sentence, setSentence] = useState(0);
   const [timer, setTimerState] = useState<SleepTimer>(null);
@@ -1738,7 +1750,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const engineLabel = provider === "hojo40"
     ? "Hojo 40M"
     : provider === "hojo80"
-      ? "Hojo 80M" : provider === "mimo" ? "MiMo 在线" : "系统朗读";
+      ? "Hojo 80M" : provider === "mimo" ? "MiMo 在线" : provider === "zonos3" ? "ZONOS3-Mini" : "系统朗读";
 
   const pendingSentence = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(pendingSentence.current), []);

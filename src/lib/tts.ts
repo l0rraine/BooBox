@@ -2,7 +2,8 @@ import { cueStarts } from "./ttsTiming";
 import { readingAdapter } from "./readingAdapters";
 import { prepareReading, profile, usesSemantic, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, TtsModelParams } from "./types";
+import type { AppSettings, TtsModelParams, ZonosParams } from "./types";
+import { zonosSynth } from "./zonos";
 import { SystemTtsPlayer } from "./systemTts";
 import { planBatch, splitRejectedBatch, SpeechPace, START_BUDGET, type Batch, type SpeakItem } from "./ttsChunks";
 export { buildSpeakItems, type SpeakItem } from "./ttsChunks";
@@ -30,6 +31,8 @@ export interface TtsConfig {
   style: string;
   /** 本地模型的采样参数，缺省由 Rust 侧取官方默认 */
   params?: TtsModelParams;
+  /** ZONOS3-Mini（WebGPU）的合成参数 */
+  zonos?: ZonosParams;
 }
 
 /** 换章、跳句沿用本次朗读的声音。纠音模式仍随规则实时更新。 */
@@ -45,6 +48,7 @@ export function readerTtsConfig(settings: AppSettings, active?: TtsConfig): TtsC
     apiKey: settings.ttsMimoKey,
     style: settings.ttsStyle,
     params: settings.ttsModelParams?.[provider],
+    zonos: settings.ttsZonos,
   };
 }
 
@@ -131,13 +135,29 @@ export async function ttsDelete(model: string): Promise<void> {
   await invoke("tts_model_delete", { model });
 }
 
-export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean): Promise<SynthOut> {
+export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean, signal?: AbortSignal): Promise<SynthOut> {
   const start = Date.now();
   const prepared = await prepareReading(text, cfg);
   const analysisMs = usesSemantic(cfg.readingMode) ? Math.max(0, Date.now() - start) : 0;
   if (valid && !valid()) throw new Error("已取消朗读");
   if (!prepared.text.trim()) {
     return { dataUrl: "", provider: cfg.provider, chars: 0, synthMs: 0, audioMs: 0, firstMs: 0 };
+  }
+  if (cfg.provider === "zonos3") {
+    const out = await zonosSynth(
+      prepared.text,
+      { voice: cfg.voice, speed: cfg.speed, zonos: cfg.zonos },
+      undefined,
+      signal,
+    );
+    return {
+      dataUrl: out.dataUrl,
+      provider: out.provider,
+      chars: out.chars,
+      synthMs: out.synthMs + analysisMs,
+      audioMs: out.audioMs,
+      firstMs: out.firstMs + analysisMs,
+    };
   }
   const raw = await invoke<RawSynthOut>("tts_synth", {
     args: {
@@ -216,6 +236,7 @@ export class TtsPlayer implements TtsPlayerLike {
   private cache = new Map<string, Promise<SynthOut>>();
   private sizes = new Map<string, number>();
   private preparing = new Set<string>();
+  private aborts = new Map<string, AbortController>();
   private policy: ReturnType<typeof profile>;
   private items: SpeakItem[] = [];
   private idx = 0;
@@ -242,6 +263,12 @@ export class TtsPlayer implements TtsPlayerLike {
       this.preparing.clear();
       this.pace = new SpeechPace();
       for (const batch of this.queue.slice(1)) batch.request = batch.synthesis = undefined;
+      for (const [text, controller] of this.aborts) {
+        if (text !== this.queue[0]?.text) {
+          controller.abort();
+          this.aborts.delete(text);
+        }
+      }
 
       this.policy = policy;
       this.cfg = cfg;
@@ -274,14 +301,17 @@ export class TtsPlayer implements TtsPlayerLike {
       return true;
     };
     this.preparing.add(text);
-    const request: Promise<SynthOut> = ttsSynth(text, cfg, valid).catch(async error => {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (controller) this.aborts.set(text, controller);
+    const request: Promise<SynthOut> = ttsSynth(text, cfg, valid, controller?.signal).catch(async error => {
       if (!online || !/请求 MiMo 失败|读取响应失败|MiMo 接口 5\d\d/.test(String(error))) throw error;
       if (!retained()) throw error;
       this.preparing.add(text);
       await new Promise(resolve=>setTimeout(resolve, 1200));
       if (!retained()) throw error;
-      return ttsSynth(text, cfg, valid);
+      return ttsSynth(text, cfg, valid, controller?.signal);
     }).then(out => {
+      if (controller && this.aborts.get(text) === controller) this.aborts.delete(text);
       if (this.cache.get(text) === request) {
         this.pace.observe(text.length, out.synthMs, out.audioMs);
         // WAV 长度随语速、文本变化很大。按实际 base64 长度淘汰，播放队列独立持有待播请求。
@@ -300,6 +330,7 @@ export class TtsPlayer implements TtsPlayerLike {
       }
       return out;
     }).catch(error => {
+      if (controller && this.aborts.get(text) === controller) this.aborts.delete(text);
       if (this.cache.get(text) === request) {
         this.cache.delete(text);
         this.preparing.delete(text);
@@ -455,6 +486,8 @@ export class TtsPlayer implements TtsPlayerLike {
     window.clearTimeout(this.cueTimer);
     for (const text of this.preparing) this.cache.delete(text);
     this.preparing.clear();
+    for (const controller of this.aborts.values()) controller.abort();
+    this.aborts.clear();
     window.removeEventListener("boobox-readings", this.refreshRules);
     document.removeEventListener("visibilitychange", this.recover);
     window.removeEventListener("boobox-playback-check", this.checkEnded);

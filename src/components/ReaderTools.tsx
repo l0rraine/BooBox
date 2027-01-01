@@ -11,6 +11,7 @@ import { toast } from "@/store/toast";
 import { readerTtsConfig, ttsInfo, ttsSpeedFor, type TtsConfig, type TtsModelInfo } from "@/lib/tts";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { statusBarHeightCss } from "@/lib/android";
+import { zonosWebGpuAvailable } from "@/lib/zonos";
 
 const actions = ["下一页","上一页","菜单","上一章","下一章","目录","朗读","朗读设置","排版","无操作"];
 const defaults = Array.from({length:9}, (_,i) => i === 4 ? "菜单" : i % 3 === 0 ? "上一页" : "下一页");
@@ -62,7 +63,8 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
   const storedUsable =
     !!storedProvider &&
     !(storedProvider === "system" && !systemTtsAvailable()) &&
-    !(storedProvider === "mimo" && !s.ttsMimoKey?.trim());
+    !(storedProvider === "mimo" && !s.ttsMimoKey?.trim()) &&
+    !(storedProvider === "zonos3" && !zonosWebGpuAvailable());
   const [provider, choose] = useState(active?.provider ?? (storedUsable ? storedProvider : fallbackProvider));
   const [picks, setPicks] = useState<Record<string,string>>({});
   const voice = picks[provider] ?? (provider === active?.provider ? active.voice :
@@ -89,7 +91,10 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
     return () => { active = false; };
   }, [provider]);
   const model = models.find(m => m.id === provider);
-  const available = provider === "system" ? sys?.ready : provider === "mimo" ? s.ttsMimoKey?.trim() : model?.installed;
+  const available = provider === "system" ? sys?.ready
+    : provider === "mimo" ? s.ttsMimoKey?.trim()
+    : provider === "zonos3" && !zonosWebGpuAvailable() ? false
+    : model?.installed;
   const voices = provider === "system" ? [] :
     (model?.voices ?? []).map(v => [v, voiceLabel(provider, v)]);
   const selected = voices.find(([v]) => v === voice)?.[0] ?? voices[0]?.[0] ?? "";
@@ -143,7 +148,7 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
             className="min-h-9 max-w-full break-all rounded-full border border-[var(--rd-line)] px-4 py-2 text-[13px] aria-pressed:border-[var(--rd-accent)] aria-pressed:bg-[rgb(var(--rd-accent-rgb)/0.10)] aria-pressed:font-semibold aria-pressed:text-[var(--rd-accent)]">{label}</button>)}
         </div>
       </section>}
-      {!available && <p className="text-xs text-[var(--rd-muted)]">{provider==="system"?"正在等待系统语音引擎就绪":provider==="mimo"?"在更多设置中填写 MiMo 密钥后即可使用。":model?"在更多设置中下载该模型后即可使用。":"正在读取朗读方式…"}</p>}
+      {!available && <p className="text-xs text-[var(--rd-muted)]">{provider==="system"?"正在等待系统语音引擎就绪":provider==="mimo"?"在更多设置中填写 MiMo 密钥后即可使用。":provider==="zonos3"&&!zonosWebGpuAvailable()?"当前设备不支持 WebGPU，无法使用 ZONOS3-Mini。":model?"在更多设置中下载该模型后即可使用。":"正在读取朗读方式…"}</p>}
     </div>
   </Sheet>;
 }

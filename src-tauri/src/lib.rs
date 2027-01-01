@@ -604,7 +604,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !["auto", "ask", "off"].contains(&s.global_guard_mode.as_str()) {
         s.global_guard_mode = "auto".into();
     }
-    if !["system", "hojo40", "hojo80", "mimo"].contains(&s.tts_provider.as_str()) {
+    if !["system", "hojo40", "hojo80", "mimo", crate::tts::zonos::ID].contains(&s.tts_provider.as_str()) {
         // 旧版本默认留空；默认朗读方式统一为系统 TTS。
         s.tts_provider = "system".into();
     }
@@ -627,6 +627,7 @@ fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     });
     // 按引擎记住的音色：只保留非空键值
     s.tts_voices.retain(|k, v| !k.trim().is_empty() && !v.trim().is_empty());
+    s.tts_zonos.sanitize();
     s.last_backup_at = s.last_backup_at.max(0);
     if s.last_backup_at > 0 && s.last_backup_at > db::now_ms() + 60_000 {
         s.last_backup_at = 0;
@@ -5607,6 +5608,7 @@ pub fn run() {
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
             app.manage(tts::wetts::State::default());
+            app.manage(tts::zonos::State::default());
             // 旧版本已缓存的兼容脚本仍需通过本地校验，缺失或无效时使用内置版本。
             crate::rules::shim::init_from_dir(&data_dir.join("runtime"));
             Ok(())
@@ -5726,7 +5728,10 @@ pub fn run() {
             tts::wetts::wetts_analyze,
             tts::tts_model_download,
             tts::tts_model_delete,
-            tts::tts_synth
+            tts::tts_synth,
+            tts::zonos::zonos_server,
+            tts::zonos::zonos_import,
+            tts::zonos::zonos_voice_import
         ])
         .build(tauri::generate_context!())
         .expect("error while building BooBox")

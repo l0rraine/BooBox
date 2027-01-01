@@ -17,6 +17,7 @@ pub mod onnx_promote;
 pub mod sampler;
 pub mod text_normalize;
 pub mod wetts;
+pub mod zonos;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -100,6 +101,14 @@ pub const MODELS: &[ModelSpec] = &[
                 promote_bf16: false,
             },
         ],
+    },
+    ModelSpec {
+        id: zonos::ID,
+        name: "ZONOS3-Mini（本地 · WebGPU）",
+        hint: zonos::HINT,
+        bytes: zonos::BYTES,
+        repo: zonos::REPO,
+        files: &[],
     },
     // 80M 档位不再对外提供：仓库里的 llm.onnx 是 fp16、decoder.onnx 也含 fp16 Gemm，
     // ONNX Runtime CPU EP 无法执行（Where(16)/Gemm(13) 缺实现）。需要先把图
@@ -399,8 +408,11 @@ fn model_info(root: &Path, state: &TtsState) -> TtsInfo {
     let loaded = state.loaded.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut models = Vec::new();
     for spec in MODELS {
+        let dir = model_dir(root, spec.id);
         let installed = if spec.id == "mimo" {
             true
+        } else if spec.id == zonos::ID {
+            zonos::installed(&dir)
         } else {
             spec_complete(root, spec)
         };
@@ -412,6 +424,8 @@ fn model_info(root: &Path, state: &TtsState) -> TtsInfo {
             installed,
             partial_bytes: if spec.id == "mimo" {
                 0
+            } else if spec.id == zonos::ID {
+                zonos::dir_bytes(&dir)
             } else {
                 partial_bytes(root, spec)
             },
@@ -470,6 +484,7 @@ fn voices_for(root: &Path, id: &str) -> Vec<String> {
         }
         "hojo80" => hojo80::list_refs(&model_dir(root, "hojo80")),
         "mimo" => mimo::VOICES.iter().map(|v| v.0.to_string()).collect(),
+        zonos::ID => zonos::voices(&model_dir(root, zonos::ID)),
         _ => vec![],
     }
 }
@@ -493,6 +508,10 @@ pub async fn tts_model_download(
         .iter()
         .find(|s| s.id == model)
         .ok_or_else(|| "未知模型".to_string())?;
+    if spec.id == zonos::ID {
+        let root = models_root(&app)?;
+        return zonos::download(&app, &root).await;
+    }
     if spec.files.is_empty() {
         return Err("在线模型无需下载".into());
     }
@@ -786,6 +805,10 @@ pub async fn tts_synth(
         return Err("没有可朗读的文字".into());
     }
     let chars = text.chars().count();
+
+    if args.provider == zonos::ID {
+        return Err("ZONOS3-Mini 由前端 WebGPU 引擎合成".into());
+    }
 
     if args.provider == "mimo" {
         let key = args

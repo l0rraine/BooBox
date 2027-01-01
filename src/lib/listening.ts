@@ -6,6 +6,11 @@ export type SleepTimer = { until: number } | { chapters: number } | null;
 export function voiceLabel(provider: string, value?: string) {
   if (provider === "system") return "系统默认";
   if (!value || value === "mimo_default") return "默认音色";
+  if (provider === "zonos3") {
+    if (value === "meilin") return "梅琳 · 中文女声";
+    if (value === "haoran") return "浩然 · 中文男声";
+    return value;
+  }
   const match = /^hojo_zh_([fm])_0*(\d+)$/i.exec(value);
   return match ? (match[1].toLowerCase() === "f" ? "中文女声 " : "中文男声 ") + match[2] : value;
 }
