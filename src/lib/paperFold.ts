@@ -133,9 +133,13 @@ export class PaperFold {
     this.playback = playback;
     // 接着手指最后一帧更新同一套变换，松手时不再启动四条独立时间线。
     this.seek(from);
-    const start = performance.now();
+    // 从首个绘制回调开始计时。首帧准备或某一帧过慢时，不把等待时间当成已翻过的距离。
+    let previous: number | undefined;
+    let elapsed = 0;
     const tick = (now: number) => {
-      const t = duration > 0 ? Math.min(1, Math.max(0, (now - start) / duration)) : 1;
+      if (previous !== undefined) elapsed += Math.max(0, Math.min(1000 / 40, now - previous));
+      previous = now;
+      const t = duration > 0 ? Math.min(1, elapsed / duration) : 1;
       const progress = preview ? Math.sin(Math.PI * t) : released ? t : foldTime(t);
       this.seek(from + (to - from) * progress);
       if (t < 1) frame = requestAnimationFrame(tick);

@@ -321,7 +321,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const progressTimerRef = useRef<number | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
   const pageIdxRef = useRef(0);
-  pageIdxRef.current = pageIdx;
+  // 卷页中目标页已改变，工具栏还没刷新。其他状态重绘不能把实时页号退回旧页。
+  useLayoutEffect(() => { pageIdxRef.current = pageIdx; }, [pageIdx]);
   const scrollProgressRef = useRef(0);
   const scrollLines = useRef<LineBox[]>([]);
   const scrollSpace = useRef<HTMLDivElement>(null);
@@ -1253,9 +1254,14 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       detach();
       // 在输入事件内直接启动合成动画，不等 React 更新菜单、进度和朗读状态。
       if (motion === KEY_TURN_MS && turnMode !== "none") requestPageRefresh();
-      pageStrip.current?.moveTo(next * stride, motion);
       pageIdxRef.current = next;
-      setPageIdx(next);
+      pageStrip.current?.moveTo(next * stride, motion);
+      if (turnMode === "curl" && pageStrip.current) {
+        // 输入时只更新真实位置，避免 React 和隐藏工具栏抢占卷页首帧。
+        pageStrip.current.afterFold(() => {
+          if (pageIdxRef.current === next) setPageIdx(next);
+        });
+      } else setPageIdx(next);
     },
     [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn, turnMode],
   );

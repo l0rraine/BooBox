@@ -31,6 +31,7 @@ export class PageStrip {
   private fold: PaperFold | null = null;
   private touchY = 0.85;
   private foldProgress = 0;
+  private onFoldEnd?: () => void;
   private dragActive = false;
   private dragOffset = 0;
   /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
@@ -73,6 +74,9 @@ export class PageStrip {
     this.fold?.destroy();
     this.fold = null;
     if (this.sheet) this.sheet.style.opacity = "0";
+    const done = this.onFoldEnd;
+    this.onFoldEnd = undefined;
+    done?.();
   }
 
   private cancel() {
@@ -101,6 +105,12 @@ export class PageStrip {
     if (this.mode === "curl" && enabled) this.prepareSheet();
     this.center(this.target);
   };
+
+  /** 等本次卷页落位后再更新工具栏。新手势打断补间也算落位。 */
+  afterFold(done: () => void) {
+    if (this.fold && this.animation) this.onFoldEnd = done;
+    else done();
+  }
 
   finishSlide() {
     if (this.mode !== "slide" || !this.animation) return;
@@ -258,7 +268,7 @@ export class PageStrip {
     const copy = this.article.cloneNode(true) as HTMLElement;
     copy.removeAttribute("id");
     const surface = this.layer.ownerDocument.createElement("div");
-    surface.className = "absolute inset-0 will-change-transform";
+    surface.className = "absolute inset-0 overflow-clip [contain:paint] will-change-transform";
     // 排版时准备一次透字层，翻页时只同步页偏移。
     surface.appendChild(copy);
     this.flap = PaperFold.prepareFlap(surface, copy.cloneNode(true));
@@ -277,7 +287,8 @@ export class PageStrip {
     this.center(dir > 0 ? next : from);
     const surface = sheet.firstElementChild as HTMLElement;
     const face = surface.firstElementChild as HTMLElement;
-    face.style.transform = `translate3d(${-(dir > 0 ? from : next)}px, 0, 0)`;
+    // 让正文在单页容器内绘制。3D 位移会把整章多栏文字提升为独立的超宽图层。
+    face.style.transform = `translateX(${-(dir > 0 ? from : next)}px)`;
     sheet.style.opacity = "1";
     const ink = this.flap!.firstElementChild as HTMLElement;
     ink.style.transform = face.style.transform;

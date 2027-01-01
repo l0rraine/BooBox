@@ -309,11 +309,14 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
     pageWidth: 380, height: 700, gap: 20, cols: 1,
   });
   const surface = host.children[1].firstElementChild;
+  assert.match(surface.className, /overflow-clip/);
+  assert.match(surface.className, /contain:paint/);
   const flap = surface.children[1], ink = flap.firstElementChild;
   for (const [page, dir] of [[1, 1], [2, 1], [1, -1], [0, -1]]) {
     strip.beginDrag(.8);
     strip.dragTo(-150 * dir, dir);
     assert.equal(ink.style.transform, surface.firstElementChild.style.transform);
+    assert.match(ink.style.transform, /^translateX\(/, "避免将整章多栏正文提升为超宽 3D 图层");
     strip.moveTo(page * 400, 0);
     assert.equal(surface.children[1], flap);
     assert.equal(flap.firstElementChild, ink);
@@ -329,12 +332,23 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
   const atRelease = flap.style.transform;
   strip.moveTo(400);
   assert.equal(flap.style.transform, atRelease);
-  nextFrame(performance.now() + 50);
+  let commits = 0;
+  strip.afterFold(() => commits++);
+  nextFrame(500);
+  assert.equal(flap.style.transform, atRelease, "首帧迟到仍应从手指停下的位置开始");
+  nextFrame(700);
   assert.notEqual(flap.style.transform, atRelease);
-  nextFrame(performance.now() + 350);
+  assert.equal(commits, 0, "长帧不会直接跳到结束");
+  for (let now = 710; nextFrame && now < 1100; now += 10) nextFrame(now);
+  assert.equal(commits, 1);
   assert.equal(strip.animation, null);
   assert.equal(host.children.length, 2);
+  strip.moveTo(800);
+  strip.afterFold(() => commits++);
   strip.beginDrag(.2);
+  assert.equal(commits, 2, "下一次手势接管时结算上一次卷页");
+  assert.equal(nextFrame, null);
+  assert.equal(strip.animation, null);
   strip.dragTo(140, -1);
   strip.cancelDrag();
   assert.ok(nextFrame);

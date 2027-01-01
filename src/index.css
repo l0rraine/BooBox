@@ -702,6 +702,7 @@ button {
 }
 .paper-fold-flap {
   position: absolute;
+  contain: paint;
   inset: 0;
   transform-origin: 0 0;
   will-change: transform;
