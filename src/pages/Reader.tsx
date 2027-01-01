@@ -70,6 +70,7 @@ import { lineInsets, measureReaderLines, type LineBox } from "@/lib/readerLines"
 import { EDGE_BOUNDARY_DISTANCE, FORWARD_SLIDE_MS, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
+import { watchPrefetchAvailability } from "@/lib/readerPrefetch";
 import { prefetchForMode } from "@/lib/storageSteps";
 import { openingText, startAtPage, type SpeakItem } from "@/lib/ttsChunks";
 import { buildSpeakItems, createTtsPlayer, readerTtsConfig, type TtsConfig, type TtsPlayerLike } from "@/lib/tts";
@@ -237,15 +238,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     setReaderVisible(true);
     return () => setReaderVisible(false);
   }, [visible]);
-  useEffect(() => {
-    const stop = () => { void api.stopPrefetch().catch(() => {}); };
-    const visibility = () => { if (document.hidden) stop(); };
-    document.addEventListener("visibilitychange", visibility);
-    return () => {
-      document.removeEventListener("visibilitychange", visibility);
-      stop();
-    };
-  }, [bookId]);
   const [searchParams] = useSearchParams();
   const chapterParam = searchParams.get("chapter");
   const openTocParam = searchParams.get("toc");
@@ -598,16 +590,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             })
             .catch(() => {});
         }
-        // 交给后端调度器静默预取后 N 章（P1，低于当前章 P0；命中缓存不重复请求）
-        const st = useAppStore.getState().settings;
-        const prefetchCount = prefetchForMode(st.engineMode, st.prefetchChapters);
-        const wifiOk = !(st.prefetchWifiOnly ?? true) || isWifiConnection();
-        if (!document.hidden && prefetchCount > 0 && wifiOk && target + 1 < list.length) {
-          void api.prefetchChapters(bookId, target + 1, prefetchCount).then(next => {
-            if (token !== requestTokenRef.current || next?.bookId !== bookId || next.idx !== target + 1) return;
-            chapterWindow.current.set(next.idx, next);
-          }).catch(() => {});
-        }
       } catch (e) {
         if (token !== requestTokenRef.current) return;
         setCurrentIdx(target);
@@ -630,6 +612,38 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (currentIdxRef.current === idx) void loadChapter(idx, true);
     };
   }, [loadChapter]);
+
+  // 保持预读条件与章节切换独立，翻章时让后端复用正在下载的下一章。
+  const [prefetch, setPrefetch] = useState<{ bookId: string; count: number } | null>(null);
+  const prefetchCount = prefetchForMode(settings.engineMode, settings.prefetchChapters);
+  useEffect(() => {
+    if (!bookId || !visible || !settingsLoaded || !prefetchCount) {
+      setPrefetch(null);
+      return;
+    }
+    return watchPrefetchAvailability(
+      document, window, (navigator as Navigator & { connection?: EventTarget }).connection,
+      () => !document.hidden && navigator.onLine !== false &&
+        (settings.prefetchWifiOnly === false || isWifiConnection()),
+      (available) => {
+        setPrefetch(available ? { bookId, count: prefetchCount } : null);
+        if (!available) void api.stopPrefetch().catch(() => {});
+      },
+    );
+  }, [bookId, visible, settingsLoaded, prefetchCount, settings.prefetchWifiOnly]);
+
+  useEffect(() => {
+    if (!prefetch || prefetch.bookId !== bookId || !visible || content?.bookId !== bookId || fetchingChapter) return;
+    const nextIdx = content.idx + 1;
+    if (nextIdx >= chapters.length) return;
+    const token = requestTokenRef.current;
+    let cancelled = false;
+    void api.prefetchChapters(bookId, nextIdx, prefetch.count).then(next => {
+      if (cancelled || token !== requestTokenRef.current || next?.bookId !== bookId || next.idx !== nextIdx) return;
+      chapterWindow.current.set(nextIdx, next);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [prefetch, visible, bookId, content, fetchingChapter, chapters.length]);
 
   // ---------- 初始化 ----------
   useEffect(() => {
