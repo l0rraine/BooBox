@@ -1,4 +1,4 @@
-//! Experimental Android-only bridge to the trimmed Fanqie App text client.
+//! Experimental Android and Windows bridge to the trimmed Fanqie App text client.
 //!
 //! This module keeps no port and no HTTP server. The device pool, signing and
 //! single-chapter request all happen in-process through `fanqie-lite`.
@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+
+pub(crate) fn should_fetch_preview(error: &str) -> bool {
+    cfg!(any(target_os = "android", target_os = "windows"))
+        && error.starts_with(crate::rules::engine::WEB_PREVIEW_PREFIX)
+}
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -58,9 +63,20 @@ impl Manager {
         Ok(client)
     }
 
+    pub(crate) async fn resolve_preview(
+        &self,
+        book_url: &str,
+        chapter: &Chapter,
+        web_error: &str,
+    ) -> Result<FetchedContent, String> {
+        self.fetch_preview_chapter(book_url, chapter)
+            .await
+            .map_err(|error| format!("{web_error}；App 正文回退失败：{error}"))
+    }
+
     /// Called only after the normal web source has returned the known Fanqie
     /// preview error. Success is cached by the normal chapter cache path.
-    pub async fn fetch_preview_chapter(
+    async fn fetch_preview_chapter(
         &self,
         book_url: &str,
         chapter: &Chapter,
@@ -421,6 +437,17 @@ mod tests {
             need_pay: false,
             paid_flag: false,
         }
+    }
+
+    #[test]
+    fn fallback_only_for_web_previews() {
+        assert_eq!(
+            should_fetch_preview("bb-web-preview::试读"),
+            cfg!(any(target_os = "windows", target_os = "android"))
+        );
+        assert!(!should_fetch_preview("本章是付费章节"));
+        assert!(!should_fetch_preview("bb-login::请登录"));
+        assert!(!should_fetch_preview("请求超时"));
     }
 
     #[test]

@@ -1750,20 +1750,8 @@ async fn get_chapter_content(
         {
             Ok(f) => break f,
             Err(e) => {
-                #[cfg(target_os = "android")]
-                if e.starts_with(engine::WEB_PREVIEW_PREFIX) {
-                    match state
-                        .fanqie_app
-                        .fetch_preview_chapter(&book.url, &chapter)
-                        .await
-                    {
-                        Ok(fetched) => break fetched,
-                        Err(app_error) => {
-                            return Err(format!(
-                                "{e}；App 正文回退失败：{app_error}"
-                            ))
-                        }
-                    }
+                if fanqie_app::should_fetch_preview(&e) {
+                    break state.fanqie_app.resolve_preview(&book.url, &chapter, &e).await?;
                 }
                 if !content_retry {
                     if siteguard::parse_site_error(&e).is_some() {
