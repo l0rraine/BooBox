@@ -690,7 +690,6 @@ pub struct ZonosParams {
     pub stream_decode: String,
     pub stream_codebooks: u32,
     pub stream_codebooks_scope: String,
-    pub language: String,
     /// 风格控制界面项 id → 数值（`accent:<id>` 表示口音项）
     pub control_values: std::collections::BTreeMap<String, f32>,
     pub steer_hold: f32,
@@ -731,7 +730,6 @@ impl Default for ZonosParams {
             stream_decode: "prefix".into(),
             stream_codebooks: 1,
             stream_codebooks_scope: "first".into(),
-            language: "cmn".into(),
             control_values: Default::default(),
             steer_hold: 1.0,
             steer_onset_seconds: None,
@@ -779,9 +777,6 @@ impl ZonosParams {
         self.stream_codebooks = self.stream_codebooks.clamp(1, 10);
         if !matches!(self.stream_codebooks_scope.as_str(), "first" | "all") {
             self.stream_codebooks_scope = "first".into();
-        }
-        if !crate::tts::zonos::is_language(&self.language) {
-            self.language = "cmn".into();
         }
         self.control_values
             .retain(|k, v| !k.trim().is_empty() && v.is_finite() && v.abs() > 0.0);
@@ -1255,7 +1250,6 @@ mod tests {
         p.stream_decode = "bad".into();
         p.stream_codebooks = 0;
         p.stream_codebooks_scope = "bad".into();
-        p.language = "xx".into();
         p.control_values.insert("".into(), 1.0);
         p.control_values.insert("happy".into(), 99.0);
         p.control_values.insert("zero".into(), 0.0);
@@ -1283,7 +1277,6 @@ mod tests {
         assert_eq!(p.stream_decode, "prefix");
         assert_eq!(p.stream_codebooks, 1);
         assert_eq!(p.stream_codebooks_scope, "first");
-        assert_eq!(p.language, "cmn");
         assert_eq!(p.control_values.get("happy"), Some(&30.0));
         assert!(!p.control_values.contains_key("zero"));
         assert!(!p.control_values.contains_key(""));
@@ -1296,7 +1289,6 @@ mod tests {
         assert!(json["conditionValues"].get("speakingRate").is_some());
         assert!(json.get("controlValues").is_some());
         let back: ZonosParams = serde_json::from_value(json).unwrap();
-        assert_eq!(back.language, "cmn");
         assert_eq!(back.temperature, 2.0);
     }
 
@@ -1306,7 +1298,6 @@ mod tests {
         v.as_object_mut().unwrap().remove("ttsZonos");
         let parsed: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(parsed.tts_zonos.temperature, 0.75);
-        assert_eq!(parsed.tts_zonos.language, "cmn");
         assert!(parsed.tts_zonos.laci);
         assert!(!parsed.tts_zonos.cache);
     }

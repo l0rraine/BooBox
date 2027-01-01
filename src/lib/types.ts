@@ -503,8 +503,7 @@ export interface ZonosParams {
   streamDecode: "prefix" | "whole";
   streamCodebooks: number;
   streamCodebooksScope: "first" | "all";
-  // 语言与风格控制
-  language: string;
+  // 风格控制
   controlValues: Record<string, number>;
   steerHold: number;
   steerOnsetSeconds: number | null;
@@ -543,7 +542,6 @@ export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
   streamDecode: "prefix",
   streamCodebooks: 1,
   streamCodebooksScope: "first",
-  language: "cmn",
   controlValues: {},
   steerHold: 1,
   steerOnsetSeconds: null,

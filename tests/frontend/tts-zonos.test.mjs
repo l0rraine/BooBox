@@ -6,7 +6,6 @@ import { buildSync } from "esbuild";
 const bundle = buildSync({
   stdin: {
     contents: `export * from "./src/lib/zonosCore";
-export { ZONOS_LANGUAGES, zonosLanguageLabel } from "./src/lib/zonosLanguages";
 export { voiceLabel } from "./src/lib/listening";
 export { readerTtsConfig } from "./src/lib/tts";`,
     resolveDir: process.cwd(),
@@ -101,7 +100,6 @@ test("所有可调参数都会映射到请求字段", () => {
     streamDecode: "whole",
     streamCodebooks: 4,
     streamCodebooksScope: "all",
-    language: "en_us",
   });
   assert.equal(body.temperature, 0.9);
   assert.equal(body.topk, 120);
@@ -127,7 +125,7 @@ test("所有可调参数都会映射到请求字段", () => {
   assert.equal(body.stream_decode, "whole");
   assert.equal(body.stream_codebooks, 4);
   assert.equal(body.stream_codebooks_scope, "all");
-  assert.equal(body.language, "en_us");
+  assert.equal(body.language, "cmn");
   assert.equal("controls_cfg_scale" in z.buildZonosRequest("x", "meilin", { speakerMode: "reference", controlsCfgScale: 2 }), false);
 });
 
@@ -242,11 +240,7 @@ test("语速重采样、PCM 解码与 16bit WAV 编码", () => {
   assert.equal(bytes.readInt16LE(50), 32767);
 });
 
-test("语言表、音色名与朗读配置", () => {
-  assert.equal(z.ZONOS_LANGUAGES.length, 44);
-  assert.equal(z.ZONOS_LANGUAGES[0].code, "en_us");
-  assert.ok(z.ZONOS_LANGUAGES.some((l) => l.code === "cmn" && l.zh.includes("中文")));
-  assert.equal(z.zonosLanguageLabel("cmn"), "中文（普通话） · cmn");
+test("音色名与朗读配置", () => {
   assert.equal(z.voiceLabel("zonos3", "meilin"), "梅琳 · 中文女声");
   assert.equal(z.voiceLabel("zonos3", "haoran"), "浩然 · 中文男声");
   assert.equal(z.voiceLabel("zonos3", "我的克隆音色"), "我的克隆音色");
@@ -254,7 +248,7 @@ test("语言表、音色名与朗读配置", () => {
     ttsProvider: "zonos3",
     ttsVoice: "meilin",
     ttsSpeeds: { zonos3: 1.25 },
-    ttsZonos: { temperature: 0.9, language: "cmn" },
+    ttsZonos: { temperature: 0.9 },
   });
   assert.equal(cfg.provider, "zonos3");
   assert.equal(cfg.voice, "meilin");

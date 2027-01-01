@@ -1,7 +1,6 @@
 import { Minus, Plus, RotateCcw } from "lucide-react";
 import { SegmentedControl, Slider, Switch } from "@/components/ui/controls";
 import { ZONOS_PARAMS_DEFAULT, type ZonosParams } from "@/lib/types";
-import { ZONOS_LANGUAGES } from "@/lib/zonosLanguages";
 import { controlAllowed, ZONOS_CONTROLS_META, zonosVoiceLabel, type ZonosControlMeta } from "@/lib/zonosCore";
 
 const hintClass = "text-xs leading-relaxed text-[var(--ux-ink-2)]";
@@ -215,17 +214,8 @@ export function ZonosStyle({ params, save, voices }: {
         <p className={hintClass}>{activePreset?.hint ?? "已自定义采样参数。点上方风格可重新套用官方或预设组合。"}</p>
       </div>
 
-      {/* 语言与音色模式 */}
+      {/* 音色模式 */}
       <div className="min-w-0 space-y-3">
-        <label className="block min-w-0 space-y-1.5">
-          <span className="block text-sm font-medium">朗读语言</span>
-          <select aria-label="朗读语言" className={field} value={p.language} onChange={e => save({ language: e.target.value })}>
-            {ZONOS_LANGUAGES.map(l => (
-              <option key={l.code} value={l.code}>{l.zh} · {l.code}</option>
-            ))}
-          </select>
-          <span className={`block ${hintClass}`}>中文小说选「中文（普通话）· cmn」；日文、英文等按书切换。</span>
-        </label>
         <div className="min-w-0 space-y-1.5">
           <span className="block text-sm font-medium">音色模式</span>
           <SegmentedControl

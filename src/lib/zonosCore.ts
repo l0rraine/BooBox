@@ -111,7 +111,8 @@ export function buildZonosRequest(
   const body: Record<string, unknown> = {
     text,
     speaker_mode: embedding ? "embedding" : "reference",
-    language: p.language || "cmn",
+    // 只保留中文朗读：固定普通话（cmn），不再暴露语言切换
+    language: "cmn",
     stream: !!p.stream,
     format: "pcm",
     temperature: clamp(p.temperature, 0, 2, 0.75),

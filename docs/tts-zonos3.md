@@ -72,7 +72,6 @@ WebView 页面 / Worker (WebGPU)
 | 流式 | `stream` / `streamDecode` / `streamCodebooks` / `streamCodebooksScope` | 默认关闭（整段解码最稳）；开启后可用前缀流式 |
 | 控制 | `controlValues` → `controls` | 39 个风格控制项（界面项 → 原始 `set.direction` 剂量，自动按音色模式过滤 raw 方向） |
 | 控制 | `steerHold` / `steerOnsetSeconds` / `steerRampSeconds` | 当前 `steer.gguf` 没有 `steer_release`，`steerHold` 小于 1 会被引擎拒绝 |
-| 语言 | `language` | 44 个服务端语言，默认 `cmn` |
 | 引擎 | `cache` | 是否缓存分片到 Cache Storage，默认关，重启生效 |
 
 通用「语速」倍率在拿到 PCM 后做线性重采样（和 Hojo 一样会同时改变音调），与原生 `delivery.tempo` / `speaking_rate` 独立。
@@ -83,5 +82,6 @@ WebView 页面 / Worker (WebGPU)
   具体取决于设备和驱动）。不可用时设置页会明确提示，不会下载模型。
 * 最小集不含 `encoder/teacher/spk`，不能在应用内从音频现场克隆；克隆请在电脑上用官方 studio 完成后再导入。
 * 最小集不含 `edit/aligner`，没有语音编辑；不含 `zac-full_mr`，解码器固定为 `keep2_plain`。
+* 朗读语言固定为中文普通话（`cmn`），设置里不再提供多语种切换。
 * 引擎自带分词与文本处理，但不做数字 / 日期口语化规范化（官方 web 端同样关闭）；多音字仍走栖页的列表 / 语义纠错。
 * 删除模型会同时清掉 `zonos3-web-models-*` 的 Cache Storage；如果引擎已经加载过，会自动刷新页面释放 GPU 显存。

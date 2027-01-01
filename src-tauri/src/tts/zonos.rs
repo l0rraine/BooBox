@@ -27,17 +27,6 @@ pub const HINT: &str = "约 880MB · 多语种 · 2 个中文预置音色 · 支
 
 const HF_BASE: &str = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/web/";
 
-/// 与 `servers/web/src/api/capabilities.ts` 的 `text_norm_languages` 一致（44 个）。
-pub const LANGUAGES: &[&str] = &[
-    "en_us", "en_gb", "fr_fr", "de", "es", "it", "pt_br", "ja", "cmn", "ko", "ar", "bn", "bg",
-    "cs", "da", "nl", "fi", "ka", "el", "gu", "he", "hi", "hu", "id", "kn", "ms", "ml", "mr",
-    "no", "or", "pl", "pa", "ro", "ru", "sk", "sv", "tl", "ta", "te", "th", "tr", "uk", "ur", "vi",
-];
-
-pub fn is_language(code: &str) -> bool {
-    LANGUAGES.contains(&code)
-}
-
 #[derive(Default)]
 pub struct State {
     base: Mutex<Option<String>>,
@@ -209,15 +198,18 @@ fn write_text(
     Ok(len)
 }
 
-async fn fetch_file(
+/// 下载一个文件：`dest_rel` 是本地落盘相对路径，`src_rel` 是模型仓库 web/ 下的源路径。
+/// 两者通常相同，只有预置音色不同（官方路径带 `Mandarin Chinese/` 且文件名不同）。
+async fn fetch_file_from(
     client: &reqwest::Client,
     app: &AppHandle,
     dir: &Path,
-    rel: &str,
+    dest_rel: &str,
+    src_rel: &str,
     done: u64,
     total: u64,
 ) -> Result<u64, String> {
-    let dest = dir.join(rel);
+    let dest = dir.join(dest_rel);
     if let Ok(meta) = dest.metadata() {
         if meta.is_file() && meta.len() > 0 {
             return Ok(meta.len());
@@ -231,17 +223,28 @@ async fn fetch_file(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".into());
     let tmp = dest.with_file_name(format!(".{file_name}.part"));
-    let url = file_url(rel)?;
-    match download_one(client, app, ID, rel, &url, &tmp, dir, done, total, 1).await {
+    let url = file_url(src_rel)?;
+    match download_one(client, app, ID, dest_rel, &url, &tmp, dir, done, total, 1).await {
         Ok(size) => {
-            std::fs::rename(&tmp, &dest).map_err(|e| format!("落盘 {rel} 失败: {e}"))?;
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("落盘 {dest_rel} 失败: {e}"))?;
             Ok(size)
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Err(format!("下载 {rel} 失败：{e}"))
+            Err(format!("下载 {dest_rel} 失败（{src_rel}）：{e}"))
         }
     }
+}
+
+async fn fetch_file(
+    client: &reqwest::Client,
+    app: &AppHandle,
+    dir: &Path,
+    rel: &str,
+    done: u64,
+    total: u64,
+) -> Result<u64, String> {
+    fetch_file_from(client, app, dir, rel, rel, done, total).await
 }
 
 fn parse_shards(text: &str, what: &str) -> Result<Vec<String>, String> {
@@ -269,6 +272,33 @@ fn pick_voices(official: &[VoiceEntry]) -> Vec<(String, VoiceEntry)> {
         }
     }
     out
+}
+
+struct VoicePlan {
+    codes_dest: String,
+    embedding_dest: String,
+    audio_dest: String,
+    codes_src: Option<String>,
+    embedding_src: Option<String>,
+    audio_src: Option<String>,
+}
+
+/// 官方音色条目 → 本地扁平文件名 + 仓库源路径（官方路径带 `Mandarin Chinese/` 等目录和长文件名）。
+fn voice_plan(new_id: &str, v: &VoiceEntry) -> VoicePlan {
+    let ext = Path::new(&v.file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("wav")
+        .to_ascii_lowercase();
+    VoicePlan {
+        codes_dest: format!("voices/{new_id}.codes.npy"),
+        embedding_dest: format!("voices/{new_id}.embedding.npy"),
+        audio_dest: format!("voices/{new_id}.{ext}"),
+        codes_src: (!v.codes.is_empty()).then(|| format!("voices/{}", v.codes)),
+        embedding_src: (!v.embedding.is_empty()).then(|| format!("voices/{}", v.embedding)),
+        audio_src: (!v.file.is_empty()).then(|| format!("voices/{}", v.file)),
+    }
 }
 
 /// 下载 ZONOS3-Mini 最小集到 `models/zonos3/`。已存在的文件跳过，可断点续下。
@@ -331,24 +361,16 @@ pub async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
     }
     let mut trimmed: Vec<VoiceEntry> = Vec::new();
     for (new_id, v) in picks {
-        let ext = Path::new(&v.file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty())
-            .unwrap_or("wav")
-            .to_ascii_lowercase();
-        let codes_rel = format!("voices/{new_id}.codes.npy");
-        let embedding_rel = format!("voices/{new_id}.embedding.npy");
-        let audio_rel = format!("voices/{new_id}.{ext}");
-        if !v.codes.is_empty() {
-            done += fetch_file(&client, app, &dir, &codes_rel, done, total).await?;
+        let plan = voice_plan(&new_id, &v);
+        if let Some(src) = plan.codes_src.as_deref() {
+            done += fetch_file_from(&client, app, &dir, &plan.codes_dest, src, done, total).await?;
         }
-        if !v.embedding.is_empty() {
-            done += fetch_file(&client, app, &dir, &embedding_rel, done, total).await?;
+        if let Some(src) = plan.embedding_src.as_deref() {
+            done += fetch_file_from(&client, app, &dir, &plan.embedding_dest, src, done, total).await?;
         }
-        if !v.file.is_empty() {
+        if let Some(src) = plan.audio_src.as_deref() {
             // 预览音频可选：下载失败不阻断模型安装，只是没有试听音频。
-            match fetch_file(&client, app, &dir, &audio_rel, done, total).await {
+            match fetch_file_from(&client, app, &dir, &plan.audio_dest, src, done, total).await {
                 Ok(n) => done += n,
                 Err(e) => eprintln!("[zonos] 跳过预览音频 {}：{e}", v.file),
             }
@@ -356,7 +378,7 @@ pub async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
         trimmed.push(VoiceEntry {
             id: new_id.clone(),
             label: v.label.clone(),
-            file: audio_rel,
+            file: plan.audio_dest,
             codes: format!("{new_id}.codes.npy"),
             embedding: format!("{new_id}.embedding.npy"),
         });
@@ -1050,6 +1072,27 @@ mod tests {
         let url = file_url("voices/Mandarin Chinese/Meilin_zh-energetic_F_1.codes.npy").unwrap();
         assert!(url.starts_with("https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/web/"));
         assert!(url.contains("Mandarin%20Chinese/Meilin_zh-energetic_F_1.codes.npy"));
+    }
+
+    #[test]
+    fn voice_plan_uses_official_source_and_flat_destination() {
+        let v = VoiceEntry {
+            id: "default_x".into(),
+            label: "Meilin zh energetic F 1".into(),
+            file: "Mandarin Chinese/Meilin_zh-energetic_F_1.wav".into(),
+            codes: "Mandarin Chinese/Meilin_zh-energetic_F_1.codes.npy".into(),
+            embedding: "Mandarin Chinese/Meilin_zh-energetic_F_1.embedding.npy".into(),
+        };
+        let plan = voice_plan("meilin", &v);
+        assert_eq!(plan.codes_dest, "voices/meilin.codes.npy");
+        assert_eq!(plan.embedding_dest, "voices/meilin.embedding.npy");
+        assert_eq!(plan.audio_dest, "voices/meilin.wav");
+        assert_eq!(plan.codes_src.as_deref(), Some("voices/Mandarin Chinese/Meilin_zh-energetic_F_1.codes.npy"));
+        assert_eq!(plan.embedding_src.as_deref(), Some("voices/Mandarin Chinese/Meilin_zh-energetic_F_1.embedding.npy"));
+        assert_eq!(plan.audio_src.as_deref(), Some("voices/Mandarin Chinese/Meilin_zh-energetic_F_1.wav"));
+        let url = file_url(plan.codes_src.as_deref().unwrap()).unwrap();
+        assert!(url.ends_with("/web/voices/Mandarin%20Chinese/Meilin_zh-energetic_F_1.codes.npy"), "{url}");
+        assert!(!url.contains("/voices/meilin.codes.npy"));
     }
 
     #[test]
