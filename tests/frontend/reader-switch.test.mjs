@@ -99,6 +99,9 @@ test("reader puts copy link, switch source, download and reload in one more menu
   const reader = readFileSync(new URL("../../src/pages/Reader.tsx", import.meta.url), "utf8");
   assert.match(reader, /aria-label="更多操作"/);
   assert.match(reader, /复制本章链接/);
+  const refresh = reader.split("<button").find(part => part.split("</button>")[0].includes(">强制更新<"));
+  assert.ok(refresh);
+  assert.match(refresh.split("</button>")[0], /setMoreOpen\(false\);\s*reloadChapter\(true\)/);
   assert.match(reader, /SourceSwitchSheet/);
   assert.match(reader, /onSwitched=\{switchSource\}/);
   assert.doesNotMatch(reader, /onDownload=\{/);

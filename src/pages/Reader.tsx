@@ -2099,6 +2099,19 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 <Repeat2 className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
                 <span className="text-[13px] font-medium">换源</span>
               </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={contentLoading || currentIdx < 0}
+                onClick={() => {
+                  setMoreOpen(false);
+                  reloadChapter(true);
+                }}
+                className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
+              >
+                <RotateCw className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
+                <span className="text-[13px] font-medium">强制更新</span>
+              </button>
               <div className="my-1 h-px bg-[var(--rd-line)]" />
               <button
                 type="button"
