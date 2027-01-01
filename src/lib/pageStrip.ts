@@ -31,6 +31,8 @@ export class PageStrip {
   private fold: PaperFold | null = null;
   private touchY = 0.85;
   private foldProgress = 0;
+  private touching = false;
+  private pageCommit?: () => void;
   private turnCallbacks = new Set<() => void>();
   private dragActive = false;
   private dragOffset = 0;
@@ -77,6 +79,10 @@ export class PageStrip {
   }
 
   private notifyTurnEnd() {
+    if (this.touching || this.animation || this.dragActive) return;
+    const commit = this.pageCommit;
+    this.pageCommit = undefined;
+    commit?.();
     const pending = this.turnCallbacks;
     if (!pending.size) return;
     this.turnCallbacks = new Set();
@@ -99,6 +105,7 @@ export class PageStrip {
   private slide = (px: number) => `translate3d(${px - this.origin}px, 0, 0)`;
 
   private prepare = () => {
+    if (document.hidden) this.touching = false;
     this.cancel();
     const enabled = !document.hidden && this.mode !== "none";
     this.padding = enabled ? this.step : 0;
@@ -111,7 +118,22 @@ export class PageStrip {
     this.center(this.target);
   };
 
-  /** 等本次翻页落位后再更新工具栏。新手势打断补间也算落位。 */
+  // 连续滑动时只对齐视觉位置，避免在下一次按下事件内同步刷新阅读器。
+  beginTouch() {
+    this.touching = true;
+  }
+
+  endTouch() {
+    this.touching = false;
+    this.notifyTurnEnd();
+  }
+
+  commitPage(done: () => void) {
+    this.pageCommit = done;
+    this.notifyTurnEnd();
+  }
+
+  /** 高亮等独立任务可单独取消，不随中间页码一起丢弃。 */
   afterTurn(done: () => void) {
     if (this.animation) this.turnCallbacks.add(done);
     else done();
@@ -362,6 +384,7 @@ export class PageStrip {
 
   destroy() {
     document.removeEventListener("visibilitychange", this.prepare);
+    this.touching = false;
     this.cancel();
     this.sheet?.remove();
     this.sheet = null;

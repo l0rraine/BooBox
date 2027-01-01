@@ -113,6 +113,48 @@ test("滑动翻页：弹簧落位、无阴影与稳定的正文图层", () => {
   assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
 });
 
+test("正文、排版预览和字重示例共用同色字形，不用文字描边", () => {
+  const reader = read("src/pages/Reader.tsx");
+  assert.doesNotMatch(reader, /WebkitTextStroke|text-stroke/);
+  assert.equal(reader.match(/textShadow: fontWeightShadow\(settings.fontWeight, settings.fontSize\)/g)?.length, 2);
+  assert.match(reader, /textShadow: fontWeightShadow\(weight, 15\)/);
+});
+
+test("连续右滑只结算最后一页，点按打断和取消也能正确落位", t => {
+  globalThis.document = { addEventListener() {}, removeEventListener() {} };
+  t.after(() => { delete globalThis.document; });
+  const layer = { style: {}, animate: () => ({ cancel() {} }) };
+  const strip = new PageStrip(layer, { style: {} }, 400, "slide", 17 * 400, { pageWidth: 400, gap: 0, cols: 1 });
+  const pages = [];
+  for (let page = 16; page >= 5; page--) {
+    strip.beginTouch();
+    strip.finishSlide();
+    strip.beginDrag();
+    strip.dragTo(210, -1);
+    strip.moveTo(page * 400, { velocity: 1 });
+    strip.commitPage(() => pages.push(page));
+    strip.endTouch();
+    assert.deepEqual(pages, []);
+  }
+  strip.animation.onfinish();
+  assert.deepEqual(pages, [5]);
+  assert.equal(layer.style.transform, "translate3d(-2000px, 0, 0)");
+  for (const cancel of [true, false]) {
+    strip.moveTo(cancel ? 1600 : 1200);
+    strip.commitPage(() => pages.push(cancel ? 4 : 3));
+    strip.beginTouch();
+    strip.finishSlide();
+    if (cancel) {
+      strip.beginDrag();
+      strip.cancelDrag();
+    }
+    assert.equal(pages.at(-1), cancel ? 5 : 4);
+    strip.endTouch();
+  }
+  assert.deepEqual(pages, [5, 4, 3]);
+  strip.destroy();
+});
+
 test("单页和双页不再创建接缝，拖动与动画接手不再同步读取宽度", t => {
   globalThis.window = { devicePixelRatio: 2 };
   globalThis.document = {

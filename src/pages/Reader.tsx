@@ -108,7 +108,7 @@ const pageTurnOptions: {
 ];
 
 // 字重逐级可调：不少中文字体只有常规/粗体两档，直接写 500/600 会落回 400 或跳到 700；
-// 这里统一用常规字形 + 极细描边模拟中间档位，保证每一档的视觉变化均匀且不改变排版尺寸。
+// 这里统一用常规字形 + 同色偏移模拟中间档位，保证每一档的视觉变化均匀且不改变排版尺寸。
 const FONT_WEIGHT_MIN = 400;
 const FONT_WEIGHT_MAX = 800;
 const FONT_WEIGHT_LEVELS = [
@@ -123,9 +123,21 @@ function normalizeFontWeight(value: number): number {
   return Math.min(FONT_WEIGHT_MAX, Math.max(FONT_WEIGHT_MIN, Math.round(value / 100) * 100));
 }
 
-/** 每档增加 0.01em 描边，随字号缩放，不占额外排版宽度 */
-function fontWeightStroke(weight: number): string {
-  return `${((normalizeFontWeight(weight) - FONT_WEIGHT_MIN) / 100) * 0.01}em`;
+/** 复用字形位图，避免 WebView 快速换页时逐字重新栅格化描边路径。 */
+function fontWeightShadow(weight: number, size: number): string {
+  const level = (normalizeFontWeight(weight) - FONT_WEIGHT_MIN) / 100;
+  if (!level) return "none";
+  // 对角两次同色绘制同时加粗横竖笔画，不改变排版和选区。
+  const radius = level * 0.005;
+  let offset = `${radius}em`;
+  let color = "";
+  // 小于一个物理像素时，部分设备会把多个档位取整到同一位置。
+  const density = window.devicePixelRatio || 1;
+  if (density < 2 && radius * size * density < 1) {
+    offset = `${1 / density}px`;
+    color = ` color-mix(in srgb, currentColor ${radius * size * density * 100}%, transparent)`;
+  }
+  return `-${offset} -${offset}${color}, ${offset} ${offset}${color}`;
 }
 
 const textAlignOptions: { value: AppSettings["textAlign"]; label: string; hint: string }[] = [
@@ -873,9 +885,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const typographyStyle: React.CSSProperties = {
     fontFamily: fontFamilyCss ?? undefined,
     fontSize: `${settings.fontSize}px`,
-    // 固定基础字重，避免浏览器在 500/600 处跳档；粗细由描边平滑叠加。
+    // 固定基础字重，避免浏览器在 500/600 处跳档；粗细由同色字形叠加。
     fontWeight: FONT_WEIGHT_MIN,
-    WebkitTextStrokeWidth: fontWeightStroke(settings.fontWeight),
+    textShadow: fontWeightShadow(settings.fontWeight, settings.fontSize),
     lineHeight: settings.lineHeight,
     letterSpacing: `${settings.letterSpacing}em`,
     textAlign: settings.textAlign,
@@ -1261,7 +1273,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         if (ttsOn) showFollowing(followingRef.current);
         setPageIdx(next);
       };
-      if (pageStrip.current) pageStrip.current.afterTurn(commit);
+      if (pageStrip.current) pageStrip.current.commitPage(commit);
       else commit();
     },
     [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn, turnMode],
@@ -1439,7 +1451,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         pageIdxRef.current = target;
         const strip = pageStrip.current;
         strip?.moveTo(target * stride);
-        if (strip) strip.afterTurn(() => {
+        if (strip) strip.commitPage(() => {
           if (pageIdxRef.current === target) setPageIdx(target);
         });
         else setPageIdx(target);
@@ -2146,10 +2158,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             touchStartRef.current=null;
             suppressTapRef.current=Date.now();
             pageStrip.current?.cancelDrag();
+            pageStrip.current?.endTouch();
             return;
           }
           const selecting=!!window.getSelection()?.toString();
           // 新手势从已选中的整页开始，避免连续滑动时被上一段补间拉住。
+          if (!selecting) pageStrip.current?.beginTouch();
           if (!selecting && turnMode === "slide") pageStrip.current?.finishSlide();
           suppressTapRef.current=selecting ? Date.now() : 0;
           const paperY = turnMode === "curl"
@@ -2185,8 +2199,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           touchMovedRef.current=false;
           turnDragRef.current=null;
           pageStrip.current?.cancelDrag();
+          pageStrip.current?.endTouch();
         }}
         onTouchEnd={(e) => {
+          // 所有提前返回路径都在提交翻页或回弹后再解除手势保护。
+          const touchedStrip = pageStrip.current;
+          if (touchedStrip) queueMicrotask(() => touchedStrip.endTouch());
           const start=touchStartRef.current;
           touchStartRef.current=null;
           const drag=turnDragRef.current;
@@ -3270,7 +3288,7 @@ export function LayoutSettingsPage() {
           style={{
             maxWidth: settings.pageWidth >= FULL_WIDTH ? undefined : settings.pageWidth,
             fontFamily: family ?? undefined, fontSize: settings.fontSize, fontWeight: FONT_WEIGHT_MIN,
-            WebkitTextStrokeWidth: fontWeightStroke(settings.fontWeight), lineHeight: settings.lineHeight,
+            textShadow: fontWeightShadow(settings.fontWeight, settings.fontSize), lineHeight: settings.lineHeight,
             letterSpacing: `${settings.letterSpacing}em`, textAlign: settings.textAlign,
             "--reader-line-height": settings.lineHeight, "--reader-paragraph-gap": settings.paragraphGap,
             "--reader-indent": settings.paragraphIndent ? "2em" : "0em",
@@ -3387,7 +3405,7 @@ const ReaderSettingsSheet = memo(function ReaderSettingsSheet({
     const weight = normalizeFontWeight(settings.fontWeight);
     const label = FONT_WEIGHT_LEVELS.find((l) => l.value === weight)?.label ?? "常规";
     const stepButton = "grid h-9 w-11 shrink-0 place-items-center rounded-lg font-semibold active:bg-[var(--rd-bg)] disabled:opacity-30";
-    const preview = { fontWeight: FONT_WEIGHT_MIN, WebkitTextStrokeWidth: fontWeightStroke(weight) } as React.CSSProperties;
+    const preview = { fontWeight: FONT_WEIGHT_MIN, textShadow: fontWeightShadow(weight, 15) } as React.CSSProperties;
     return (
       <div key="fontWeight" className="flex items-center gap-2 text-[13px]">
         <span className="w-12 shrink-0 text-xs text-[var(--rd-muted)]">字重</span>
