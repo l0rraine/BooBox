@@ -85,7 +85,7 @@ test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", ()
   assert.match(strip, /private dragActive = false;/);
   assert.match(strip, /beginDrag\(touchY = 0\.85\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
   assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);/);
-  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
+  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0, SLIDE_MS\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
   assert.match(strip, /from = previous - this\.dragOffset;/);
   assert.match(strip, /const duration = settleMs\(0, Math\.min\(1, distance \/ this\.step\), Math\.max\(0, durationMs\)\);[\s\S]*?easing: "linear"/);
   assert.doesNotMatch(strip, /interrupted \? 155|Math\.max\(110, Math\.round\(220|cubic-bezier\(\.22,1,\.36,1\)", fill: "both" \},\s*\);\s*this\.animation = animation;\s*this\.animTo = 0/);
@@ -138,7 +138,7 @@ test("单页和双页不再创建接缝，拖动与动画接手不再同步读�
     strip.dragTo(-step / 2, 1);
     strip.moveTo(step);
     const animation = strip.animation;
-    assert.equal(animation.duration, 120);
+    assert.equal(animation.duration, 110);
     strip.moveTo(step);
     assert.equal(strip.animation, animation, "React 同步页码不能重启动画");
     assert.equal(strip.beginDrag(), step / 4);
@@ -147,13 +147,22 @@ test("单页和双页不再创建接缝，拖动与动画接手不再同步读�
     strip.cancelDrag();
     strip.animation.onfinish();
     assert.equal(layer.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
-    let previousPage = 1;
+    strip.moveTo(2 * step, 185);
+    assert.equal(strip.animation.duration, 185);
+    strip.finishSlide();
+    assert.equal(strip.animation, null);
+    assert.equal(strip.beginDrag(), 0);
+    strip.cancelDrag();
+    strip.moveTo(3 * step);
+    strip.moveTo(4 * step);
+    assert.equal(strip.animation.frames[0].transform, "translate3d(" + (-3 * step) + "px, 0, 0)", "连点时不累积上一次未完成的位移");
+    strip.animation.onfinish();
+    strip.moveTo(step);
     for (const page of [2, 3, 4, 5, 4, 3, 2, 1, 0]) {
       const before = layer.style.transform;
       strip.moveTo(page * step);
       const { frames } = strip.animation;
-      assert.equal(strip.animation.duration, page > previousPage ? 240 : 300);
-      previousPage = page;
+      assert.equal(strip.animation.duration, 220);
       assert.equal(frames[0].transform, before);
       const final = frames[1].transform;
       assert.equal(layer.style.transform, final);

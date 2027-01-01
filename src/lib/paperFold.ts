@@ -34,7 +34,7 @@ export class PaperFold {
   private readonly touchY: number;
   private animations: Animation[] = [];
 
-  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement) {
+  constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement, mirroredPage?: HTMLElement | null) {
     this.front = front;
     this.surface = surface;
     this.aspect = width / Math.max(1, height);
@@ -47,6 +47,11 @@ export class PaperFold {
     Object.assign(this.stage.style, { left: left || "0", top: top || "0", width: width + "px", height: height + "px" });
     this.flap = doc.createElement("div");
     this.flap.className = "paper-fold-flap";
+    // 章内复用预排版正文。跨章时复制已定位的图层，保留末页偏移。
+    this.flap.inert = true;
+    this.flap.setAttribute("aria-hidden", "true");
+    const ink = mirroredPage ?? front.firstElementChild?.cloneNode(true);
+    if (ink) this.flap.appendChild(ink);
     this.back = doc.createElement("div");
     this.back.className = "paper-fold-back";
     // 纸背与正文共用裁切边界。章内通过反向变换固定文字，不在拖动时重绘多边形遮罩。
@@ -78,7 +83,7 @@ export class PaperFold {
       flap.push({ transform: flapTransform });
       back.push({ transform, opacity });
     }
-    const timing = { duration, fill: "both", easing: preview ? "linear" : "cubic-bezier(.23,.55,.33,1)" } as const;
+    const timing = { duration, fill: "both", easing: "linear" } as const;
     this.animations = [this.front.animate(face, timing), this.flap.animate(flap, timing), this.back.animate(back, timing)];
     if (this.surface) this.animations.push(this.surface.animate(paper, timing));
     return this.animations[0];

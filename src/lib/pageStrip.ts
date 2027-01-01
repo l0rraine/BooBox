@@ -4,7 +4,7 @@
  *
  * 仿真模式只在排版时准备一次第二份纸面，拖动时直接裁剪，翻页不再重复克隆正文。
  */
-import { FORWARD_SLIDE_MS, SLIDE_TURN_MS, settleMs } from "./pageTurnMotion.ts";
+import { SLIDE_MS, SLIDE_TURN_MS, settleMs } from "./pageTurnMotion.ts";
 import { PaperFold } from "./paperFold.ts";
 
 export interface PageStripGeometry {
@@ -27,6 +27,7 @@ export class PageStrip {
   private origin = 0;
   private padding = 0;
   private sheet: HTMLElement | null = null;
+  private mirroredPage: HTMLElement | null = null;
   private fold: PaperFold | null = null;
   private touchY = 0.85;
   private dragActive = false;
@@ -99,8 +100,14 @@ export class PageStrip {
     this.center(this.target);
   };
 
-  /** `durationMs` 仅用于整段程序化翻页（键盘 100ms）；拖手/接手时按剩余比例计算时长。 */
-  moveTo(x: number, durationMs = this.mode === "slide" && x > this.target ? FORWARD_SLIDE_MS : SLIDE_TURN_MS) {
+  finishSlide() {
+    if (this.mode !== "slide" || !this.animation) return;
+    this.cancel();
+    this.center(this.target);
+  }
+
+  /** durationMs 是整屏时间，手势松开时只补齐剩余距离。 */
+  moveTo(x: number, durationMs = this.mode === "slide" ? SLIDE_MS : SLIDE_TURN_MS) {
     if (x === this.target) return;
     const previous = this.target;
 
@@ -123,11 +130,8 @@ export class PageStrip {
 
     const dragged = this.dragActive;
     let from = previous;
-    if (this.animation) {
-      const progress = this.animation.effect?.getComputedTiming().progress ?? 1;
-      const offset = this.animFrom + (this.animTo - this.animFrom) * progress;
-      from = this.animCenter - offset;
-    } else if (dragged) {
+    // 连点从上次目标页起步，不累积未完成的位移。手指接管仍从实际位置起步。
+    if (dragged) {
       from = previous - this.dragOffset;
     }
     this.cancel();
@@ -138,7 +142,7 @@ export class PageStrip {
       return;
     }
 
-    // 连续快速翻页或松手时，从当前视觉位置续动，最多保留一屏未完成的位移。
+    // 松手后从当前视觉位置补齐剩余距离。
     this.origin = previous;
     const startOffset = Math.max(-this.step, Math.min(this.step, previous - from));
     const endOffset = previous - x;
@@ -233,7 +237,7 @@ export class PageStrip {
       return;
     }
     this.center(this.target);
-    const duration = settleMs(Math.min(1, Math.abs(from) / this.step), 0);
+    const duration = settleMs(Math.min(1, Math.abs(from) / this.step), 0, SLIDE_MS);
     if (duration === 0) {
       return;
     }
@@ -265,6 +269,8 @@ export class PageStrip {
     copy.removeAttribute("id");
     const surface = this.layer.ownerDocument.createElement("div");
     surface.className = "absolute inset-0 will-change-transform";
+    // 排版时准备一次透字层，翻页时只同步页偏移。
+    this.mirroredPage = copy.cloneNode(true) as HTMLElement;
     surface.appendChild(copy);
     sheet.appendChild(surface);
     host.appendChild(sheet);
@@ -282,7 +288,8 @@ export class PageStrip {
     const face = surface.firstElementChild as HTMLElement;
     face.style.transform = `translate3d(${-(dir > 0 ? from : next)}px, 0, 0)`;
     sheet.style.opacity = "1";
-    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY, surface);
+    if (this.mirroredPage) this.mirroredPage.style.transform = face.style.transform;
+    this.fold = new PaperFold(sheet, width, height ?? this.layer.clientHeight, this.touchY, surface, this.mirroredPage);
   }
 
   private settleFold(commit: boolean, total: number) {
@@ -334,6 +341,7 @@ export class PageStrip {
     this.cancel();
     this.sheet?.remove();
     this.sheet = null;
+    this.mirroredPage = null;
     this.layer.style.transform = "";
     this.article.style.transform = "";
     this.layer.style.left = "";

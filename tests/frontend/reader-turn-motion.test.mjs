@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   ReaderTurnDrag,
   SLIDE_TURN_MS,
+  swipeDurationMs,
   KEY_TURN_MS,
   TURN_DIRECTION_SLOP,
   EDGE_BOUNDARY_DISTANCE,
@@ -136,4 +137,14 @@ test("线性补间时长按位移比例四舍五入，零剩余为零", () => {
   assert.equal(settleMs(-2, 3), 300); // 越界进度钳制
   assert.equal(settleMs(0, 0.5, 100), 50);
   assert.throws(() => new ReaderTurnDrag({ startX: 0, width: 0 }), RangeError);
+});
+
+test("平移快甩缩短补间，慢拖不拖长，正反向用相同节奏", () => {
+  for (const dir of [-1, 1]) {
+    assert.equal(swipeDurationMs(dir * 200, 400, 300), 220);
+    assert.equal(swipeDurationMs(dir * 200, 400, 85), 170);
+    assert.equal(swipeDurationMs(dir * 200, 400, 20), 125);
+    assert.equal(swipeDurationMs(dir * 200, 400, 0), 220);
+    assert.equal(settleMs(0.5, 1, swipeDurationMs(dir * 200, 400, 85)), 85);
+  }
 });

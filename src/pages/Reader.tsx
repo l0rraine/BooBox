@@ -67,7 +67,7 @@ import { PageStrip } from "@/lib/pageStrip";
 import { PaperFold } from "@/lib/paperFold";
 import { layoutPresets, selectedLayout } from "@/lib/readerLayout";
 import { lineInsets, measureReaderLines, type LineBox } from "@/lib/readerLines";
-import { EDGE_BOUNDARY_DISTANCE, FORWARD_SLIDE_MS, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
+import { EDGE_BOUNDARY_DISTANCE, SLIDE_MS, TAP_SLIDE_MS, swipeDurationMs, KEY_TURN_MS, ReaderTurnDrag, SLIDE_TURN_MS, TURN_DIRECTION_SLOP } from "@/lib/pageTurnMotion";
 import { speedLabel } from "@/components/SpeechControls";
 import { ReaderTools, VoicePicker, TapSettings, useTapGrid } from "@/components/ReaderTools";
 import { watchPrefetchAvailability } from "@/lib/readerPrefetch";
@@ -1188,7 +1188,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       };
     }
     const at = (x: number) => ({ transform: `translate3d(${x}px, 0, 0)` });
-    const timing = { duration: distance > 0 ? FORWARD_SLIDE_MS : SLIDE_TURN_MS, easing: "linear", fill: "both" } as const;
+    const timing = { duration: SLIDE_MS, easing: "linear", fill: "both" } as const;
     const outgoing = from.animate([at(0), at(-distance)], timing);
     const incoming = to.animate([at(distance), at(0)], timing);
     chapterAnimation.current = incoming;
@@ -1909,8 +1909,10 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     if (action === "目录") return setTocOpen(true);
     if (action === "排版") return setSettingsOpen(true);
     if (contentLoading) return;
-    if (action === "上一页") advancePage(-1);
-    if (action === "下一页") advancePage(1);
+    if (action === "上一页" || action === "下一页") {
+      advancePage(action === "上一页" ? -1 : 1, turnMode === "slide" ? TAP_SLIDE_MS : undefined);
+      return;
+    }
     if (action === "上一章") goRelative(-1);
     if (action === "下一章") goRelative(1);
     if (action === "朗读") toggleSpeak();
@@ -2000,6 +2002,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         <ReaderTopBar
           bookName={book?.name ?? "阅读"}
           chapterTitle={currentChapter?.title ?? ""}
+          remaining={currentChapter ? chapters.length - currentIdx - 1 : undefined}
           onBack={returnToBook}
           onMore={() => setMoreOpen((v) => !v)}
           moreOpen={moreOpen}
@@ -2121,6 +2124,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             return;
           }
           const selecting=!!window.getSelection()?.toString();
+          // 新手势从已选中的整页开始，避免连续滑动时被上一段补间拉住。
+          if (!selecting && turnMode === "slide") pageStrip.current?.finishSlide();
           suppressTapRef.current=selecting ? Date.now() : 0;
           touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
         }}
@@ -2171,6 +2176,8 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             return;
           }
           suppressTapRef.current=Date.now();
+          const swipeMs = turnMode === "slide"
+            ? swipeDurationMs(dx, stride * colsPerView, e.timeStamp - start.at) : undefined;
           if (drag) {
             const dir=drag.direction;
             const next=pageIdxRef.current+dir*colsPerView;
@@ -2194,7 +2201,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               return;
             }
             // commit：保留 dragActive 与当前 dragOffset，紧接着的 moveTo 从手指位置补完剩余位移。
-            advancePage(dir);
+            advancePage(dir, swipeMs);
             return;
           }
           // 快速甩动可能只有 touchstart / touchend，沿用起终点判定并保留跨章门槛。
@@ -2219,7 +2226,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               return;
             }
           }
-          advancePage(dir);
+          advancePage(dir, swipeMs);
         }}
       >
         <div
@@ -2345,7 +2352,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               />
             ) : (
               <div className="py-6">
-                <h1 className="text-[1.5em] font-semibold leading-snug">
+                <h1 className="text-[calc(0.75em+10px)] font-semibold leading-snug">
                   {currentChapter?.title ?? "章节"}
                 </h1>
               </div>
@@ -2353,7 +2360,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           ) : (
             <div style={{ visibility: waitingForPosition && !old ? "hidden" : "visible" }}>
               <header className="copyable mb-8 border-b border-[var(--rd-line)] pb-6 md:mb-10">
-                <h1 className={cn("text-[1.55em] font-semibold tracking-tight", paged ? "leading-snug" : "leading-[1.6]")}>
+                <h1 className={cn("text-[calc(0.75em+10px)] font-semibold tracking-tight", paged ? "leading-snug" : "leading-[1.6]")}>
                   {old ? chapters[old.content.idx]?.title || old.content.title || `第 ${old.content.idx + 1} 章`
                     : currentChapter?.title || content.title || `第 ${currentIdx + 1} 章`}
                 </h1>
@@ -2806,12 +2813,14 @@ function ReaderBottomBar({
 function ReaderTopBar({
   bookName,
   chapterTitle,
+  remaining,
   onBack,
   onMore,
   moreOpen,
 }: {
   bookName: string;
   chapterTitle: string;
+  remaining?: number;
   onBack: () => void;
   onMore?: () => void;
   moreOpen?: boolean;
@@ -2825,6 +2834,11 @@ function ReaderTopBar({
         <span className="truncate text-sm font-semibold leading-5">{bookName}</span>
         <span className="truncate text-xs text-[var(--rd-muted)]">{chapterTitle}</span>
       </div>
+      {remaining !== undefined && (
+        <span className="shrink-0 whitespace-nowrap px-1 text-xs tabular-nums text-[var(--rd-muted)]">
+          剩余 {remaining} 章
+        </span>
+      )}
       {onMore && (
         <button
           type="button"
