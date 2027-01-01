@@ -4,8 +4,8 @@
  *
  * 仿真模式只在排版时准备一次第二份纸面，拖动时直接裁剪，翻页不再重复克隆正文。
  */
-import { SLIDE_MS, SLIDE_TURN_MS, settleMs } from "./pageTurnMotion.ts";
-import { PaperFold } from "./paperFold.ts";
+import { TAP_SLIDE_MS, SLIDE_TURN_MS, settleMs, slideMotion, type TurnMotion } from "./pageTurnMotion.ts";
+import { PaperFold, type FoldPlayback } from "./paperFold.ts";
 
 export interface PageStripGeometry {
   /** 单栏宽度 */
@@ -39,7 +39,8 @@ export class PageStrip {
   private animCenter = 0;
   /** 仿真折页方向 */
   private transitionDir: -1 | 0 | 1 = 0;
-  animation: Animation | null = null;
+  private animPoints: number[] = [0, 1];
+  animation: Animation | FoldPlayback | null = null;
 
   constructor(
     layer: HTMLElement,
@@ -107,8 +108,7 @@ export class PageStrip {
     this.center(this.target);
   }
 
-  /** durationMs 是整屏时间，手势松开时只补齐剩余距离。 */
-  moveTo(x: number, durationMs = this.mode === "slide" ? SLIDE_MS : SLIDE_TURN_MS) {
+  moveTo(x: number, motion?: TurnMotion) {
     if (x === this.target) return;
     const previous = this.target;
 
@@ -125,7 +125,7 @@ export class PageStrip {
         return;
       }
       if (!this.fold) this.beginFold(previous, dir);
-      this.settleFold(true, durationMs);
+      this.settleFold(true, typeof motion === "number" ? motion : SLIDE_TURN_MS);
       return;
     }
 
@@ -147,27 +147,28 @@ export class PageStrip {
     this.origin = previous;
     const startOffset = Math.max(-this.step, Math.min(this.step, previous - from));
     const endOffset = previous - x;
-    const distance = Math.abs(endOffset - startOffset);
-    const duration = settleMs(0, Math.min(1, distance / this.step), Math.max(0, durationMs));
-    if (duration === 0) {
+    const timing = motion ?? (dragged ? { velocity: 0 } : TAP_SLIDE_MS);
+    if (timing === 0) {
       this.center(x);
       return;
     }
-    // 先写入静止态。动画结束后撤销覆盖，合成层的最终矩阵完全不变。
     this.layer.style.transform = `translate3d(${-x}px, 0, 0)`;
-    const frames: Keyframe[] = [{ transform: this.slide(startOffset) }, { transform: this.slide(endOffset) }];
-    const animation = this.layer.animate(frames, {
-      duration,
-      easing: "linear",
-      fill: "both",
-    });
+    this.animateSlide(startOffset, endOffset, timing);
+  }
+
+  private animateSlide(startOffset: number, endOffset: number, motion: TurnMotion) {
+    const delta = endOffset - startOffset;
+    const { points, duration, easing } = slideMotion(delta, motion);
+    this.animPoints = points;
+    const frames = points.map(p => ({ transform: this.slide(startOffset + delta * p) }));
+    const animation = this.layer.animate(frames, { duration, easing, fill: "both" });
     this.animation = animation;
     this.animFrom = startOffset;
     this.animTo = endOffset;
-    this.animCenter = previous;
+    this.animCenter = this.origin;
     animation.onfinish = () => {
       if (this.animation !== animation) return;
-      this.origin = x;
+      this.origin = this.target;
       this.animation = null;
       animation.cancel();
     };
@@ -190,9 +191,13 @@ export class PageStrip {
     const animation = this.animation;
     let offset = 0;
     let centered = this.target;
-    if (animation) {
+    if (animation && "effect" in animation) {
       const progress = animation.effect?.getComputedTiming().progress ?? 0;
-      offset = this.animFrom + (this.animTo - this.animFrom) * progress;
+      const index = progress * (this.animPoints.length - 1);
+      const left = Math.floor(index);
+      const start = this.animPoints[left];
+      const fraction = start + (this.animPoints[Math.ceil(index)] - start) * (index - left);
+      offset = this.animFrom + (this.animTo - this.animFrom) * fraction;
       centered = this.animCenter;
       this.animation = null;
       animation.onfinish = null;
@@ -223,7 +228,7 @@ export class PageStrip {
   }
 
   /** 手势未翻页或无法翻页：从当前跟手位置回弹到原页。 */
-  cancelDrag() {
+  cancelDrag(velocity = 0) {
     if (!this.dragActive) return;
     if (this.mode === "curl") {
       this.settleFold(false, SLIDE_TURN_MS);
@@ -237,22 +242,7 @@ export class PageStrip {
       return;
     }
     this.center(this.target);
-    const duration = settleMs(Math.min(1, Math.abs(from) / this.step), 0, SLIDE_MS);
-    if (duration === 0) {
-      return;
-    }
-    const animation = this.layer.animate(
-      [{ transform: this.slide(from) }, { transform: this.slide(0) }],
-      { duration, easing: "linear", fill: "both" },
-    );
-    this.animation = animation;
-    this.animFrom = from;
-    this.animTo = 0;
-    this.animCenter = this.target;
-    animation.onfinish = () => {
-      if (this.animation !== animation) return;
-      this.cancel();
-    };
+    this.animateSlide(from, 0, { velocity });
   }
 
   private prepareSheet() {
@@ -298,6 +288,7 @@ export class PageStrip {
     const forward = this.transitionDir > 0;
     const from = this.foldProgress;
     const to = forward === commit ? 1 : 0;
+    const released = this.dragActive;
     const duration = settleMs(from, to, total);
     this.dragActive = false;
     this.dragOffset = 0;
@@ -307,7 +298,7 @@ export class PageStrip {
       this.clearCurl();
     };
     if (!this.fold || !duration) return finish();
-    this.animation = this.fold.play(from, to, duration);
+    this.animation = this.fold.play(from, to, duration, false, released);
     this.animation.onfinish = finish;
   }
 

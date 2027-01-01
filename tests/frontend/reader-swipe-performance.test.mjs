@@ -77,7 +77,7 @@ test("播放态频谱画布提升为独立合成层，设置页模拟预览不�
   assert.equal((picker.match(/translateZ\(0\)/g) ?? []).length, 1);
   assert.equal((picker.match(/willChange: "transform"/g) ?? []).length, 1);
 });
-test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", () => {
+test("滑动翻页：弹簧落位、无阴影与稳定的正文图层", () => {
   const strip = read("src/lib/pageStrip.ts");
   const reader = read("src/pages/Reader.tsx");
 
@@ -85,11 +85,9 @@ test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", ()
   assert.match(strip, /private dragActive = false;/);
   assert.match(strip, /beginDrag\(touchY = 0\.85\): number \| null \{[\s\S]*?const held = this\.target - centered \+ offset;[\s\S]*?this\.layer\.style\.transform = this\.slide\(held\);[\s\S]*?return held;/);
   assert.match(strip, /dragTo\(offset: number, direction: -1 \| 0 \| 1 = 0\) \{[\s\S]*?this\.dragOffset = next;[\s\S]*?this\.layer\.style\.transform = this\.slide\(next\);/);
-  assert.match(strip, /cancelDrag\(\) \{[\s\S]*?const duration = settleMs\(Math\.min\(1, Math\.abs\(from\) \/ this\.step\), 0, SLIDE_MS\);[\s\S]*?this\.layer\.animate\([\s\S]*?easing: "linear"[\s\S]*?this\.animTo = 0;/);
+  assert.match(strip, /this\.animateSlide\(from, 0, \{ velocity \}\)/);
   assert.match(strip, /from = previous - this\.dragOffset;/);
-  assert.match(strip, /const duration = settleMs\(0, Math\.min\(1, distance \/ this\.step\), Math\.max\(0, durationMs\)\);[\s\S]*?easing: "linear"/);
-  assert.doesNotMatch(strip, /interrupted \? 155|Math\.max\(110, Math\.round\(220|cubic-bezier\(\.22,1,\.36,1\)", fill: "both" \},\s*\);\s*this\.animation = animation;\s*this\.animTo = 0/);
-
+  assert.match(strip, /slideMotion\(delta, motion\)/);
   assert.doesNotMatch(strip, /pageTurnShadow|paintShadow|linear-gradient/);
 
   // 仅视口裁剪正文，固定的三屏裁剪层会截掉后续页面。
@@ -104,12 +102,12 @@ test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", ()
   assert.match(gesture, /new ReaderTurnDrag\(\{startX:start\.x,width:stride\*colsPerView,initialOffset:base\}\)/);
   assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
   assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);
-  assert.match(reader, /if \(action==="cancel"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*return;/);
-  assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir, swipeMs\);\s*return;/);
+  assert.match(reader, /if \(action==="cancel"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(swipeMotion\?\.velocity\);\s*return;/);
+  assert.match(reader, /if \(action==="boundary"\) \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);\s*advancePage\(dir, swipeMotion\);\s*return;/);
   assert.match(reader, /const dir=pageSwipe\(dx,dy,e\.timeStamp-start\.at,paged\);[\s\S]*?Math\.abs\(dx\)<=EDGE_BOUNDARY_DISTANCE/);
   assert.match(reader, /advancePage\(-1, KEY_TURN_MS\);/);
   assert.match(reader, /advancePage\(1, KEY_TURN_MS\);/);
-  assert.match(reader, /pageStrip\.current\?\.moveTo\(next \* stride, durationMs\);[\s\S]*?setPageIdx\(next\);/);
+  assert.match(reader, /pageStrip\.current\?\.moveTo\(next \* stride, motion\);[\s\S]*?setPageIdx\(next\);/);
   assert.match(reader, /onTouchCancel=\{\(\) => \{[\s\S]*?pageStrip\.current\?\.cancelDrag\(\);/);
   assert.ok((reader.match(/pageStrip\.current\?\.cancelDrag\(\)/g) ?? []).length >= 6);
 });
@@ -138,17 +136,21 @@ test("单页和双页不再创建接缝，拖动与动画接手不再同步读�
     strip.dragTo(-step / 2, 1);
     strip.moveTo(step);
     const animation = strip.animation;
-    assert.equal(animation.duration, 110);
+    assert.ok(animation.frames.length > 2);
+    assert.equal(animation.frames[0].transform, "translate3d(" + (-step / 2) + "px, 0, 0)");
+    assert.equal(animation.frames.at(-1).transform, "translate3d(" + (-step) + "px, 0, 0)");
     strip.moveTo(step);
     assert.equal(strip.animation, animation, "React 同步页码不能重启动画");
-    assert.equal(strip.beginDrag(), step / 4);
-    assert.equal(layer.style.transform, "translate3d(" + (-step * 0.75) + "px, 0, 0)");
+    const held = strip.beginDrag();
+    assert.ok(held > 0 && held < step / 4, "接手时按弹簧的实际位置计算");
+    assert.equal(layer.style.transform, "translate3d(" + (held - step) + "px, 0, 0)");
     strip.dragTo(-10, 1);
     strip.cancelDrag();
     strip.animation.onfinish();
     assert.equal(layer.style.transform, "translate3d(" + (-step) + "px, 0, 0)");
-    strip.moveTo(2 * step, 185);
-    assert.equal(strip.animation.duration, 185);
+    strip.moveTo(2 * step, 220);
+    assert.equal(strip.animation.duration, 220);
+    assert.equal(strip.animation.easing, "cubic-bezier(.215,.61,.355,1)");
     strip.finishSlide();
     assert.equal(strip.animation, null);
     assert.equal(strip.beginDrag(), 0);
@@ -310,7 +312,27 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
     assert.equal(flap.firstElementChild, ink);
     assert.equal(host.children.length, 2);
   }
+  // 松手继续写同一张纸，取消需撤销待执行帧，不能残留旧折痕或重复落位。
+  let nextFrame = null;
+  globalThis.requestAnimationFrame = callback => { nextFrame = callback; return 1; };
+  globalThis.cancelAnimationFrame = () => { nextFrame = null; };
+  t.after(() => { delete globalThis.requestAnimationFrame; delete globalThis.cancelAnimationFrame; });
+  strip.beginDrag(.75);
+  strip.dragTo(-160, 1);
+  const atRelease = flap.style.transform;
+  strip.moveTo(400);
+  assert.equal(flap.style.transform, atRelease);
+  nextFrame(performance.now() + 50);
+  assert.notEqual(flap.style.transform, atRelease);
+  nextFrame(performance.now() + 350);
+  assert.equal(strip.animation, null);
+  assert.equal(host.children.length, 2);
+  strip.beginDrag(.2);
+  strip.dragTo(140, -1);
+  strip.cancelDrag();
+  assert.ok(nextFrame);
   assert.equal(clones, 2);
   strip.destroy();
+  assert.equal(nextFrame, null);
   assert.equal(host.children.length, 1);
 });

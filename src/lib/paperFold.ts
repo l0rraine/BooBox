@@ -55,6 +55,11 @@ export function foldGeometry(progress: number, aspect: number, touchY: number) {
 }
 
 /** 正面保留文字排版，纸背和折痕单独绘制。拖动和松手共用同一几何。 */
+export interface FoldPlayback {
+  onfinish: (() => void) | null;
+  cancel(): void;
+}
+
 export class PaperFold {
   private readonly front: HTMLElement;
   private readonly surface?: HTMLElement;
@@ -64,7 +69,7 @@ export class PaperFold {
   private readonly aspect: number;
   private readonly width: number;
   private readonly touchY: number;
-  private animations: Animation[] = [];
+  private playback?: FoldPlayback;
 
   static prepareFlap(parent: HTMLElement, ink: Node) {
     const flap = parent.ownerDocument.createElement("div");
@@ -115,28 +120,33 @@ export class PaperFold {
     this.back.style.opacity = String(opacity);
   }
 
-  play(from: number, to: number, duration: number, preview = false) {
-    const face: Keyframe[] = [], paper: Keyframe[] = [], flap: Keyframe[] = [], back: Keyframe[] = [];
-    for (let i = 0; i <= 24; i++) {
-      const t = i / 24;
-      const p = from + (to - from) * (preview ? Math.sin(Math.PI * t) : foldTime(t));
-      const { clipPath, mask, inverse, flapTransform, transform, opacity } = foldGeometry(p, this.aspect, this.touchY);
-      face.push(this.surface ? { transform: mask } : { clipPath });
-      paper.push({ transform: inverse });
-      flap.push({ transform: flapTransform });
-      back.push({ transform, opacity });
-    }
-    const timing = { duration, fill: "both", easing: "linear" } as const;
-    this.animations = [this.front.animate(face, timing), this.flap.animate(flap, timing), this.back.animate(back, timing)];
-    if (this.surface) this.animations.push(this.surface.animate(paper, timing));
-    return this.animations[0];
+  play(from: number, to: number, duration: number, preview = false, released = false) {
+    this.playback?.cancel();
+    let frame = 0;
+    const playback: FoldPlayback = {
+      onfinish: null,
+      cancel: () => {
+        cancelAnimationFrame(frame);
+        playback.onfinish = null;
+      },
+    };
+    this.playback = playback;
+    // 接着手指最后一帧更新同一套变换，松手时不再启动四条独立时间线。
+    this.seek(from);
+    const start = performance.now();
+    const tick = (now: number) => {
+      const t = duration > 0 ? Math.min(1, Math.max(0, (now - start) / duration)) : 1;
+      const progress = preview ? Math.sin(Math.PI * t) : released ? t : foldTime(t);
+      this.seek(from + (to - from) * progress);
+      if (t < 1) frame = requestAnimationFrame(tick);
+      else playback.onfinish?.();
+    };
+    frame = requestAnimationFrame(tick);
+    return playback;
   }
 
   destroy() {
-    for (const animation of this.animations) {
-      animation.onfinish = null;
-      animation.cancel();
-    }
+    this.playback?.cancel();
     this.front.classList.remove("paper-fold-front");
     if (this.surface) {
       this.front.style.transform = "";

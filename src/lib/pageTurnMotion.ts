@@ -5,19 +5,31 @@
  * - 记录最远推进点，反向必须累计超过 2px 才算真正回退；
  * - 松手仍处于推进态就完成，明显回退则取消（哪怕已经拖过一半）；
  * - 页边界不移动纸页，只有推进超过 32px 才请求跨章；
- * - 补间时长按剩余/已走比例线性计算，平移按甩动速度缩短，仿真保留完整卷页时间。
- *
- * 纯 TS 逻辑，不依赖 DOM，供 PageStrip / Reader 共用并被单测覆盖。
+ * - 仿真按剩余距离补间，滑动按松手速度落位。
  */
-export const TAP_SLIDE_MS = 185;
-export const SLIDE_MS = 220;
-const SWIPE_MAX_MS = 135;
+export const TAP_SLIDE_MS = 220;
+export type TurnMotion = number | { velocity: number };
 
-/** 按手势平均速度估算整屏时间，PageStrip 再按剩余距离折算。 */
-export function swipeDurationMs(distance: number, width: number, elapsed: number) {
-  if (elapsed <= 0 || width <= 0 || Math.abs(distance) < TURN_DIRECTION_SLOP) return SWIPE_MAX_MS;
-  return Math.max(90, Math.min(SWIPE_MAX_MS, Math.round(elapsed * width / Math.abs(distance))));
+/** 轻点使用 easeOutCubic。手势用临界阻尼弹簧，速度和位移均以屏幕向右为正。 */
+export function slideMotion(delta: number, motion: TurnMotion = TAP_SLIDE_MS) {
+  if (typeof motion === "number") {
+    return { duration: motion, easing: motion === TAP_SLIDE_MS ? "cubic-bezier(.215,.61,.355,1)" : "linear", points: [0, 1] };
+  }
+  // 解析解 x(t)=1-(1+(ω-v)t)exp(-ωt)。只取朝目标的速度并限制越界。
+  const omega = 0.026;
+  const speed = delta ? Math.max(0, motion.velocity / delta) : 0;
+  const points = [0];
+  const dt = 1000 / 120;
+  for (let i = 1; i <= 54; i++) {
+    const t = i * dt;
+    const remaining = (1 + (omega - speed) * t) * Math.exp(-omega * t);
+    if (remaining * Math.abs(delta) <= .35) break;
+    points.push(1 - remaining);
+  }
+  points.push(1);
+  return { duration: (points.length - 1) * dt, easing: "linear", points };
 }
+
 export const SLIDE_TURN_MS = 300;
 export const KEY_TURN_MS = 100;
 export const TURN_DIRECTION_SLOP = 6;
@@ -44,6 +56,13 @@ export class ReaderTurnDrag {
   private _distance = 0;
   private _extreme = 0;
   private _retreating = false;
+  private samples: { x: number; time: number }[] = [];
+
+  /** 只看松手前 80ms 的横向运动，停住后不沿用旧速度。单位为 CSS px/ms。 */
+  releaseVelocity(x: number, time: number) {
+    const first = this.samples.find(point => time - point.time <= 80 && time - point.time >= 5);
+    return first ? (x - first.x) / (time - first.time) : 0;
+  }
 
   constructor({ startX, width, initialOffset = 0 }: ReaderTurnDragOptions) {
     if (!(width > 0)) throw new RangeError("ReaderTurnDrag width must be > 0");
@@ -84,7 +103,11 @@ export class ReaderTurnDrag {
     return this.initialOffset - this._direction * this._distance;
   }
 
-  update(x: number): this {
+  update(x: number, time?: number): this {
+    if (time !== undefined) {
+      while (this.samples.length && time - this.samples[0].time > 80) this.samples.shift();
+      this.samples.push({ x, time });
+    }
     const delta = x - this.startX;
     if (this._direction === 0) {
       if (Math.abs(delta) < TURN_DIRECTION_SLOP) return this;

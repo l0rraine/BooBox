@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   ReaderTurnDrag,
   SLIDE_TURN_MS,
-  swipeDurationMs,
+  slideMotion,
   TAP_SLIDE_MS,
   KEY_TURN_MS,
   TURN_DIRECTION_SLOP,
@@ -140,13 +140,28 @@ test("线性补间时长按位移比例四舍五入，零剩余为零", () => {
   assert.throws(() => new ReaderTurnDrag({ startX: 0, width: 0 }), RangeError);
 });
 
-test("平移快甩缩短补间，慢拖不拖长，正反向用相同节奏", () => {
-  for (const dir of [-1, 1]) {
-    assert.ok(swipeDurationMs(dir * 12, 400, 160) <= TAP_SLIDE_MS - 50);
-    assert.equal(swipeDurationMs(dir * 200, 400, 300), 135);
-    assert.equal(swipeDurationMs(dir * 200, 400, 55), 110);
-    assert.equal(swipeDurationMs(dir * 200, 400, 20), 90);
-    assert.equal(swipeDurationMs(dir * 200, 400, 0), 135);
-    assert.equal(settleMs(0.5, 1, swipeDurationMs(dir * 200, 400, 55)), 55);
+test("轻点用 220ms 三次减速，手势保留最近速度，停住再放手时归零", () => {
+  assert.equal(TAP_SLIDE_MS, 220);
+  assert.equal(slideMotion(400).easing, "cubic-bezier(.215,.61,.355,1)");
+  assert.equal(slideMotion(-400, KEY_TURN_MS).duration, 100);
+  const drag = new ReaderTurnDrag({ startX: 360, width: 400 });
+  drag.update(350, 10).update(300, 120).update(260, 140);
+  assert.equal(drag.releaseVelocity(240, 150), -2);
+  assert.equal(drag.releaseVelocity(240, 250), 0);
+});
+
+test("临界阻尼滑动保留松手速度，双向落位不越界", () => {
+  for (const delta of [-400, -10, 10, 400]) {
+    const rest = slideMotion(delta, { velocity: 0 });
+    const fast = slideMotion(delta, { velocity: delta * .02 });
+    assert.ok(fast.points[1] > rest.points[1]);
+    assert.ok(fast.duration < rest.duration);
+    for (const velocity of [-8, -1, 0, 1, 8]) {
+      const { points, duration } = slideMotion(delta, { velocity });
+      assert.equal(points[0], 0);
+      assert.equal(points.at(-1), 1);
+      assert.ok(points.every((x, i) => !i || x > points[i - 1]));
+      assert.ok(duration > 0 && duration <= 460);
+    }
   }
 });
