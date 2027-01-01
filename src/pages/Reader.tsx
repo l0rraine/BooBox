@@ -2084,10 +2084,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)] disabled:pointer-events-none disabled:opacity-35"
               >
                 <Copy className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-medium">复制本章链接</span>
-                  <span className="mt-0.5 block truncate text-[11px] text-[var(--rd-muted)]">{chapterLink || "当前章节暂无链接"}</span>
-                </span>
+                <span className="text-[13px] font-medium">复制本章链接</span>
               </button>
               <button
                 type="button"
@@ -2100,10 +2097,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
                 className="flex w-full items-center gap-3 rounded-[13px] px-3 py-2.5 text-left transition-colors hover:bg-[rgb(var(--rd-ink-rgb)_/_0.07)]"
               >
                 <Repeat2 className="h-[17px] w-[17px] shrink-0 text-[var(--rd-accent)]" />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-medium">换源</span>
-                  <span className="mt-0.5 block truncate text-[11px] text-[var(--rd-muted)]">搜索其他书源并预览</span>
-                </span>
+                <span className="text-[13px] font-medium">换源</span>
               </button>
               <div className="my-1 h-px bg-[var(--rd-line)]" />
               <button
