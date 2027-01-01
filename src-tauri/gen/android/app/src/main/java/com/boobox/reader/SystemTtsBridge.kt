@@ -77,9 +77,10 @@ class SystemTtsBridge(private val activity: MainActivity) {
     private val progressListener = object : UtteranceProgressListener() {
         override fun onAudioAvailable(utteranceId: String?, audio: ByteArray?) {
             if (utteranceId == null || audio == null || audio.isEmpty() || speakingId == null) return
-            if (!activity.spectrumForeground) return
+            // 后台/锁屏时也交给原生频谱累积帧（只缓存不绘制），回到前台后按原句时间轴无缝续画。
             activity.listeningSurface?.pcm(utteranceId, audio)
-            if (!spectrumEnabled || activity.readerTurning) return
+            // 网页频谱回退路径只在可见时接收事件，后台不向 WebView 推音频。
+            if (!activity.spectrumForeground || !spectrumEnabled || activity.readerTurning) return
             val obj = JSONObject()
             obj.put("id", utteranceId)
             obj.put("type", "audio")

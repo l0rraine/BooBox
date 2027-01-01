@@ -124,15 +124,16 @@ internal class ListeningSurface(private val host: MainActivity) : SurfaceView(ho
     }
 
     fun pcm(id: String, bytes: ByteArray) {
-        if (!capture || !visibleToUser) return
+        if (!capture) return
         val samples = bytes.copyOf()
         worker.post {
-            if (!capture || !visibleToUser) return@post
+            if (!capture) return@post
             if (!speech.containsKey(id) && speech.size >= 8) {
                 speech.keys.firstOrNull { it != utterance }?.let { speech.remove(it) }
             }
             val bands = speech.getOrPut(id) { SpeechBands() }
             bands.append(samples)
+            // 后台只累积帧，wake 在不可见时直接返回；回前台后仍按原句时间轴取帧。
             if (id == utterance && bands.count > 0 && !scheduled) wake()
         }
     }
@@ -153,7 +154,8 @@ internal class ListeningSurface(private val host: MainActivity) : SurfaceView(ho
             if (active) wake() else {
                 worker.removeCallbacks(frame)
                 scheduled = false
-                speech.clear()
+                // 系统 TTS 的 speech 帧跨后台保留，回前台才能按原句时间轴续上；
+                // 网页频谱路径的整段 levels 在恢复后由 JS 重新下发，这里释放即可。
                 audio = ByteArray(0)
             }
         }

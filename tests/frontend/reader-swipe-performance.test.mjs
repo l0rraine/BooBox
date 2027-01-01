@@ -244,13 +244,20 @@ test("频谱在翻页时休眠，回到前台只恢复一个时钟，卸载取�
   assert.equal(timers.size, 0);
 });
 
-test("后台朗读请求 1Hz，停止原生 PCM 和网页频谱分析，滚动中续期高刷", () => {
+test("后台朗读请求 1Hz，原生频谱只缓存不绘制，网页频谱分析停止，滚动中续期高刷", () => {
   const dir = "src-tauri/gen/android/app/src/main/java/com/boobox/reader/";
   const activity = read(dir + "MainActivity.kt");
+  const surface = read(dir + "ListeningSurface.kt");
+  const bridge = read(dir + "SystemTtsBridge.kt");
   const ball = read("src/lib/nativeListeningBall.ts");
   assert.match(activity, /override fun onPause\(\)[^}]*updateForeground\(false\)/);
   assert.match(activity, /!spectrumForeground && ttsKeepAlive[\s\S]*preferredRefreshRate = 1f[\s\S]*requestedFrameRate = 1f/);
-  assert.match(read(dir + "SystemTtsBridge.kt"), /if \(!activity.spectrumForeground\) return\s*activity.listeningSurface\?\.pcm/);
+  // 系统 TTS 后台仍累积 PCM 帧（只缓存不绘制），回前台按原句时间轴续画；网页回退路径后台不收事件。
+  assert.match(bridge, /activity\.listeningSurface\?\.pcm\(utteranceId, audio\)[\s\S]*?if \(!activity\.spectrumForeground \|\| !spectrumEnabled \|\| activity\.readerTurning\) return/);
+  assert.match(surface, /fun pcm\(id: String, bytes: ByteArray\) \{\s*if \(!capture\) return/);
+  const foregroundBlock = surface.slice(surface.indexOf("fun foreground"), surface.indexOf("override fun surfaceCreated"));
+  assert.match(foregroundBlock, /audio = ByteArray\(0\)/);
+  assert.doesNotMatch(foregroundBlock, /speech\.clear\(\)/);
   assert.match(ball, /const analyze = foreground && active/);
   assert.match(ball, /worker\.terminate\(\)/);
   assert.match(read("src/pages/Reader.tsx"), /now >= nextScrollRefresh.current[^}]*requestPageRefresh\(\)/);
