@@ -1644,7 +1644,10 @@ pub async fn fetch_detail_with_priority(
             "",
             |source, page, js| {
                 let doc = Html::parse_document(&page.text);
-                let json = page_json(&page);
+                let mut json = page_json(&page);
+                if let Some(data) = &mut json {
+                    super::fanqie::restore_directory_id(&page.final_url, data);
+                }
                 // ruleBookInfo.init 支持 JS 初始化：返回 JSON 对象（可带 JSONPath 后缀）作为详情容器
                 let init_value = if js.active() && js.has("ruleBookInfo.init") {
                     js.set_row(page.text.clone());
@@ -3681,6 +3684,32 @@ JSON.stringify({'User-Agent':'Agg/1.0','Accept':'application/json'})"#,
         assert_eq!(records[1].field(&rule, &doc, "https://example.org"), "");
         let body = super::super::legado::parse_field_rule("content", "ruleContent.content", report).unwrap();
         assert_eq!(page_field(&body, &doc, Some(&serde_json::json!({"content":"正文"})), ""), "正文");
+    }
+
+    #[test]
+    fn fanqie_missing_detail_preserves_the_selected_edition_for_directory() {
+        let url = "https://fanqienovel.com/api/book/info?bookId=7704995741764226110";
+        let rule = FieldRule {
+            kind: ExtractKind::Template,
+            expr: "https://fanqienovel.com/api/reader/directory/detail?bookId={{$.data.bookId}}".into(),
+            ..Default::default()
+        };
+        let doc = Html::parse_document("");
+        let missing = serde_json::json!({"code":-1,"message":"查无此书","data":{}});
+        let mut detail = missing.clone();
+        super::super::fanqie::restore_directory_id(url, &mut detail);
+        assert_eq!(page_field(&rule, &doc, Some(&detail), url),
+            "https://fanqienovel.com/api/reader/directory/detail?bookId=7704995741764226110");
+        for (address, original) in [
+            (url.replace("fanqienovel.com", "other.example"), missing.clone()),
+            (url.replace("bookId=", "bookId=abc"), missing.clone()),
+            (url.to_owned(), serde_json::json!({"code":-1,"message":"需要登录","data":{}})),
+            (url.to_owned(), serde_json::json!({"code":0,"data":{"bookId":"123"}})),
+        ] {
+            let mut data = original.clone();
+            super::super::fanqie::restore_directory_id(&address, &mut data);
+            assert_eq!(data, original);
+        }
     }
 
     #[test]

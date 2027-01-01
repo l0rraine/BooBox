@@ -1,10 +1,31 @@
 //! 番茄（fanqienovel.com）保留的独立适配：网页登录入口、登录态识别与
-//! 网页试读片段判定。其它站点的地址、选择器、登录和适配由书源规则提供。
+//! 详情缺失时补全目录所需的书籍 ID、网页试读片段判定。
 use crate::models::{BookSource, SavedCookie};
 use scraper::Html;
 use serde_json::Value;
 
 pub const FANQIE_WEB_LOGIN_URL: &str = "https://fanqienovel.com/main/writer/login";
+
+/// 部分有声版本的详情返回“查无此书”，但同一 bookId 的目录仍可用。
+/// 只补齐原请求的 ID，目录地址和章节提取仍由书源规则决定。
+pub(super) fn restore_directory_id(detail_url: &str, json: &mut Value) {
+    if json["code"] != -1 || json["message"] != "查无此书" {
+        return;
+    }
+    let Ok(url) = url::Url::parse(detail_url) else { return };
+    if url.scheme() != "https" || url.host_str() != Some("fanqienovel.com")
+        || url.path() != "/api/book/info"
+    {
+        return;
+    }
+    let Some((_, id)) = url.query_pairs().find(|(key, _)| key == "bookId") else { return };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    if let Some(data) = json.get_mut("data").and_then(Value::as_object_mut) {
+        data.entry("bookId").or_insert_with(|| Value::String(id.into_owned()));
+    }
+}
 
 pub fn default_login_url(source: &BookSource) -> Option<&'static str> {
     let host = url::Url::parse(&source.url)
