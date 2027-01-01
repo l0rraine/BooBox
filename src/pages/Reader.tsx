@@ -1251,17 +1251,18 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
         else toast.info("已读完全部章节");
         return;
       }
-      detach();
+      if (ttsOn) followingRef.current = false;
       // 在输入事件内直接启动合成动画，不等 React 更新菜单、进度和朗读状态。
       if (motion === KEY_TURN_MS && turnMode !== "none") requestPageRefresh();
       pageIdxRef.current = next;
       pageStrip.current?.moveTo(next * stride, motion);
-      if (turnMode === "curl" && pageStrip.current) {
-        // 输入时只更新真实位置，避免 React 和隐藏工具栏抢占卷页首帧。
-        pageStrip.current.afterFold(() => {
-          if (pageIdxRef.current === next) setPageIdx(next);
-        });
-      } else setPageIdx(next);
+      const commit = () => {
+        if (pageIdxRef.current !== next) return;
+        if (ttsOn) showFollowing(followingRef.current);
+        setPageIdx(next);
+      };
+      if (pageStrip.current) pageStrip.current.afterTurn(commit);
+      else commit();
     },
     [contentLoading, paged, pageCount, colsPerView, stride, hasPrev, hasNext, goRelative, ttsOn, turnMode],
   );
@@ -1359,23 +1360,6 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
   const spoken = track?.items[sentence];
   const cue = audioIdx === currentIdx && spoken &&
     paragraphs[spoken.para]?.startsWith(spoken.text, spoken.offset ?? 0) ? spoken : undefined;
-  // CSS Highlight 不拆分正文文本节点，分页和选词仍使用原始偏移。
-  useLayoutEffect(() => {
-    if (!visible || !settings.ttsHighlight || speakPara < 0 || !cue || contentLoading) return;
-    const current = articleRef.current?.children.item(cue.para);
-    const node = current?.firstChild;
-    if (!node || (cue.offset ?? 0) + cue.text.length > (node.textContent?.length ?? 0)) return;
-    if (typeof Highlight === "undefined" || !CSS.highlights) {
-      current.classList.add("tts-speaking");
-      return () => current.classList.remove("tts-speaking");
-    }
-    const range = document.createRange();
-    range.setStart(node, cue.offset ?? 0);
-    range.setEnd(node, (cue.offset ?? 0) + cue.text.length);
-    CSS.highlights.set("boobox-sentence", new Highlight(range));
-    return () => { CSS.highlights.delete("boobox-sentence"); };
-  }, [visible, cue, speakPara, settings.ttsHighlight, contentLoading]);
-
   // 多栏布局中同一段可跨多页。按字符位置二分查找当前页的起点。
   const firstVisible = useCallback(() => {
     const pager = pagerRef.current;
@@ -1453,7 +1437,12 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       if (reveal && target !== pageIdxRef.current) {
         if (turnMode !== "none" && Math.abs(target - pageIdxRef.current) === colsPerView) requestPageRefresh();
         pageIdxRef.current = target;
-        setPageIdx(target);
+        const strip = pageStrip.current;
+        strip?.moveTo(target * stride);
+        if (strip) strip.afterTurn(() => {
+          if (pageIdxRef.current === target) setPageIdx(target);
+        });
+        else setPageIdx(target);
       }
       return target === pageIdxRef.current;
     }
@@ -1778,6 +1767,34 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     else if (paged) rejoin.current();
     else checkAfterScroll();
   }, [following, cue, visible, picking, contentLoading, waitingForPosition, locateCue, pageIdx, paged, checkAfterScroll, pageH]);
+
+  // CSS Highlight 不拆分正文文本节点，分页和选词仍使用原始偏移。
+  useLayoutEffect(() => {
+    if (!visible || !settings.ttsHighlight || speakPara < 0 || !cue || contentLoading) return;
+    // 自动跟页先启动位移，停稳后再给新句子上色。
+    const highlight = () => {
+      const current = articleRef.current?.children.item(cue.para);
+      const node = current?.firstChild;
+      if (!node || (cue.offset ?? 0) + cue.text.length > (node.textContent?.length ?? 0)) return;
+      if (typeof Highlight === "undefined" || !CSS.highlights) {
+        current.classList.add("tts-speaking");
+        return () => current.classList.remove("tts-speaking");
+      }
+      const range = document.createRange();
+      range.setStart(node, cue.offset ?? 0);
+      range.setEnd(node, (cue.offset ?? 0) + cue.text.length);
+      CSS.highlights.set("boobox-sentence", new Highlight(range));
+      return () => { CSS.highlights.delete("boobox-sentence"); };
+    };
+    const strip = pageStrip.current;
+    if (!strip?.animation) return highlight();
+    let clear: (() => void) | undefined;
+    const cancel = strip.afterTurn(() => { clear = highlight(); });
+    return () => {
+      cancel();
+      clear?.();
+    };
+  }, [visible, cue, speakPara, settings.ttsHighlight, contentLoading]);
 
   finishedChapter.current = () => {
     const timer = sleepRef.current;

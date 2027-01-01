@@ -31,7 +31,7 @@ export class PageStrip {
   private fold: PaperFold | null = null;
   private touchY = 0.85;
   private foldProgress = 0;
-  private onFoldEnd?: () => void;
+  private turnCallbacks = new Set<() => void>();
   private dragActive = false;
   private dragOffset = 0;
   /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
@@ -74,9 +74,13 @@ export class PageStrip {
     this.fold?.destroy();
     this.fold = null;
     if (this.sheet) this.sheet.style.opacity = "0";
-    const done = this.onFoldEnd;
-    this.onFoldEnd = undefined;
-    done?.();
+  }
+
+  private notifyTurnEnd() {
+    const pending = this.turnCallbacks;
+    if (!pending.size) return;
+    this.turnCallbacks = new Set();
+    pending.forEach(done => done());
   }
 
   private cancel() {
@@ -89,6 +93,7 @@ export class PageStrip {
     this.dragActive = false;
     this.dragOffset = 0;
     this.clearCurl();
+    this.notifyTurnEnd();
   }
 
   private slide = (px: number) => `translate3d(${px - this.origin}px, 0, 0)`;
@@ -106,10 +111,11 @@ export class PageStrip {
     this.center(this.target);
   };
 
-  /** 等本次卷页落位后再更新工具栏。新手势打断补间也算落位。 */
-  afterFold(done: () => void) {
-    if (this.fold && this.animation) this.onFoldEnd = done;
+  /** 等本次翻页落位后再更新工具栏。新手势打断补间也算落位。 */
+  afterTurn(done: () => void) {
+    if (this.animation) this.turnCallbacks.add(done);
     else done();
+    return () => { this.turnCallbacks.delete(done); };
   }
 
   finishSlide() {
@@ -181,6 +187,7 @@ export class PageStrip {
       this.origin = this.target;
       this.animation = null;
       animation.cancel();
+      this.notifyTurnEnd();
     };
   }
 
@@ -212,6 +219,7 @@ export class PageStrip {
       this.animation = null;
       animation.onfinish = null;
       animation.cancel();
+      this.notifyTurnEnd();
     }
     this.origin = this.target;
     const held = this.target - centered + offset;
@@ -304,13 +312,26 @@ export class PageStrip {
     this.dragActive = false;
     this.dragOffset = 0;
     const finish = () => {
-      this.center(this.target);
       this.animation = null;
       this.clearCurl();
+      this.notifyTurnEnd();
     };
-    if (!this.fold || !duration) return finish();
-    this.animation = this.fold.play(from, to, duration, false, released);
-    this.animation.onfinish = finish;
+    if (!this.fold || !duration) {
+      this.center(this.target);
+      return finish();
+    }
+    const playback = this.animation = this.fold.play(from, to, duration, false, released);
+    // 先绘制完整的最后一帧。回翻时在纸面遮挡下对齐正文，再撤掉纸面。
+    playback.onfinish = () => {
+      requestAnimationFrame(() => {
+        if (this.animation !== playback) return;
+        this.center(this.target);
+        if (to === 1) return finish();
+        requestAnimationFrame(() => {
+          if (this.animation === playback) finish();
+        });
+      });
+    };
   }
 
   /** 排版面板的短演示只移动图层，不提交页码、朗读位置或阅读进度。 */

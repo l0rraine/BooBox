@@ -2,6 +2,7 @@ import { startSpectrumClock } from "../../src/lib/spectrumClock.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { releaseFoldTime } from "../../src/lib/paperFold.ts";
 import { PageStrip } from "../../src/lib/pageStrip.ts";
 import { setReaderVisible } from "../../src/lib/android.ts";
 
@@ -151,14 +152,24 @@ test("单页和双页不再创建接缝，拖动与动画接手不再同步读�
     strip.moveTo(2 * step, 220);
     assert.equal(strip.animation.duration, 220);
     assert.equal(strip.animation.easing, "cubic-bezier(.215,.61,.355,1)");
+    let updates = 0;
+    strip.afterTurn(() => updates++);
+    const cancelHighlight = strip.afterTurn(() => assert.fail("过期的朗读高亮不能重放"));
+    cancelHighlight();
+    assert.equal(updates, 0);
     strip.finishSlide();
+    assert.equal(updates, 1);
     assert.equal(strip.animation, null);
     assert.equal(strip.beginDrag(), 0);
     strip.cancelDrag();
     strip.moveTo(3 * step);
+    strip.afterTurn(() => updates++);
     strip.moveTo(4 * step);
+    assert.equal(updates, 2);
+    strip.afterTurn(() => updates++);
     assert.equal(strip.animation.frames[0].transform, "translate3d(" + (-3 * step) + "px, 0, 0)", "连点时不累积上一次未完成的位移");
     strip.animation.onfinish();
+    assert.equal(updates, 3);
     strip.moveTo(step);
     for (const page of [2, 3, 4, 5, 4, 3, 2, 1, 0]) {
       const before = layer.style.transform;
@@ -333,7 +344,7 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
   strip.moveTo(400);
   assert.equal(flap.style.transform, atRelease);
   let commits = 0;
-  strip.afterFold(() => commits++);
+  strip.afterTurn(() => commits++);
   nextFrame(500);
   assert.equal(flap.style.transform, atRelease, "首帧迟到仍应从手指停下的位置开始");
   nextFrame(700);
@@ -343,10 +354,21 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
   assert.equal(commits, 1);
   assert.equal(strip.animation, null);
   assert.equal(host.children.length, 2);
+  strip.moveTo(0, 100);
+  strip.afterTurn(() => commits++);
+  for (let now = 0; now <= 100; now += 20) nextFrame(now);
+  assert.equal(host.children[1].style.opacity, "1", "回翻最后一帧保留纸面");
+  nextFrame(120);
+  assert.equal(commits, 1, "先对齐底层正文");
+  assert.equal(host.children[1].style.opacity, "1");
+  nextFrame(140);
+  assert.equal(host.children[1].style.opacity, "0");
+  assert.equal(commits, 2);
+  strip.moveTo(400, 0);
   strip.moveTo(800);
-  strip.afterFold(() => commits++);
+  strip.afterTurn(() => commits++);
   strip.beginDrag(.2);
-  assert.equal(commits, 2, "下一次手势接管时结算上一次卷页");
+  assert.equal(commits, 3, "下一次手势接管时结算上一次卷页");
   assert.equal(nextFrame, null);
   assert.equal(strip.animation, null);
   strip.dragTo(140, -1);
@@ -356,4 +378,13 @@ test("仿真正反翻页复用已挂载的透字层，离开章节时一起释�
   strip.destroy();
   assert.equal(nextFrame, null);
   assert.equal(host.children.length, 1);
+});
+
+test("仿真松手后保持起步速度，末段单调落稳", () => {
+  assert.equal(releaseFoldTime(.5), .5);
+  for (let i = 1; i <= 100; i++) {
+    assert.ok(releaseFoldTime(i / 100) > releaseFoldTime((i - 1) / 100));
+  }
+  assert.equal(releaseFoldTime(1), 1);
+  assert.ok(1 - releaseFoldTime(.99) < .001);
 });

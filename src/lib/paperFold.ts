@@ -8,12 +8,18 @@ function foldLine(progress: number, aspect: number, touchY: number) {
   return { p, lift, tilt };
 }
 
-/** 点按和松手补间的前后各 18% 匀加减速，中段匀速，避免首帧掀开大片正文。 */
+/** 点按补间的前后各 18% 匀加减速，中段匀速，避免首帧掀开大片正文。 */
 export function foldTime(t: number) {
   const ramp = 0.18;
   const x = Math.min(t, 1 - t);
   const distance = (x < ramp ? x * x / (2 * ramp) : x - ramp / 2) / (1 - ramp);
   return t < 0.5 ? distance : 1 - distance;
+}
+
+/** 松手后保持原来的起步速度，最后四分之一平滑减速到静止。 */
+export function releaseFoldTime(t: number) {
+  const u = Math.max(0, 4 * t - 3);
+  return t + u * u * (1 - t);
 }
 
 /** 正翻跟随翻起的自由边，回翻跟随从左侧进入的折线。距离按实际纸宽归一化。 */
@@ -140,7 +146,7 @@ export class PaperFold {
       if (previous !== undefined) elapsed += Math.max(0, Math.min(1000 / 40, now - previous));
       previous = now;
       const t = duration > 0 ? Math.min(1, elapsed / duration) : 1;
-      const progress = preview ? Math.sin(Math.PI * t) : released ? t : foldTime(t);
+      const progress = preview ? Math.sin(Math.PI * t) : released ? releaseFoldTime(t) : foldTime(t);
       this.seek(from + (to - from) * progress);
       if (t < 1) frame = requestAnimationFrame(tick);
       else playback.onfinish?.();
