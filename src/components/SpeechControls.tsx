@@ -21,7 +21,7 @@ const choice = "min-w-0 rounded-xl border border-[var(--ux-line)] px-1 py-2.5 te
 const hintClass = "text-xs leading-relaxed text-[var(--ux-ink-2)]";
 const action = "grid h-10 w-10 shrink-0 place-items-center rounded-xl text-[var(--ux-accent)] hover:bg-[var(--ux-accent-soft)] disabled:opacity-30";
 
-function StepControl({label, hint, value, min, max, step, display, onChange}: {
+export function StepControl({label, hint, value, min, max, step, display, onChange}: {
   label: string; hint: string; value: number; min: number; max: number; step: number;
   display: string; onChange: (value: number) => void;
 }) {
@@ -33,7 +33,7 @@ function StepControl({label, hint, value, min, max, step, display, onChange}: {
       <span className="text-sm font-medium">{label}</span>
       <div role="group" aria-label={label} className="flex max-w-full items-center rounded-xl bg-[var(--ux-surface-2)]">
         <button type="button" className={action} disabled={value <= min} aria-label={"降低" + label} onClick={() => adjust(-step)}><Minus size={16}/></button>
-        <output className="min-w-0 w-16 text-center text-sm font-medium tabular-nums">{display}</output>
+        <output className="min-w-16 max-w-full px-1 text-center text-sm font-medium tabular-nums">{display}</output>
         <button type="button" className={action} disabled={value >= max} aria-label={"提高" + label} onClick={() => adjust(step)}><Plus size={16}/></button>
       </div>
     </div>

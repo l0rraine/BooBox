@@ -90,9 +90,7 @@ test("所有可调参数都会映射到请求字段", () => {
     decodeContextFrames: 45,
     laci: false,
     shortText: "off",
-    speakerMode: "embedding",
     speakerCfgScale: 1.5,
-    controlsCfgScale: 2,
     conditionValues: { loudness: -22, fmax: 15000, speakingRate: 12.5 },
     headroomDb: 2.5,
     fadeOutMs: 120,
@@ -115,9 +113,9 @@ test("所有可调参数都会映射到请求字段", () => {
   assert.equal(body.decode_context_frames, 45);
   assert.equal(body.laci, false);
   assert.equal(body.short_text, "off");
-  assert.equal(body.speaker_mode, "embedding");
+  assert.equal(body.speaker_mode, "reference");
   assert.equal(body.speaker_cfg_scale, 1.5);
-  assert.equal(body.controls_cfg_scale, 2);
+  assert.equal("controls_cfg_scale" in body, false);
   assert.deepEqual({ ...body.condition_values }, { loudness: -22, fmax: 15000, speaking_rate: 12.5 });
   assert.equal(body.headroom_db, 2.5);
   assert.equal(body.fade_out_ms, 120);
@@ -126,51 +124,33 @@ test("所有可调参数都会映射到请求字段", () => {
   assert.equal(body.stream_codebooks, 4);
   assert.equal(body.stream_codebooks_scope, "all");
   assert.equal(body.language, "cmn");
-  assert.equal("controls_cfg_scale" in z.buildZonosRequest("x", "meilin", { speakerMode: "reference", controlsCfgScale: 2 }), false);
 });
 
-test("风格控制按模式换算成原始剂量，raw 方向在精确克隆下自动丢弃", () => {
-  const embedding = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "embedding",
-    controlValues: {
-      gender: 2,
-      pace: -1.5,
-      "accent:british": 1.5,
-      happy: 4,
-      deep: 3,
-    },
+test("风格控制只保留参考码模式可用的表达 / 情绪项，音色设计方向自动丢弃", () => {
+  const body = z.buildZonosRequest("测试", "meilin", {
+    controlValues: { gender: 2, pace: -1.5, "accent:british": 1.5, happy: 4, deep: 3 },
   });
-  assert.deepEqual({ ...embedding.controls }, {
-    "identity.gender": 2,
+  assert.deepEqual({ ...body.controls }, {
     "delivery.tempo": -1.5,
-    "accents_en.british": 1.5,
     "emotions.happy": 4,
-    "texture.deep": 3,
-  });
-  const reference = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "reference",
-    controlValues: { gender: 2, pace: 1, "accent:british": 1, happy: 2, deep: 3 },
-  });
-  assert.deepEqual({ ...reference.controls }, {
-    "delivery.tempo": 1,
-    "emotions.happy": 2,
   });
   const none = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "reference",
-    controlValues: { gender: 2, deep: 3 },
+    controlValues: { gender: 2, deep: 3, "accent:british": 1 },
   });
   assert.equal("controls" in none, false);
+  // 旧设置里遗留的不可用控制项在合并参数时就被清掉
+  const merged = z.mergeZonosParams({ controlValues: { gender: 2, pace: 1, happy: 2, deep: 3 } });
+  assert.deepEqual({ ...merged.controlValues }, { pace: 1, happy: 2 });
+  assert.equal(z.usableZonosControls().length, 13);
 });
 
 test("控制保持量只在非 1 或显式设置起止时间时发送", () => {
   const constant = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "embedding",
     controlValues: { happy: 2 },
     steerHold: 1,
   });
   assert.equal("steer_hold" in constant, false);
   const released = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "embedding",
     controlValues: { happy: 2 },
     steerHold: 0.4,
     steerOnsetSeconds: 2,
@@ -179,33 +159,6 @@ test("控制保持量只在非 1 或显式设置起止时间时发送", () => {
   assert.equal(released.steer_hold, 0.4);
   assert.equal(released.steer_onset_seconds, 2);
   assert.equal(released.steer_ramp_seconds, 1.5);
-});
-
-test("双音色混合只在音色设计模式且 A/B 不同时生效", () => {
-  const blend = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "embedding",
-    blendVoiceA: "meilin",
-    blendVoiceB: "haoran",
-    blendT: 0.25,
-  });
-  assert.equal("speaker_embedding_id" in blend, false);
-  assert.equal(blend.speaker_blend_embedding_id_a, "meilin");
-  assert.equal(blend.speaker_blend_embedding_id_b, "haoran");
-  assert.equal(blend.speaker_blend_t, 0.25);
-  const same = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "embedding",
-    blendVoiceA: "meilin",
-    blendVoiceB: "meilin",
-  });
-  assert.equal(same.speaker_embedding_id, "meilin");
-  assert.equal("speaker_blend_embedding_id_a" in same, false);
-  const reference = z.buildZonosRequest("测试", "meilin", {
-    speakerMode: "reference",
-    blendVoiceA: "meilin",
-    blendVoiceB: "haoran",
-  });
-  assert.equal(reference.speaker_embedding_id, "meilin");
-  assert.equal("speaker_blend_embedding_id_a" in reference, false);
 });
 
 test("语速重采样、PCM 解码与 16bit WAV 编码", () => {

@@ -486,14 +486,8 @@ export interface ZonosParams {
   decodeContextFrames: number;
   laci: boolean;
   shortText: "auto" | "off";
-  // 音色
-  speakerMode: "reference" | "embedding";
+  // 音色（精简模型固定走参考码精确克隆，不含音色设计参数）
   speakerCfgScale: number;
-  controlsCfgScale: number;
-  /** 双音色混合（仅 embedding 模式，且 A/B 都已选时生效） */
-  blendVoiceA: string;
-  blendVoiceB: string;
-  blendT: number;
   conditionValues: ZonosConditions;
   // 输出
   headroomDb: number | null;
@@ -529,12 +523,7 @@ export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
   decodeContextFrames: 30,
   laci: true,
   shortText: "auto",
-  speakerMode: "reference",
   speakerCfgScale: 1,
-  controlsCfgScale: 1,
-  blendVoiceA: "",
-  blendVoiceB: "",
-  blendT: 0.5,
   conditionValues: { loudness: null, fmax: null, speakingRate: null },
   headroomDb: null,
   fadeOutMs: 0,

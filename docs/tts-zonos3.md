@@ -64,13 +64,11 @@ WebView 页面 / Worker (WebGPU)
 | 生成 | `silencePrefillFrames` | 0–30，默认 3；`startImmediately` 且保持 3 时交给引擎自动清零 |
 | 生成 | `startImmediately` / `shortText` / `laci` | 立即起读 / 短文本保护 auto·off / 对齐保护（默认开） |
 | 生成 | `decodeContext` / `decodeContextFrames` | 参考上下文解码，默认 30 帧（最多 450） |
-| 音色 | `speakerMode` | `reference` 精确克隆（参考码）/ `embedding` 音色设计（192 维嵌入） |
-| 音色 | `speakerCfgScale` / `controlsCfgScale` | 参考 CFG / 风格 CFG；后者仅 embedding 模式 |
-| 音色 | `blendVoiceA` / `blendVoiceB` / `blendT` | 双音色球面插值（仅 embedding 模式，A/B 都选且不同时生效） |
+| 音色 | `speakerCfgScale` | 参考 CFG（固定 `speaker_mode=reference`，精简模型不含音色设计 / 双音色混合） |
 | 音色 | `conditionValues` | `loudness`（LUFS）/ `fmax`（Hz）/ `speakingRate`（bytes/s），各自可设自动 |
 | 输出 | `headroomDb` / `fadeOutMs` | 输出余量（null = 解码器默认 3 dB）/ 尾部淡出 |
 | 流式 | `stream` / `streamDecode` / `streamCodebooks` / `streamCodebooksScope` | 默认关闭（整段解码最稳）；开启后可用前缀流式 |
-| 控制 | `controlValues` → `controls` | 39 个风格控制项（界面项 → 原始 `set.direction` 剂量，自动按音色模式过滤 raw 方向） |
+| 控制 | `controlValues` → `controls` | 13 个参考码模式可用的风格控制项（表达 Delivery 5 项 + 情绪 Mood 8 项；角色/口音/质感/空间属于音色设计，精简模型不提供） |
 | 控制 | `steerHold` / `steerOnsetSeconds` / `steerRampSeconds` | 当前 `steer.gguf` 没有 `steer_release`，`steerHold` 小于 1 会被引擎拒绝 |
 | 引擎 | `cache` | 是否缓存分片到 Cache Storage，默认关，重启生效 |
 

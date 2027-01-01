@@ -676,13 +676,8 @@ pub struct ZonosParams {
     pub decode_context_frames: u32,
     pub laci: bool,
     pub short_text: String,
-    pub speaker_mode: String,
+    /// 参考码精确克隆的 CFG（精简模型不开放音色设计 / 双音色混合）
     pub speaker_cfg_scale: f32,
-    pub controls_cfg_scale: f32,
-    /// 双音色混合（仅 embedding 模式，A/B 都非空且不同时生效）
-    pub blend_voice_a: String,
-    pub blend_voice_b: String,
-    pub blend_t: f32,
     pub condition_values: ZonosConditions,
     pub headroom_db: Option<f32>,
     pub fade_out_ms: f32,
@@ -717,12 +712,7 @@ impl Default for ZonosParams {
             decode_context_frames: 30,
             laci: true,
             short_text: "auto".into(),
-            speaker_mode: "reference".into(),
             speaker_cfg_scale: 1.0,
-            controls_cfg_scale: 1.0,
-            blend_voice_a: String::new(),
-            blend_voice_b: String::new(),
-            blend_t: 0.5,
             condition_values: ZonosConditions::default(),
             headroom_db: None,
             fade_out_ms: 0.0,
@@ -758,14 +748,7 @@ impl ZonosParams {
         if !matches!(self.short_text.as_str(), "auto" | "off") {
             self.short_text = "auto".into();
         }
-        if !matches!(self.speaker_mode.as_str(), "reference" | "embedding") {
-            self.speaker_mode = "reference".into();
-        }
         self.speaker_cfg_scale = finite_or(self.speaker_cfg_scale, 1.0).clamp(0.0, 10.0);
-        self.controls_cfg_scale = finite_or(self.controls_cfg_scale, 1.0).clamp(0.0, 10.0);
-        self.blend_voice_a = self.blend_voice_a.trim().to_string();
-        self.blend_voice_b = self.blend_voice_b.trim().to_string();
-        self.blend_t = finite_or(self.blend_t, 0.5).clamp(0.0, 1.0);
         self.condition_values.sanitize();
         if let Some(v) = self.headroom_db {
             self.headroom_db = Some(finite_or(v, 3.0).clamp(0.0, 24.0));
@@ -1241,8 +1224,6 @@ mod tests {
         p.silence_prefill_frames = 99;
         p.decode_context_frames = 0;
         p.short_text = "bad".into();
-        p.speaker_mode = "bad".into();
-        p.controls_cfg_scale = -5.0;
         p.condition_values.loudness = Some(f32::INFINITY);
         p.condition_values.fmax = Some(1.0);
         p.headroom_db = Some(99.0);
@@ -1268,8 +1249,6 @@ mod tests {
         assert_eq!(p.silence_prefill_frames, 30);
         assert_eq!(p.decode_context_frames, 1);
         assert_eq!(p.short_text, "auto");
-        assert_eq!(p.speaker_mode, "reference");
-        assert_eq!(p.controls_cfg_scale, 0.0);
         assert_eq!(p.condition_values.loudness, Some(-21.0));
         assert_eq!(p.condition_values.fmax, Some(1000.0));
         assert_eq!(p.headroom_db, Some(24.0));

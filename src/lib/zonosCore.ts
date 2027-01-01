@@ -40,13 +40,40 @@ export function zonosVoiceLabel(id: string): string {
 
 export const ZONOS_DEFAULT_VOICE = "meilin";
 
+/** 某个方向是否能在精简模型（固定参考码精确克隆）下使用：raw 空间方向属于音色设计，不开放 */
+export function controlAllowed(dirId: string): boolean {
+  const set = dirId.split(".")[0];
+  const space = ZONOS_CONTROLS_META.setSpaces[set];
+  if (!space) return true;
+  return space !== "raw";
+}
+
+/** 界面控制项在精简模型下是否可用（映射到的每个方向都允许） */
+export function controlUsable(c: ZonosControlMeta): boolean {
+  if (c.accent) {
+    return Object.keys(c.map as Record<string, number>).every(controlAllowed);
+  }
+  const map = c.map as Record<string, Record<string, number>>;
+  return [map["+"], map["-"]].every(m => !m || Object.keys(m).every(controlAllowed));
+}
+
+/** 当前（精确克隆）模式下可用的风格控制项 */
+export function usableZonosControls(): ZonosControlMeta[] {
+  return ZONOS_CONTROLS_META.controls.filter(c => !c.spanOnly && controlUsable(c));
+}
+
 export function mergeZonosParams(raw?: Partial<ZonosParams> | null): ZonosParams {
   const p = { ...ZONOS_PARAMS_DEFAULT, ...(raw ?? {}) };
   p.conditionValues = {
     ...ZONOS_PARAMS_DEFAULT.conditionValues,
     ...(raw?.conditionValues ?? {}),
   };
-  p.controlValues = { ...(raw?.controlValues ?? {}) };
+  // 丢掉旧版本遗留的不可用控制项（音色设计方向的 raw 控制、口音项、span-only 项）
+  const usable = new Set(usableZonosControls().map(c => c.id));
+  p.controlValues = {};
+  for (const [id, value] of Object.entries(raw?.controlValues ?? {})) {
+    if (usable.has(id) && Number.isFinite(value) && value) p.controlValues[id] = value;
+  }
   return p;
 }
 
@@ -54,23 +81,12 @@ function clamp(v: number, min: number, max: number, fallback: number): number {
   return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
 }
 
-/** 某个方向是否能在当前音色模式下使用：raw 空间的方向只支持 embedding 模式 */
-export function controlAllowed(dirId: string, speakerMode: ZonosParams["speakerMode"]): boolean {
-  const set = dirId.split(".")[0];
-  const space = ZONOS_CONTROLS_META.setSpaces[set];
-  if (!space) return true;
-  return space !== "raw" || speakerMode === "embedding";
-}
-
 /** 界面控制值（含 `accent:<id>`）→ 请求里的原始 controls（`<set>.<direction>` → dose） */
-export function controlsToDoses(
-  values: Record<string, number> | undefined,
-  speakerMode: ZonosParams["speakerMode"],
-): Record<string, number> {
+export function controlsToDoses(values: Record<string, number> | undefined): Record<string, number> {
   const out: Record<string, number> = {};
   const add = (map: Record<string, number>, scale: number) => {
     for (const [id, w] of Object.entries(map)) {
-      if (!Number.isFinite(w) || !controlAllowed(id, speakerMode)) continue;
+      if (!Number.isFinite(w) || !controlAllowed(id)) continue;
       out[id] = (out[id] ?? 0) + w * scale;
     }
   };
@@ -79,14 +95,13 @@ export function controlsToDoses(
     if (!v || c.spanOnly) continue;
     if (c.accent) {
       const map = c.map as Record<string, number>;
-      if (Object.keys(map).every(id => controlAllowed(id, speakerMode))) add(map, v);
+      if (controlUsable(c)) add(map, v);
       continue;
     }
     const map = c.map as Record<string, Record<string, number>>;
     const plus = map["+"];
     const minus = map["-"];
-    const usable = [plus, minus].every(m => !m || Object.keys(m).every(id => controlAllowed(id, speakerMode)));
-    if (!usable) continue;
+    if (!controlUsable(c)) continue;
     if (v > 0 && plus) add(plus, v);
     else if (v < 0 && minus) add(minus, -v);
   }
@@ -104,14 +119,11 @@ export function buildZonosRequest(
   raw?: Partial<ZonosParams> | null,
 ): Record<string, unknown> {
   const p = mergeZonosParams(raw);
-  const embedding = p.speakerMode === "embedding";
-  const blendA = embedding ? (p.blendVoiceA || "").trim() : "";
-  const blendB = embedding ? (p.blendVoiceB || "").trim() : "";
-  const blend = !!blendA && !!blendB && blendA !== blendB;
   const body: Record<string, unknown> = {
     text,
-    speaker_mode: embedding ? "embedding" : "reference",
-    // 只保留中文朗读：固定普通话（cmn），不再暴露语言切换
+    speaker_embedding_id: voice || ZONOS_DEFAULT_VOICE,
+    // 精简模型固定参考码精确克隆；只保留中文朗读（cmn）
+    speaker_mode: "reference",
     language: "cmn",
     stream: !!p.stream,
     format: "pcm",
@@ -130,13 +142,6 @@ export function buildZonosRequest(
     speaker_cfg_scale: clamp(p.speakerCfgScale, 0, 10, 1),
     fade_out_ms: clamp(p.fadeOutMs, 0, 5000, 0),
   };
-  if (blend) {
-    body.speaker_blend_embedding_id_a = blendA;
-    body.speaker_blend_embedding_id_b = blendB;
-    body.speaker_blend_t = clamp(p.blendT, 0, 1, 0.5);
-  } else {
-    body.speaker_embedding_id = voice || ZONOS_DEFAULT_VOICE;
-  }
   // 立即起读时引擎默认把静音预填充降到 0；只有用户显式改过静音帧才发送。
   if (!(p.startImmediately && p.silencePrefillFrames === 3)) {
     body.silence_prefill_frames = Math.round(clamp(p.silencePrefillFrames, 0, 30, 3));
@@ -149,9 +154,6 @@ export function buildZonosRequest(
   }
   if (p.headroomDb !== null && p.headroomDb !== undefined) {
     body.headroom_db = clamp(p.headroomDb, 0, 24, 3);
-  }
-  if (embedding) {
-    body.controls_cfg_scale = clamp(p.controlsCfgScale, 0, 10, 1);
   }
   if (p.stream) {
     body.stream_decode = p.streamDecode === "whole" ? "whole" : "prefix";
@@ -167,7 +169,7 @@ export function buildZonosRequest(
   }
   if (Object.keys(cond).length) body.condition_values = cond;
 
-  const doses = controlsToDoses(p.controlValues, p.speakerMode);
+  const doses = controlsToDoses(p.controlValues);
   if (Object.keys(doses).length) {
     body.controls = doses;
     const hold = clamp(p.steerHold, 0, 1, 1);

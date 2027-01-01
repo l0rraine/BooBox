@@ -853,7 +853,7 @@ function TtsSection() {
                 {provider === SYSTEM_TTS_ID ? "恢复原速和原声" : "恢复原速"}
               </button>}
             {isLocal && (provider === "zonos3"
-              ? <ZonosStyle params={zonosParams} save={saveZonos} voices={currentModel?.voices ?? []}/>
+              ? <ZonosStyle params={zonosParams} save={saveZonos}/>
               : <SpeechStyle provider={provider} params={currentParams} save={saveParams}/>)}
             {provider === "mimo" && <label className="block text-sm font-medium">朗读风格
               <textarea rows={2} value={mimoStyle} onChange={e=>setMimoStyle(e.target.value)}
