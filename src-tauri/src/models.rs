@@ -208,7 +208,7 @@ fn default_captcha_challenge() -> String { "/browser/captcha/slide".into() }
 fn default_captcha_verify() -> String { "/browser/captcha/slide/verify".into() }
 
 /// 从登录窗口 / Cloudflare 验证窗口采集并持久化的 Cookie。
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCookie {
     pub name: String,

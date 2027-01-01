@@ -1,4 +1,4 @@
-use crate::models::{BookSource, FrontGuardConfig};
+use crate::models::{BookSource, FrontGuardConfig, SavedCookie};
 use crate::rules::captcha::{build_payload_with, solve_slide};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -17,6 +17,35 @@ use tokio::sync::Mutex;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+
+/// 书海阁内置网页登录入口：旧版本地书源没有保存 loginUrl 时也能直接打开登录页。
+pub const WASHAI_WEB_LOGIN_URL: &str = "https://book.washai.net/user/login.html";
+
+fn is_washai_host(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        .is_some_and(|host| host == "washai.net" || host.ends_with(".washai.net"))
+}
+
+pub fn washai_login_url(source: &BookSource) -> Option<&'static str> {
+    let site = is_washai_host(&source.url);
+    let guard = source
+        .front_guard
+        .as_ref()
+        .is_some_and(|config| is_washai_host(&config.base_url));
+    (site || guard).then_some(WASHAI_WEB_LOGIN_URL)
+}
+
+/// 未登录时书海阁正文接口只返回约 300 字试读。按去空白后的可见字符数做区间判定：
+/// 正常章节远长于此，仅在书海阁（含显式 FrontGuard 指向书海阁）书源上启用。
+pub fn suspected_trial_excerpt(source: &BookSource, content: &str) -> bool {
+    if washai_login_url(source).is_none() {
+        return false;
+    }
+    let chars = content.chars().filter(|ch| !ch.is_whitespace()).count();
+    (250..=350).contains(&chars)
+}
 
 #[derive(Clone)]
 pub struct FrontGuardSession {
@@ -52,6 +81,7 @@ pub struct GuardState {
     pub session: Mutex<Option<FrontGuardSession>>,
     pub jar: Arc<Jar>,
     sources: std::sync::Mutex<std::collections::HashMap<(String, String), Arc<GuardState>>>,
+    authenticated: std::sync::Mutex<Option<(Vec<SavedCookie>, Arc<Self>)>>,
     pub(super) reading_client: std::sync::OnceLock<reqwest::Client>,
 }
 
@@ -69,6 +99,27 @@ impl GuardState {
         sources.entry(key).or_insert_with(|| Arc::new(Self::new(Arc::new(Jar::default())))).clone()
     }
 
+    // Seed once per saved login. Reapplying the snapshot on every request
+    // would overwrite cookies rotated by the server during the session.
+    pub(super) fn for_front_guard(&self, source: &BookSource) -> Arc<Self> {
+        let base = self.for_source(&source.id, &source.url);
+        let mut slot = base.authenticated.lock().unwrap_or_else(|e| e.into_inner());
+        if source.cookies.is_empty() {
+            *slot = None;
+            return base.clone();
+        }
+        if let Some((saved, session)) = slot.as_ref() {
+            if saved == &source.cookies {
+                return session.clone();
+            }
+        }
+        let jar = Arc::new(Jar::default());
+        super::siteguard::jar_store_cookies(&jar, &source.url, &source.cookies);
+        let session = Arc::new(Self::new(jar));
+        *slot = Some((source.cookies.clone(), session.clone()));
+        session
+    }
+
     pub(crate) fn forget_source(&self, id: &str) {
         self.sources.lock().unwrap_or_else(|e| e.into_inner()).retain(|(key, _), _| key != id);
     }
@@ -77,6 +128,7 @@ impl GuardState {
         Self {
             session: Mutex::new(None),
             sources: Default::default(),
+            authenticated: Default::default(),
             reading_client: std::sync::OnceLock::new(),
             jar,
         }
@@ -1233,6 +1285,32 @@ mod tests {
         let (mut source, _) = crate::rules::legado::convert_legado(&raw).expect("转换测试书源");
         source.timeout_ms = Some(3_000);
         source
+    }
+
+    #[test]
+    fn front_guard_restores_and_rotates_saved_login_per_source() {
+        let root = GuardState::new(Arc::new(Jar::default()));
+        let mut source = test_source("https://book.example.org");
+        source.cookies.push(SavedCookie {
+            name: "session".into(), value: "first".into(), origin: "login".into(),
+            domain: "book.example.org".into(), path: Some("/api".into()), ..Default::default()
+        });
+        let api = "https://book.example.org/api/read";
+        let read = |s: &BookSource| cookie_value(&root.for_front_guard(s).jar, api, "session");
+        let session = root.for_front_guard(&source);
+        assert_eq!(read(&source), "first");
+        assert_eq!(cookie_value(&session.jar, &source.url, "session"), "");
+        assert_eq!(cookie_value(&session.jar, "https://other.example.org/api/read", "session"), "");
+        session.jar.add_cookie_str("session=rotated; Path=/api", &Url::parse(api).unwrap());
+        assert_eq!(read(&source), "rotated");
+        let mut other = source.clone();
+        other.id.push_str("-other");
+        other.cookies.clear();
+        assert_eq!(read(&other), "");
+        source.cookies[0].value = "second".into();
+        assert_eq!(read(&source), "second");
+        source.cookies.clear();
+        assert_eq!(read(&source), "");
     }
 
     fn test_session(base_url: &str) -> FrontGuardSession {

@@ -1699,26 +1699,45 @@ async fn get_chapter_content(
         .get_chapter(&book_id, idx)?
         .ok_or_else(|| "章节不存在，请先刷新目录".to_string())?;
     let cached_source = state.db.get_source(&book.source_id)?;
+    let cache_hit = |title: &str, content: &str| -> ChapterContent {
+        let paragraphs: Vec<String> = content
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ChapterContent {
+            book_id: book_id.clone(),
+            idx,
+            title: chapters::title(title, &book.name),
+            content: content.to_string(),
+            paragraphs,
+            cached: true,
+            ms: started.elapsed().as_millis() as u64,
+        }
+    };
     if !force_refresh.unwrap_or(false) {
+        let usable = |content: &str| {
+            !cached_source.as_ref().is_some_and(|source| {
+                engine::cached_content_is_login_gated(&source.rule, content)
+            })
+        };
         if let Some((title, content)) = state.db.get_cached_content(&book_id, idx)? {
-            let stale_login_excerpt = cached_source.as_ref().is_some_and(|source| {
-                engine::cached_content_is_login_gated(&source.rule, &content)
-            });
-            if !stale_login_excerpt {
-                let paragraphs: Vec<String> = content
-                    .lines()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                return Ok(ChapterContent {
-                    book_id,
-                    idx,
-                    title: chapters::title(&title,&book.name),
-                    content,
-                    paragraphs,
-                    cached: true,
-                    ms: started.elapsed().as_millis() as u64,
-                });
+            if usable(&content) {
+                return Ok(cache_hit(&title, &content));
+            }
+        }
+        // 这一章可能正在后台预取：直接等它的结果，不再重复发一条排在同站预取后面的前台请求。
+        if let Some(outcome) = state.cache.wait_prefetch(&book_id, idx).await {
+            if let Ok((title, content)) = outcome {
+                if usable(&content) {
+                    return Ok(cache_hit(&title, &content));
+                }
+            }
+        }
+        // 等待期间预取可能刚好完成并清掉在途标记，再查一次缓存兜底。
+        if let Some((title, content)) = state.db.get_cached_content(&book_id, idx)? {
+            if usable(&content) {
+                return Ok(cache_hit(&title, &content));
             }
         }
     }
@@ -4796,6 +4815,7 @@ async fn start_source_login(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| engine::washai_login_url(&rec.rule).map(str::to_string))
         .or_else(|| engine::default_login_url(&rec.rule).map(str::to_string))
         .ok_or_else(|| {
             "该书源没有配置登录地址，请填写网页登录地址或相对路径".to_string()
@@ -5471,6 +5491,7 @@ fn clear_source_cookies(
         }
     }
     state.db.update_source_rule(&source_id, &rule)?;
+    state.guard.forget_source(&source_id);
     state
         .db
         .get_source(&source_id)?

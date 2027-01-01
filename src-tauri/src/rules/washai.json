@@ -1,6 +1,7 @@
 {
   "bookSourceName": "书海阁（book.washai.net）",
   "bookSourceUrl": "https://book.washai.net",
+  "loginUrl": "https://book.washai.net/user/login.html",
   "searchUrl": "https://book.washai.net/book/bookclass.html?k={{key}},{\"webView\":true}",
   "ruleSearch": {
     "bookList": "@CSS:#bookList > article",

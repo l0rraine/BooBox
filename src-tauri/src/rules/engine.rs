@@ -274,8 +274,15 @@ pub const WEB_PREVIEW_PREFIX: &str = "bb-web-preview::";
 /// Fanqie's own web login page. Some book sources only mention the login page
 /// inside an unextractable script, so the built-in Fanqie handler can always
 /// fall back to this address.
-pub use super::fanqie::{default_login_url, cached_content_is_login_gated, login_cookies_authenticated, FANQIE_WEB_LOGIN_URL};
+pub use super::fanqie::{default_login_url, login_cookies_authenticated, FANQIE_WEB_LOGIN_URL};
+pub use super::front_guard::{washai_login_url, WASHAI_WEB_LOGIN_URL};
 use super::fanqie::{ChapterAccess, fanqie_chapter_access};
+
+/// 缓存正文是否属于登录截断/试读：番茄看旧提示标记，书海阁看约 300 字短正文。
+pub fn cached_content_is_login_gated(source: &BookSource, content: &str) -> bool {
+    super::fanqie::cached_content_is_login_gated(source, content)
+        || front_guard::suspected_trial_excerpt(source, content)
+}
 
 fn login_required_error(detail: &str) -> String {
     format!("{LOGIN_REQUIRED_PREFIX}{detail}")
@@ -291,6 +298,7 @@ fn web_preview_error(detail: &str) -> String {
 fn source_login_required_error(source: &BookSource, detail: &str) -> String {
     if source.login_url.as_deref().is_some_and(|url| !url.trim().is_empty())
         || default_login_url(source).is_some()
+        || washai_login_url(source).is_some()
         || source.login.as_ref().is_some_and(|l| !l.is_empty())
     {
         login_required_error(detail)
@@ -2231,7 +2239,7 @@ async fn front_guard_toc_page(
     // The FrontGuard flow makes several requests while holding this site permit.
     let permit = ctx.scheduler.acquire(url, priority).await?;
     let started = Instant::now();
-    let session = ctx.guard.for_source(&source.id, &source.url);
+    let session = ctx.guard.for_front_guard(source);
     let client = make_http_client(session.jar.clone())?;
     let result = front_guard::fetch_toc_page(&client, &session, source, url, curr).await;
     let latency_ms = started.elapsed().as_millis() as u64;
@@ -2274,7 +2282,7 @@ pub async fn fetch_content_with_priority(
         let mut effective = source.clone();
         effective.timeout_ms.get_or_insert(ctx.settings.timeout_ms);
         effective.max_retries.get_or_insert(ctx.settings.max_retries);
-        let session = ctx.guard.for_source(&source.id, &source.url);
+        let session = ctx.guard.for_front_guard(source);
         let client = make_http_client(session.jar.clone())?;
         let res = front_guard::fetch_content(&client, &session, &effective, chapter_url).await;
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -2295,9 +2303,29 @@ pub async fn fetch_content_with_priority(
         if paragraphs.is_empty() {
             return Err("正文内容为空".into());
         }
+        let content = paragraphs.join("\n");
+        // 未登录时书海阁只返回约 300 字试读：不当作完整正文，引导用户登录后重试。
+        if front_guard::suspected_trial_excerpt(source, &content) {
+            return Err(source_login_required_error(
+                source,
+                "本章疑似只返回了约 300 字试读片段，登录后可继续阅读。",
+            ));
+        }
+        if let Some(hint) = content_blocked_hint(&paragraphs) {
+            if source.login_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                || washai_login_url(source).is_some()
+                || default_login_url(source).is_some()
+                || source.login.as_ref().is_some_and(|l| !l.is_empty())
+            {
+                return Err(source_login_required_error(
+                    source,
+                    &format!("本章正文被站点限制（{hint}），登录后可继续阅读。"),
+                ));
+            }
+        }
         return Ok(FetchedContent {
             title,
-            content: paragraphs.join("\n"),
+            content,
             paragraphs,
         });
     }
@@ -3995,6 +4023,32 @@ JSON.stringify({'User-Agent':'Agg/1.0','Accept':'application/json'})"#,
             &other,
             "【未登录：番茄网页端第10章以后只返回片段。】"
         ));
+    }
+
+    #[test]
+    fn washai_login_and_trial_excerpt_are_detected() {
+        let (washai, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "书海阁",
+            "bookSourceUrl": "https://book.washai.net",
+            "frontGuard": {"baseUrl": "https://book.washai.net"}
+        }))
+        .unwrap();
+        assert_eq!(washai_login_url(&washai), Some(WASHAI_WEB_LOGIN_URL));
+        assert!(source_login_required_error(&washai, "需要登录")
+            .starts_with(LOGIN_REQUIRED_PREFIX));
+        assert!(cached_content_is_login_gated(&washai, &"字".repeat(300)));
+        assert!(cached_content_is_login_gated(&washai, &format!("{}\n{}", "字".repeat(250), "节".repeat(50))));
+        assert!(!cached_content_is_login_gated(&washai, &"字".repeat(249)));
+        assert!(!cached_content_is_login_gated(&washai, &"字".repeat(351)));
+        assert!(!cached_content_is_login_gated(&washai, &"字".repeat(1200)));
+
+        let (other, _) = crate::rules::legado::convert_legado(&serde_json::json!({
+            "bookSourceName": "其他站点",
+            "bookSourceUrl": "https://example.org"
+        }))
+        .unwrap();
+        assert_eq!(washai_login_url(&other), None);
+        assert!(!cached_content_is_login_gated(&other, &"字".repeat(300)));
     }
 
     #[test]

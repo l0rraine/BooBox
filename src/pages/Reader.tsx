@@ -185,13 +185,13 @@ const PAGE_WIDTH_OPTIONS = [
 ];
 const PAGE_WIDTH_MIN = Math.min(...PAGE_WIDTH_OPTIONS.map((o) => o.value));
 
-/** 仅在明确处于移动网络（cellular 等）时返回 false；拿不到连接类型时按 Wi-Fi 处理 */
+/** 仅在明确处于移动网络（或离线）时返回 false；拿不到连接类型或 WebView 返回 other/unknown 时按可用处理 */
 function isWifiConnection(): boolean {
   if (typeof navigator === "undefined") return true;
   const conn = (navigator as Navigator & { connection?: { type?: string } }).connection;
   const type = conn?.type;
   if (!type) return true;
-  return type === "wifi" || type === "ethernet" || type === "unknown";
+  return type !== "cellular" && type !== "none";
 }
 
 function useReadingFont(settingsLoaded: boolean, settings: AppSettings) {

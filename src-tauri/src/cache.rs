@@ -11,7 +11,7 @@ use crate::rules::scheduler::{batch_rest_duration, bucket_host, Priority};
 use crate::rules::siteguard;
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -21,10 +21,16 @@ pub struct CacheManager {
     inner: Arc<CacheInner>,
 }
 
+/// 一次在途预取的完成通知：值为 `None` 表示仍在抓取；`Some(Ok((标题, 正文)))` 表示已写入缓存；
+/// `Some(Err(原因))` 表示失败。阅读页翻到正在预取的章节时直接等待这里的结果，避免重复请求。
+pub(crate) type PrefetchOutcome = Result<(String, String), String>;
+
 struct CacheInner {
     controls: Mutex<HashMap<String, Arc<JobControl>>>,
     reading_until: Mutex<Option<Instant>>,
-    prefetch_inflight: Mutex<HashSet<(String, i64)>>,
+    prefetch_inflight: Mutex<HashMap<(String, i64), tokio::sync::watch::Receiver<Option<PrefetchOutcome>>>>,
+    /// 每次阅读页发起新一轮预取时递增；旧轮次完成当前章节后不再继续后面的章节。
+    prefetch_gen: AtomicU64,
     stop_prefetch: tokio::sync::watch::Sender<()>,
 }
 
@@ -39,7 +45,8 @@ impl CacheManager {
             inner: Arc::new(CacheInner {
                 controls: Mutex::new(HashMap::new()),
                 reading_until: Mutex::new(None),
-                prefetch_inflight: Mutex::new(HashSet::new()),
+                prefetch_inflight: Mutex::new(HashMap::new()),
+                prefetch_gen: AtomicU64::new(0),
                 stop_prefetch: tokio::sync::watch::channel(()).0,
             }),
         }
@@ -66,6 +73,16 @@ impl CacheManager {
     }
 
     pub fn stop_prefetch(&self) { self.inner.stop_prefetch.send_replace(()); }
+
+    /// 等待某一章的在途预取结果；没有在途预取时立即返回 `None`。
+    /// 预取失败或已停止时返回 `Some(Err(..))`，调用方应回退到前台抓取。
+    pub(crate) async fn wait_prefetch(&self, book_id: &str, idx: i64) -> Option<PrefetchOutcome> {
+        let rx = {
+            let inflight = lock(&self.inner.prefetch_inflight);
+            inflight.get(&(book_id.to_owned(), idx))?.clone()
+        };
+        wait_prefetch_slot(rx).await
+    }
 
     pub fn cancel_all(&self) {
         self.stop_prefetch();
@@ -589,11 +606,12 @@ async fn run_job_inner(
         };
         // 批量下载由队列统一重试。
         source.rule.max_retries = Some(0);
-        let res = engine::fetch_content_with_priority(
+        let res = fetch_content_with_preview_fallback(
+            &state,
             &ctx,
             &source.rule,
-            &chapter.url,
-            &chapter.title,
+            &book,
+            &chapter,
             Priority::Bulk,
         )
         .await;
@@ -662,6 +680,23 @@ async fn run_job_inner(
     }
 }
 
+/// 网页正文只返回番茄试读时改取 App 正文；预取和批量缓存与阅读页共用同一条回退。
+async fn fetch_content_with_preview_fallback(
+    state: &AppState,
+    ctx: &EngineContext<'_>,
+    source: &crate::models::BookSource,
+    book: &crate::models::Book,
+    chapter: &crate::models::Chapter,
+    priority: Priority,
+) -> Result<engine::FetchedContent, String> {
+    match engine::fetch_content_with_priority(ctx, source, &chapter.url, &chapter.title, priority).await {
+        Err(error) if crate::fanqie_app::should_fetch_preview(&error) => {
+            state.fanqie_app.resolve_preview(&book.url, chapter, &error).await
+        }
+        result => result,
+    }
+}
+
 /// 阅读时预取后 N 章（P1）。静默执行，失败不影响阅读。
 pub fn spawn_prefetch(
     state: AppState,
@@ -673,25 +708,42 @@ pub fn spawn_prefetch(
     if count == 0 || from_idx < 0 {
         return;
     }
-    let mut stopped=state.cache.inner.stop_prefetch.subscribe();
+    let mut stopped = state.cache.inner.stop_prefetch.subscribe();
+    // 新一轮预取取代旧轮次：旧轮次抓完手上这一章后不再继续后面的章节，
+    // 避免快速翻章时多轮预取在站点队列里叠加、把最新的下一章排在后面。
+    let generation = state.cache.inner.prefetch_gen.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         // 只按索引读取所需章节；第一章完成即可交给阅读页，不必等待其余预取。
         let mut first = Some(first);
-        let Ok(Some(book)) = state.db.get_book(&book_id) else {return};
-        let Ok(Some(source)) = state.db.get_source(&book.source_id) else {return};
-        let (_,_,normal,dynamic)=state.settings().engine_mode.limits();
-        let cap=if source.rule.content.render.is_some(){dynamic}else{normal};
+        let Ok(Some(book)) = state.db.get_book(&book_id) else { return };
+        let Ok(Some(source)) = state.db.get_source(&book.source_id) else { return };
+        let (_, _, normal, dynamic) = state.settings().engine_mode.limits();
+        let cap = if source.rule.content.render.is_some() { dynamic } else { normal };
         for idx in from_idx..from_idx.saturating_add(count.min(cap) as i64) {
-            if stopped.has_changed().unwrap_or(true){break;}
+            if stopped.has_changed().unwrap_or(true) { break; }
+            if state.cache.inner.prefetch_gen.load(Ordering::SeqCst) != generation { break; }
             let Ok(Some(chapter)) = state.db.get_chapter(&book_id, idx) else { break; };
             let key = (book_id.clone(), idx);
-            {
+            let slot = {
                 let mut inflight = lock(&state.cache.inner.prefetch_inflight);
-                if !inflight.insert(key.clone()) {
-                    if idx == from_idx { first.take(); }
+                if let Some(existing) = inflight.get(&key).cloned() {
+                    drop(inflight);
+                    // 同一章已在其他轮次预取：这一轮跳过它，但首章的结果仍要回传给阅读页。
+                    if idx == from_idx {
+                        if let Some(tx) = first.take() {
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(Ok((title, content))) = wait_prefetch_slot(existing).await {
+                                    let _ = tx.send((title, content));
+                                }
+                            });
+                        }
+                    }
                     continue;
                 }
-            }
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                inflight.insert(key.clone(), rx);
+                tx
+            };
             let result: Result<(), String> = async {
                 if let Some(cached) = state.db.get_cached_content(&book_id, idx)? {
                     if idx == from_idx {
@@ -725,7 +777,7 @@ pub fn spawn_prefetch(
                 let f = tokio::select! {
                     biased;
                     _ = stopped.changed() => return Err("已停止自动预取".into()),
-                    result = engine::fetch_content_with_priority(&ctx,&source.rule,&chapter.url,&chapter.title,Priority::Prefetch) => result?,
+                    result = fetch_content_with_preview_fallback(&state, &ctx, &source.rule, &book, &chapter, Priority::Prefetch) => result?,
                 };
                 match state.db.get_chapter(&book_id, idx)? {
                     Some(current) if current.url == chapter.url => {}
@@ -748,13 +800,40 @@ pub fn spawn_prefetch(
                 Ok(())
             }
             .await;
+            // 先把结果发布给正在等这一章的阅读页，再移除在途标记：
+            // 翻到正在预取的章节时直接拿结果展示，不再重复发前台请求排在预取后面。
+            let outcome: PrefetchOutcome = match &result {
+                Ok(()) => match state.db.get_cached_content(&book_id, idx) {
+                    Ok(Some(pair)) => Ok(pair),
+                    Ok(None) => Err("预取结果未写入缓存".into()),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e.clone()),
+            };
             lock(&state.cache.inner.prefetch_inflight).remove(&key);
-            if result.is_err() {
+            let _ = slot.send(Some(outcome));
+            if let Err(error) = &result {
                 // 预取失败时停止本轮后续预取，避免继续打扰站点；用户翻到那一章时按当前章请求
+                eprintln!("[prefetch] {book_id}#{idx} 未缓存，本轮停止：{error}");
                 break;
             }
         }
     });
+}
+
+/// 等待一个在途预取槽位发布结果；发送端被丢弃时返回最后看到的值。
+async fn wait_prefetch_slot(
+    mut rx: tokio::sync::watch::Receiver<Option<PrefetchOutcome>>,
+) -> Option<PrefetchOutcome> {
+    loop {
+        let current = rx.borrow_and_update().clone();
+        if current.is_some() {
+            return current;
+        }
+        if rx.changed().await.is_err() {
+            return rx.borrow().clone();
+        }
+    }
 }
 
 /// 供命令层查询（避免 cache 模块直接暴露底层字段）
@@ -769,3 +848,165 @@ pub fn list_jobs(state: &AppState) -> Result<Vec<CacheJob>, String> {
 /// 测试辅助：直接读取 db 句柄类型（仅用于单元测试模块编译时的类型推导）
 #[allow(dead_code)]
 fn _db_type_hint(_db: &Db) {}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use crate::models::{AddBookInput, AppSettings, Chapter, EngineMode};
+    use crate::rules::front_guard::GuardState;
+    use crate::rules::scheduler::HostScheduler;
+    use reqwest::cookie::Jar;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn probe_state(db: Db, dir: &std::path::Path, settings: AppSettings) -> AppState {
+        AppState {
+            db: db.clone(),
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            guard: Arc::new(GuardState::new(Arc::new(Jar::default()))),
+            settings: Arc::new(Mutex::new(settings)),
+            siteguard: Arc::new(crate::rules::siteguard::GuardRuntime::new()),
+            scheduler: HostScheduler::new(Some(db)),
+            cache: CacheManager::new(),
+            fanqie_app: crate::fanqie_app::Manager::new(dir.join("fanqie")),
+            startup_migration: Arc::new(Mutex::new(None)),
+            tz_offset_minutes: Arc::new(Mutex::new(0)),
+            html_dialog: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn mock_book(state: &AppState, base: &str) -> (String, String) {
+        let raw = serde_json::json!({
+            "bookSourceName": "probe", "bookSourceUrl": base,
+            "ruleContent": {"content": "@css:#c@html", "title": "@css:h1@text"}
+        });
+        let (source, report) = crate::rules::legado::convert_legado(&raw).unwrap();
+        let saved = state.db.save_source(&source, &report, &raw).unwrap();
+        let book = state
+            .db
+            .add_book(&AddBookInput {
+                source_id: saved.id.clone(),
+                book_url: format!("{base}/book/1"),
+                name: "probe".into(),
+                author: String::new(),
+                cover: String::new(),
+                intro: String::new(),
+                kind: String::new(),
+                word_count: String::new(),
+                last_chapter: String::new(),
+            })
+            .unwrap();
+        let chapters: Vec<Chapter> = (0..6)
+            .map(|i| Chapter { idx: i, title: format!("第{}章", i + 1), url: format!("{base}/book/ch{}", i + 1) })
+            .collect();
+        state.db.save_chapters(&book.id, "/toc", &chapters).unwrap();
+        (saved.id, book.id)
+    }
+
+    /// 返回 (base_url, 每章命中次数)。每个请求延迟 250ms，保证等待方有机会看到在途预取。
+    async fn mock_server() -> (String, Arc<Mutex<HashMap<String, usize>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    *lock(&counter).entry(path.clone()).or_insert(0) += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let body = format!("<html><body><h1>标题{path}</h1><div id=\"c\"><p>正文{path}</p></div></body></html>");
+                    let _ = sock.write_all(format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(), body
+                    ).as_bytes()).await;
+                });
+            }
+        });
+        (base, hits)
+    }
+
+    async fn wait_cached(state: &AppState, book_id: &str, idx: i64) -> Option<(String, String)> {
+        for _ in 0..80 {
+            if let Some(pair) = state.db.get_cached_content(book_id, idx).unwrap() { return Some(pair); }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn reader_reuses_inflight_prefetch_without_duplicate_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("probe.db")).unwrap();
+        let (base, hits) = mock_server().await;
+        let mut settings = AppSettings::default();
+        settings.engine_mode = EngineMode::Balanced;
+        settings.prefetch_chapters = 3;
+        settings.timeout_ms = 5000;
+        settings.max_retries = 0;
+        let state = probe_state(db, dir.path(), settings);
+        let (_, book_id) = mock_book(&state, &base).await;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        spawn_prefetch(state.clone(), book_id.clone(), 1, 3, tx);
+        // 阅读页翻到正在预取的下一章：等待在途结果，而不是再发一条重复请求。
+        let waited = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(outcome) = state.cache.wait_prefetch(&book_id, 1).await {
+                    break outcome;
+                }
+                // 预取可能已经完成并清掉在途标记，直接看缓存。
+                if let Some(pair) = state.db.get_cached_content(&book_id, 1).unwrap() {
+                    break Ok(pair);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("wait_prefetch timed out");
+        let (_, content) = waited.expect("in-flight prefetch should succeed");
+        assert!(content.contains("/book/ch2"), "content={content}");
+        let first = tokio::time::timeout(Duration::from_secs(8), rx).await.unwrap().unwrap();
+        assert!(first.1.contains("/book/ch2"));
+        for idx in 2..=3 {
+            assert!(wait_cached(&state, &book_id, idx).await.is_some(), "chapter {idx} not cached");
+        }
+        // 等待复用不应造成重复请求：每章只抓一次。
+        let hits = lock(&hits);
+        for idx in 1..=3 {
+            assert_eq!(hits.get(&format!("/book/ch{}", idx + 1)).copied().unwrap_or(0), 1, "chapter {idx} requested more than once: {hits:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_round_supersedes_old_round_without_wasting_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("probe.db")).unwrap();
+        let (base, hits) = mock_server().await;
+        let mut settings = AppSettings::default();
+        settings.engine_mode = EngineMode::Balanced;
+        settings.prefetch_chapters = 3;
+        settings.timeout_ms = 5000;
+        settings.max_retries = 0;
+        let state = probe_state(db, dir.path(), settings);
+        let (_, book_id) = mock_book(&state, &base).await;
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        spawn_prefetch(state.clone(), book_id.clone(), 1, 3, tx1);
+        assert!(wait_cached(&state, &book_id, 1).await.is_some(), "chapter 1 not cached");
+        // 用户已经翻到第 2 章：新一轮从第 3 章开始，旧轮次抓完手上的第 2 章后停止。
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        spawn_prefetch(state.clone(), book_id.clone(), 3, 2, tx2);
+        for idx in 2..=4 {
+            assert!(wait_cached(&state, &book_id, idx).await.is_some(), "chapter {idx} not cached");
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let hits = lock(&hits);
+        for idx in 1..=4 {
+            let count = hits.get(&format!("/book/ch{}", idx + 1)).copied().unwrap_or(0);
+            assert_eq!(count, 1, "chapter {idx} requested {count} times: {hits:?}");
+        }
+    }
+}
