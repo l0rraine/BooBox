@@ -106,7 +106,7 @@ const BallSurface = memo(function BallSurface({
         hostPathname.startsWith("/preview") ||
         /^\/sources\/.+/.test(hostPathname) ||
         (hostPathname.startsWith("/settings") && hostPathname !== "/settings");
-      const onBookDetail = hostPathname.startsWith("/book/");
+      const onBookDetail = hostPathname.startsWith("/book/") || hostPathname.startsWith("/preview");
       bottomInset = onBookDetail ? 96 : hideMobileNav ? 24 : 92;
     }
     return {

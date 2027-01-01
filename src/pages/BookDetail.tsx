@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -15,7 +15,12 @@ import {
   List,
   Loader2,
   RefreshCw,
-  Repeat2,
+  BookmarkPlus,
+  BookOpen,
+  ChevronRight,
+  CircleCheck,
+  Folder,
+  Globe,
   Trash2,
 } from "lucide-react";
 import { SourceSwitchSheet } from "@/components/SourceSwitchSheet";
@@ -42,6 +47,8 @@ import { toast } from "@/store/toast";
 import { goBack, readerFrom } from "@/lib/backNavigation";
 import type { Book, CacheJob, Chapter, SearchItem, SourcePreview } from "@/lib/types";
 
+import "./BookDetail.css";
+
 const UNGROUPED = "未分组";
 export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const { id } = useParams<{ id: string }>();
@@ -66,8 +73,8 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [cacheBusy, setCacheBusy] = useState(false);
   const [chapterLimit, setChapterLimit] = useState(4);
   const [chapterReverse, setChapterReverse] = useState(true);
-  const [refreshNotice, setRefreshNotice] = useState<{ id: number; delta: number } | null>(null);
-  const refreshNoticeTimer = useRef<number | null>(null);
+  const [refreshNotice, setRefreshNotice] = useState<{ delta: number; error?: never } | { error: string; delta?: never } | null>(null);
+  const refreshVersion = useRef(0);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogStart, setCatalogStart] = useState<number | undefined>(undefined);
 
@@ -84,7 +91,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   const [bookmarks, setBookmarks] = useState<BookmarkRecord[]>(() =>
     readBookmarks().filter((b) => b.bookId === id),
   );
-  const touchRef = useRef(false);
 
   const existing =
     preview
@@ -98,6 +104,9 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
 
   const load = useCallback(async () => {
     if (preview || !id) return;
+    refreshVersion.current++;
+    setRefreshing(false);
+    setRefreshNotice(null);
     setLoading(true);
     setError(null);
     try {
@@ -119,10 +128,6 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   useEffect(() => {
     void load();
   }, [load]);
-
-  useEffect(() => () => {
-    if (refreshNoticeTimer.current !== null) window.clearTimeout(refreshNoticeTimer.current);
-  }, []);
 
   useEffect(() => {
     setBookmarks(readBookmarks().filter((b) => b.bookId === id));
@@ -159,28 +164,25 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   };
 
   const refresh = async () => {
-    if (!book) return;
+    if (!book || refreshing) return;
+    const version = ++refreshVersion.current;
     setRefreshing(true);
+    setRefreshNotice(null);
     try {
-      const previousCount = Math.max(book.totalChapters, chapters.length);
+      const previousCount = chapters.length || book.totalChapters;
       const res = await api.refreshBook(book.id);
-      const [b, chs] = await Promise.all([api.getBook(book.id), api.getChapters(book.id)]);
-      const nextCount = chs.length || res.total;
-      const delta = nextCount - previousCount;
-      setBook(b);
-      setChapters(chs);
-      setRefreshNotice({ id: Date.now(), delta });
-      if (refreshNoticeTimer.current !== null) window.clearTimeout(refreshNoticeTimer.current);
-      refreshNoticeTimer.current = window.setTimeout(() => setRefreshNotice(null), 6000);
-      await Promise.all([refreshBookshelf(), refreshOverview()]);
-      toast.success(
-        "目录已更新",
-        `${delta > 0 ? `新增 ${delta} 章 · ` : delta === 0 ? "已是最新 · " : ""}共 ${res.total} 章 · ${(res.ms / 1000).toFixed(1)}s`,
+      if (version !== refreshVersion.current) return;
+      setBook(res.book);
+      setChapters(res.chapters);
+      setRefreshNotice({ delta: res.total - previousCount });
+      // 目录已保存，书架或统计刷新失败不影响本次同步结果。
+      void Promise.all([refreshBookshelf(), refreshOverview()]).catch((e) =>
+        toast.error("书架信息更新失败", cleanError(e)),
       );
     } catch (e) {
-      toast.error("刷新目录失败", cleanError(e));
+      if (version === refreshVersion.current) setRefreshNotice({ error: cleanError(e) });
     } finally {
-      setRefreshing(false);
+      if (version === refreshVersion.current) setRefreshing(false);
     }
   };
 
@@ -348,9 +350,10 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     }
     const it = previewItem;
     return (
-      <div className="page-enter mx-auto max-w-2xl">
-        <div className="mb-4 flex items-center justify-between gap-2">
+      <div className="mx-auto max-w-2xl pb-24">
+        <div className="mb-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
           <BackBar onBack={() => navigate(-1)} label="返回搜索" bare />
+          <span className="font-semibold">书籍详情</span>
           <button
             type="button"
             disabled={adding || removing}
@@ -361,7 +364,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               else void addToShelf();
             }}
             className={cn(
-              "grid h-9 w-9 place-items-center rounded-full border transition-all active:scale-95 disabled:opacity-60",
+              "grid h-9 w-9 justify-self-end place-items-center rounded-full border transition-all active:scale-95 disabled:opacity-60",
               existing
                 ? "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-danger)] hover:border-[var(--ux-danger)]"
                 : "border-[var(--ux-line-2)] bg-[var(--ux-surface)] text-[var(--ux-ink-2)] hover:border-[var(--ux-accent)] hover:text-[var(--ux-accent)]",
@@ -372,91 +375,49 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
               : existing ? <Trash2 className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
           </button>
         </div>
-        <div className="paper-card p-4 md:p-6">
-          {/* 紧凑头部：小封面 + 书名 / 作者 / 书源网站同行 */}
-          <div className="flex items-start gap-3.5 md:gap-4">
-            <BookCover
-              cover={it.cover}
-              name={it.name}
-              className="h-[104px] w-[78px] shrink-0 rounded-[10px] shadow-[0_8px_20px_-10px_rgba(0,0,0,0.28)] md:h-[120px] md:w-[90px]"
-            />
-            <div className="min-w-0 flex-1">
-              <h1 className="line-clamp-2 [overflow-wrap:anywhere] text-[18px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[21px]">
-                {it.name}
-              </h1>
-              <p className="mt-1.5 truncate text-[13px] font-medium text-[var(--ux-ink-2)]">
-                {it.author || "未知作者"}
-              </p>
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                <span className="max-w-full truncate rounded-full bg-[var(--ux-accent-soft)] px-2.5 py-0.5 text-[11.5px] font-semibold text-[var(--ux-accent)]">
-                  {it.sourceName}
-                </span>
-                {it.kind && (
-                  <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-2)]">
-                    {it.kind}
-                  </span>
-                )}
-                {it.wordCount && (
-                  <span className="rounded-full bg-[var(--ux-surface-2)] px-2 py-0.5 text-[11px] text-[var(--ux-ink-2)]">
-                    {it.wordCount}
-                  </span>
-                )}
-              </div>
-            </div>
+        <DetailHero item={it}>
+          <div className="mb-2 flex items-center gap-2 rounded-xl bg-[var(--ux-accent-soft)] px-3 py-3 text-left text-[13px] text-[var(--ux-accent)]">
+            <Globe size={18} className="shrink-0" />
+            <span className="shrink-0">当前书源</span>
+            <strong className="ml-1 border-l border-current/30 pl-3 text-sm [overflow-wrap:anywhere]">{it.sourceName || "未知书源"}</strong>
           </div>
+        </DetailHero>
 
-          {/* 最新章节：高权重信息独立一行 */}
-          {it.lastChapter && (
-            <button
-              type="button"
-              onClick={() => setCatalogOpen(true)}
-              className="mt-3.5 flex w-full items-center gap-2 rounded-[14px] bg-[var(--ux-surface-2)] px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--ux-surface-3)]"
-            >
-              <span className="shrink-0 text-[11px] font-semibold text-[var(--ux-accent)]">最新</span>
-              <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--ux-ink)]">
-                {it.lastChapter}
-              </span>
-            </button>
-          )}
-
-          {/* 主操作置于简介之上，打开即点 */}
-          <div className="mt-3.5 flex gap-2.5">
-            {existing ? (
-              <button
-                type="button"
-                onClick={() => navigate(`/read/${existing.id}`)}
-                className="h-11 flex-1 rounded-full bg-[var(--ux-accent)] text-sm font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
-              >
-                去阅读
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={adding}
-                onClick={() => void addToShelf()}
-                className="inline-flex h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-sm font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98] disabled:opacity-60"
-              >
-                {adding && <Loader2 className="h-4 w-4 animate-spin" />}
-                {adding ? "正在加入…" : "加入书架"}
+        {(it.intro || it.lastChapter) && (
+          <section className="paper-card mt-3 px-4 md:px-6">
+            {it.intro && (
+              <div className="py-4">
+                <h2 className="mb-2 font-semibold">书籍简介</h2>
+                <p className="whitespace-pre-wrap text-[15px] leading-[1.85] text-[var(--ux-ink-2)] [overflow-wrap:anywhere]">{it.intro}</p>
+              </div>
+            )}
+            {it.lastChapter && (
+              <button type="button" onClick={() => setCatalogOpen(true)}
+                className="flex w-full items-center gap-2 border-t border-[var(--ux-line)] py-4 text-left text-[13px] first:border-0">
+                <BookOpen size={16} className="shrink-0" />
+                <span className="shrink-0 font-semibold text-[var(--ux-accent)]">最新</span>
+                <span className="flex-1 truncate">{it.lastChapter}</span>
+                <ChevronRight size={16} className="shrink-0 text-[var(--ux-ink-2)]" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setCatalogOpen(true)}
-              className="inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[var(--ux-accent)] bg-[var(--ux-surface)] px-5 text-sm font-semibold text-[var(--ux-accent)] transition-transform active:scale-95"
-            >
-              <List className="h-4 w-4" />
-              目录
-            </button>
-          </div>
+          </section>
+        )}
 
-          {it.intro && (
-            <div className="mt-4 rounded-[16px] bg-[var(--ux-surface-2)] p-3.5 md:p-4">
-              <p className="mb-1.5 text-xs font-semibold text-[var(--ux-ink-2)]">简介</p>
-              <p className="whitespace-pre-wrap text-[13px] leading-6 text-[var(--ux-ink)]">{it.intro}</p>
-            </div>
+        <DetailActions>
+          <button type="button" className={secondaryAction} onClick={() => setCatalogOpen(true)}>
+            <List size={17} /> 目录
+          </button>
+          {existing ? (
+            <button type="button" className={primaryAction} onClick={() => navigate(`/read/${existing.id}`)}>
+              <BookOpen size={17} /> 去阅读
+            </button>
+          ) : (
+            <button type="button" disabled={adding} onClick={() => void addToShelf()} className={primaryAction}>
+              {adding ? <Loader2 size={17} className="animate-spin" /> : <BookmarkPlus size={17} />}
+              {adding ? "正在加入…" : "加入书架"}
+            </button>
           )}
-        </div>
+        </DetailActions>
 
         <Sheet
           open={addOpen}
@@ -569,6 +530,12 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
   }
 
   const hasStarted = book.currentChapterIdx >= 0;
+  const total = chapters.length || book.totalChapters;
+  const progress = total > 0 ? Math.min(100, Math.round((book.currentChapterIdx + 1) * 1000 / total) / 10) : null;
+  const latest = chapters[chapters.length - 1]?.title || book.lastChapter;
+  const syncedAt = book.tocSyncedAt > 0 ? new Date(book.tocSyncedAt).toLocaleString("zh-CN", { hour12: false }) : "";
+  const failed = !!refreshNotice?.error;
+  const delta = refreshNotice?.delta;
   const cacheActive = job && (job.status === "running" || job.status === "paused");
   const orderedChapters = chapterReverse ? [...chapters].reverse() : chapters;
   const shownChapters = orderedChapters.slice(0, chapterLimit);
@@ -579,6 +546,7 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     <div className="mx-auto max-w-3xl pb-24">
       <div className="mb-3 flex items-center justify-between gap-2">
         <BackBar onBack={() => goBack(navigate, "/")} label="返回" bare />
+        <span className="font-semibold">书籍详情</span>
         <button
           type="button"
           aria-label="移出书架"
@@ -590,184 +558,83 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         </button>
       </div>
 
-      {/* 书籍信息 Hero（移动端居中，桌面端左右排；双端统一纸面卡片） */}
-      <section className="paper-card flex flex-col items-center p-4 text-center md:flex-row md:items-start md:gap-6 md:p-7 md:text-left">
-        <div className="relative h-[190px] w-[142px] shrink-0 md:h-[180px] md:w-[135px]">
-          <BookCover
-            cover={book.cover}
-            name={book.name}
-            className={cn(
-              "h-full w-full rounded-[14px] shadow-[0_16px_36px_rgba(0,0,0,0.18)]",
-              !sourcePassed && "grayscale",
-            )}
-          />
-          {!sourcePassed && <UnverifiedCoverMark />}
+      <DetailHero item={book} onCopy={copyTitle} unverified={!sourcePassed}>
+        <div className="detail-row">
+          <span><Globe size={16} />书源</span>
+          <button type="button" onClick={() => navigate(`/sources/${book.sourceId}`)}
+            title={sourcePassed ? "书源校验通过" : "书源未检测通过"}
+            className="flex min-w-0 flex-1 items-center gap-1 py-2">
+            <span className="truncate">{book.sourceName || "未知书源"}</span>
+            <SourceStatusIcon passed={sourcePassed} className={cn("size-4 shrink-0", sourcePassed ? "text-[var(--ux-mint)]" : "text-[var(--ux-danger)]")} />
+          </button>
+          <button type="button" onClick={() => setSourceOpen(true)}>切换书源<ChevronRight size={15} /></button>
         </div>
-        <div className="mt-4 w-full min-w-0 flex-1 md:mt-0">
-          <div className="flex items-center justify-center gap-1.5 md:justify-start">
-            <h1 className="min-w-0 text-[22px] font-bold leading-snug tracking-tight text-[var(--ux-ink)] md:text-[26px]">
-              {book.name}
-            </h1>
-            <button
-              type="button"
-              aria-label="复制书名"
-              title="复制书名"
-              onClick={() => void copyTitle()}
-              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--ux-ink-3)] hover:bg-[var(--ux-surface-2)] hover:text-[var(--ux-ink)]"
-            >
-              <Copy className="h-3.5 w-3.5" />
-            </button>
+        <div className="detail-row">
+          <span><Folder size={16} />分组</span>
+          <span className="flex-1 truncate text-left">{book.group || UNGROUPED}</span>
+          <button type="button" onClick={() => setGroupOpen(true)}>调整分组<ChevronRight size={15} /></button>
+        </div>
+      </DetailHero>
+
+      <section className="paper-card mt-3 px-3 pt-4 sm:px-5">
+        {hasStarted && (
+          <div className="mb-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="truncate text-[15px] font-semibold" title={book.currentChapterTitle}>读到第 {book.currentChapterIdx + 1} 章</h2>
+              {progress !== null && <span className="text-[13px] font-semibold text-[var(--ux-accent)]">{progress}%</span>}
+            </div>
+            {progress !== null && (
+              <div className="mt-2.5 h-1 overflow-hidden rounded-full bg-[var(--ux-surface-2)]">
+                <div className="h-full bg-[var(--ux-accent)]" style={{ width: progress + "%" }} />
+              </div>
+            )}
           </div>
-          <p className="mt-1.5 text-[13.5px] text-[var(--ux-ink-2)]">
-            {book.author || "未知作者"}
-            {" · "}
-            <button
-              type="button"
-              onClick={() => navigate(`/sources/${book.sourceId}`)}
-              title={sourcePassed ? "书源校验通过" : "书源未检测通过"}
-              className="inline-flex items-center gap-1 align-middle transition-colors hover:text-[var(--ux-accent)]"
-            >
-              <span>{book.sourceName || "未知书源"}</span>
-              <SourceStatusIcon
-                passed={sourcePassed}
-                className={sourcePassed ? "h-3.5 w-3.5 text-[var(--ux-mint)]" : "h-3.5 w-3.5 text-[var(--ux-danger)]"}
-              />
-            </button>
+        )}
+        <div className={cn("flex items-center justify-between gap-2 rounded-xl px-2.5 py-3 sm:px-4",
+          refreshing || !refreshNotice ? "bg-[var(--ux-surface-2)] text-[var(--ux-ink-2)]"
+            : failed ? "bg-[rgb(var(--ux-danger-rgb)/0.1)] text-[var(--ux-danger)]"
+            : "bg-[rgb(var(--ux-mint-rgb)/0.1)] text-[var(--ux-mint)]")}>
+          <div role="status" aria-atomic="true" className="min-w-0">
+            <div className="flex items-center gap-1 text-[13px] font-semibold">
+              {!refreshing && refreshNotice && (failed ? <AlertCircle size={16} /> : <CircleCheck size={16} />)}
+              {refreshing ? "正在刷新目录…" : failed ? "刷新失败" : delta === undefined ? "书籍目录"
+                : "刷新成功 · " + (delta > 0 ? `新增 ${delta} 章` : delta < 0 ? `减少 ${-delta} 章` : "章节数未变")}
+            </div>
+            {failed && <p className="mt-1 line-clamp-2 text-xs [overflow-wrap:anywhere]" title={refreshNotice?.error}>{refreshNotice?.error}</p>}
+            <p className="mt-1 text-[11.5px] text-[var(--ux-ink-2)]">
+              {syncedAt ? (refreshing || delta === undefined ? "上次成功 " : "") + syncedAt : "尚未同步目录"} · 共 {total} 章
+            </p>
+          </div>
+          <button type="button" disabled={refreshing} onClick={() => void refresh()}
+            className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-full border border-current px-2.5 text-[13px] font-semibold active:scale-95">
+            <RefreshCw size={16} className={cn(refreshing && "animate-spin")} />
+            {refreshing ? "刷新中" : failed ? "重试" : "刷新目录"}
+          </button>
+        </div>
+        {latest && (
+          <p className="mt-3 flex items-center gap-2 text-[13px]">
+            <span className="shrink-0 text-[var(--ux-ink-2)]">最新</span>
+            <span className="truncate" title={latest}>{latest}</span>
           </p>
-          <div className="mt-3 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-1.5 md:justify-start">
-            {book.kind && (
-              <span className="min-w-0 truncate rounded-[6px] bg-[var(--ux-surface-2)] px-1.5 py-[5.5px] text-[11px] font-medium leading-none text-[var(--ux-ink-2)]">
-                {book.kind}
-              </span>
-            )}
-            {book.wordCount && (
-              <span className="min-w-0 truncate rounded-[6px] bg-[var(--ux-surface-2)] px-1.5 py-[5.5px] text-[11px] font-medium leading-none text-[var(--ux-ink-2)]">
-                {book.wordCount}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setGroupOpen(true)}
-              className="inline-flex h-[22px] min-w-0 items-center whitespace-nowrap rounded-[6px] bg-[var(--ux-accent-soft)] px-2 text-[11px] font-medium leading-none text-[var(--ux-accent)] transition-opacity hover:opacity-85"
-            >
-              <span className="truncate">分组：{book.group || UNGROUPED}</span>▾
-            </button>
-            <button
-              type="button"
-              onClick={() => setSourceOpen(true)}
-              className="inline-flex h-[22px] shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 text-[11px] font-medium leading-none text-[var(--ux-accent)] transition-colors hover:border-[var(--ux-accent)]"
-            >
-              <Repeat2 className="h-3 w-3 shrink-0" />
-              换源
-            </button>
-          </div>
-          {hasStarted && (
-            <p className="mt-2.5 text-[12px] text-[var(--ux-ink-3)]">
-              读到 第 {book.currentChapterIdx + 1}/{book.totalChapters || "?"} 章
-              {book.currentChapterTitle ? ` · ${book.currentChapterTitle}` : ""}
-            </p>
-          )}
+        )}
+        <div className="mt-3 flex divide-x divide-[var(--ux-line)] border-t border-[var(--ux-line)] py-1.5">
+          <button type="button" className={catalogAction}
+            onClick={() => { setCatalogStart(hasStarted ? book.currentChapterIdx : 0); setCatalogOpen(true); }}>
+            <List size={17} /> 全部章节
+          </button>
+          <button type="button" disabled={cacheBusy || !chapters.length}
+            onClick={() => cacheActive ? showBackgroundTaskPanel() : void startCache()}
+            className={catalogAction}>
+            {cacheActive ? <Loader2 size={17} className={cn(job?.status === "running" && "animate-spin")} /> : <HardDriveDownload size={17} />}
+            {cacheActive ? "缓存中" : "补齐缓存"}
+          </button>
         </div>
       </section>
-
-      {/* 3 列快捷操作 */}
-      <section className="mt-4 grid grid-cols-3 gap-2">
-        <button
-          type="button"
-          disabled={refreshing}
-          onClick={() => void refresh()}
-          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96] disabled:opacity-50"
-        >
-          <RefreshCw className={cn("h-[17px] w-[17px]", refreshing && "animate-spin")} />
-          {refreshing ? "同步中…" : "刷新目录"}
-        </button>
-        <button
-          type="button"
-          disabled={cacheBusy || chapters.length === 0}
-          title={cacheActive ? "点击查看后台缓存进度" : undefined}
-          onClick={() => {
-            // 动作条默认隐藏：任务在跑时再点一次按钮就是把它叫出来。
-            if (cacheActive) {
-              showBackgroundTaskPanel();
-              return;
-            }
-            void startCache();
-          }}
-          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96] disabled:opacity-50"
-        >
-          {cacheActive ? (
-            <Loader2 className={cn("h-[17px] w-[17px]", job?.status === "running" && "animate-spin")} />
-          ) : (
-            <HardDriveDownload className="h-[17px] w-[17px]" />
-          )}
-          {cacheActive ? "缓存中" : "补齐缓存"}
-        </button>
-        <button
-          type="button"
-          onClick={() => { setCatalogStart(hasStarted ? book.currentChapterIdx : 0); setCatalogOpen(true); }}
-          className="flex flex-col items-center gap-1.5 rounded-[14px] border border-[var(--ux-line)] bg-[var(--ux-surface)] px-2 py-3 text-[12px] font-medium text-[var(--ux-ink)] transition-transform active:scale-[0.96]"
-        >
-          <List className="h-[17px] w-[17px]" />
-          全部章节
-        </button>
-      </section>
-
-      {/* 目录状态放在刷新按钮下方，避免被简介和离线缓存卡片推远 */}
-      {(chapters.length > 0 || refreshNotice || book.tocSyncedAt > 0) && (
-        <section
-          className={cn(
-            "mt-3 flex items-center justify-between gap-3 rounded-[16px] border px-3.5 py-2.5 transition-colors",
-            refreshNotice
-              ? "border-[var(--ux-accent)] bg-[var(--ux-accent-soft)] shadow-[0_6px_20px_rgb(var(--ux-accent-rgb)/0.14)]"
-              : "border-[var(--ux-line)] bg-[var(--ux-surface)]",
-          )}
-        >
-          <div className="min-w-0">
-            <p className={cn("text-[12px] font-semibold leading-none", refreshNotice ? "text-[var(--ux-accent)]" : "text-[var(--ux-ink-2)]")}>
-              {refreshNotice ? "目录已更新" : "书籍目录"}
-            </p>
-            <p
-              className="mt-1.5 truncate text-[11px] leading-none text-[var(--ux-ink-3)]"
-              title={book.tocSyncedAt > 0 ? new Date(book.tocSyncedAt).toLocaleString() : undefined}
-            >
-              {book.tocSyncedAt > 0 ? `上次更新：${formatRelativeTime(book.tocSyncedAt)}` : "尚未同步目录"}
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <span
-              key={`chapter-count-${refreshNotice?.id ?? 0}`}
-              aria-live="polite"
-              className={cn(
-                "inline-block text-[14px] font-semibold tabular-nums",
-                refreshNotice ? "chapter-count-pulse text-[var(--ux-accent)]" : "text-[var(--ux-ink)]",
-              )}
-            >
-              {chapters.length > 0 ? `共 ${chapters.length} 章` : "暂无目录"}
-            </span>
-            {refreshNotice && (
-              <span
-                key={`chapter-delta-${refreshNotice.id}`}
-                className={cn(
-                  "chapter-delta-pop inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-bold leading-none",
-                  refreshNotice.delta > 0
-                    ? "bg-[var(--ux-accent)] text-[var(--ux-on-accent)] shadow-[0_4px_12px_rgb(var(--ux-accent-rgb)/0.35)]"
-                    : "bg-[var(--ux-surface)] text-[var(--ux-accent)]",
-                )}
-              >
-                {refreshNotice.delta > 0
-                  ? `+${refreshNotice.delta} 章`
-                  : refreshNotice.delta < 0
-                    ? `${refreshNotice.delta} 章`
-                    : "已是最新"}
-              </span>
-            )}
-          </div>
-        </section>
-      )}
 
       {/* 简介 */}
       {book.intro && (
         <section className="paper-card mt-3.5 rounded-[18px] p-4">
+          <h2 className="mb-2 font-semibold">书籍简介</h2>
           <p className={cn("whitespace-pre-wrap text-[13.5px] leading-[1.7] text-[var(--ux-ink-2)]", !introOpen && "line-clamp-3")}>
             {book.intro}
           </p>
@@ -844,9 +711,10 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         {chapters.length === 0 ? (
           <div className="px-4 pb-5 text-sm text-[var(--ux-ink-2)] md:px-5">
             这本书还没有目录。
-            <button type="button" onClick={() => void refresh()} className="ml-1 font-medium text-[var(--ux-accent)]">
-              立即同步
+            <button type="button" disabled={refreshing} onClick={() => void refresh()} className="ml-1 font-medium text-[var(--ux-accent)]">
+              {refreshing ? "同步中…" : "立即同步"}
             </button>
+            {failed && <p className="mt-1 text-xs text-[var(--ux-danger)] [overflow-wrap:anywhere]">刷新失败 · {refreshNotice?.error}</p>}
           </div>
         ) : (
           <>
@@ -894,26 +762,14 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
         )}
       </section>
 
-      {/* 浮动操作按钮：听书 + 继续阅读 */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(18px,env(safe-area-inset-bottom))] md:left-[236px]">
-        <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]">
-          <button
-            type="button"
-            onClick={() => navigate(`/read/${book.id}?tts=1`, readerFrom(location.pathname))}
-            className="inline-flex h-[46px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-[var(--ux-surface-2)] px-5 text-[14px] font-semibold text-[var(--ux-ink)] transition-transform active:scale-[0.97]"
-          >
-            <Headphones className="h-4 w-4" />
-            听书
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate(`/read/${book.id}`, readerFrom(location.pathname))}
-            className="inline-flex h-[46px] flex-1 items-center justify-center whitespace-nowrap rounded-full bg-[var(--ux-accent)] text-[14.5px] font-semibold text-[var(--ux-on-accent)] transition-transform active:scale-[0.98]"
-          >
-            {hasStarted ? "继续阅读" : "开始阅读"}
-          </button>
-        </div>
-      </div>
+      <DetailActions>
+        <button type="button" onClick={() => navigate(`/read/${book.id}?tts=1`, readerFrom(location.pathname))} className={secondaryAction}>
+          <Headphones size={17} /> 听书
+        </button>
+        <button type="button" onClick={() => navigate(`/read/${book.id}`, readerFrom(location.pathname))} className={primaryAction}>
+          <BookOpen size={17} /> {hasStarted ? "继续阅读" : "开始阅读"}
+        </button>
+      </DetailActions>
 
       {/* ---- 弹层：分组 / 换源 ---- */}
 
@@ -974,6 +830,58 @@ export function BookDetailPage({ preview = false }: { preview?: boolean }) {
     </div>
   );
 }
+
+function DetailHero({ item, onCopy, unverified, children }: {
+  item: Book | SearchItem;
+  onCopy?: () => void;
+  unverified?: boolean;
+  children: React.ReactNode;
+}) {
+  const tags = item.kind?.split(/[,，、|]+/).map(tag => tag.trim()).filter(Boolean);
+  return (
+    <section className={cn("paper-card detail-hero", !onCopy && "detail-search")}>
+      <div className="detail-info">
+        <div className="detail-cover">
+          <BookCover cover={item.cover} name={item.name}
+            className={cn("h-full w-full rounded-lg shadow-lg", unverified && "grayscale")} />
+          {unverified && <UnverifiedCoverMark />}
+        </div>
+        <div className="detail-meta">
+          <div className="detail-title">
+            <h1 className="copyable" title={item.name}>{item.name}</h1>
+            {onCopy && (
+              <button type="button" aria-label="复制书名" title="复制书名" onClick={onCopy}
+                className="grid size-9 shrink-0 place-items-center text-[var(--ux-ink-2)] hover:text-[var(--ux-accent)]">
+                <Copy size={16} />
+              </button>
+            )}
+          </div>
+          <div className="detail-tags">
+            {tags?.map((tag, i) => <span key={i}>{tag}</span>)}
+            {item.wordCount && <div className="px-1">{item.wordCount}</div>}
+          </div>
+          <p className="mt-2 mb-3 truncate text-[13px] text-[var(--ux-ink-2)]">{item.author || "未知作者"} 著</p>
+          {children}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function DetailActions({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-4 pb-[max(18px,env(safe-area-inset-bottom))] md:left-[236px]">
+      <div className="pointer-events-auto flex w-full max-w-[380px] items-center gap-2 rounded-full border border-[var(--ux-line)] bg-[var(--ux-surface)] p-1.5 shadow-[var(--ux-shadow-float)]">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const secondaryAction = "inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-surface-2)] px-5 text-sm font-semibold text-[var(--ux-ink)] active:scale-95";
+const primaryAction = "inline-flex h-12 flex-1 items-center justify-center gap-1.5 rounded-full bg-[var(--ux-accent)] text-[15px] font-semibold text-[var(--ux-on-accent)] active:scale-95 disabled:opacity-60";
+
+const catalogAction = "flex min-h-11 flex-1 items-center justify-center gap-1.5 text-[13px] font-semibold disabled:opacity-50 [&_svg]:text-[var(--ux-accent)]";
 
 function BackBar({ onBack, label, bare }: { onBack: () => void; label: string; bare?: boolean }) {
   return (
