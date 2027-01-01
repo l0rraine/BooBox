@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { releaseFoldTime } from "../../src/lib/paperFold.ts";
+import { paintSentenceBackground } from "../../src/lib/sentenceBackground.ts";
 import { PageStrip } from "../../src/lib/pageStrip.ts";
 import { setReaderVisible } from "../../src/lib/android.ts";
 
@@ -118,6 +119,27 @@ test("正文、排版预览和字重示例共用同色字形，不用文字描�
   assert.doesNotMatch(reader, /WebkitTextStroke|text-stroke/);
   assert.equal(reader.match(/textShadow: fontWeightShadow\(settings.fontWeight, settings.fontSize\)/g)?.length, 2);
   assert.match(reader, /textShadow: fontWeightShadow\(weight, 15\)/);
+});
+
+test("滑动朗读高亮保留跨栏句子的行框，跟随正文平移，不改正文内容", () => {
+  const reader = read("src/pages/Reader.tsx");
+  assert.match(reader, /turnMode === "slide" && sentenceBackground.current[^{]*\{\s*return paintSentenceBackground/);
+  const host = {
+    ownerDocument: { createElement: () => ({style: {}}) },
+    getBoundingClientRect: () => ({left: -760, top: 50}),
+    replaceChildren(...blocks) { this.blocks = blocks; },
+  };
+  const clear = paintSentenceBackground(host, { getClientRects: () => [
+    {left: 155.5, top: 650, width: 121, height: 26},
+    {left: 410, top: 52.5, width: 0, height: 26},
+    {left: 410, top: 52.5, width: 305.5, height: 26},
+  ] });
+  assert.deepEqual(host.blocks.map(({style: s}) => [s.left, s.top, s.width, s.height]), [
+    ["915.5px", "600px", "121px", "26px"],
+    ["1170px", "2.5px", "305.5px", "26px"],
+  ]);
+  clear();
+  assert.deepEqual(host.blocks, []);
 });
 
 test("连续右滑只结算最后一页，点按打断和取消也能正确落位", t => {

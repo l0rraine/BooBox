@@ -63,6 +63,7 @@ import { createPortal } from "react-dom";
 import { Grid3X3 } from "lucide-react";
 import { readingParagraphs } from "@/lib/cleanParagraphs";
 import { pageSwipe } from "@/lib/pageSwipe";
+import { paintSentenceBackground } from "@/lib/sentenceBackground";
 import { PageStrip } from "@/lib/pageStrip";
 import { PaperFold, type FoldPlayback } from "@/lib/paperFold";
 import { layoutPresets, selectedLayout } from "@/lib/readerLayout";
@@ -363,6 +364,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     return range.getBoundingClientRect();
   }, [content]);
   const stripRef = useRef<HTMLDivElement>(null);
+  const sentenceBackground = useRef<HTMLDivElement>(null);
   const pageStrip = useRef<PageStrip | null>(null);
   const activeSheet = useRef<ChapterSheet | null>(null);
   const [leaving, setLeaving] = useState<LeavingSheet | null>(null);
@@ -1780,21 +1782,25 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     else checkAfterScroll();
   }, [following, cue, visible, picking, contentLoading, waitingForPosition, locateCue, pageIdx, paged, checkAfterScroll, pageH]);
 
-  // CSS Highlight 不拆分正文文本节点，分页和选词仍使用原始偏移。
+  // 保留正文节点和字符偏移，换页后再定位当前句。
   useLayoutEffect(() => {
     if (!visible || !settings.ttsHighlight || speakPara < 0 || !cue || contentLoading) return;
-    // 自动跟页先启动位移，停稳后再给新句子上色。
+    if (waitingForPosition) return;
     const highlight = () => {
       const current = articleRef.current?.children.item(cue.para);
       const node = current?.firstChild;
       if (!node || (cue.offset ?? 0) + cue.text.length > (node.textContent?.length ?? 0)) return;
+      const range = document.createRange();
+      range.setStart(node, cue.offset ?? 0);
+      range.setEnd(node, (cue.offset ?? 0) + cue.text.length);
+      // Android WebView 在滑动整章多栏文字时，CSS Highlight 会拖慢新区域的绘制。
+      if (turnMode === "slide" && sentenceBackground.current) {
+        return paintSentenceBackground(sentenceBackground.current, range);
+      }
       if (typeof Highlight === "undefined" || !CSS.highlights) {
         current.classList.add("tts-speaking");
         return () => current.classList.remove("tts-speaking");
       }
-      const range = document.createRange();
-      range.setStart(node, cue.offset ?? 0);
-      range.setEnd(node, (cue.offset ?? 0) + cue.text.length);
       CSS.highlights.set("boobox-sentence", new Highlight(range));
       return () => { CSS.highlights.delete("boobox-sentence"); };
     };
@@ -1806,7 +1812,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
       cancel();
       clear?.();
     };
-  }, [visible, cue, speakPara, settings.ttsHighlight, contentLoading]);
+  }, [visible, cue, speakPara, settings.ttsHighlight, contentLoading, waitingForPosition, turnMode,
+    pageH, singleW, columnGap, colsPerView, fontFamilyCss, settings.fontSize, settings.lineHeight,
+    settings.paragraphGap, settings.paragraphIndent, settings.letterSpacing, settings.textAlign]);
 
   finishedChapter.current = () => {
     const timer = sleepRef.current;
@@ -2351,6 +2359,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
             <div ref={old ? undefined : stripRef} className={!paged ? "contents" :
               turnMode === "slide" || old ? "absolute top-0 h-full w-full overflow-visible" :
               "absolute top-0 h-full w-full overflow-clip [contain:paint]"}>
+            {!old && turnMode === "slide" && (
+              <div ref={sentenceBackground} aria-hidden="true" className="absolute inset-0 pointer-events-none" />
+            )}
             <article
               ref={old ? undefined : pagerRef}
               className={
