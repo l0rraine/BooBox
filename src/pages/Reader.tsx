@@ -295,7 +295,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
     currentIdx >= 0 ? (chapters[currentIdx]?.title ?? content?.title ?? "") : "";
   const loadingRef = useRef(false);
   loadingRef.current = contentLoading;
-  const touchStartRef = useRef<{ x:number; y:number; at:number; id:number; selecting:boolean } | null>(null);
+  const touchStartRef = useRef<{ x:number; y:number; paperY:number; at:number; id:number; selecting:boolean } | null>(null);
   // slide 翻页的方向锁/回退滞回/回弹判定全部在纯状态机里，拖动期间不写 React state。
   const turnDragRef = useRef<ReaderTurnDrag | null>(null);
   const pendingSwipe = useRef<{dir:number; token:number; at:number; slideMs?:number} | null>(null);
@@ -2128,7 +2128,9 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           // 新手势从已选中的整页开始，避免连续滑动时被上一段补间拉住。
           if (!selecting && turnMode === "slide") pageStrip.current?.finishSlide();
           suppressTapRef.current=selecting ? Date.now() : 0;
-          touchStartRef.current={x:t.clientX,y:t.clientY,id:t.identifier,at:e.timeStamp,selecting};
+          const paperY = turnMode === "curl"
+            ? (t.clientY - e.currentTarget.getBoundingClientRect().top - pageMarginTop) / pageH : 0.85;
+          touchStartRef.current={x:t.clientX,y:t.clientY,paperY,id:t.identifier,at:e.timeStamp,selecting};
         }}
         onTouchMove={(e) => {
           const start=touchStartRef.current;
@@ -2140,7 +2142,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
           if (!turnDragRef.current && paged && turnMode!=="none" && !start.selecting &&
               Math.abs(dx)>=TURN_DIRECTION_SLOP && Math.abs(dx)>Math.abs(dy)*0.8) {
             if (chapterAnimation.current) setLeaving(null);
-            const base=pageStrip.current?.beginDrag(start.y / Math.max(1, size.h));
+            const base=pageStrip.current?.beginDrag(start.paperY);
             if (typeof base==="number") {
               turnDragRef.current=new ReaderTurnDrag({startX:start.x,width:stride*colsPerView,initialOffset:base});
             }

@@ -100,7 +100,7 @@ test("滑动翻页：线性剩余补间、无阴影与稳定的正文图层", ()
   // scroll / none 保留原 pageSwipe；键盘整段翻页可传入 100ms。
   const gesture = reader.slice(reader.indexOf("onTouchStart="), reader.indexOf("onTouchCancel="));
   assert.doesNotMatch(gesture.split("onTouchMove=")[0], /beginDrag/);
-  assert.match(gesture, /Math\.abs\(dx\)>=TURN_DIRECTION_SLOP && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8[\s\S]*?beginDrag\(start\.y \/ Math\.max\(1, size\.h\)\)/);
+  assert.match(gesture, /Math\.abs\(dx\)>=TURN_DIRECTION_SLOP && Math\.abs\(dx\)>Math\.abs\(dy\)\*0\.8[\s\S]*?beginDrag\(start\.paperY\)/);
   assert.match(gesture, /new ReaderTurnDrag\(\{startX:start\.x,width:stride\*colsPerView,initialOffset:base\}\)/);
   assert.match(reader, /const atEdge=dir>0 \? next>=pageCount : next<0;\s*if \(!atEdge\) pageStrip\.current\?\.dragTo\(drag\.offset,dir\);/);
   assert.match(reader, /const action=drag\.release\(\{atEdge\}\);/);

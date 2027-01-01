@@ -30,6 +30,7 @@ export class PageStrip {
   private flap?: HTMLElement;
   private fold: PaperFold | null = null;
   private touchY = 0.85;
+  private foldProgress = 0;
   private dragActive = false;
   private dragOffset = 0;
   /** 正在运行的平移动画相对正文对齐坐标（animCenter）的起点、终点偏移 */
@@ -215,8 +216,7 @@ export class PageStrip {
     this.dragOffset = next;
     if (this.mode === "curl" && direction) {
       if (!this.fold) this.beginFold(this.target, direction);
-      const p = Math.abs(next) / this.step;
-      this.fold?.seek(direction > 0 ? p : 1 - p);
+      this.foldProgress = this.fold!.drag(Math.abs(next), direction > 0);
       return;
     }
     this.layer.style.transform = this.slide(next);
@@ -283,6 +283,7 @@ export class PageStrip {
     const { pageWidth, gap, cols, height } = this.geometry;
     const width = pageWidth * cols + gap * (cols - 1);
     this.transitionDir = dir;
+    this.foldProgress = dir > 0 ? 0 : 1;
     this.center(dir > 0 ? next : from);
     const surface = sheet.firstElementChild as HTMLElement;
     const face = surface.firstElementChild as HTMLElement;
@@ -294,9 +295,8 @@ export class PageStrip {
   }
 
   private settleFold(commit: boolean, total: number) {
-    const p = Math.abs(this.dragOffset) / this.step;
     const forward = this.transitionDir > 0;
-    const from = forward ? p : 1 - p;
+    const from = this.foldProgress;
     const to = forward === commit ? 1 : 0;
     const duration = settleMs(from, to, total);
     this.dragActive = false;

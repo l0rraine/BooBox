@@ -1,9 +1,40 @@
 // 右边的纸角先抬起，斜折线掠过纸面，再从左边落下。反翻沿同一条轨迹倒放。
-export function foldGeometry(progress: number, aspect: number, touchY: number) {
+function foldLine(progress: number, aspect: number, touchY: number) {
   const p = Math.min(1, Math.max(0, progress));
   const lift = p === 0 || p === 1 ? 0 : Math.sin(Math.PI * p);
   const side = touchY < 0.5 ? 1 : -1;
-  const tilt = side * (0.27 + Math.abs(touchY - 0.5) * 0.36) * lift;
+  // 宽屏也要保证镜像后的纸边和触点水平线有唯一交点。
+  const tilt = side * Math.min(0.27 + Math.abs(touchY - 0.5) * 0.36, 0.65 / aspect) * lift;
+  return { p, lift, tilt };
+}
+
+/** 点按和松手补间的前后各 18% 匀加减速，中段匀速，避免首帧掀开大片正文。 */
+export function foldTime(t: number) {
+  const ramp = 0.18;
+  const x = Math.min(t, 1 - t);
+  const distance = (x < ramp ? x * x / (2 * ramp) : x - ramp / 2) / (1 - ramp);
+  return t < 0.5 ? distance : 1 - distance;
+}
+
+/** 正翻跟随翻起的自由边，回翻跟随从左侧进入的折线。距离按实际纸宽归一化。 */
+export function dragFoldProgress(distance: number, aspect: number, touchY: number, forward: boolean) {
+  if (distance <= 0) return forward ? 0 : 1;
+  const target = Math.min(1, distance);
+  // 倾角随进度改变，反解手指所在高度的纸边位移。只做标量运算，不读取 DOM。
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 16; i++) {
+    const mid = (lo + hi) / 2;
+    const { tilt } = foldLine(mid, aspect, touchY);
+    const crease = mid - tilt * (touchY - 0.5);
+    const displacement = forward ? 2 * crease / (1 - (tilt * aspect) ** 2) : 1 - crease;
+    if (forward ? displacement < target : displacement > target) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+export function foldGeometry(progress: number, aspect: number, touchY: number) {
+  const { p, lift, tilt } = foldLine(progress, aspect, touchY);
   const edge = 1 - p;
   const width = lift * (0.135 - 0.04 * p);
   const top = edge - tilt / 2;
@@ -31,6 +62,7 @@ export class PaperFold {
   private readonly flap: HTMLElement;
   private readonly back: HTMLElement;
   private readonly aspect: number;
+  private readonly width: number;
   private readonly touchY: number;
   private animations: Animation[] = [];
 
@@ -47,6 +79,7 @@ export class PaperFold {
   constructor(front: HTMLElement, width: number, height: number, touchY = 0.85, surface?: HTMLElement, preparedFlap?: HTMLElement) {
     this.front = front;
     this.surface = surface;
+    this.width = width;
     this.aspect = width / Math.max(1, height);
     this.touchY = Math.min(1, Math.max(0, touchY));
     const doc = front.ownerDocument;
@@ -65,6 +98,12 @@ export class PaperFold {
     front.parentElement!.appendChild(this.stage);
   }
 
+  drag(distance: number, forward: boolean) {
+    const progress = dragFoldProgress(distance / this.width, this.aspect, this.touchY, forward);
+    this.seek(progress);
+    return progress;
+  }
+
   seek(progress: number) {
     const { clipPath, mask, inverse, flapTransform, transform, opacity } = foldGeometry(progress, this.aspect, this.touchY);
     if (this.surface) {
@@ -80,7 +119,7 @@ export class PaperFold {
     const face: Keyframe[] = [], paper: Keyframe[] = [], flap: Keyframe[] = [], back: Keyframe[] = [];
     for (let i = 0; i <= 24; i++) {
       const t = i / 24;
-      const p = from + (to - from) * (preview ? Math.sin(Math.PI * t) : t);
+      const p = from + (to - from) * (preview ? Math.sin(Math.PI * t) : foldTime(t));
       const { clipPath, mask, inverse, flapTransform, transform, opacity } = foldGeometry(p, this.aspect, this.touchY);
       face.push(this.surface ? { transform: mask } : { clipPath });
       paper.push({ transform: inverse });

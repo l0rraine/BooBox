@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { layoutPresets, selectedLayout } from "../../src/lib/readerLayout.ts";
-import { foldGeometry } from "../../src/lib/paperFold.ts";
+import { foldGeometry, foldTime, dragFoldProgress } from "../../src/lib/paperFold.ts";
 
 test("疏密预设仅联动行距、段距、字距和四边留白，细调后识别为自定义", () => {
   const keys = ["lineHeight", "paragraphGap", "letterSpacing", "pageMarginTop",
@@ -43,6 +43,39 @@ test("仿真翻页的纸背沿斜折线反射，上下起手方向相反，首�
           assert.equal(bottom, 1-p);
         } else {
           assert.equal(top < bottom, y < 0.5);
+        }
+      }
+    }
+  }
+});
+
+test("仿真翻页起止轻缓，露出的下一页宽度持续递增", () => {
+  assert.equal(foldTime(0), 0);
+  assert.equal(foldTime(1), 1);
+  assert.ok(foldTime(1/18) < .012);
+  for (let i = 1; i <= 120; i++) {
+    const t = i / 120;
+    assert.ok(foldTime(t) > foldTime((i - 1) / 120));
+    assert.ok(Math.abs(foldTime(t) + foldTime(1 - t) - 1) < 1e-8);
+  }
+});
+
+test("手指高度处的纸边与拖动等距，回拖沿原轨迹返回", () => {
+  for (const aspect of [.42, 1, 1.8, 2.5]) {
+    for (const y of [.08, .35, .5, .78, .94]) {
+      for (const forward of [true, false]) {
+        let prev = forward ? 0 : 1;
+        for (let i = 0; i <= 100; i++) {
+          const d = i / 100;
+          const p = dragFoldProgress(d, aspect, y, forward);
+          assert.ok(forward ? p >= prev : p <= prev);
+          prev = p;
+          const fold = foldGeometry(p, aspect, y);
+          const [, tx, , a, b] = fold.flapTransform.match(/translate3d\(([^%]+)%,([^%]+)%,0\) matrix\(([^,]+),([^,]+),/).map(Number);
+          // 反射矩阵是自身的逆，检查所期望的屏幕边缘是否确实映回纸张右边。
+          const edge = forward ? a * (1 - d) + b * y / aspect + tx / 100
+            : a * d + b * y / aspect + tx / 100;
+          assert.ok(Math.abs(edge - (forward ? 1 : d)) < .00004);
         }
       }
     }
