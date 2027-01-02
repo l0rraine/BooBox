@@ -45,11 +45,11 @@ WebView 页面 / Worker (WebGPU)
 * **导入文件夹（桌面）**：选包含 `backbone/`、`zac/`、`companions/`、`laci/`、`voices/` 的目录（或它的上级目录），
   只复制最小集需要的文件，自动剔除 `encoder/teacher/spk/edit/aligner/zac-full_mr`。
 * **导入 ZIP（双端）**：Android 用系统文件选择器选 zip（支持 `content://`），同样只落盘最小集。
-* **导入克隆音色 ZIP（桌面和 Android）**。先安装 ZONOS3-Mini，进入「设置 → 朗读 → ZONOS3-Mini → 导入克隆音色 → 导入音色 ZIP」。导入完成后从「音色」列表选择并试听，不改变当前选中的声音，无需重启。
-  * 从 Lite 下载的单个音色向量可以改名为 `轻声.npy`，再直接压成 ZIP。需要 192 维、float32 的 NPY，合成使用 embedding 模式。
-  * 参考码模式可以放 `旁白.codes.npy` 和 `旁白.embedding.npy`，两者同名。也支持仅放参考码，格式为小端 int32 或 int64 的 [帧数, 10]，最多使用前 900 帧。无需准备 voices.json。
+* **直接导入克隆音色（桌面和 Android）**。先安装 ZONOS3-Mini，进入「设置 → 朗读 → ZONOS3-Mini → 导入克隆音色 → 导入 NPY」。导入完成后从「音色」列表选择并试听，不改变当前选中的声音，无需重启。
+  * 从 Lite 下载的单个音色向量可以改名为 `轻声.npy`，直接选取，无需压缩。也支持单独的 `轻声.embedding.npy` 或 `旁白.codes.npy`。需要 192 维、float32 的 NPY，合成使用 embedding 模式。
+  * 原「导入音色 ZIP」入口继续保留。ZIP 里可以放 `旁白.codes.npy` 和 `旁白.embedding.npy`，两者同名。也支持仅放参考码，格式为小端 int32 或 int64 的 [帧数, 10]，最多使用前 900 帧。无需准备 voices.json。
   * 每包一个音色，取包内文件名作为音色名，允许外层目录。重名时保留原音色，请修改包内文件名再打包。ZIP 最大 32 MiB，单个 NPY 最大 1 MiB。预览音频和其他非 NPY 文件会忽略。
-  * 导入只在本机处理。音色条件单独保存在模型目录的 `voice-packs.json` 中，删除或整体替换模型时会一起移除，请保留原 ZIP。
+  * 导入只在本机处理。音色条件单独保存在模型目录的 `voice-packs.json` 中，删除或整体替换模型时会一起移除，请保留原始 NPY 或 ZIP。
 * **导入克隆音色文件夹（桌面）**。原文件夹入口仍使用 `*.codes.npy` 和 `*.embedding.npy`，可选一条预览音频。音色名取文件夹名，写进 `voices/voices.json`，重启应用生效。
 
 ## 可调参数

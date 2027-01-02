@@ -509,7 +509,7 @@ export interface ZonosParams {
 
 /** 有声书基准，所有 ZONOS3 音色共享。 */
 export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
-  presetVersion: 1,
+  presetVersion: 2,
   temperature: 0.6,
   topK: 60,
   topP: 0.6,

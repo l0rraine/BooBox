@@ -67,7 +67,7 @@ export const ZONOS_STYLES: { label: string; hint: string; controlValues: Record<
   { label: "有声书", hint: "语气自然，保留段落里的停顿和转折，适合长篇旁白。", controlValues: {} },
   { label: "轻柔", hint: "收敛重音，语气更平静，适合睡前听书。", controlValues: { calm: 3, arousal: -1.5 } },
   { label: "明快", hint: "语调明亮，起伏更鲜明，适合轻松对白。", controlValues: { valence: 1.5, lively: 2 } },
-  { label: "深情", hint: "带少许感伤和抑扬，适合内心独白。", controlValues: { sad: 2.5, lively: 1 } },
+  { label: "深情", hint: "语气有起伏，节奏稍缓，适合内心独白。", controlValues: { sad: 1, lively: 3, pace: -0.25 } },
 ];
 
 export function zonosStylePatch(style: typeof ZONOS_STYLES[number]) {
@@ -112,7 +112,13 @@ export function mergeZonosParams(raw?: Partial<ZonosParams> | null): ZonosParams
       if (!Object.keys(p.controlValues ?? {}).length) p.controlValues = ZONOS_STYLES[legacy[5]].controlValues;
     }
     p.conditionValues.speakingRate ??= 13;
-    p.presetVersion = 1;
+  }
+  if ((raw?.presetVersion ?? 0) < 2) {
+    const c = p.controlValues;
+    if (c?.sad === 2.5 && c.lively === 1 && Object.keys(c).length === 2) {
+      p.controlValues = ZONOS_STYLES[3].controlValues;
+    }
+    p.presetVersion = 2;
   }
   // 丢掉旧版本遗留的不可用控制项（音色设计方向的 raw 控制、口音项、span-only 项）
   const usable = new Set(usableZonosControls().map(c => c.id));
@@ -157,6 +163,34 @@ export function controlsToDoses(values: Record<string, number> | undefined): Rec
     if (!out[id]) delete out[id];
   }
   return out;
+}
+
+export interface ZonosPauses { markers: string[]; seconds: number[] }
+
+/** 只改送模文本。短对白留给引擎的 short_text 补句逻辑。 */
+export function zonosNarration(text: string, pauses?: ZonosPauses | null) {
+  const closest = (target: number, max: number) => {
+    let marker = "", distance = Infinity;
+    pauses?.seconds.forEach((s, i) => {
+      if (s > 0 && s <= max && Math.abs(s - target) < distance && pauses.markers[i]) {
+        distance = Math.abs(s - target);
+        marker = pauses.markers[i];
+      }
+    });
+    return marker;
+  };
+  const comma = closest(0.2, 0.32);
+  const result = text.split(/[\r\n]+/).map(line => {
+    let s = line.trim();
+    if (!/\p{Script=Han}/u.test(s)) return s;
+    s = s.replace(/[，,]\s*(?=[^\s，,。！？；…])/gu, (mark, i) => {
+      if (/[0-9０-９]/.test(s[i - 1]) && /[0-9０-９]/.test(s[i + 1])) return mark;
+      return "，" + (comma || " ");
+    });
+    return s.replace(/([\p{L}\p{N}])([”’」』）】"']*)$/u, "$1。$2");
+  }).join("\n").trim();
+  if ((result.match(/\p{Script=Han}/gu)?.length ?? 0) < 10) return result;
+  return result + (/[，,]$/.test(result) ? comma : closest(0.3, 0.45));
 }
 
 /** ZIP 音色直接随请求传入，不需要重新加载模型或现场克隆。 */

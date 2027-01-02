@@ -1033,6 +1033,33 @@ mod tests {
     }
 
     #[test]
+    fn voice_npy_direct_import_uses_the_same_library_as_zip() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let emb = voice_array("<f4", "192,", &0.5f32.to_le_bytes().repeat(192));
+        let encoded = STANDARD.encode(&emb);
+        let import = |name: &str, data: &str| voice_zip::install_npy(dir, name, data);
+        assert!(import("夜读.npy", &encoded).is_err());
+        fixture(dir);
+        assert_eq!(import("夜读.npy", &encoded).unwrap(), "夜读");
+        assert_eq!(import("温柔.EMBEDDING.NPY", &encoded).unwrap(), "温柔");
+        let codes = voice_array("<i4", "1, 10", &1i32.to_le_bytes().repeat(10));
+        assert_eq!(import("旁白.codes.npy", &STANDARD.encode(codes)).unwrap(), "旁白");
+        let duplicate = voice_archive(&[("夜读.embedding.npy", &emb)]);
+        assert!(voice_zip::install(dir, &duplicate[..]).is_err());
+        for name in ["meilin.npy", "../未知.npy", ".npy", "音色.wav", "错误.codes.npy"] {
+            assert!(import(name, &encoded).is_err());
+        }
+        assert!(import("损坏.npy", "bad!").is_err());
+        assert!(import("无效.npy", &STANDARD.encode(b"bad")).is_err());
+        let saved = voice_zip::read_packs(dir).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert!(matches!(&saved["夜读"], voice_zip::Prompt::Embedding(data) if data == &encoded));
+        assert!(matches!(&saved["旁白"], voice_zip::Prompt::Reference(rows) if rows.len() == 1));
+    }
+
+    #[test]
     fn voice_zip_imports_lite_and_reference_without_replacing_the_model() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

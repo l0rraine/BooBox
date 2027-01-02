@@ -5732,6 +5732,7 @@ pub fn run() {
             tts::zonos::zonos_server,
             tts::zonos::zonos_import,
             tts::zonos::zonos_voice_import,
+            tts::zonos::voice_zip::zonos_voice_npy_import,
             tts::zonos::voice_zip::zonos_voice_zip_import,
             tts::zonos::voice_zip::zonos_voice_prompt
         ])

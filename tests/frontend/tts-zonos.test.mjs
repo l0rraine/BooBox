@@ -37,6 +37,39 @@ const context = vm.createContext({
 vm.runInContext(bundle, context);
 const z = context.zonos;
 
+test("旧深情预设加强起伏，用户另调的生动度保持不变", () => {
+  const old = { presetVersion: 1, controlValues: { sad: 2.5, lively: 1 } };
+  const p = z.mergeZonosParams(old);
+  assert.equal(z.activeZonosStyle(p).label, "深情");
+  assert.deepEqual({ ...p.controlValues }, { sad: 1, lively: 3, pace: -0.25 });
+  assert.equal(z.mergeZonosParams({ ...old, controlValues: { sad: 2.5, lively: 2 } }).controlValues.lively, 2);
+  assert.equal(z.mergeZonosParams({ ...p, controlValues: old.controlValues }).controlValues.lively, 1);
+});
+
+test("按模型时长选停顿，保留千分位、引号和短句结尾", () => {
+  const pauses = { markers: ["长", "短", "中"], seconds: [0.6, 0.18, 0.3] };
+  assert.equal(z.zonosNarration("他拿出1,000元， 轻声说：“请收好”", pauses),
+    "他拿出1,000元，短轻声说：“请收好。”中");
+  assert.equal(z.zonosNarration("“好！”", pauses), "“好！”");
+  assert.equal(z.zonosNarration("风停了,雨也停了\n天亮了"), "风停了， 雨也停了。\n天亮了。");
+  assert.equal(z.zonosNarration("风停了，雨也停了", { markers: ["长"], seconds: [1] }), "风停了， 雨也停了。");
+});
+
+test("轻声起音不突增，尾部仅补足缺少的静音", () => {
+  for (const silence of [0, 50, 200]) {
+    const out = [];
+    const leveler = new z.ZonosLeveler(1000, pcm => out.push(...pcm));
+    leveler.push(new Float32Array(300).fill(0.025));
+    leveler.push(new Float32Array(silence));
+    leveler.flush();
+    leveler.padTail();
+    assert.ok(out[0] <= 0.026);
+    assert.ok(out[299] > 0);
+    assert.equal(out.length, 300 + Math.max(140, silence));
+    assert.ok(out.slice(300).every(v => v === 0));
+  }
+});
+
 test("默认请求使用整段有声书参数与中文参考音色", () => {
   const body = z.buildZonosRequest("长街尽头，雨停了。", "meilin");
   assert.equal(body.text, "长街尽头，雨停了。");

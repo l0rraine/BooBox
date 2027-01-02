@@ -30,6 +30,7 @@ import {
   Download,
   Eye,
   FileArchive,
+  FileUp,
   FolderOpen,
   EyeOff,
   HardDriveDownload,
@@ -60,7 +61,7 @@ import { openExternalUrl } from "@/lib/openExternal";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo } from "@/lib/systemTts";
 import { buildSpeakItems, createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams, type ZonosParams } from "@/lib/types";
-import { mergeZonosParams } from "@/lib/zonosCore";
+import { bytesToBase64, mergeZonosParams } from "@/lib/zonosCore";
 import { clearZonosCache, zonosEngineReady, checkZonosGpu, ZONOS_STATE_EVENT, type ZonosEngineState } from "@/lib/zonos";
 import { cleanError, cn } from "@/lib/utils";
 
@@ -362,7 +363,8 @@ function TtsSection() {
   const [dlPercent, setDlPercent] = useState<number | null>(null);
   const [importPercent, setImportPercent] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
-  const [voiceImporting, setVoiceImporting] = useState<"zip" | "folder" | null>(null);
+  const voiceFileInput = useRef<HTMLInputElement>(null);
+  const [voiceImporting, setVoiceImporting] = useState<"npy" | "zip" | "folder" | null>(null);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   const sysAvail = systemTtsAvailable();
   const [webgpu, setWebgpu] = useState<boolean | null>(null);
@@ -590,28 +592,40 @@ function TtsSection() {
     }
   };
 
-  const importVoice = async (kind: "zip" | "folder") => {
+  const importVoice = async (kind: "npy" | "zip" | "folder", file?: File) => {
     if (voiceImporting) return;
     setVoiceImporting(kind);
     try {
-      const picked = await open({
-        directory: kind === "folder",
-        multiple: false,
-        title: kind === "zip" ? "选择 ZONOS3 克隆音色 ZIP" : "选择克隆音色文件夹",
-        ...(kind === "zip" ? { filters: [{ name: "ZIP 音色包", extensions: ["zip"] }] } : {}),
-      });
-      if (!picked || Array.isArray(picked)) return;
-      stopAudition();
-      if (kind === "zip") {
-        const name = await invoke<string>("zonos_voice_zip_import", { source: picked });
-        await refreshInfo();
-        toast.success(`已导入「${name}」`, "可在音色列表中选择并试听");
+      let name: string;
+      if (kind === "npy") {
+        if (!file) return;
+        if (!/\.npy$/i.test(file.name)) throw new Error("请选择 .npy 音色文件");
+        if (file.size > 1024 * 1024) throw new Error("音色文件超过 1 MiB");
+        stopAudition();
+        name = await invoke<string>("zonos_voice_npy_import", {
+          filename: file.name,
+          dataBase64: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
+        });
       } else {
-        await invoke<string[]>("zonos_voice_import", { folder: picked });
-        await refreshInfo();
-        toast.success("音色已导入", "新音色需要重启应用后生效");
-        if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 900);
+        const picked = await open({
+          directory: kind === "folder",
+          multiple: false,
+          title: kind === "zip" ? "选择 ZONOS3 克隆音色 ZIP" : "选择克隆音色文件夹",
+          ...(kind === "zip" ? { filters: [{ name: "ZIP 音色包", extensions: ["zip"] }] } : {}),
+        });
+        if (!picked || Array.isArray(picked)) return;
+        stopAudition();
+        if (kind === "folder") {
+          await invoke<string[]>("zonos_voice_import", { folder: picked });
+          await refreshInfo();
+          toast.success("音色已导入", "新音色需要重启应用后生效");
+          if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 900);
+          return;
+        }
+        name = await invoke<string>("zonos_voice_zip_import", { source: picked });
       }
+      await refreshInfo();
+      toast.success(`已导入「${name}」`, "可在音色列表中选择并试听");
     } catch (e) {
       toast.error("导入音色失败", cleanError(e));
     } finally {
@@ -837,7 +851,19 @@ function TtsSection() {
           <section className="paper-card mb-4 px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-x-3">
               <h3 className="text-sm font-medium">导入克隆音色</h3>
-              <div className="flex gap-3 text-xs text-[var(--ux-accent)]">
+              <div className="flex flex-wrap items-center gap-x-3 text-xs text-[var(--ux-accent)]">
+                <input ref={voiceFileInput} type="file" className="hidden" accept={isAndroid() ? undefined : ".npy"}
+                  onChange={e => {
+                    const file = e.currentTarget.files?.[0];
+                    e.currentTarget.value = "";
+                    if (file) void importVoice("npy", file);
+                  }}/>
+                <button type="button" disabled={!!voiceImporting}
+                  className="flex min-h-11 items-center gap-1 font-medium disabled:opacity-50"
+                  onClick={() => voiceFileInput.current?.click()}>
+                  {voiceImporting === "npy" ? <Loader2 className="animate-spin" size={15}/> : <FileUp size={15}/>}
+                  {voiceImporting === "npy" ? "导入中…" : "导入 NPY"}
+                </button>
                 <button type="button" disabled={!!voiceImporting} className="flex min-h-11 items-center gap-1 disabled:opacity-50"
                   onClick={() => void importVoice("zip")}>
                   {voiceImporting === "zip" ? <Loader2 className="animate-spin" size={15}/> : <FileArchive size={15}/>}
@@ -853,7 +879,7 @@ function TtsSection() {
               </div>
             </div>
             <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
-              每个 ZIP 放一个音色，支持 Lite 导出的 .npy，或同名的 .codes.npy 和 .embedding.npy。文件名即音色名，导入后可在下方选择。
+              直接选择 Lite 导出的 .npy、.embedding.npy 或 .codes.npy 文件即可。音色名取自文件名，导入后可在下方选择。
             </p>
             {!isAndroid() && <p className="mt-1 text-xs text-[var(--ux-ink-3)]">文件夹导入需要两个同名文件，重启后生效。</p>}
           </section>

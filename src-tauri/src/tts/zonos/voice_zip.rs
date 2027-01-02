@@ -1,4 +1,4 @@
-//! 单音色 ZIP。只读取 NPY，把校验过的条件单独保存，不解压用户路径或重写模型清单。
+//! 单音色 NPY 和 ZIP。只读取 NPY，把校验过的条件单独保存，不解压用户路径或重写模型清单。
 use super::{installed, model_dir, models_root, read_voices, safe_relative};
 use crate::tts::npz::{parse_descr, parse_shape, split_npy};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -91,6 +91,26 @@ fn parse_array(bytes: &[u8], codes: bool) -> Result<Prompt, String> {
     Ok(Prompt::Reference(frames))
 }
 
+fn voice_name(name: &str) -> Result<(&str, bool), String> {
+    let lower = name.to_ascii_lowercase();
+    if !safe_relative(name) || name.contains('/') || !lower.ends_with(".npy") {
+        return Err("请选择 .npy 音色文件".into());
+    }
+    let codes = lower.ends_with(".codes.npy");
+    let suffix = if codes {
+        ".codes.npy"
+    } else if lower.ends_with(".embedding.npy") {
+        ".embedding.npy"
+    } else {
+        ".npy"
+    };
+    let stem = name[..name.len() - suffix.len()].trim();
+    if stem.is_empty() || stem.chars().count() > 120 || stem.chars().any(char::is_control) {
+        return Err("音色文件名无效，请用音色名命名 NPY 文件".into());
+    }
+    Ok((stem, codes))
+}
+
 fn unpack(source: impl Read) -> Result<(String, Prompt), String> {
     // Android 文档提供方返回的流不一定支持 seek。
     let mut bytes = Vec::new();
@@ -134,18 +154,7 @@ fn unpack(source: impl Read) -> Result<(String, Prompt), String> {
         if !lower.ends_with(".npy") {
             continue;
         }
-        let codes = lower.ends_with(".codes.npy");
-        let suffix = if codes {
-            ".codes.npy"
-        } else if lower.ends_with(".embedding.npy") {
-            ".embedding.npy"
-        } else {
-            ".npy"
-        };
-        let stem = name[..name.len() - suffix.len()].trim();
-        if stem.is_empty() || stem.chars().count() > 120 || stem.chars().any(char::is_control) {
-            return Err("音色文件名无效，请用音色名命名 NPY 文件".into());
-        }
+        let (stem, codes) = voice_name(name)?;
         let slot = if codes {
             &mut reference
         } else {
@@ -173,6 +182,25 @@ fn unpack(source: impl Read) -> Result<(String, Prompt), String> {
 
 pub(super) fn install(dir: &Path, source: impl Read) -> Result<String, String> {
     let (name, prompt) = unpack(source)?;
+    save_prompt(dir, name, prompt)
+}
+
+pub(super) fn install_npy(dir: &Path, filename: &str, data_base64: &str) -> Result<String, String> {
+    let (name, codes) = voice_name(filename)?;
+    if data_base64.len() > (MAX_NPY as usize).div_ceil(3) * 4 {
+        return Err("音色文件超过 1 MiB".into());
+    }
+    let bytes = STANDARD
+        .decode(data_base64)
+        .map_err(|_| "读取音色文件失败")?;
+    if bytes.len() as u64 > MAX_NPY {
+        return Err("音色文件超过 1 MiB".into());
+    }
+    let prompt = parse_array(&bytes, codes)?;
+    save_prompt(dir, name.to_string(), prompt)
+}
+
+fn save_prompt(dir: &Path, name: String, prompt: Prompt) -> Result<String, String> {
     let _guard = IMPORT_LOCK.lock().map_err(|_| "音色导入锁异常")?;
     if !installed(dir) {
         return Err("请先安装完整的 ZONOS3-Mini 模型".into());
@@ -182,7 +210,7 @@ pub(super) fn install(dir: &Path, source: impl Read) -> Result<String, String> {
     if original.iter().any(|v| v.id.eq_ignore_ascii_case(&name))
         || packs.keys().any(|k| k.eq_ignore_ascii_case(&name))
     {
-        return Err(format!("已有音色「{name}」，请修改 ZIP 内的 NPY 文件名"));
+        return Err(format!("已有音色「{name}」，请修改 NPY 文件名后再导入"));
     }
     packs.insert(name.clone(), prompt);
     let mut tmp =
@@ -191,6 +219,18 @@ pub(super) fn install(dir: &Path, source: impl Read) -> Result<String, String> {
     tmp.persist(dir.join(PACKS))
         .map_err(|e| format!("更新音色清单失败：{e}"))?;
     Ok(name)
+}
+
+#[tauri::command]
+pub async fn zonos_voice_npy_import(
+    app: AppHandle,
+    filename: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let dir = model_dir(&models_root(&app)?);
+    tauri::async_runtime::spawn_blocking(move || install_npy(&dir, &filename, &data_base64))
+        .await
+        .map_err(|e| format!("音色导入失败：{e}"))?
 }
 
 #[tauri::command]

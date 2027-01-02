@@ -3,6 +3,12 @@ export class ZonosLeveler {
   private frame: Float32Array;
   private used = 0;
   private gain?: number;
+  private quiet = 0;
+
+  padTail() {
+    const missing = Math.round(this.rate * 0.14) - this.quiet;
+    if (missing > 0) this.emit(new Float32Array(missing));
+  }
 
   constructor(private rate: number, private emit: (pcm: Float32Array) => void) {
     this.frame = new Float32Array(Math.max(1, Math.round(rate * 0.32)));
@@ -41,15 +47,18 @@ export class ZonosLeveler {
     // 有声部分目标约 -22 dBFS。快速压低响声，缓慢抬升轻声，保留句内轻重。
     let target = this.gain ?? 1;
     if (voiced >= step * 2) {
-      target = Math.max(0.25, Math.min(2.5, 0.08 / Math.sqrt(energy / voiced)));
-      this.gain ??= target;
+      // 保留一部分原始强弱差异，避免把重读和轻声拉到同一响度。
+      target = Math.max(0.25, Math.min(2.5, (0.08 / Math.sqrt(energy / voiced)) ** 0.88));
+      // 首窗可能只有一小段轻声，避免直接把起音放大到 2.5 倍。
+      this.gain ??= Math.min(1, target);
     }
     let gain = this.gain ?? 1;
-    const smoothing = 1 - Math.exp(-1 / (this.rate * (target < gain ? 0.045 : 0.42)));
+    const smoothing = 1 - Math.exp(-1 / (this.rate * (target < gain ? 0.012 : 0.42)));
     for (let i = 0; i < out.length; i++) {
       gain += (target - gain) * smoothing;
       const x = out[i] * gain;
       const a = Math.abs(x);
+      this.quiet = a < 0.003 ? this.quiet + 1 : 0;
       out[i] = a <= 0.75 ? x : Math.sign(x) * (0.75 + 0.18 * Math.tanh((a - 0.75) / 0.18));
     }
     if (this.gain !== undefined) this.gain = gain;

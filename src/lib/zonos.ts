@@ -17,6 +17,8 @@ import {
   float32FromPcm,
   friendlyZonosError,
   mergeZonosParams,
+  zonosNarration,
+  type ZonosPauses,
   ZONOS_DEFAULT_VOICE,
 } from "./zonosCore";
 
@@ -39,6 +41,7 @@ interface EngineProgress {
 }
 
 interface ZonosEngineModule {
+  pauses?: ZonosPauses;
   engine: {
     init(progress: (p: EngineProgress) => void, opts?: { base?: string; cache?: boolean }): Promise<void>;
     onFatal(cb: (message: string) => void): void;
@@ -129,6 +132,14 @@ async function loadEngine(cache: boolean): Promise<ZonosEngineModule> {
       mod.dispose(new Error(friendlyZonosError(e)));
       throw new Error(friendlyZonosError(e));
     }
+    // 各模型的停顿标记和时长可能不同，旧模型回退到普通标点。
+    try {
+      const response = await mod.localFetch("/v2/capabilities");
+      const pauses = response.ok && (await response.json()).pause_tokens;
+      if (Array.isArray(pauses?.seconds) && Array.isArray(pauses.markers)) mod.pauses = pauses;
+    } catch {
+      if (activeEngine !== mod) throw new Error("ZONOS3 引擎已关闭");
+    }
     ready = true;
     emitState({ phase: "ready" });
     return mod;
@@ -180,7 +191,7 @@ export async function zonosSynth(
   if (valid && !valid()) throw new Error("已取消朗读");
 
   const voice = cfg.voice || ZONOS_DEFAULT_VOICE;
-  const body = buildZonosRequest(text, voice, params);
+  const body = buildZonosRequest(zonosNarration(text, mod.pauses), voice, params);
   if (voice !== "meilin" && voice !== "haoran" && "__TAURI_INTERNALS__" in window) {
     const prompt = await invoke<ZonosVoicePrompt | null>("zonos_voice_prompt", { voice });
     if (prompt) applyZonosVoice(body, prompt);
@@ -230,6 +241,8 @@ export async function zonosSynth(
   }
   leveler.flush();
   const pace = zonosPace(text, length / rate, params.conditionValues.speakingRate);
+  // 给播放设备留出排空时间，已有尾静音时不重复叠加。
+  if (length) leveler.padTail();
   let samples: Float32Array = new Float32Array(length || Math.round(rate * 0.2));
   let offset = 0;
   for (const chunk of chunks) {
