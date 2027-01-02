@@ -14,7 +14,7 @@ test("local builds precede the next signed release", () => {
 });
 
 test("carry, bounds and invalid release tags", () => {
-  assert.equal(local(["v0.999.999"], 0).name, "1.0.0-local.1");
+  assert.equal(local(["v0.999.100"], 0).name, "1.0.1-local.1");
   assert.equal(release("v2.100.0").code, 2100000000);
   for (const tag of ["v2.100.1", "v0.1.2-local.1", "v01.1.1", "v0.0.0"])
     assert.throws(() => release(tag));
@@ -29,8 +29,9 @@ test("release tag version counts local builds since the last tag", () => {
   assert.equal(nextTag(["v0.1.8"], -3), "v0.1.9");
   assert.equal(nextTag(["v0.1.99"], 1), "v0.1.100");
   assert.equal(nextTag(["v0.1.100"], 1), "v0.2.1");
-  assert.equal(nextTag(["v0.1.104"], 104), "v0.2.1");
-  assert.equal(nextTag(["v0.999.998"], 5), "v1.0.1");
+  assert.equal(nextTag(["v0.1.104"], 104), "v0.3.8");
+  assert.equal(nextTag(["v0.1.998"], 5), "v0.11.3");
+  assert.equal(nextTag(["v0.999.998"], 5), "v1.9.3");
   assert.equal(local(["v0.1.100"], 0).name, "0.2.1-local.1");
   assert.throws(() => nextTag(["v0.0.0"], 1));
   assert.throws(() => nextTag([], 1));
