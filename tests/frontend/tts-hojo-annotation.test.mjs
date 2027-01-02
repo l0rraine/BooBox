@@ -52,18 +52,18 @@ for (const provider of ["system", "mimo", "hojo40"]) {
     vm.runInContext(bundle, context);
     const { createTtsPlayer, saveBuiltinReading } = context.reader;
     const player = createTtsPlayer({ provider });
-    player.start([{ text: "重庆", para: 0 }]);
+    player.start([{ text: "行长", para: 0 }]);
     await new Promise(setImmediate);
-    const first = provider === "mimo" ? "重庆" : provider === "system" ? "崇庆" : "<zh_chong2>庆";
+    const first = provider === "mimo" ? "行长" : provider === "system" ? "航掌" : "<zh_hang2><zh_zhang3>";
     assert.deepEqual(spoken, [first]);
 
-    saveBuiltinReading({ word: "重庆", replacement: "<zh_zhong4>庆", hojoOnly: true });
+    saveBuiltinReading({ word: "行长", replacement: "<zh_zhong4>掌", hojoOnly: true });
     await new Promise(setImmediate);
     await new Promise(setImmediate);
     assert.deepEqual(spoken, [first], "保存纠错不打断当前句");
-    player.start([{ text: "重庆", para: 0 }]);
+    player.start([{ text: "行长", para: 0 }]);
     await new Promise(setImmediate);
-    assert.deepEqual(spoken, provider === "mimo" ? [first, first] : [first, provider === "hojo40" ? "<zh_zhong4>庆" : "众庆"]);
+    assert.deepEqual(spoken, provider === "mimo" ? [first, first] : [first, provider === "hojo40" ? "<zh_zhong4>掌" : "众掌"]);
     player.stop();
   });
 }

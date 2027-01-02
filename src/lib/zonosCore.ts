@@ -40,6 +40,23 @@ export function zonosVoiceLabel(id: string): string {
 
 export const ZONOS_DEFAULT_VOICE = "meilin";
 
+/**
+ * 浏览器版引擎不做文本规范化（数字、日期、货币、单位等原样进 tokenizer），合成前复用 Rust 侧的中文 TN。
+ * 没有 Tauri 后端或调用失败时保留原文。
+ */
+export async function normalizeZonosText(
+  text: string,
+  invokeFn?: (cmd: string, args: Record<string, unknown>) => Promise<unknown>,
+): Promise<string> {
+  if (!invokeFn) return text;
+  try {
+    const out = await invokeFn("tts_normalize_zh", { text });
+    return typeof out === "string" && out.trim() ? out : text;
+  } catch {
+    return text;
+  }
+}
+
 /** 某个方向是否能在精简模型（固定参考码精确克隆）下使用：raw 空间方向属于音色设计，不开放 */
 export function controlAllowed(dirId: string): boolean {
   const set = dirId.split(".")[0];
@@ -187,7 +204,8 @@ export function zonosNarration(text: string, pauses?: ZonosPauses | null) {
       if (/[0-9０-９]/.test(s[i - 1]) && /[0-9０-９]/.test(s[i + 1])) return mark;
       return "，" + (comma || " ");
     });
-    return s.replace(/([\p{L}\p{N}])([”’」』）】"']*)$/u, "$1。$2");
+    // 音素组以 U+E001 收尾，视同字词结尾，补句号避免整段旁白被吞掉句末停顿。
+    return s.replace(/([\p{L}\p{N}\uE001])([”’」』）】"']*)$/u, "$1。$2");
   }).join("\n").trim();
   if ((result.match(/\p{Script=Han}/gu)?.length ?? 0) < 10) return result;
   return result + (/[，,]$/.test(result) ? comma : closest(0.3, 0.45));

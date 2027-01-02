@@ -317,6 +317,19 @@ test("语速补偿有上限，保留短对白和混排的原始节奏", () => {
   assert.equal(z.zonosPace(text + "2025", 15, 13), 1);
 });
 
+test("ZONOS3 合成前把数字 / 符号交给中文规范化，无后端或失败时保留原文", async () => {
+  const calls = [];
+  const normalized = await z.normalizeZonosText("第3章 2026年 50%", async (cmd, args) => {
+    calls.push([cmd, { ...args }]);
+    return "第三章 二零二六年 百分之五十";
+  });
+  assert.equal(normalized, "第三章 二零二六年 百分之五十");
+  assert.deepEqual(calls, [["tts_normalize_zh", { text: "第3章 2026年 50%" }]]);
+  assert.equal(await z.normalizeZonosText("第3章"), "第3章");
+  assert.equal(await z.normalizeZonosText("第3章", async () => { throw new Error("boom"); }), "第3章");
+  assert.equal(await z.normalizeZonosText("第3章", async () => ""), "第3章");
+});
+
 test("WebGPU 不可用和模型缺失的错误文案", () => {
   assert.match(z.friendlyZonosError(new Error("WebGPU is not available in this browser")), /不支持 WebGPU/);
   assert.match(z.friendlyZonosError(new Error("failed to fetch http://127.0.0.1:1/models/backbone/manifest.json: 404")), /模型文件不完整/);

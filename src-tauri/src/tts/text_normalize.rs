@@ -497,4 +497,14 @@ mod tests {
         assert_eq!(normalize_zh(&clean_symbols("3~5km")), "三到五公里");
         assert_eq!(normalize_zh(&clean_symbols("嗯～")), "嗯，");
     }
+
+    #[test]
+    fn phoneme_groups_are_preserved() {
+        let group = "\u{E000}xɑŋ˧˥\u{E001}";
+        assert_eq!(
+            normalize_zh(&format!("2026年银{group}，3.5%")),
+            format!("二零二六年银{group}，百分之三点五")
+        );
+        assert_eq!(clean_symbols(&format!("【银{group}】")), format!("银{group}"));
+    }
 }

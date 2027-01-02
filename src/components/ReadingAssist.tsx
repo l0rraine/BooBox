@@ -10,16 +10,19 @@ import { cn } from "@/lib/utils";
 import { toast } from "@/store/toast";
 import { ReadingRules } from "./ReadingRules";
 import { Sheet } from "./ui/sheet";
-import license from "../../src-tauri/src/tts/wetts/LICENSE?raw";
+import lacLicense from "../../src-tauri/src/tts/g2pw/lac/LICENSE?raw";
+import license from "../../src-tauri/src/tts/g2pw/LICENSE?raw";
 
 export const sampleText = "长街尽头，雨停了。她提着灯，朝渡口轻声问：“你还记得回家的路吗？”重重暮色里，忽然传来一声——“娘，我回来了！”她笑了。手里的灯没有晃，满河的星光却碎了。";
 const action = "inline-flex min-h-10 items-center justify-center gap-1 text-[13px] font-medium text-[var(--ux-accent)] disabled:opacity-50";
 const secondary = "text-xs leading-relaxed text-[var(--ux-ink-2)]";
+/** 音素组（U+E000 IPA U+E001）在界面里显示成 [IPA]。 */
+const displayReading = (text: string) => text.replace(/\uE000/g, "[").replace(/\uE001/g, "]");
 
 let installing: string | undefined;
 function reportProgress(value?: string) {
   installing = value;
-  window.dispatchEvent(new Event("boobox-wetts-progress"));
+  window.dispatchEvent(new Event("boobox-g2pw-progress"));
 }
 
 export function SemanticEngine() {
@@ -30,7 +33,7 @@ export function SemanticEngine() {
 
   useEffect(() => {
     let active = true;
-    const check = () => void invoke<boolean>("wetts_installed").then(ok => {
+    const check = () => void invoke<boolean>("g2pw_installed").then(ok => {
       if (!active) return;
       noteInstalled(ok);
       setInstalled(ok);
@@ -40,24 +43,24 @@ export function SemanticEngine() {
       setProgress(installing);
       if (!installing) check();
     };
-    window.addEventListener("boobox-wetts-progress", onProgress);
+    window.addEventListener("boobox-g2pw-progress", onProgress);
     check();
-    const listener = listen<number>("wetts-progress", ({payload}) => {
-      if (active && installing) reportProgress(payload >= 100 ? "正在转换并校验…" : "正在下载 " + payload + "%");
+    const listener = listen<number>("g2pw-progress", ({payload}) => {
+      if (active && installing) reportProgress(payload >= 100 ? "正在校验…" : "正在下载 " + payload + "%");
     }).catch(() => undefined);
     return () => {
       active = false;
-      window.removeEventListener("boobox-wetts-progress", onProgress);
+      window.removeEventListener("boobox-g2pw-progress", onProgress);
       void listener.then(off => off?.());
     };
   }, []);
 
   async function install(pick: boolean) {
     try {
-      const source = pick ? await open({multiple:false, title:"选择 wetts-q8.onnx"}) : null;
+      const source = pick ? await open({multiple:false, title:"选择 g2pw.int8.onnx"}) : null;
       if (pick && !source) return;
       reportProgress(pick ? "正在校验…" : "正在连接…");
-      await invoke("wetts_install", { source });
+      await invoke("g2pw_install", { source });
       setInstalled(true);
       noteInstalled(true);
       toast.success("语义模型已就绪");
@@ -72,7 +75,7 @@ export function SemanticEngine() {
     setDialog(undefined);
     try {
       reportProgress("正在移除…");
-      await invoke("wetts_remove");
+      await invoke("g2pw_remove");
       setInstalled(false);
       noteInstalled(false);
       toast.success("已移除语义模型");
@@ -90,7 +93,7 @@ export function SemanticEngine() {
         <div className="min-w-0 flex-1">
           <h3 className="text-[14.5px] font-medium">语义引擎</h3>
           <p className="mt-0.5 text-[11px] text-[var(--ux-ink-3)]">
-            {enabled && installed ? "WeTTS 已就绪，前往各引擎设置测试" : "在本机分析上下文，所有引擎共用"}
+            {enabled && installed ? "g2pW 已就绪，前往各引擎设置测试" : "在本机分析上下文，所有引擎共用"}
           </p>
         </div>
         <Switch aria-label="语义引擎" checked={enabled} disabled={!!progress}
@@ -98,25 +101,27 @@ export function SemanticEngine() {
       </div>
       {enabled && <div className="mt-3 rounded-xl bg-[var(--ux-surface-2)] px-3 py-1">
         <div className="flex flex-wrap items-center justify-between gap-x-2">
-          <button type="button" className={action} onClick={()=>setDialog("license")}>WeTTS INT8 · 108 MB <ChevronRight size={13}/></button>
+          <button type="button" className={action} onClick={()=>setDialog("license")}>g2pW INT8 · 159 MB <ChevronRight size={13}/></button>
           {progress ? <span role="status" className={action}><Loader2 size={14} className="animate-spin"/>{progress}</span> :
            installed ? <button type="button" className={action} onClick={()=>setDialog("remove")}>移除模型</button> : null}
         </div>
         {!installed && !progress && <>
-          <p className={secondary}>下载约 412 MB，转换需预留 550 MB。可直接导入 wetts-q8.onnx。</p>
+          <p className={secondary}>下载约 159 MB。可直接导入 g2pw.int8.onnx。</p>
           <div className="flex gap-6">
-            <button className={action} onClick={()=>void install(false)}><Download size={14}/>下载并转换</button>
+            <button className={action} onClick={()=>void install(false)}><Download size={14}/>下载模型</button>
             <button className={action} onClick={()=>void install(true)}>导入本地模型</button>
           </div>
         </>}
       </div>}
     </section>
-    <Sheet open={dialog==="license"} title="WeTTS 语义引擎" onClose={()=>setDialog(undefined)}>
-      <p className={secondary}>WeNet · wetts_pretrained_models / Baker BERT。栖页将原始 ONNX 模型量化为 INT8，使用配套词表和发音词典。文本分析在本机完成。</p>
-      <pre className="mt-3 whitespace-pre-wrap text-xs">{license}</pre>
+    <Sheet open={dialog==="license"} title="语义引擎与分词模型" onClose={()=>setDialog(undefined)}>
+      <p className={secondary}>g2pW（Interspeech 2022，Apache-2.0）· bert-base-chinese 底座。模型为社区动态 INT8 量化版（159 MB），使用配套多音字表、注音转拼音与简繁字典。文本分析在本机完成。</p>
+      <p className={cn(secondary,"mt-2")}>智能纠错使用百度 LAC 轻量版（Apache-2.0），已转换为 ONNX。分词和词性标注在本机完成。</p>
+      <details className="mt-3 text-xs"><summary>g2pW 许可</summary><pre className="whitespace-pre-wrap">{license}</pre></details>
+      <details className="mt-3 text-xs"><summary>百度 LAC 许可</summary><pre className="whitespace-pre-wrap">{lacLicense}</pre></details>
     </Sheet>
     <Sheet open={dialog==="remove"} title="移除语义模型？" onClose={()=>setDialog(undefined)}>
-      <p className={secondary}>将释放约 108 MB。所有引擎将暂停语义纠错，多音字列表保持不变。</p>
+      <p className={secondary}>将释放约 159 MB。所有引擎将暂停语义纠错，多音字列表保持不变。</p>
       <div className="flex justify-end gap-6">
         <button className={action} onClick={()=>setDialog(undefined)}>取消</button>
         <button className={cn(action,"text-[var(--ux-danger)]")} onClick={()=>void remove()}>移除模型</button>
@@ -219,14 +224,14 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
     <section className="paper-card mb-4 divide-y divide-[var(--ux-line)] px-4">
       <div className="flex items-center justify-between gap-3 py-3.5">
         <div><p className="text-sm font-medium">列表纠错</p>
-          <p className={secondary}>{provider.startsWith("hojo") ? "匹配多音字列表，自动转成注音" : "用列表中的同音字替换原词"}</p>
+          <p className={secondary}>{provider.startsWith("hojo") || provider === "zonos3" ? "匹配内置多音字列表与词组词典，自动转成注音" : "用内置列表与词组词典的同音字替换原词"}</p>
         </div>
         <Switch aria-label="列表纠错" checked={list} onCheckedChange={value=>change(value,semantic)}/>
       </div>
       <div className="flex items-center justify-between gap-3 py-3.5">
         <div><p className="text-sm font-medium">语义纠错</p>
-          <p className={secondary}>{!semanticEnabled() ? "请先在通用设置打开语义引擎" : !ready ? "请先在通用设置安装 WeTTS" :
-            list ? "根据上下文判断，列表中的读音优先" : "根据上下文判断多音字读音"}</p>
+          <p className={secondary}>{!semanticEnabled() ? "请先在通用设置打开语义引擎" : !ready ? "请先在通用设置安装 g2pW" :
+            list ? "优先保留自定义读音，结合分词、词性和上下文纠正读音" : "仅用 g2pW 根据上下文判断读音"}</p>
         </div>
         <Switch aria-label="语义纠错" checked={ready && semantic} disabled={!ready} onCheckedChange={value=>change(list,value)}/>
       </div>
@@ -237,7 +242,7 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
         语义测试 <ChevronRight size={16}/>
       </button>}
     </section>
-    <Sheet open={preview && ready && semantic} title={label + " · 语义测试"} description={list ? "语义纠错和列表纠错均已开启" : "仅使用语义纠错"}
+    <Sheet open={preview && ready && semantic} title={label + " · 语义测试"} description={list ? "结合列表、词典、LAC 分词与 g2pW 预测" : "仅使用 g2pW 语义纠错"}
       onClose={()=>{if(!word){stop(); setPreview(false);}}}>
       <textarea aria-label="测试原文" rows={4} maxLength={120}
         className="w-full resize-none rounded-xl bg-[var(--ux-surface-2)] p-3 text-[15px] leading-relaxed"
@@ -251,10 +256,12 @@ export function ReadingAssist({ cfg, label, previewHint, stopAudition }: {
               <span aria-hidden className="px-1 text-[var(--ux-ink-3)]">/</span>}</button>)}
         </div>
         <p className={cn(secondary,"mt-3")}>合成输入</p>
-        <p className="mt-1 break-words text-sm leading-6">{plan.text}</p>
+        <p className="mt-1 break-words text-sm leading-6">{displayReading(plan.text)}</p>
         {plan.decisions.map((d,i)=><button key={i} className={cn(action,"flex w-full justify-between gap-2 text-left")}
           onClick={()=>editAt(d.offset,d.word)}>
-          <span>{d.word} → {d.value || "跳过朗读"}</span><span className={secondary}>{d.source} ›</span>
+          <span className="min-w-0 break-words">{d.word} → {d.value ? displayReading(d.value) : "跳过朗读"}
+            {d.reason && <span className={cn(secondary,"mt-1 block")}>{d.reason}</span>}
+          </span><span className={cn(secondary,"shrink-0")}>{d.source} ›</span>
         </button>)}
       </>}
       {previewHint ? <p className={secondary}>{previewHint}</p> : provider==="mimo" &&

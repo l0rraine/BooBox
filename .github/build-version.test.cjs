@@ -27,8 +27,11 @@ test("release tag version counts local builds since the last tag", () => {
   assert.equal(nextTag(["v0.1.7", "v0.1.8"], 14), "v0.1.22");
   assert.equal(nextTag(["v0.1.8"], 0), "v0.1.9");
   assert.equal(nextTag(["v0.1.8"], -3), "v0.1.9");
-  assert.equal(nextTag(["v0.1.998"], 5), "v0.2.3");
-  assert.equal(nextTag(["v0.999.998"], 5), "v1.0.3");
+  assert.equal(nextTag(["v0.1.99"], 1), "v0.1.100");
+  assert.equal(nextTag(["v0.1.100"], 1), "v0.2.1");
+  assert.equal(nextTag(["v0.1.104"], 104), "v0.2.1");
+  assert.equal(nextTag(["v0.999.998"], 5), "v1.0.1");
+  assert.equal(local(["v0.1.100"], 0).name, "0.2.1-local.1");
   assert.throws(() => nextTag(["v0.0.0"], 1));
   assert.throws(() => nextTag([], 1));
 });

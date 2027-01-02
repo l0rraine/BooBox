@@ -1,4 +1,3 @@
-import { spokenSymbols } from "./ttsTiming";
 /**
  * Android 系统 TTS（window.__BBTts，MainActivity 注入 SystemTtsBridge）。
  *
@@ -11,8 +10,7 @@ import { spokenSymbols } from "./ttsTiming";
  * 系统引擎没有「暂停」接口：暂停 = stop()，记住当前句的字位（onRangeStart），
  * 继续时从该字位用 speak(offset) 续念。
  */
-import { correctReading } from "./pronunciation";
-import { profile, prepareSystemLines, readingModeFor } from "./readingPolicy";
+import { profile, prepareReadingText, prepareSystemLines, readingModeFor } from "./readingPolicy";
 import type { PlayerState, SpeakItem, TtsConfig, TtsPlayerLike } from "./tts";
 
 export interface SystemVoiceInfo {
@@ -395,7 +393,7 @@ export class SystemTtsPlayer implements TtsPlayerLike {
   }
 
   private pronounce(text: string) {
-    return this.policy.mode === "raw" ? text : spokenSymbols(correctReading(text, this.policy.rules));
+    return prepareReadingText(text, this.cfg);
   }
 
   private async speakCurrent() {

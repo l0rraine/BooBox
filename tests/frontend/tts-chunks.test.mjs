@@ -96,6 +96,7 @@ for (const provider of ["hojo40", "hojo80", "mimo"]) {
     const raw = line + line;
     const {player, played, errors} = setup(provider, text =>
       text === raw ? {...audioFor(text), audio_ms: 13000} : audioFor(text));
+    player.setConfig({provider, readingMode:"raw"});
     player.start(buildSpeakItems([raw]));
     await tick();
     for (let i = 0; i < 2 && player.state === "playing"; i++) {
@@ -311,11 +312,11 @@ for (const provider of ["hojo40","hojo80"]) {
       if (n === 1) throw new Error("生成达到上限 1024 仍未收尾");
       return audioFor(text);
     });
-    const raw = "小猫在院子里追着落叶跑了好几圈才发现三小只里面最小的那只已经躲到树下睡着了。";
+    const raw = "小猫在院子里追着枯叶跑了好几圈才发现三小只里面最小的那只已经躲到树下睡着了。";
     player.start(buildSpeakItems([raw]));
     await tick();
-    // 「着」是助词，内置纠音只应命中「落叶」，不能跨词命中「着落」。
-    assert.equal(calls[0], raw.replace("落叶","<zh_luo4>叶"));
+    // 「睡着」由拼音词典注音，其余位置保持原字。
+    assert.equal(calls[0], raw.replace("睡着","睡<zh_zhao2>"));
     assert.equal(calls.length,3);
     assert.ok(calls.slice(1).some(part=>part.includes("三小只")));
     player.audioElement.finish();

@@ -1,6 +1,9 @@
 // Stable tags occupy multiples of 1000. Reserve the intervening codes for local builds.
+// Patch numbers stop at 100: one past 100 carries into minor and restarts at 1 (0.1.101 -> 0.2.1).
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
+
+const PATCH_MAX = 100;
 
 function ordinal(tag) {
   const parts = /^v(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(tag);
@@ -16,11 +19,23 @@ function release(tag) {
 
 function local(tags, previous) {
   const base = tags.reduce((n, tag) => Math.max(n, ordinal(tag) ?? 0), 0);
-  const next = base + 1;
+  let next = base + 1;
+  let major = Math.floor(next / 1_000_000);
+  let minor = Math.floor(next / 1000) % 1000;
+  let patch = next % 1000;
+  if (patch > PATCH_MAX) {
+    minor += 1;
+    patch = 1;
+  }
+  if (minor > 999) {
+    major += Math.floor(minor / 1000);
+    minor %= 1000;
+  }
+  next = major * 1_000_000 + minor * 1000 + patch;
   const code = Math.max(base * 1000, previous) + 1;
   if (!Number.isSafeInteger(code) || code >= next * 1000 || next > 2_100_000)
     throw Error("Local version range exhausted or tag history incomplete. Check git tags and the local counter.");
-  const version = [Math.floor(next / 1_000_000), Math.floor(next / 1000) % 1000, next % 1000].join(".");
+  const version = [major, minor, patch].join(".");
   return { name: version + "-local." + (code % 1000), code };
 }
 
@@ -41,15 +56,15 @@ function nextTag(tags, localBuilds = 0) {
   let patch = index % 1000;
   const count = Number.isFinite(Number(localBuilds)) ? Math.max(0, Math.trunc(Number(localBuilds))) : 0;
   patch += Math.max(1, count);
-  if (patch > 999) {
-    minor += Math.floor(patch / 1000);
-    patch %= 1000;
+  if (patch > PATCH_MAX) {
+    minor += 1;
+    patch = 1;
   }
   if (minor > 999) {
     major += Math.floor(minor / 1000);
     minor %= 1000;
   }
-  if (major > 2100 || minor > 999 || patch > 999) {
+  if (major > 2100 || minor > 999 || patch > PATCH_MAX) {
     throw Error("Next release version is out of range: " + last + " + " + count + " local builds");
   }
   return `v${major}.${minor}.${patch}`;

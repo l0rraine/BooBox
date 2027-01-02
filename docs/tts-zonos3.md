@@ -80,6 +80,16 @@ WebView 页面 / Worker (WebGPU)
 
 通用「语速」倍率在拿到 PCM 后做线性重采样（和 Hojo 一样会同时改变音调），与原生 `delivery.tempo` / `speaking_rate` 独立。
 
+### 多音字注音（列表 / 语义 → 按引擎渲染）
+
+多音字决策由 `readingPolicy.ts` 统一产出（`{offset, length, pinyin, confidence, source}`），来源为用户纠错列表、内置词级规则与语义模型，优先应用用户规则与固定读音。智能模式结合 LAC 词边界、词性和 g2pW 置信度，详见[朗读策略](tts-reading-policy.md)；`readingAdapters.ts` 负责按引擎渲染：
+
+* Hojo：`<zh_pinyin>` 注音 token（原逻辑）。
+* ZONOS3：拼音经 `pinyinIpa.ts` 转 IPA（五度声调字母 ˥˦˧˨˩、舌尖元音 `ɨ`、轻声不加调号、`ü` 用 `y/ɥ`），写成 `U+E000 IPA U+E001` 音素组。相邻字都被改读时合并进同一个组（实测相邻两个组会乱读）；拼音无法转换或音素不在表内时退回同音字。
+* MiMo / 系统 TTS：同音字替换。
+
+音素表固定为 Web 模型 `text_tokenizer_spec.phonemes.symbols` 的 136 个符号；声调与舌尖元音的写法是按音素表推断并经初步实测的结果，实测脚本在 `D:\work\zonos3-mini-web\.tools\test-ipa.mjs` 与 `test-ipa-probe.mjs`。
+
 ### 有声书和其他朗读风格
 
 “有声书”是默认风格。轻柔、明快、深情沿用相同的采样参数、种子 42 和每秒 13 字节的语速条件，只改变表达与情绪。风格切换会清除上一套情绪控制，并保留缓存、流式等偏好。旧版自然、平稳迁移到有声书，生动迁移到明快，深情沿用同名风格。单独设置过的控制值和语速条件优先。
@@ -97,5 +107,6 @@ WebView 页面 / Worker (WebGPU)
 * 最小集不含 `encoder/teacher/spk`，不能在应用内从音频现场克隆；克隆请在电脑上用官方 studio 完成后再导入。
 * 最小集不含 `edit/aligner`，没有语音编辑；不含 `zac-full_mr`，解码器固定为 `keep2_plain`。
 * 朗读语言固定为中文普通话（`cmn`），设置里不再提供多语种切换。
-* 引擎自带分词与文本处理，但不做数字 / 日期口语化规范化（官方 web 端同样关闭）；多音字仍走栖页的列表 / 语义纠错。
+* 引擎自带分词与文本处理，但浏览器版不做数字 / 日期 / 货币口语化规范化（官方 web 端同样关闭）；合成前前端会调用 Rust 侧
+  `tts_normalize_zh`（`clean_symbols` + `normalize_zh`）把数字、时间、百分比、单位等转成中文读法再送进引擎；多音字由栖页的列表 / 语义纠错决策，ZONOS3 用音素组注音（其他引擎走注音 token 或同音字）。
 * 删除模型会同时清掉 `zonos3-web-models-*` 的 Cache Storage；如果引擎已经加载过，会自动刷新页面释放 GPU 显存。

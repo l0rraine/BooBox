@@ -7,6 +7,7 @@
  */
 import { ZonosLeveler, zonosPace } from "./zonosAudio";
 import { invoke } from "@tauri-apps/api/core";
+import { mergePhonemeGroups } from "./pinyinIpa";
 import type { ZonosParams } from "./types";
 import {
   applyZonosSpeed,
@@ -17,6 +18,7 @@ import {
   float32FromPcm,
   friendlyZonosError,
   mergeZonosParams,
+  normalizeZonosText,
   zonosNarration,
   type ZonosPauses,
   ZONOS_DEFAULT_VOICE,
@@ -191,7 +193,12 @@ export async function zonosSynth(
   if (valid && !valid()) throw new Error("已取消朗读");
 
   const voice = cfg.voice || ZONOS_DEFAULT_VOICE;
-  const body = buildZonosRequest(zonosNarration(text, mod.pauses), voice, params);
+  const hasTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  // 浏览器版引擎不认阿拉伯数字与符号，先用项目里的中文 TN 转成口语读法（失败时保留原文）。
+  const normalized = await normalizeZonosText(text, hasTauri ? (cmd, args) => invoke(cmd, args) : undefined);
+  if (signal?.aborted) throw new DOMException("已取消朗读", "AbortError");
+  if (valid && !valid()) throw new Error("已取消朗读");
+  const body = buildZonosRequest(zonosNarration(mergePhonemeGroups(normalized), mod.pauses), voice, params);
   if (voice !== "meilin" && voice !== "haoran" && "__TAURI_INTERNALS__" in window) {
     const prompt = await invoke<ZonosVoicePrompt | null>("zonos_voice_prompt", { voice });
     if (prompt) applyZonosVoice(body, prompt);
@@ -240,7 +247,7 @@ export async function zonosSynth(
     leveler.push(float32FromPcm(await res.arrayBuffer()));
   }
   leveler.flush();
-  const pace = zonosPace(text, length / rate, params.conditionValues.speakingRate);
+  const pace = zonosPace(normalized, length / rate, params.conditionValues.speakingRate);
   // 给播放设备留出排空时间，已有尾静音时不重复叠加。
   if (length) leveler.padTail();
   let samples: Float32Array = new Float32Array(length || Math.round(rate * 0.2));

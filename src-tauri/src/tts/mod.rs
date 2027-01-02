@@ -8,6 +8,7 @@
 //! 统一对外只暴露一组命令：模型清单 / 下载 / 删除 / 合成。前端负责分段与翻页，
 //! 后端只保证「给一段文字，回一段 24kHz wav」。
 
+pub mod g2pw;
 pub mod hojo40;
 pub mod hojo80;
 pub mod istft;
@@ -16,7 +17,6 @@ pub mod npz;
 pub mod onnx_promote;
 pub mod sampler;
 pub mod text_normalize;
-pub mod wetts;
 pub mod zonos;
 
 use serde::{Deserialize, Serialize};
@@ -663,6 +663,13 @@ pub fn tts_model_delete(app: AppHandle, model: String, state: State<'_, TtsState
         std::fs::remove_dir_all(&dir).map_err(|e| format!("删除失败: {e}"))?;
     }
     Ok(())
+}
+
+/// 前端 WebGPU 引擎（ZONOS3）不做数字 / 日期 / 符号规范化，合成前复用项目的中文 TN。
+#[tauri::command]
+pub fn tts_normalize_zh(text: String) -> String {
+    let cleaned = text_normalize::clean_symbols(&text);
+    text_normalize::normalize_zh(&cleaned)
 }
 
 #[derive(Deserialize)]

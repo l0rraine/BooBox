@@ -18,25 +18,22 @@ test("内置普通词条的所有替换字均可转为 Hojo 注音，保留原�
   }
 });
 
-test("default readings cover high-frequency polyphones without single-character blanket replacement", () => {
+test("default readings cover correction, out-of-table and regex entries", () => {
   assert.ok(DEFAULT_READINGS.length > 300);
-  assert.equal(correctReading("重庆", DEFAULT_READINGS), "崇庆");
-  assert.equal(correctReading("重要", DEFAULT_READINGS), "众要");
-  assert.equal(correctReading("重新", DEFAULT_READINGS), "崇新");
-  assert.equal(correctReading("银行行长", DEFAULT_READINGS), "银航航掌");
-  assert.equal(correctReading("行走", DEFAULT_READINGS), "型走");
-  assert.equal(correctReading("角色", DEFAULT_READINGS), "绝色");
-  assert.equal(correctReading("角落", DEFAULT_READINGS), "脚落");
-  assert.equal(correctReading("音乐快乐", DEFAULT_READINGS), "音月快勒");
-  assert.equal(correctReading("必须是", DEFAULT_READINGS), "必须是");
-  assert.equal(correctReading("参差", DEFAULT_READINGS), "参疵");
-  assert.equal(correctReading("出差差不多", DEFAULT_READINGS), "出拆岔不多");
+  assert.equal(correctReading("银行行长", DEFAULT_READINGS), "银行航掌");
+  assert.equal(correctReading("言行", DEFAULT_READINGS), "言型");
+  assert.equal(correctReading("乐清", DEFAULT_READINGS), "月清");
+  assert.equal(correctReading("中规中矩", DEFAULT_READINGS), "忠规忠矩");
+  assert.equal(correctReading("关系", DEFAULT_READINGS), "关细");
+  // 与 g2pW 一致且被 pypinyin 词典覆盖的冗余规则已删除；错规则也已删除
+  assert.equal(correctReading("重庆", DEFAULT_READINGS), "重庆");
+  assert.equal(correctReading("因为", DEFAULT_READINGS), "因为");
 });
 
 test("default regex rules handle adverbial 地 and zhǎng titles", () => {
-  assert.equal(correctReading("他慢慢地行走", DEFAULT_READINGS), "他慢慢的型走");
-  assert.equal(correctReading("校长和处长成长了", DEFAULT_READINGS), "校掌和触掌成掌了");
-  assert.equal(correctReading("他姓单，单于", DEFAULT_READINGS), "他姓善，蝉于");
+  assert.equal(correctReading("他慢慢地行走", DEFAULT_READINGS), "他慢慢的行走");
+  assert.equal(correctReading("校长和处长成长了", DEFAULT_READINGS), "校掌和处长成长了");
+  assert.equal(correctReading("跑得快", DEFAULT_READINGS), "跑的快");
 });
 
 const RARE_ALLOWED = new Set(["崆", "簸", "骈", "钌", "谑", "霎"]);
@@ -60,12 +57,9 @@ test("replacement characters stay in common-use set unless no common homophone e
 });
 
 test("neutral-tone and tone-sandhi cases are not broken", () => {
-  for (const word of ["地方", "便宜", "折腾", "应付", "照应", "应酬", "数落", "数叨"]) {
+  for (const word of ["地方", "便宜", "折腾", "应付", "照应", "应酬", "数落", "数叨", "一下", "一觉"]) {
     assert.equal(correctReading(word, DEFAULT_READINGS), word);
   }
-  assert.equal(correctReading("一下", DEFAULT_READINGS), "宜下");
-  assert.equal(correctReading("一觉", DEFAULT_READINGS), "宜叫");
-  assert.equal(correctReading("跑得快", DEFAULT_READINGS), "跑的快");
 });
 
 test("default rules can be overridden, deleted and restored", () => {
@@ -78,17 +72,17 @@ test("default rules can be overridden, deleted and restored", () => {
   };
   try {
     assert.deepEqual(loadReadings(), DEFAULT_READINGS);
-    const without = DEFAULT_READINGS.filter(r => r.word !== "重庆");
+    const without = DEFAULT_READINGS.filter(r => r.word !== "行长");
     saveReadings(without);
-    assert.equal(correctReading("重庆", loadReadings()), "重庆");
-    assert.equal(correctReading("重要", loadReadings()), "众要");
+    assert.equal(correctReading("行长", loadReadings()), "行长");
+    assert.equal(correctReading("言行", loadReadings()), "言型");
 
-    saveReadings([{word: "重庆", replacement: "重复"}, ...without]);
-    assert.equal(correctReading("重庆", loadReadings()), "重复");
+    saveReadings([{word: "行长", replacement: "银行"}, ...without]);
+    assert.equal(correctReading("行长", loadReadings()), "银行");
 
     resetReadings();
     assert.deepEqual(loadReadings(), DEFAULT_READINGS);
-    assert.equal(correctReading("重庆", loadReadings()), "崇庆");
+    assert.equal(correctReading("行长", loadReadings()), "航掌");
   } finally {
     if (previous === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = previous;

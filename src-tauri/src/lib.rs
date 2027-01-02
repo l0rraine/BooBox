@@ -5607,7 +5607,7 @@ pub fn run() {
             });
             app.manage(preview::Store::default());
             app.manage(tts::TtsState::new());
-            app.manage(tts::wetts::State::default());
+            app.manage(tts::g2pw::State::default());
             app.manage(tts::zonos::State::default());
             // 旧版本已缓存的兼容脚本仍需通过本地校验，缺失或无效时使用内置版本。
             crate::rules::shim::init_from_dir(&data_dir.join("runtime"));
@@ -5722,13 +5722,14 @@ pub fn run() {
             get_scheduler_status,
             reset_scheduler_cooldown,
             tts::tts_info,
-            tts::wetts::wetts_installed,
-            tts::wetts::wetts_install,
-            tts::wetts::wetts_remove,
-            tts::wetts::wetts_analyze,
+            tts::g2pw::g2pw_installed,
+            tts::g2pw::g2pw_install,
+            tts::g2pw::g2pw_remove,
+            tts::g2pw::g2pw_analyze,
             tts::tts_model_download,
             tts::tts_model_delete,
             tts::tts_synth,
+            tts::tts_normalize_zh,
             tts::zonos::zonos_server,
             tts::zonos::zonos_import,
             tts::zonos::zonos_voice_import,

@@ -77,6 +77,17 @@ function sameRule(a: ReadingRule, b: ReadingRule) {
     && Boolean(a.hojoOnly) === Boolean(b.hojoOnly);
 }
 
+/** 旧版整表保存的未修改词条仍按内置规则处理。 */
+export function isDefaultReading(rule: ReadingRule) {
+  const builtin = defaultByWord.get(rule.word);
+  return !!builtin && sameRule(rule, builtin);
+}
+
+export function disabledPattern(word: string, hojo: boolean) {
+  const rule = defaultByWord.get(word);
+  return rule?.regex && (hojo || !rule.hojoOnly) ? cachedRegex(rule) : null;
+}
+
 function requiresHojo(rule: ReadingRule) {
   return rule.hojoOnly || /<zh_[a-z]+[1-5]>/.test(rule.replacement);
 }
