@@ -656,10 +656,12 @@ impl ZonosConditions {
 }
 
 /// ZONOS3-Mini（WebGPU 引擎）的合成参数，存在设置的 ttsZonos 里。
-/// 字段与 `/v2/generate` 请求一一对应，缺省值对齐官方 generation.json / openapi.yaml。
+/// 新安装使用有声书参数。旧版未保存 presetVersion 时交给前端按采样参数迁移。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ZonosParams {
+    #[serde(default)]
+    pub preset_version: u32,
     pub temperature: f32,
     pub top_k: u32,
     pub top_p: f32,
@@ -697,9 +699,10 @@ pub struct ZonosParams {
 impl Default for ZonosParams {
     fn default() -> Self {
         Self {
-            temperature: 0.75,
-            top_k: 80,
-            top_p: 0.69,
+            preset_version: 1,
+            temperature: 0.6,
+            top_k: 60,
+            top_p: 0.6,
             min_p: 0.0,
             repetition_penalty: 2.4,
             repetition_window: 96,
@@ -708,12 +711,12 @@ impl Default for ZonosParams {
             max_tokens: 0,
             silence_prefill_frames: 3,
             start_immediately: false,
-            decode_context: false,
+            decode_context: true,
             decode_context_frames: 30,
             laci: true,
             short_text: "auto".into(),
             speaker_cfg_scale: 1.0,
-            condition_values: ZonosConditions::default(),
+            condition_values: ZonosConditions { speaking_rate: Some(13.0), ..Default::default() },
             headroom_db: None,
             fade_out_ms: 0.0,
             stream: false,
@@ -1276,8 +1279,13 @@ mod tests {
         let mut v = serde_json::to_value(AppSettings::default()).unwrap();
         v.as_object_mut().unwrap().remove("ttsZonos");
         let parsed: AppSettings = serde_json::from_value(v).unwrap();
-        assert_eq!(parsed.tts_zonos.temperature, 0.75);
+        assert_eq!(parsed.tts_zonos.temperature, 0.6);
+        assert_eq!(parsed.tts_zonos.preset_version, 1);
+        assert_eq!(parsed.tts_zonos.condition_values.speaking_rate, Some(13.0));
+        let legacy: ZonosParams = serde_json::from_str(r#"{"temperature":0.75}"#).unwrap();
+        assert_eq!(legacy.preset_version, 0);
         assert!(parsed.tts_zonos.laci);
+        assert!(parsed.tts_zonos.decode_context);
         assert!(!parsed.tts_zonos.cache);
     }
 }

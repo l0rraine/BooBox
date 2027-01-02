@@ -62,16 +62,63 @@ export function usableZonosControls(): ZonosControlMeta[] {
   return ZONOS_CONTROLS_META.controls.filter(c => !c.spanOnly && controlUsable(c));
 }
 
+// 风格仅改变表达和情绪。重选时重置影响声音的参数，保留缓存、流式开关等播放偏好。
+export const ZONOS_STYLES: { label: string; hint: string; controlValues: Record<string, number> }[] = [
+  { label: "有声书", hint: "语气自然，保留段落里的停顿和转折，适合长篇旁白。", controlValues: {} },
+  { label: "轻柔", hint: "收敛重音，语气更平静，适合睡前听书。", controlValues: { calm: 3, arousal: -1.5 } },
+  { label: "明快", hint: "语调明亮，起伏更鲜明，适合轻松对白。", controlValues: { valence: 1.5, lively: 2 } },
+  { label: "深情", hint: "带少许感伤和抑扬，适合内心独白。", controlValues: { sad: 2.5, lively: 1 } },
+];
+
+export function zonosStylePatch(style: typeof ZONOS_STYLES[number]) {
+  const { temperature, topK, topP, minP, repetitionPenalty, repetitionWindow, repetitionCodebooks,
+    seed, decodeContext, decodeContextFrames, laci, speakerCfgScale, conditionValues,
+    silencePrefillFrames, startImmediately, shortText } = ZONOS_PARAMS_DEFAULT;
+  return { temperature, topK, topP, minP, repetitionPenalty, repetitionWindow, repetitionCodebooks,
+    seed, decodeContext, decodeContextFrames, laci, speakerCfgScale, conditionValues: { ...conditionValues },
+    silencePrefillFrames, startImmediately, shortText, controlValues: { ...style.controlValues } };
+}
+
+export function activeZonosStyle(p: ZonosParams) {
+  return ZONOS_STYLES.find(style => {
+    const patch = zonosStylePatch(style);
+    const { conditionValues, controlValues, ...fields } = patch;
+    return (Object.keys(fields) as (keyof typeof fields)[]).every(k => p[k] === fields[k])
+      && (Object.keys(conditionValues) as (keyof typeof conditionValues)[]).every(k => p.conditionValues[k] === conditionValues[k])
+      && Object.keys(p.controlValues).length === Object.keys(controlValues).length
+      && Object.entries(controlValues).every(([k, v]) => p.controlValues[k] === v);
+  });
+}
+
+// 旧版预设没有标识，按完整采样组合识别，用户自定义控制和声学条件优先。
+const legacyStyles = [
+  [0.75, 80, 0.69, 0, 2.4, 0], [0.6, 60, 0.6, 0, 2.4, 0],
+  [0.9, 100, 0.8, 0.02, 2.2, 2], [0.8, 90, 0.72, 0.01, 2.3, 2],
+  [0.85, 80, 0.72, 0.05, 2, 3], [0.78, 80, 0.7, 0.02, 2.3, 3],
+];
+
 export function mergeZonosParams(raw?: Partial<ZonosParams> | null): ZonosParams {
   const p = { ...ZONOS_PARAMS_DEFAULT, ...(raw ?? {}) };
   p.conditionValues = {
     ...ZONOS_PARAMS_DEFAULT.conditionValues,
     ...(raw?.conditionValues ?? {}),
   };
+  if (!raw?.presetVersion) {
+    const values = [p.temperature, p.topK, p.topP, p.minP, p.repetitionPenalty];
+    const legacy = legacyStyles.find(row => values.every((v, i) => Math.abs(v - row[i]) < 1e-6));
+    if (legacy) {
+      const { temperature, topK, topP, minP, repetitionPenalty } = ZONOS_PARAMS_DEFAULT;
+      Object.assign(p, { temperature, topK, topP, minP, repetitionPenalty });
+      if (!Object.keys(p.controlValues ?? {}).length) p.controlValues = ZONOS_STYLES[legacy[5]].controlValues;
+    }
+    p.conditionValues.speakingRate ??= 13;
+    p.presetVersion = 1;
+  }
   // 丢掉旧版本遗留的不可用控制项（音色设计方向的 raw 控制、口音项、span-only 项）
   const usable = new Set(usableZonosControls().map(c => c.id));
+  const controls = p.controlValues;
   p.controlValues = {};
-  for (const [id, value] of Object.entries(raw?.controlValues ?? {})) {
+  for (const [id, value] of Object.entries(controls ?? {})) {
     if (usable.has(id) && Number.isFinite(value) && value) p.controlValues[id] = value;
   }
   return p;
@@ -112,6 +159,22 @@ export function controlsToDoses(values: Record<string, number> | undefined): Rec
   return out;
 }
 
+/** ZIP 音色直接随请求传入，不需要重新加载模型或现场克隆。 */
+export type ZonosVoicePrompt = { reference: number[][] } | { embedding: string };
+
+export function applyZonosVoice(body: Record<string, unknown>, prompt: ZonosVoicePrompt) {
+  delete body.speaker_embedding_id;
+  if ("reference" in prompt) {
+    body.speaker_reference_codes = prompt.reference;
+  } else {
+    body.speaker_mode = "embedding";
+    body.speaker_embedding_base64 = prompt.embedding;
+    body.speaker_embedding_name = "voice.npy";
+    delete body.decode_context;
+    delete body.decode_context_frames;
+  }
+}
+
 /** 构造 `/v2/generate` 请求体（音色模式、采样、静音预填充、LACI、条件、风格控制等） */
 export function buildZonosRequest(
   text: string,
@@ -139,7 +202,7 @@ export function buildZonosRequest(
     decode_context: !!p.decodeContext,
     laci: !!p.laci,
     short_text: p.shortText === "off" ? "off" : "auto",
-    speaker_cfg_scale: clamp(p.speakerCfgScale, 0, 10, 1),
+    speaker_cfg_scale: p.laci ? 1 : clamp(p.speakerCfgScale, 0, 10, 1),
     fade_out_ms: clamp(p.fadeOutMs, 0, 5000, 0),
   };
   // 立即起读时引擎默认把静音预填充降到 0；只有用户显式改过静音帧才发送。
@@ -170,15 +233,8 @@ export function buildZonosRequest(
   if (Object.keys(cond).length) body.condition_values = cond;
 
   const doses = controlsToDoses(p.controlValues);
-  if (Object.keys(doses).length) {
-    body.controls = doses;
-    const hold = clamp(p.steerHold, 0, 1, 1);
-    if (hold !== 1 || p.steerOnsetSeconds != null || p.steerRampSeconds != null) {
-      body.steer_hold = hold;
-      if (p.steerOnsetSeconds != null) body.steer_onset_seconds = clamp(p.steerOnsetSeconds, 0, 600, 0);
-      if (p.steerRampSeconds != null) body.steer_ramp_seconds = clamp(p.steerRampSeconds, 0, 600, 0);
-    }
-  }
+  // 精简模型没有 steer_release，忽略旧设置中的释放曲线。
+  if (Object.keys(doses).length) body.controls = doses;
   return body;
 }
 

@@ -1,9 +1,10 @@
+import { OpeningStream } from "./zonosPlayback";
 import { cueStarts } from "./ttsTiming";
 import { readingAdapter } from "./readingAdapters";
 import { prepareReading, profile, usesSemantic, readingModeFor, type ReadingMode } from "./readingPolicy";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, TtsModelParams, ZonosParams } from "./types";
-import { zonosSynth } from "./zonos";
+import { zonosSynth, type PcmSink } from "./zonos";
 import { SystemTtsPlayer } from "./systemTts";
 import { planBatch, splitRejectedBatch, SpeechPace, START_BUDGET, type Batch, type SpeakItem } from "./ttsChunks";
 export { buildSpeakItems, type SpeakItem } from "./ttsChunks";
@@ -79,6 +80,7 @@ interface RawSynthOut {
 }
 
 export interface SynthOut {
+  pace?: number;
   dataUrl: string;
   provider: string;
   chars: number;
@@ -135,7 +137,7 @@ export async function ttsDelete(model: string): Promise<void> {
   await invoke("tts_model_delete", { model });
 }
 
-export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean, signal?: AbortSignal): Promise<SynthOut> {
+export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boolean, signal?: AbortSignal, onPcm?: PcmSink): Promise<SynthOut> {
   const start = Date.now();
   const prepared = await prepareReading(text, cfg);
   const analysisMs = usesSemantic(cfg.readingMode) ? Math.max(0, Date.now() - start) : 0;
@@ -146,7 +148,7 @@ export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boole
   if (cfg.provider === "zonos3") {
     const out = await zonosSynth(
       prepared.text,
-      { voice: cfg.voice, speed: cfg.speed, zonos: cfg.zonos },
+      { voice: cfg.voice, speed: cfg.speed, zonos: cfg.zonos, onPcm },
       undefined,
       signal,
     );
@@ -157,6 +159,7 @@ export async function ttsSynth(text: string, cfg: TtsConfig, valid?: () => boole
       synthMs: out.synthMs + analysisMs,
       audioMs: out.audioMs,
       firstMs: out.firstMs + analysisMs,
+      pace: out.pace,
     };
   }
   const raw = await invoke<RawSynthOut>("tts_synth", {
@@ -216,7 +219,7 @@ export function createTtsPlayer(cfg: TtsConfig): TtsPlayerLike {
   return new TtsPlayer(cfg);
 }
 
-type QueuedBatch = Batch & { synthesis?: Promise<SynthOut>; request?: Promise<SynthOut> };
+type QueuedBatch = Batch & { onPcm?: PcmSink; synthesis?: Promise<SynthOut>; request?: Promise<SynthOut> };
 
 /** 合成串行预取，当前播放与预取共享同一个请求。 */
 export class TtsPlayer implements TtsPlayerLike {
@@ -232,6 +235,8 @@ export class TtsPlayer implements TtsPlayerLike {
   onError?: (msg: string) => void;
   onNearEnd?: () => void;
 
+  private stream?: OpeningStream;
+  private syncStream?: () => void;
   private audio: HTMLAudioElement | null = null;
   private cache = new Map<string, Promise<SynthOut>>();
   private sizes = new Map<string, number>();
@@ -303,7 +308,7 @@ export class TtsPlayer implements TtsPlayerLike {
     this.preparing.add(text);
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     if (controller) this.aborts.set(text, controller);
-    const request: Promise<SynthOut> = ttsSynth(text, cfg, valid, controller?.signal).catch(async error => {
+    const request: Promise<SynthOut> = ttsSynth(text, cfg, valid, controller?.signal, batch?.onPcm).catch(async error => {
       if (!online || !/请求 MiMo 失败|读取响应失败|MiMo 接口 5\d\d/.test(String(error))) throw error;
       if (!retained()) throw error;
       this.preparing.add(text);
@@ -464,11 +469,18 @@ export class TtsPlayer implements TtsPlayerLike {
   pause() {
     window.clearTimeout(this.cueTimer);
     this.phase("paused");
+    this.stream?.pause();
     this.audio?.pause();
   }
 
   resume() {
     if (this.state !== "paused") return;
+    if (this.stream) {
+      this.phase(this.stream.started ? "playing" : "buffering");
+      this.stream.resume();
+      this.syncStream?.();
+      return;
+    }
     if (this.audioToken === this.token && this.audio?.ended) {
       this.phase("buffering");
       this.next(this.token);
@@ -481,12 +493,18 @@ export class TtsPlayer implements TtsPlayerLike {
 
   stop() {
     this.token++;
+    this.syncStream = undefined;
+    this.stream?.close();
+    this.stream = undefined;
     this.timingWorker?.terminate();
     this.timingWorker = undefined;
     window.clearTimeout(this.cueTimer);
     for (const text of this.preparing) this.cache.delete(text);
     this.preparing.clear();
-    for (const controller of this.aborts.values()) controller.abort();
+    for (const [text, controller] of this.aborts) {
+      if (this.cfg.provider === "zonos3") this.cache.delete(text);
+      controller.abort();
+    }
     this.aborts.clear();
     window.removeEventListener("boobox-readings", this.refreshRules);
     document.removeEventListener("visibilitychange", this.recover);
@@ -528,8 +546,47 @@ export class TtsPlayer implements TtsPlayerLike {
     this.phase("buffering");
     try {
       const batch = this.queue[0] ??= planBatch(this.items, this.idx, START_BUDGET, this.items.length, this.cfg.provider);
+      // 仅队首直出。预取和已缓存的整段仍走 Audio，避免后台合成抢播。
+      if (this.starting && this.cfg.provider === "zonos3" && this.cfg.zonos?.stream
+          && this.cfg.zonos.streamDecode !== "whole" && !this.cache.has(batch.text)) {
+        const stream = OpeningStream.create(this.cfg.speed, () => {
+          this.onIndex?.(item, this.idx);
+          if (this.state !== "paused") this.phase("playing");
+        });
+        this.stream = stream;
+        if (stream) batch.onPcm = stream.push;
+      }
       const out = await this.render(batch);
-      if (token !== this.token || this.state === "paused") return;
+      if (token !== this.token) return;
+      const stream = this.stream;
+      if (stream?.started) {
+        this.starting = false;
+        this.durationMs = out.audioMs;
+        const starts = cueStarts(this.items.slice(batch.start, batch.end), out.dataUrl);
+        let cue = 0;
+        const sync = () => {
+          if (token !== this.token || this.stream !== stream || this.state === "paused") return;
+          while (cue + 1 < starts.length && stream.position >= starts[cue + 1]) {
+            const index = batch.start + ++cue;
+            this.onIndex?.(this.items[index], index);
+          }
+          if (cue + 1 < starts.length) this.cueTimer = window.setTimeout(sync, 60);
+        };
+        this.syncStream = sync;
+        sync();
+        void this.prefetch(token);
+        stream.finish(() => {
+          if (token !== this.token) return;
+          stream.close();
+          this.syncStream = undefined;
+          this.stream = undefined;
+          this.next(token);
+        });
+        return;
+      }
+      stream?.close();
+      this.stream = undefined;
+      if (this.state === "paused") return;
       if (!out.dataUrl && out.chars === 0) return this.next(token);
       this.durationMs = out.audioMs || batch.text.length * 200;
       if (this.starting) {
@@ -540,6 +597,10 @@ export class TtsPlayer implements TtsPlayerLike {
       const audio = this.audio ?? (this.audio = new Audio());
       this.audioToken = token;
       audio.src = out.dataUrl;
+      if (out.provider === "zonos3" || audio.defaultPlaybackRate !== 1) {
+        audio.preservesPitch = true;
+        audio.defaultPlaybackRate = audio.playbackRate = out.pace ?? 1;
+      }
       const items = this.items.slice(batch.start, batch.end);
       // 先按字数定位，WAV 解码和停顿对齐放到后台，避免手势中同步扫描整段音频。
       let starts = cueStarts(items, "");
@@ -566,7 +627,7 @@ export class TtsPlayer implements TtsPlayerLike {
         }
         // timeupdate 可能相隔数百毫秒，短促语气词另按播放时钟唤醒。
         if (cue + 1 < starts.length && !audio.paused && duration > 0) {
-          const wait = (starts[cue + 1] * duration - audio.currentTime) * 1000;
+          const wait = (starts[cue + 1] * duration - audio.currentTime) * 1000 / (audio.playbackRate || 1);
           this.cueTimer = window.setTimeout(sync, Math.max(32, wait));
         }
       };

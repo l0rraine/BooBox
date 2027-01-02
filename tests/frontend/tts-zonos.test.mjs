@@ -6,6 +6,10 @@ import { buildSync } from "esbuild";
 const bundle = buildSync({
   stdin: {
     contents: `export * from "./src/lib/zonosCore";
+export * from "./src/lib/zonosAudio";
+export * from "./src/lib/ttsChunks";
+export { checkZonosGpu } from "./src/lib/zonos";
+export { OpeningStream } from "./src/lib/zonosPlayback";
 export { voiceLabel } from "./src/lib/listening";
 export { readerTtsConfig } from "./src/lib/tts";`,
     resolveDir: process.cwd(),
@@ -33,7 +37,7 @@ const context = vm.createContext({
 vm.runInContext(bundle, context);
 const z = context.zonos;
 
-test("默认请求对齐官方 generation.json 与音色引用", () => {
+test("默认请求使用整段有声书参数与中文参考音色", () => {
   const body = z.buildZonosRequest("长街尽头，雨停了。", "meilin");
   assert.equal(body.text, "长街尽头，雨停了。");
   assert.equal(body.speaker_embedding_id, "meilin");
@@ -41,9 +45,9 @@ test("默认请求对齐官方 generation.json 与音色引用", () => {
   assert.equal(body.language, "cmn");
   assert.equal(body.stream, false);
   assert.equal(body.format, "pcm");
-  assert.equal(body.temperature, 0.75);
-  assert.equal(body.topk, 80);
-  assert.equal(body.top_p, 0.69);
+  assert.equal(body.temperature, 0.6);
+  assert.equal(body.topk, 60);
+  assert.equal(body.top_p, 0.6);
   assert.equal(body.min_p, 0);
   assert.equal(body.repetition_penalty, 2.4);
   assert.equal(body.repetition_window, 96);
@@ -51,7 +55,7 @@ test("默认请求对齐官方 generation.json 与音色引用", () => {
   assert.equal(body.seed, 42);
   assert.equal(body.silence_prefill_frames, 3);
   assert.equal(body.start_immediately, false);
-  assert.equal(body.decode_context, false);
+  assert.equal(body.decode_context, true);
   assert.equal(body.laci, true);
   assert.equal(body.short_text, "auto");
   assert.equal(body.speaker_cfg_scale, 1);
@@ -59,7 +63,7 @@ test("默认请求对齐官方 generation.json 与音色引用", () => {
   assert.equal("max_tokens" in body, false);
   assert.equal("headroom_db" in body, false);
   assert.equal("controls" in body, false);
-  assert.equal("condition_values" in body, false);
+  assert.equal(body.condition_values.speaking_rate, 13);
   assert.equal("controls_cfg_scale" in body, false);
 });
 
@@ -144,7 +148,7 @@ test("风格控制只保留参考码模式可用的表达 / 情绪项，音色�
   assert.equal(z.usableZonosControls().length, 13);
 });
 
-test("控制保持量只在非 1 或显式设置起止时间时发送", () => {
+test("精简模型忽略旧版释放曲线，LACI 强制音色引导为 1", () => {
   const constant = z.buildZonosRequest("测试", "meilin", {
     controlValues: { happy: 2 },
     steerHold: 1,
@@ -156,9 +160,11 @@ test("控制保持量只在非 1 或显式设置起止时间时发送", () => {
     steerOnsetSeconds: 2,
     steerRampSeconds: 1.5,
   });
-  assert.equal(released.steer_hold, 0.4);
-  assert.equal(released.steer_onset_seconds, 2);
-  assert.equal(released.steer_ramp_seconds, 1.5);
+  assert.ok(released.controls);
+  for (const key of ["steer_hold", "steer_onset_seconds", "steer_ramp_seconds"]) {
+    assert.equal(key in released, false);
+  }
+  assert.equal(z.buildZonosRequest("测试", "meilin", { speakerCfgScale: 1.05 }).speaker_cfg_scale, 1);
 });
 
 test("语速重采样、PCM 解码与 16bit WAV 编码", () => {
@@ -209,8 +215,178 @@ test("音色名与朗读配置", () => {
   assert.equal(cfg.zonos.temperature, 0.9);
 });
 
+test("四种朗读风格共用速度、种子和采样，风格互切不残留上一个情绪", () => {
+  assert.equal(z.ZONOS_STYLES.length, 4);
+  for (const voice of ["meilin", "haoran", "custom"]) {
+    let p = z.mergeZonosParams({ seed: 33, controlValues: { angry: 3 } });
+    for (const style of z.ZONOS_STYLES) {
+      p = z.mergeZonosParams({ ...p, ...z.zonosStylePatch(style) });
+      assert.equal(z.activeZonosStyle(p), style);
+      const body = z.buildZonosRequest("清晨。", voice, p);
+      assert.equal(body.speaker_embedding_id, voice);
+      assert.equal(body.condition_values.speaking_rate, 13);
+      assert.equal(body.temperature, 0.6);
+      assert.equal(body.seed, 42);
+      assert.equal(body.controls?.["emotions.angry"], undefined);
+    }
+  }
+});
+
+test("旧版预设升级一次，保留用户自己的设置", () => {
+  const old = { temperature: 0.75, topP: 0.69, topK: 80, minP: 0, repetitionPenalty: 2.4 };
+  const p = z.mergeZonosParams({ ...old, presetVersion: 0, conditionValues: { speakingRate: null } });
+  assert.equal(z.activeZonosStyle(p).label, "有声书");
+  assert.equal(z.mergeZonosParams({ ...p, ...old }).temperature, 0.75);
+  const vivid = z.mergeZonosParams({ temperature: 0.9, topP: 0.8, topK: 100, minP: 0.02, repetitionPenalty: 2.2 });
+  assert.equal(z.activeZonosStyle(vivid).label, "明快");
+  const deep = z.mergeZonosParams({ temperature: 0.85, topP: 0.72, topK: 80, minP: 0.05, repetitionPenalty: 2 });
+  assert.equal(z.activeZonosStyle(deep).label, "深情");
+  const custom = z.mergeZonosParams({ ...old, temperature: 0.72, decodeContext: false, conditionValues: { speakingRate: 16 } });
+  assert.equal(custom.temperature, 0.72);
+  assert.equal(custom.decodeContext, false);
+  assert.equal(custom.conditionValues.speakingRate, 16);
+  assert.equal(z.activeZonosStyle(custom), undefined);
+  assert.equal(z.mergeZonosParams({ ...old, decodeContext: false }).decodeContext, false);
+});
+
+test("整段合成保留旁白与对白，跨章预热使用相同边界", () => {
+  const text = "夜雨渐渐停了，街角的小店还亮着灯。“你怎么还没走？”她低声问。他把伞放在门边，轻轻叹了口气。";
+  const items = z.buildSpeakItems([text]);
+  assert.equal(z.planBatch(items, 0, 22, items.length, "zonos3").text, text);
+  assert.equal(z.openingText([text], "zonos3"), text);
+});
+
+test("音量平衡不抬升静音，流式切块与整段输出一致，强弱差距缩小且峰值受限", () => {
+  const data = new Float32Array(32000);
+  for (let i = 3200; i < data.length; i++) data[i] = Math.sin(i * 0.15) * (i < 16000 ? 0.05 : 0.5);
+  data[16000] = 1;
+  function process(size) {
+    const out = [];
+    const leveler = new z.ZonosLeveler(8000, pcm => out.push(...pcm));
+    for (let i = 0; i < data.length; i += size) leveler.push(data.subarray(i, i + size));
+    leveler.flush();
+    return out;
+  }
+  const out = process(227);
+  assert.deepEqual(out, process(data.length));
+  assert.equal(out.length, data.length);
+  assert.ok(out.slice(0, 3200).every(x => x === 0));
+  assert.ok(out.every(x => Math.abs(x) <= 0.931));
+  const rms = a => Math.sqrt(a.reduce((n, x) => n + x*x, 0) / a.length);
+  assert.ok(rms(out.slice(-4000)) / rms(out.slice(8000, 12000)) < 1.5);
+});
+
+test("语速补偿有上限，保留短对白和混排的原始节奏", () => {
+  const text = "长街尽头的最后一家店铺里，几个人正围坐在火炉旁边。";
+  assert.equal(z.zonosPace(text, 15, 13), 1.08);
+  assert.equal(z.zonosPace(text, 2, 13), 0.92);
+  assert.equal(z.zonosPace("怎么了？", 5, 13), 1);
+  assert.equal(z.zonosPace(text + "2025", 15, 13), 1);
+});
+
 test("WebGPU 不可用和模型缺失的错误文案", () => {
   assert.match(z.friendlyZonosError(new Error("WebGPU is not available in this browser")), /不支持 WebGPU/);
   assert.match(z.friendlyZonosError(new Error("failed to fetch http://127.0.0.1:1/models/backbone/manifest.json: 404")), /模型文件不完整/);
   assert.equal(z.friendlyZonosError(new Error("ZONOS3 合成失败：unknown voice 'x'")), "ZONOS3 合成失败：unknown voice 'x'");
+});
+
+
+test("WebGPU 接口存在但适配器缺失或被驱动拒绝时不可用", async () => {
+  for (const result of [null, {}, new Error("driver")]) {
+    context.navigator.gpu = { requestAdapter: async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    }};
+    assert.equal(await z.checkZonosGpu(), !!result && !(result instanceof Error));
+  }
+  delete context.navigator.gpu;
+});
+
+test("首段 PCM 按语速连续排队，暂停或停止时不切到下一段", () => {
+  const nodes = [];
+  context.AudioContext = class {
+    state = "running";
+    currentTime = 1;
+    createBuffer(_, length, rate) {
+      return { duration: length / rate, getChannelData: () => new Float32Array(length) };
+    }
+    createBufferSource() {
+      const node = { playbackRate: {}, connect() {}, start(time) { this.at = time; } };
+      nodes.push(node);
+      return node;
+    }
+    async suspend() {}
+    async resume() {}
+    async close() {}
+  };
+  let starts = 0, ends = 0;
+  for (const stop of [true, false]) {
+    const stream = z.OpeningStream.create(2, () => starts++);
+    stream.push(new Float32Array(100), 100);
+    stream.push(new Float32Array(100), 100);
+    const [first, second] = nodes.splice(0);
+    assert.equal(second.at - first.at, 0.5);
+    stream.finish(() => ends++);
+    first.onended();
+    stream.pause();
+    if (stop) stream.close();
+    second.onended();
+    assert.equal(ends, 0);
+    stream.resume();
+    stream.close();
+  }
+  assert.equal(starts, 2);
+  assert.equal(ends, 1);
+  delete context.AudioContext;
+});
+
+test("Worker 崩溃会结束等响应和读流中的请求，重建后可再请求", async () => {
+  const { createEngine } = await import("../../public/web-engine/engine.js");
+  const workers = [];
+  const globals = { Worker: globalThis.Worker, location: globalThis.location };
+  globalThis.location = { href: "http://localhost/" };
+  globalThis.Worker = class {
+    constructor() { workers.push(this); }
+    postMessage(message) { this.id = message.id; }
+    terminate() { this.stopped = true; }
+    send(type) { this.onmessage({ data: { type, id: this.id, status: 200 } }); }
+  };
+  try {
+    const engine = createEngine();
+    const pending = engine.localFetch("/v2/generate");
+    const reading = engine.localFetch("/v2/generate");
+    workers[0].send("res");
+    const body = (await reading).arrayBuffer();
+    engine.dispose(new Error("worker failed"));
+    await assert.rejects(pending, /worker failed/);
+    await assert.rejects(body, /worker failed/);
+    assert.ok(workers.every(w => w.stopped));
+    const retry = createEngine();
+    const response = retry.localFetch("/v2/generate");
+    workers[2].send("res");
+    workers[2].send("end");
+    assert.equal((await response).status, 200);
+    retry.dispose(new Error("test complete"));
+  } finally {
+    Object.assign(globalThis, globals);
+  }
+});
+
+test("ZIP 参考码和 Lite 嵌入互斥，均不借用模型预置音色 ID", () => {
+  const reference = z.buildZonosRequest("测试", "旁白");
+  const rows = [Array(10).fill(1)];
+  z.applyZonosVoice(reference, { reference: rows });
+  assert.equal(reference.speaker_mode, "reference");
+  assert.equal(reference.speaker_reference_codes, rows);
+  assert.equal(reference.speaker_embedding_id, undefined);
+  assert.equal(reference.speaker_embedding_base64, undefined);
+
+  const lite = z.buildZonosRequest("测试", "轻声");
+  z.applyZonosVoice(lite, { embedding: "data" });
+  assert.equal(lite.speaker_mode, "embedding");
+  assert.equal(lite.speaker_embedding_base64, "data");
+  assert.equal(lite.speaker_embedding_id, undefined);
+  assert.equal(lite.decode_context_frames, undefined);
+  assert.equal(lite.language, "cmn");
+  assert.equal(lite.condition_values.speaking_rate, 13);
 });

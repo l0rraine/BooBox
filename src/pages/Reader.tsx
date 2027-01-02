@@ -2085,7 +2085,7 @@ export function ReaderPage({visible, entry, hostPathname = "/", onPlayback}: {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -6, scale: 0.97 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-              className="absolute right-3 top-[calc(var(--android-status-bar,0px)+54px)] w-[min(80vw,276px)] overflow-hidden rounded-[18px] border border-[var(--rd-line)] bg-[var(--rd-surface)] p-1.5 text-[var(--rd-ink)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]"
+              className="absolute right-3 top-[calc(var(--android-status-bar,0px)+54px)] w-[min(76vw,232px)] overflow-hidden rounded-[18px] border border-[var(--rd-line)] bg-[var(--rd-surface)] p-1.5 text-[var(--rd-ink)] shadow-[0_18px_44px_rgba(0,0,0,0.28)]"
               onClick={(e) => e.stopPropagation()}
             >
               <button

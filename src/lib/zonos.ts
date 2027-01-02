@@ -5,10 +5,13 @@
  * 本机回环 HTTP 服务提供（`zonos_server` 命令返回 base URL）。`engine.init` 只执行一次，
  * 之后所有批次都走同一个 `localFetch('/v2/generate')`。
  */
+import { ZonosLeveler, zonosPace } from "./zonosAudio";
 import { invoke } from "@tauri-apps/api/core";
 import type { ZonosParams } from "./types";
 import {
   applyZonosSpeed,
+  applyZonosVoice,
+  type ZonosVoicePrompt,
   buildZonosRequest,
   encodeWavDataUrl,
   float32FromPcm,
@@ -42,11 +45,12 @@ interface ZonosEngineModule {
     onEncoderProgress(cb: (p: EngineProgress) => void): void;
   };
   localFetch: typeof fetch;
+  dispose(error: Error): void;
 }
 
 let loading: Promise<ZonosEngineModule> | null = null;
 let ready = false;
-let fatalHooked = false;
+let activeEngine: ZonosEngineModule | null = null;
 
 function emitState(state: ZonosEngineState) {
   if (typeof window === "undefined") return;
@@ -64,11 +68,14 @@ export function zonosEngineReady(): boolean {
   return ready;
 }
 
-/** 仅测试用：重置模块状态。 */
-export function resetZonosEngineForTest() {
-  loading = null;
-  ready = false;
-  fatalHooked = false;
+export async function checkZonosGpu(): Promise<boolean> {
+  if (!zonosWebGpuAvailable()) return false;
+  const gpu = (navigator as Navigator & { gpu: { requestAdapter(): Promise<unknown> } }).gpu;
+  try {
+    return !!(await gpu.requestAdapter());
+  } catch {
+    return false;
+  }
 }
 
 function engineModuleUrl(): string {
@@ -88,18 +95,24 @@ async function resolveBase(): Promise<string> {
 async function loadEngine(cache: boolean): Promise<ZonosEngineModule> {
   if (loading) return loading;
   const task = (async () => {
-    if (!zonosWebGpuAvailable()) {
-      throw new Error("WebGPU is not available in this browser");
+    if (!(await checkZonosGpu())) {
+      throw new Error("当前浏览器不支持 WebGPU");
     }
     emitState({ phase: "loading", loaded: 0, total: 0 });
     const base = await resolveBase();
-    const mod = (await import(/* @vite-ignore */ engineModuleUrl())) as ZonosEngineModule;
-    if (!fatalHooked) {
-      fatalHooked = true;
-      mod.engine.onFatal?.((message) => {
-        emitState({ phase: "error", message: friendlyZonosError(message) });
-      });
-    }
+    const { createEngine } = await import(/* @vite-ignore */ engineModuleUrl()) as {
+      createEngine(): ZonosEngineModule;
+    };
+    const mod = createEngine();
+    activeEngine = mod;
+    mod.engine.onFatal((message) => {
+      if (activeEngine !== mod) return;
+      activeEngine = null;
+      ready = false;
+      loading = null;
+      mod.dispose(new Error(message));
+      emitState({ phase: "error", message: friendlyZonosError(message) });
+    });
     try {
       await mod.engine.init(
         (p) => emitState({
@@ -112,6 +125,8 @@ async function loadEngine(cache: boolean): Promise<ZonosEngineModule> {
         { base, cache },
       );
     } catch (e) {
+      activeEngine = null;
+      mod.dispose(new Error(friendlyZonosError(e)));
       throw new Error(friendlyZonosError(e));
     }
     ready = true;
@@ -127,7 +142,10 @@ async function loadEngine(cache: boolean): Promise<ZonosEngineModule> {
   return task;
 }
 
+export type PcmSink = (samples: Float32Array, rate: number) => void;
+
 export interface ZonosSynthConfig {
+  onPcm?: PcmSink;
   voice?: string;
   speed?: number;
   zonos?: Partial<ZonosParams> | null;
@@ -140,6 +158,7 @@ export interface ZonosSynthOut {
   synthMs: number;
   audioMs: number;
   firstMs: number;
+  pace: number;
 }
 
 /** 用 WebGPU 引擎合成一段文字，返回 44.1kHz 16bit 单声道 WAV data URL。 */
@@ -160,7 +179,12 @@ export async function zonosSynth(
   if (signal?.aborted) throw new DOMException("已取消朗读", "AbortError");
   if (valid && !valid()) throw new Error("已取消朗读");
 
-  const body = buildZonosRequest(text, cfg.voice || ZONOS_DEFAULT_VOICE, params);
+  const voice = cfg.voice || ZONOS_DEFAULT_VOICE;
+  const body = buildZonosRequest(text, voice, params);
+  if (voice !== "meilin" && voice !== "haoran" && "__TAURI_INTERNALS__" in window) {
+    const prompt = await invoke<ZonosVoicePrompt | null>("zonos_voice_prompt", { voice });
+    if (prompt) applyZonosVoice(body, prompt);
+  }
   let res: Response;
   try {
     res = await mod.localFetch("/v2/generate", {
@@ -184,10 +208,34 @@ export async function zonosSynth(
     }
     throw new Error(`ZONOS3 合成失败：${detail}`);
   }
-  const raw = await res.arrayBuffer();
   const rate = Number(res.headers.get("x-audio-sample-rate") || 44100) || 44100;
-  let samples = float32FromPcm(raw);
-  if (!samples.length) samples = new Float32Array(Math.round(rate * 0.2));
+  let firstMs: number | undefined;
+  const chunks: Float32Array[] = [];
+  let length = 0;
+  const leveler = new ZonosLeveler(rate, chunk => {
+    firstMs ??= Date.now() - start;
+    chunks.push(chunk);
+    length += chunk.length;
+    if (params.stream) cfg.onPcm?.(chunk, rate);
+  });
+  if (params.stream && res.body) {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      leveler.push(new Float32Array(value.buffer, value.byteOffset, value.byteLength / 4));
+    }
+  } else {
+    leveler.push(float32FromPcm(await res.arrayBuffer()));
+  }
+  leveler.flush();
+  const pace = zonosPace(text, length / rate, params.conditionValues.speakingRate);
+  let samples: Float32Array = new Float32Array(length || Math.round(rate * 0.2));
+  let offset = 0;
+  for (const chunk of chunks) {
+    samples.set(chunk, offset);
+    offset += chunk.length;
+  }
   samples = applyZonosSpeed(samples, cfg.speed ?? 1);
   const audioMs = Math.round((samples.length * 1000) / rate);
   const synthMs = Math.max(0, Date.now() - start);
@@ -197,7 +245,8 @@ export async function zonosSynth(
     chars: Array.from(text).length,
     synthMs,
     audioMs,
-    firstMs: synthMs,
+    firstMs: firstMs ?? synthMs,
+    pace,
   };
 }
 

@@ -4,7 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:fast": "powershell.exe -NoProfile -File ./build-fast.ps1",
+    "build:apk_x86": "powershell.exe -NoProfile -File ./build-apk_x86.ps1",
+    "build:apk_arm64": "powershell.exe -NoProfile -File ./build-apk_arm64.ps1",
+    "build:win64": "powershell.exe -NoProfile -File ./build-win64.ps1",
     "tag:release": "node .github/tag-release.cjs",
     "dev": "vite",
     "test:aggregate": "node scripts/test-aggregate.mjs",

@@ -15,7 +15,7 @@ pub struct NpzFile {
     pub raw: HashMap<String, Vec<u8>>,
 }
 
-fn parse_shape(header: &str) -> Result<Vec<usize>> {
+pub(super) fn parse_shape(header: &str) -> Result<Vec<usize>> {
     let start = header.find("'shape':").ok_or_else(|| anyhow!("no shape"))? + 8;
     let open = header[start..].find('(').ok_or_else(|| anyhow!("bad shape"))? + start;
     let close = header[open..].find(')').ok_or_else(|| anyhow!("bad shape"))? + open;
@@ -31,7 +31,7 @@ fn parse_shape(header: &str) -> Result<Vec<usize>> {
     Ok(dims)
 }
 
-fn parse_descr(header: &str) -> Result<String> {
+pub(super) fn parse_descr(header: &str) -> Result<String> {
     let idx = header.find("'descr':").ok_or_else(|| anyhow!("no descr"))? + 8;
     let rest = &header[idx..];
     let q1 = rest.find('\'').ok_or_else(|| anyhow!("bad descr"))?;
@@ -40,11 +40,14 @@ fn parse_descr(header: &str) -> Result<String> {
 }
 
 /// 返回 (header, payload 起始偏移)
-fn split_npy(raw: &[u8]) -> Result<(String, usize)> {
+pub(super) fn split_npy(raw: &[u8]) -> Result<(String, usize)> {
     if raw.len() < 10 || &raw[0..6] != b"\x93NUMPY" {
         bail!("not a npy array");
     }
     let major = raw[6];
+    if !(1..=3).contains(&major) || raw[7] != 0 || (major != 1 && raw.len() < 12) {
+        bail!("invalid npy version or truncated header");
+    }
     let (hlen, start) = if major == 1 {
         (u16::from_le_bytes([raw[8], raw[9]]) as usize, 10usize)
     } else {
@@ -53,6 +56,9 @@ fn split_npy(raw: &[u8]) -> Result<(String, usize)> {
             12usize,
         )
     };
+    if hlen > raw.len() - start {
+        bail!("truncated npy header");
+    }
     let header = String::from_utf8_lossy(&raw[start..start + hlen]).to_string();
     Ok((header, start + hlen))
 }

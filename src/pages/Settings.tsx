@@ -61,7 +61,7 @@ import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo } from "@/
 import { buildSpeakItems, createTtsPlayer, ttsDelete, ttsDownload, ttsInfo, ttsSpeedFor, type TtsInfo, type TtsModelInfo, type TtsPlayerLike } from "@/lib/tts";
 import { TTS_PARAMS_DEFAULT, type AppSettings, type BackupFileInfo, type CustomDetector, type GuardDetector, type LocalBackupCleanupResult, type TtsModelParams, type ZonosParams } from "@/lib/types";
 import { mergeZonosParams } from "@/lib/zonosCore";
-import { clearZonosCache, zonosEngineReady, zonosWebGpuAvailable, ZONOS_STATE_EVENT, type ZonosEngineState } from "@/lib/zonos";
+import { clearZonosCache, zonosEngineReady, checkZonosGpu, ZONOS_STATE_EVENT, type ZonosEngineState } from "@/lib/zonos";
 import { cleanError, cn } from "@/lib/utils";
 
 function formatBytes(n: number): string {
@@ -362,10 +362,15 @@ function TtsSection() {
   const [dlPercent, setDlPercent] = useState<number | null>(null);
   const [importPercent, setImportPercent] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
-  const [voiceImporting, setVoiceImporting] = useState(false);
+  const [voiceImporting, setVoiceImporting] = useState<"zip" | "folder" | null>(null);
   const playerRef = useRef<TtsPlayerLike | null>(null);
   const sysAvail = systemTtsAvailable();
-  const webgpu = zonosWebGpuAvailable();
+  const [webgpu, setWebgpu] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void checkZonosGpu().then(ok => { if (alive) setWebgpu(ok); });
+    return () => { alive = false; };
+  }, []);
   const zonosParams = useMemo(() => mergeZonosParams(settings.ttsZonos), [settings.ttsZonos]);
 
   useEffect(() => {
@@ -542,7 +547,12 @@ function TtsSection() {
     setDownloading(model);
     if (model === "zonos3") setDlPercent(0);
     try {
+      if (model === "zonos3" && !(await checkZonosGpu())) {
+        setWebgpu(false);
+        throw new Error("当前设备无法使用 WebGPU");
+      }
       await ttsDownload(model);
+      if (model === "zonos3") await clearZonosCache();
       toast.success("模型下载完成");
       await refreshInfo();
     } catch (e) {
@@ -560,14 +570,15 @@ function TtsSection() {
       const picked = await open({
         directory: !android,
         multiple: false,
-        title: android ? "选择 ZONOS3-Mini 模型压缩包（zip）" : "选择 ZONOS3-Mini 模型文件夹（含 backbone / zac / laci / voices）",
-        ...(android ? { filters: [{ name: "ZIP", extensions: ["zip"] }] } : {}),
+        title: android ? "选择 ZONOS3-Mini 模型压缩包" : "选择 ZONOS3-Mini 模型文件夹（含骨干、解码器、对齐头、音色等目录）",
+        ...(android ? { filters: [{ name: "压缩包", extensions: ["zip"] }] } : {}),
       });
       if (!picked || Array.isArray(picked)) return;
       stopAudition();
       setImporting(true);
       setImportPercent(0);
       await invoke("zonos_import", { source: picked });
+      await clearZonosCache();
       toast.success("模型导入完成");
       await refreshInfo();
       if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 800);
@@ -579,25 +590,32 @@ function TtsSection() {
     }
   };
 
-  const importVoice = async () => {
+  const importVoice = async (kind: "zip" | "folder") => {
     if (voiceImporting) return;
+    setVoiceImporting(kind);
     try {
       const picked = await open({
-        directory: true,
+        directory: kind === "folder",
         multiple: false,
-        title: "选择克隆音色文件夹（含 .codes.npy 与 .embedding.npy，可选预览音频）",
+        title: kind === "zip" ? "选择 ZONOS3 克隆音色 ZIP" : "选择克隆音色文件夹",
+        ...(kind === "zip" ? { filters: [{ name: "ZIP 音色包", extensions: ["zip"] }] } : {}),
       });
       if (!picked || Array.isArray(picked)) return;
       stopAudition();
-      setVoiceImporting(true);
-      await invoke<string[]>("zonos_voice_import", { folder: picked });
-      toast.success("音色已导入", "新音色需要重启应用后生效");
-      await refreshInfo();
-      if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 900);
+      if (kind === "zip") {
+        const name = await invoke<string>("zonos_voice_zip_import", { source: picked });
+        await refreshInfo();
+        toast.success(`已导入「${name}」`, "可在音色列表中选择并试听");
+      } else {
+        await invoke<string[]>("zonos_voice_import", { folder: picked });
+        await refreshInfo();
+        toast.success("音色已导入", "新音色需要重启应用后生效");
+        if (zonosEngineReady()) window.setTimeout(() => window.location.reload(), 900);
+      }
     } catch (e) {
       toast.error("导入音色失败", cleanError(e));
     } finally {
-      setVoiceImporting(false);
+      setVoiceImporting(null);
     }
   };
 
@@ -646,7 +664,7 @@ function TtsSection() {
 
   const KNOWN: Record<string, { name: string; desc: string }> = {
     hojo40: { name: "Hojo 40M 本地", desc: "下载后可离线朗读" },
-    zonos3: { name: "ZONOS3-Mini 本地", desc: "WebGPU 多语种，约 880MB" },
+    zonos3: { name: "ZONOS3-Mini 本地", desc: "WebGPU 中文朗读，约 880MB" },
     mimo: { name: "MiMo 2.5 在线", desc: "在线合成，使用 API 额度" },
     system: { name: "系统 TTS", desc: "跟随手机的语音服务，可调音调" },
   };
@@ -705,7 +723,7 @@ function TtsSection() {
                     )}
                   </span>
                   <span className="mt-1 block text-xs leading-relaxed text-[var(--ux-ink-2)]">
-                    {p.id === "zonos3" && !webgpu ? "当前设备不支持 WebGPU"
+                    {p.id === "zonos3" && !webgpu ? (webgpu === null ? "正在检测 WebGPU…" : "当前设备不支持 WebGPU")
                       : unavailable ? "仅 Android 可用"
                       : locked ? "点击填写 API Key 后即可启用"
                       : (p.id === "hojo40" || p.id === "zonos3") && models.find(m => m.id === p.id)?.installed ? "已下载，可离线朗读"
@@ -777,7 +795,7 @@ function TtsSection() {
                 <button type="button" disabled={!!downloading || importing} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
                   onClick={()=>void importModel()}>
                   {importing ? <Loader2 className="animate-spin" size={15}/> : isAndroid() ? <FileArchive size={15}/> : <FolderOpen size={15}/>}
-                  {importing ? `导入中 ${Math.round(importPercent ?? 0)}%` : isAndroid() ? "导入 ZIP" : "导入文件夹"}
+                  {importing ? `导入中 ${Math.round(importPercent ?? 0)}%` : isAndroid() ? "导入压缩包" : "导入文件夹"}
                 </button>
               )}
               <button type="button" disabled={!!downloading || importing || (provider === "zonos3" && !webgpu)} className="flex min-h-11 items-center gap-1 text-xs text-[var(--ux-accent)] disabled:opacity-50"
@@ -789,8 +807,8 @@ function TtsSection() {
           </div>
           {provider === "zonos3" && (
             <p className="mt-2 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-              精简最小集约 880MB：量化骨干 + keep2 解码器 + 风格控制参数 + 43 语种对齐头 + 2 个中文预置音色；
-              不含现场克隆和语音编辑。也可把模型文件夹（桌面）或 zip（双端）放到本机后导入。
+              精简最小集约 880MB：量化骨干 + 默认解码器 + 风格控制参数 + 43 语种对齐头 + 2 个中文预置音色；
+              不含现场克隆和语音编辑。也可把模型文件夹（桌面）或压缩包（双端）放到本机后导入。
             </p>
           )}
         </section>}
@@ -814,6 +832,31 @@ function TtsSection() {
                 密钥仅保存在本机。点问号查看获取方法。
               </p>
             </details>
+        )}
+        {currentModel?.id === "zonos3" && currentModel.installed && (
+          <section className="paper-card mb-4 px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-x-3">
+              <h3 className="text-sm font-medium">导入克隆音色</h3>
+              <div className="flex gap-3 text-xs text-[var(--ux-accent)]">
+                <button type="button" disabled={!!voiceImporting} className="flex min-h-11 items-center gap-1 disabled:opacity-50"
+                  onClick={() => void importVoice("zip")}>
+                  {voiceImporting === "zip" ? <Loader2 className="animate-spin" size={15}/> : <FileArchive size={15}/>}
+                  {voiceImporting === "zip" ? "导入中…" : "导入音色 ZIP"}
+                </button>
+                {!isAndroid() && (
+                  <button type="button" disabled={!!voiceImporting} className="flex min-h-11 items-center gap-1 disabled:opacity-50"
+                    onClick={() => void importVoice("folder")}>
+                    {voiceImporting === "folder" ? <Loader2 className="animate-spin" size={15}/> : <FolderOpen size={15}/>}
+                    导入文件夹
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="text-xs leading-relaxed text-[var(--ux-ink-2)]">
+              每个 ZIP 放一个音色，支持 Lite 导出的 .npy，或同名的 .codes.npy 和 .embedding.npy。文件名即音色名，导入后可在下方选择。
+            </p>
+            {!isAndroid() && <p className="mt-1 text-xs text-[var(--ux-ink-3)]">文件夹导入需要两个同名文件，重启后生效。</p>}
+          </section>
         )}
         {/* 音色与语速 */}
         <p className="mb-2.5 px-1 text-xs font-semibold text-[var(--ux-ink-2)]">音色与语速</p>
@@ -886,26 +929,12 @@ function TtsSection() {
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[var(--ux-ink-2)]">
             <span>离线模型 · {formatBytes(currentModel.bytes)}</span>
             <span className="flex items-center gap-3">
-              {currentModel.id === "zonos3" && !isAndroid() && (
-                <button type="button" disabled={voiceImporting} className="flex min-h-11 items-center gap-1 text-[var(--ux-accent)] disabled:opacity-50"
-                  onClick={()=>void importVoice()}>
-                  {voiceImporting ? <Loader2 className="animate-spin" size={15}/> : <FolderOpen size={15}/>}
-                  {voiceImporting ? "导入中…" : "导入克隆音色"}
-                </button>
-              )}
-              <button type="button" className="flex min-h-11 items-center gap-1 text-[var(--ux-danger)]"
+              <button type="button" disabled={!!voiceImporting} className="flex min-h-11 items-center gap-1 text-[var(--ux-danger)]"
                 onClick={()=>{stopAudition();setDeleteModelId(currentModel.id);}}>
                 <Trash2 size={15}/>删除模型
               </button>
             </span>
           </div>}
-        {currentModel?.id === "zonos3" && currentModel.installed && (
-          <p className="mt-1 px-1 text-[11px] leading-relaxed text-[var(--ux-ink-3)]">
-            {isAndroid()
-              ? "自定义克隆音色：在电脑上用官方 studio 克隆后，把 .codes.npy / .embedding.npy 放进模型 voices/ 并登记 voices.json，再整体导入 zip。"
-              : "克隆音色：导入含 .codes.npy 与 .embedding.npy（可选一条预览音频）的文件夹即可，音色名取文件夹名；导入后重启生效。"}
-          </p>
-        )}
       </Sheet>
 
       <MimoSetupSheet open={mimoOpen} onClose={() => setMimoOpen(false)} />
@@ -915,7 +944,7 @@ function TtsSection() {
         onOpenChange={(v) => !v && setDeleteModelId(null)}
         title="删除本地语音模型？"
         description={deleteModelId === "zonos3"
-          ? "将删除 ZONOS3-Mini 离线模型（约 880MB）及浏览器里的模型缓存（如果开启过缓存），删除后需重新下载或导入才能离线朗读。"
+          ? "将删除 ZONOS3-Mini 离线模型（约 880MB）、导入的克隆音色及浏览器里的模型缓存（如果开启过缓存），删除后需重新下载或导入才能离线朗读。"
           : `将删除 ${deleteModelId ? providerLabel(deleteModelId) : "模型"} 离线文件，删除后需重新下载才能离线朗读。`}
         confirmLabel="删除"
         danger

@@ -96,6 +96,24 @@ export function startAtPage(items: SpeakItem[], index: number, para: number, off
 const panel = (text: string) => /^[\[［【]/u.test(text) || /[\]］】]$/u.test(text);
 
 export function planBatch(items: SpeakItem[], start: number, budget: number, limit = items.length, provider?: string): Batch {
+  // ZONOS3 每次请求重新建立参考上下文。尽量让旁白和紧邻的短对白一次读完。
+  const zonos = provider === "zonos3";
+  if (zonos) {
+    budget = Math.max(52, budget);
+    // 整段只差少量字就能读完时，先扩大预算，避免在倒数第二句就切走。
+    const first = items[start];
+    if (first.offset != null) {
+      const cap = Math.min(84, budget + 16);
+      let size = first.text.length;
+      for (let i = start + 1; i < limit && size <= cap; i++) {
+        const next = items[i];
+        if (next.para !== first.para || next.offset == null) break;
+        const prev = items[i - 1];
+        size += next.text.length + (next.offset > prev.offset! + prev.text.length ? 1 : 0);
+      }
+      if (size <= cap) budget = Math.max(budget, size);
+    }
+  }
   const hojo = provider === "hojo40" || provider === "hojo80";
   const first = items[start];
   let text = first.text;
@@ -104,6 +122,7 @@ export function planBatch(items: SpeakItem[], start: number, budget: number, lim
     const prev = items[end - 1];
     const next = items[end];
     if (next.offset == null) break;
+    if (zonos && prev.para !== next.para && text.length >= 32 && next.text.length >= 16) break;
     // Hojo 保留短对话的上下文，但不跨段拼接长旁白或面板，避免回读。
     if (hojo) {
       if (panel(prev.text) || panel(next.text)) break;
@@ -132,7 +151,7 @@ export function planBatch(items: SpeakItem[], start: number, budget: number, lim
 export const START_BUDGET = 38;
 
 export function openingText(paragraphs: string[], provider?: string) {
-  const items = buildSpeakItems(paragraphs, { limit: START_BUDGET + 1 });
+  const items = buildSpeakItems(paragraphs, { limit: provider === "zonos3" ? 70 : START_BUDGET + 1 });
   return items.length ? planBatch(items, 0, START_BUDGET, items.length, provider).text : "";
 }
 

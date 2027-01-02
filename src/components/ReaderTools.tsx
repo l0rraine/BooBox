@@ -11,7 +11,7 @@ import { toast } from "@/store/toast";
 import { readerTtsConfig, ttsInfo, ttsSpeedFor, type TtsConfig, type TtsModelInfo } from "@/lib/tts";
 import { openSystemTtsSettings, systemTtsAvailable, waitSystemTtsInfo, type SystemTtsInfo } from "@/lib/systemTts";
 import { statusBarHeightCss } from "@/lib/android";
-import { zonosWebGpuAvailable } from "@/lib/zonos";
+import { checkZonosGpu, zonosWebGpuAvailable } from "@/lib/zonos";
 
 const actions = ["下一页","上一页","菜单","上一章","下一章","目录","朗读","朗读设置","排版","无操作"];
 const defaults = Array.from({length:9}, (_,i) => i === 4 ? "菜单" : i % 3 === 0 ? "上一页" : "下一页");
@@ -59,6 +59,12 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
   const [models, setModels] = useState<TtsModelInfo[]>([]);
   const [sys, setSys] = useState<SystemTtsInfo | null>(null);
   const fallbackProvider = systemTtsAvailable() ? "system" : "hojo40";
+  const [gpuReady, setGpuReady] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void checkZonosGpu().then(ok => { if (alive) setGpuReady(ok); });
+    return () => { alive = false; };
+  }, []);
   const storedProvider = s.ttsProvider;
   const storedUsable =
     !!storedProvider &&
@@ -93,7 +99,7 @@ export function VoicePicker({close, start, themeClass, active}:Close & {start:(c
   const model = models.find(m => m.id === provider);
   const available = provider === "system" ? sys?.ready
     : provider === "mimo" ? s.ttsMimoKey?.trim()
-    : provider === "zonos3" && !zonosWebGpuAvailable() ? false
+    : provider === "zonos3" && !gpuReady ? false
     : model?.installed;
   const voices = provider === "system" ? [] :
     (model?.voices ?? []).map(v => [v, voiceLabel(provider, v)]);

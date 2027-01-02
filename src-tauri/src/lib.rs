@@ -5731,7 +5731,9 @@ pub fn run() {
             tts::tts_synth,
             tts::zonos::zonos_server,
             tts::zonos::zonos_import,
-            tts::zonos::zonos_voice_import
+            tts::zonos::zonos_voice_import,
+            tts::zonos::voice_zip::zonos_voice_zip_import,
+            tts::zonos::voice_zip::zonos_voice_prompt
         ])
         .build(tauri::generate_context!())
         .expect("error while building BooBox")

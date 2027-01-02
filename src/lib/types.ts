@@ -469,6 +469,7 @@ export interface ZonosConditions {
 
 /** ZONOS3-Mini（WebGPU 引擎）的合成参数，字段与 `/v2/generate` 请求一一对应 */
 export interface ZonosParams {
+  presetVersion: number;
   // 采样
   temperature: number;
   topK: number;
@@ -506,11 +507,12 @@ export interface ZonosParams {
   cache: boolean;
 }
 
-/** 官方 generation.json / openapi.yaml 的默认值 */
+/** 有声书基准，所有 ZONOS3 音色共享。 */
 export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
-  temperature: 0.75,
-  topK: 80,
-  topP: 0.69,
+  presetVersion: 1,
+  temperature: 0.6,
+  topK: 60,
+  topP: 0.6,
   minP: 0,
   repetitionPenalty: 2.4,
   repetitionWindow: 96,
@@ -519,12 +521,12 @@ export const ZONOS_PARAMS_DEFAULT: ZonosParams = {
   maxTokens: 0,
   silencePrefillFrames: 3,
   startImmediately: false,
-  decodeContext: false,
+  decodeContext: true,
   decodeContextFrames: 30,
   laci: true,
   shortText: "auto",
   speakerCfgScale: 1,
-  conditionValues: { loudness: null, fmax: null, speakingRate: null },
+  conditionValues: { loudness: null, fmax: null, speakingRate: 13 },
   headroomDb: null,
   fadeOutMs: 0,
   stream: false,

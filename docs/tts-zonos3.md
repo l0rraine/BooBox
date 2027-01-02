@@ -33,7 +33,7 @@ WebView 页面 / Worker (WebGPU)
 ```
 
 * 引擎默认 `cache: false`：每次启动直接从本机回环读分片，不再往浏览器 Cache Storage 复制第二份（省约 0.9 GB）。
-  设置里可打开「缓存模型分片到浏览器」，首次加载后写入 Cache Storage，之后启动更快，代价是再占约 0.9 GB。
+  设置里可打开「缓存模型分片到浏览器」，首次加载后写入 Cache Storage，缓存键忽略回环端口，重启后可直接复用，代价是再占约 0.9 GB。下载、替换或删除模型后会清空缓存。
 * 回环服务只监听 `127.0.0.1` 随机端口，只响应 `GET` / `HEAD` / `OPTIONS`，拒绝 `..` 和越界路径；
   响应带 `Access-Control-Allow-Origin: *` 与 `Cache-Control: no-store`，避免 WebView HTTP 缓存再存一份。
 * APK / 安装包只带页面和引擎加载器（约 1 MB 增量），模型由应用内下载（hf-mirror）或导入（桌面文件夹、双端 zip）。
@@ -45,10 +45,12 @@ WebView 页面 / Worker (WebGPU)
 * **导入文件夹（桌面）**：选包含 `backbone/`、`zac/`、`companions/`、`laci/`、`voices/` 的目录（或它的上级目录），
   只复制最小集需要的文件，自动剔除 `encoder/teacher/spk/edit/aligner/zac-full_mr`。
 * **导入 ZIP（双端）**：Android 用系统文件选择器选 zip（支持 `content://`），同样只落盘最小集。
-* **导入克隆音色（桌面）**：`设置 → 朗读 → ZONOS3-Mini → 导入克隆音色`，选一个文件夹，里面放
-  `*.codes.npy`（参考音频编码）和 `*.embedding.npy`（192 维音色嵌入），可选一条 `wav/mp3/ogg/flac/m4a` 预览音频。
-  音色名取文件夹名，会写进 `voices/voices.json`；导入后重启应用生效。
-  Android 可把克隆好的音色放进模型文件夹，连同 `voices.json` 一起打成 zip 导入。
+* **导入克隆音色 ZIP（桌面和 Android）**。先安装 ZONOS3-Mini，进入「设置 → 朗读 → ZONOS3-Mini → 导入克隆音色 → 导入音色 ZIP」。导入完成后从「音色」列表选择并试听，不改变当前选中的声音，无需重启。
+  * 从 Lite 下载的单个音色向量可以改名为 `轻声.npy`，再直接压成 ZIP。需要 192 维、float32 的 NPY，合成使用 embedding 模式。
+  * 参考码模式可以放 `旁白.codes.npy` 和 `旁白.embedding.npy`，两者同名。也支持仅放参考码，格式为小端 int32 或 int64 的 [帧数, 10]，最多使用前 900 帧。无需准备 voices.json。
+  * 每包一个音色，取包内文件名作为音色名，允许外层目录。重名时保留原音色，请修改包内文件名再打包。ZIP 最大 32 MiB，单个 NPY 最大 1 MiB。预览音频和其他非 NPY 文件会忽略。
+  * 导入只在本机处理。音色条件单独保存在模型目录的 `voice-packs.json` 中，删除或整体替换模型时会一起移除，请保留原 ZIP。
+* **导入克隆音色文件夹（桌面）**。原文件夹入口仍使用 `*.codes.npy` 和 `*.embedding.npy`，可选一条预览音频。音色名取文件夹名，写进 `voices/voices.json`，重启应用生效。
 
 ## 可调参数
 
@@ -57,22 +59,36 @@ WebView 页面 / Worker (WebGPU)
 
 | 分类 | 参数 | 说明 |
 | --- | --- | --- |
-| 采样 | `temperature` / `topK` / `topP` / `minP` | 官方默认 0.75 / 80 / 0.69 / 0 |
+| 采样 | `temperature` / `topK` / `topP` / `minP` | 有声书 0.60 / 60 / 0.60 / 0，官方默认 0.75 / 80 / 0.69 / 0 |
 | 采样 | `repetitionPenalty` / `repetitionWindow` / `repetitionCodebooks` | 官方默认 2.4 / 96 / 6 |
 | 采样 | `seed` | 0–4294967295；「换一种读法」只加 1 |
 | 生成 | `maxTokens` | 0 = 引擎默认 2000 帧（15 帧/秒，约 133 秒） |
 | 生成 | `silencePrefillFrames` | 0–30，默认 3；`startImmediately` 且保持 3 时交给引擎自动清零 |
 | 生成 | `startImmediately` / `shortText` / `laci` | 立即起读 / 短文本保护 auto·off / 对齐保护（默认开） |
-| 生成 | `decodeContext` / `decodeContextFrames` | 参考上下文解码，默认 30 帧（最多 450） |
-| 音色 | `speakerCfgScale` | 参考 CFG（固定 `speaker_mode=reference`，精简模型不含音色设计 / 双音色混合） |
+| 生成 | `decodeContext` / `decodeContextFrames` | 参考上下文解码，默认开启，30 帧（最多 450） |
+| 音色 | `speakerCfgScale` | 参考 CFG（预置音色与参考码包走 reference，Lite 向量走 embedding） |
 | 音色 | `conditionValues` | `loudness`（LUFS）/ `fmax`（Hz）/ `speakingRate`（bytes/s），各自可设自动 |
 | 输出 | `headroomDb` / `fadeOutMs` | 输出余量（null = 解码器默认 3 dB）/ 尾部淡出 |
 | 流式 | `stream` / `streamDecode` / `streamCodebooks` / `streamCodebooksScope` | 默认关闭（整段解码最稳）；开启后可用前缀流式 |
 | 控制 | `controlValues` → `controls` | 13 个参考码模式可用的风格控制项（表达 Delivery 5 项 + 情绪 Mood 8 项；角色/口音/质感/空间属于音色设计，精简模型不提供） |
-| 控制 | `steerHold` / `steerOnsetSeconds` / `steerRampSeconds` | 当前 `steer.gguf` 没有 `steer_release`，`steerHold` 小于 1 会被引擎拒绝 |
+| 控制 | `steerHold` / `steerOnsetSeconds` / `steerRampSeconds` | 精简模型没有 `steer_release`，界面隐藏这些选项，生成请求忽略旧版保存的释放参数 |
 | 引擎 | `cache` | 是否缓存分片到 Cache Storage，默认关，重启生效 |
 
+开启前缀流式解码时，未缓存的首段通过 Web Audio 调度 PCM 块，后续预取段继续用完整 WAV 播放。Web Audio 无法启动时回退到整段播放。首次初始化仍需加载模型。
+
+更新上游产物时需要保留两处适配。 `engine.js` 用 `createEngine()` 管理 Worker 生命周期，致命错误会结束在途请求并允许下次重建。 `worker.js` 用 `booboxCacheKey` 消除端口差异，模型格式变化时同步递增缓存版本。
+
 通用「语速」倍率在拿到 PCM 后做线性重采样（和 Hojo 一样会同时改变音调），与原生 `delivery.tempo` / `speaking_rate` 独立。
+
+### 有声书和其他朗读风格
+
+“有声书”是默认风格。轻柔、明快、深情沿用相同的采样参数、种子 42 和每秒 13 字节的语速条件，只改变表达与情绪。风格切换会清除上一套情绪控制，并保留缓存、流式等偏好。旧版自然、平稳迁移到有声书，生动迁移到明快，深情沿用同名风格。单独设置过的控制值和语速条件优先。
+
+所有 ZONOS3 音色（含自备音色）共用以下处理。
+
+* 优先合成完整自然段。较长段落仍按标点分批，尽量将短对白与邻近旁白放在一起。
+* 合成后按 320 毫秒分窗，用 20 毫秒有声帧估算均方根电平，平滑调整增益并软限幅。整段和流式使用相同处理。
+* 完整 WAV 播放时，中文长段的估算语速偏差超过 8% 才进行保调补偿，最多调整 8%。短对白、数字和中英混排跳过补偿。流式首段播放时尚不知道总时长，使用模型语速条件。语速条件为自动时不做额外的时长补偿。
 
 ## 已知边界
 

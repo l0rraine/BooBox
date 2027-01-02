@@ -10,6 +10,8 @@
 //! 剔除的 `encoder` / `teacher` / `spk` / `edit` / `aligner` / `zac-full_mr` 在引擎里都是懒加载，
 //! 目录不存在时自动跳过，因此最小集只支持默认音色与自备音色，不提供现场克隆和语音编辑入口。
 
+pub mod voice_zip;
+
 use super::{download_one, models_root, DownloadProgress};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,7 +25,7 @@ pub const REPO: &str = "Zyphra/ZONOS3-Mini";
 /// 最小集实际字节数：backbone 675,021,166 + zac 245,575,326 + steer 204,960
 /// + laci 327,546 + 两个中文预置音色（含预览）1,182,966。
 pub const BYTES: u64 = 922_311_964;
-pub const HINT: &str = "约 880MB · 多语种 · 2 个中文预置音色 · 支持风格控制";
+pub const HINT: &str = "约 880MB · 中文朗读 · 2 个中文预置音色 · 支持风格控制";
 
 const HF_BASE: &str = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/web/";
 
@@ -114,9 +116,12 @@ pub fn installed(dir: &Path) -> bool {
 }
 
 pub fn voices(dir: &Path) -> Vec<String> {
-    read_voices(dir)
-        .map(|list| list.into_iter().map(|v| v.id).collect())
-        .unwrap_or_default()
+    let mut ids: Vec<String> = read_voices(dir)
+        .unwrap_or_default().into_iter().map(|v| v.id).collect();
+    if let Ok(packs) = voice_zip::read_packs(dir) {
+        ids.extend(packs.into_keys());
+    }
+    ids
 }
 
 /// 模型目录（含未下完的文件）当前占用字节数。
@@ -315,8 +320,8 @@ pub async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
 
     // 1. backbone（Q4_0 专家 + Q8_0 混合量化骨干）
     let bb_manifest = fetch_text(&client, &file_url("backbone/manifest.json")?).await
-        .map_err(|e| format!("获取 backbone 清单失败：{e}"))?;
-    let shards = parse_shards(&bb_manifest, "backbone")?;
+        .map_err(|e| format!("获取骨干模型清单失败：{e}"))?;
+    let shards = parse_shards(&bb_manifest, "骨干")?;
     done += write_text(app, &dir, "backbone/manifest.json", &bb_manifest, done, total)?;
     for shard in &shards {
         let rel = format!("backbone/{shard}");
@@ -325,8 +330,8 @@ pub async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
 
     // 2. zac（默认 keep2 解码器）
     let zac_manifest = fetch_text(&client, &file_url("zac/manifest.json")?).await
-        .map_err(|e| format!("获取 zac 清单失败：{e}"))?;
-    let shards = parse_shards(&zac_manifest, "zac")?;
+        .map_err(|e| format!("获取解码器清单失败：{e}"))?;
+    let shards = parse_shards(&zac_manifest, "解码器")?;
     done += write_text(app, &dir, "zac/manifest.json", &zac_manifest, done, total)?;
     for shard in &shards {
         let rel = format!("zac/{shard}");
@@ -338,9 +343,9 @@ pub async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
 
     // 4. laci（43 个语种对齐头 + index）
     let laci_index = fetch_text(&client, &file_url("laci/index.json")?).await
-        .map_err(|e| format!("获取 laci 索引失败：{e}"))?;
+        .map_err(|e| format!("获取对齐头索引失败：{e}"))?;
     let index: BTreeMap<String, String> =
-        serde_json::from_str(&laci_index).map_err(|e| format!("laci 索引格式异常：{e}"))?;
+        serde_json::from_str(&laci_index).map_err(|e| format!("对齐头索引格式异常：{e}"))?;
     done += write_text(app, &dir, "laci/index.json", &laci_index, done, total)?;
     let mut heads: Vec<String> = index.values().cloned().collect();
     heads.sort();
@@ -593,7 +598,7 @@ async fn handle_conn(mut stream: tokio::net::TcpStream, root: PathBuf) {
         write_simple(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"not found", head_only).await;
         return;
     };
-    if !file_canon.starts_with(&root_canon) {
+    if !file_canon.starts_with(&root_canon) || file_canon.ends_with(voice_zip::PACKS) {
         write_simple(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"not found", head_only).await;
         return;
     }
@@ -679,14 +684,14 @@ fn minimal_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out: Vec<PathBuf> = Vec::new();
     let bb = dir.join("backbone");
     let shards = manifest_shards(&bb.join("manifest.json"))
-        .ok_or_else(|| "缺少 backbone/manifest.json".to_string())?;
+        .ok_or_else(|| "缺少骨干模型清单（backbone/manifest.json）".to_string())?;
     out.push(PathBuf::from("backbone/manifest.json"));
     for s in shards {
         out.push(PathBuf::from("backbone").join(s));
     }
     let zac = dir.join("zac");
     let shards = manifest_shards(&zac.join("manifest.json"))
-        .ok_or_else(|| "缺少 zac/manifest.json".to_string())?;
+        .ok_or_else(|| "缺少解码器清单（zac/manifest.json）".to_string())?;
     out.push(PathBuf::from("zac/manifest.json"));
     for s in shards {
         out.push(PathBuf::from("zac").join(s));
@@ -694,11 +699,11 @@ fn minimal_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     out.push(PathBuf::from("companions/steer.gguf"));
     let laci = dir.join("laci");
     let index_text = std::fs::read_to_string(laci.join("index.json"))
-        .map_err(|_| "缺少 laci/index.json".to_string())?;
+        .map_err(|_| "缺少对齐头索引（laci/index.json）".to_string())?;
     let index: BTreeMap<String, String> =
-        serde_json::from_str(&index_text).map_err(|e| format!("laci 索引格式异常：{e}"))?;
+        serde_json::from_str(&index_text).map_err(|e| format!("对齐头索引格式异常：{e}"))?;
     if index.is_empty() {
-        return Err("laci 索引为空".into());
+        return Err("对齐头索引为空".into());
     }
     out.push(PathBuf::from("laci/index.json"));
     let mut heads: Vec<String> = index.values().cloned().collect();
@@ -707,9 +712,9 @@ fn minimal_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     for f in heads {
         out.push(PathBuf::from("laci").join(f));
     }
-    let voices = read_voices(dir).ok_or_else(|| "缺少 voices/voices.json".to_string())?;
+    let voices = read_voices(dir).ok_or_else(|| "缺少音色清单（voices/voices.json）".to_string())?;
     if voices.is_empty() {
-        return Err("voices/voices.json 里没有音色".into());
+        return Err("音色清单里没有音色".into());
     }
     out.push(PathBuf::from("voices/voices.json"));
     for v in voices {
@@ -749,7 +754,7 @@ fn temp_import_dir(root: &Path) -> Result<PathBuf, String> {
 
 fn swap_into_place(tmp_root: &Path, dest: &Path) -> Result<(), String> {
     if !installed(tmp_root) {
-        return Err("导入的文件不是完整的 ZONOS3-Mini 最小模型集（需要 backbone、zac、companions、laci、voices）".into());
+        return Err("导入的文件不是完整的 ZONOS3-Mini 最小模型集（需要骨干、解码器、风格控制、对齐头、音色等目录）".into());
     }
     if dest.exists() {
         std::fs::remove_dir_all(dest).map_err(|e| format!("替换旧模型失败: {e}"))?;
@@ -792,7 +797,7 @@ fn copy_model_dir(app: &AppHandle, src: &Path, dest: &Path) -> Result<(), String
 }
 
 fn extract_zip<R: std::io::Read + std::io::Seek>(app: &AppHandle, reader: R, dest: &Path) -> Result<(), String> {
-    let mut zip = zip::ZipArchive::new(reader).map_err(|e| format!("不是有效的 zip 压缩包：{e}"))?;
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| format!("不是有效的压缩包：{e}"))?;
     if zip.len() == 0 || zip.len() > 4000 {
         return Err("压缩包为空或文件数量异常".into());
     }
@@ -842,7 +847,7 @@ fn extract_zip<R: std::io::Read + std::io::Seek>(app: &AppHandle, reader: R, des
         }
         let model_root = find_model_root(&tmp).ok_or_else(|| "压缩包里没有找到 ZONOS3-Mini 模型目录".to_string())?;
         if !installed(&model_root) {
-            return Err("压缩包里的模型不是完整的 ZONOS3-Mini 最小集（需要 backbone、zac、companions、laci、voices）".into());
+            return Err("压缩包里的模型不是完整的 ZONOS3-Mini 最小集（需要骨干、解码器、风格控制、对齐头、音色等目录）".into());
         }
         // 只落盘最小集，顺手裁掉压缩包里多余的音色 / 预览音频。
         copy_model_dir(app, &model_root, dest)
@@ -862,11 +867,11 @@ pub async fn zonos_import(app: AppHandle, source: tauri_plugin_fs::FilePath) -> 
     if let Some(path) = source.as_path() {
         if path.is_dir() {
             let src = find_model_root(path).ok_or_else(|| {
-                "所选文件夹里没有找到 ZONOS3-Mini 模型（需要包含 backbone/zac/companions/laci/voices）".to_string()
+                "所选文件夹里没有找到 ZONOS3-Mini 模型（需要包含骨干、解码器、风格控制、对齐头、音色等目录）".to_string()
             })?;
             if !installed(&src) {
                 return Err(
-                    "所选文件夹不是完整的 ZONOS3-Mini 最小模型集（需要 backbone、zac、companions、laci、voices）".into(),
+                    "所选文件夹不是完整的 ZONOS3-Mini 最小模型集（需要骨干、解码器、风格控制、对齐头、音色等目录）".into(),
                 );
             }
             let app2 = app.clone();
@@ -941,8 +946,9 @@ pub async fn zonos_voice_import(app: AppHandle, folder: String) -> Result<Vec<St
     }
     let codes = codes.ok_or_else(|| "文件夹里缺少 *.codes.npy（参考音频编码）".to_string())?;
     let embedding = embedding.ok_or_else(|| "文件夹里缺少 *.embedding.npy（音色嵌入）".to_string())?;
-    let mut list = read_voices(&dir).unwrap_or_default();
-    if list.iter().any(|v| v.id == label) {
+    let _guard = voice_zip::IMPORT_LOCK.lock().map_err(|_| "音色导入锁异常")?;
+    let mut list = read_voices(&dir).ok_or("无法读取原音色清单")?;
+    if list.iter().any(|v| v.id == label) || voice_zip::read_packs(&dir)?.contains_key(&label) {
         return Err(format!("已经有名为「{label}」的音色了，请改一下文件夹名"));
     }
     let stamp = std::time::SystemTime::now()
@@ -952,8 +958,8 @@ pub async fn zonos_voice_import(app: AppHandle, folder: String) -> Result<Vec<St
     let base = format!("voice_{stamp}");
     let codes_name = format!("{base}.codes.npy");
     let embedding_name = format!("{base}.embedding.npy");
-    std::fs::copy(&codes, voices_dir.join(&codes_name)).map_err(|e| format!("复制 codes 失败: {e}"))?;
-    std::fs::copy(&embedding, voices_dir.join(&embedding_name)).map_err(|e| format!("复制 embedding 失败: {e}"))?;
+    std::fs::copy(&codes, voices_dir.join(&codes_name)).map_err(|e| format!("复制参考音频编码失败: {e}"))?;
+    std::fs::copy(&embedding, voices_dir.join(&embedding_name)).map_err(|e| format!("复制音色嵌入失败: {e}"))?;
     let file_name = if let Some(audio) = audio {
         let ext = audio
             .extension()
@@ -975,7 +981,7 @@ pub async fn zonos_voice_import(app: AppHandle, folder: String) -> Result<Vec<St
     });
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
     std::fs::write(voices_dir.join("voices.json"), json.as_bytes())
-        .map_err(|e| format!("写入 voices.json 失败: {e}"))?;
+        .map_err(|e| format!("写入音色清单失败: {e}"))?;
     Ok(list.into_iter().map(|v| v.id).collect())
 }
 
@@ -1005,6 +1011,72 @@ mod tests {
         );
         write(&root.join("voices/meilin.codes.npy"), b"codes");
         write(&root.join("voices/meilin.embedding.npy"), b"emb");
+    }
+
+    fn voice_archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for &(path, data) in files {
+            writer.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn voice_array(dtype: &str, shape: &str, values: &[u8]) -> Vec<u8> {
+        let header = format!("{{'descr': '{dtype}', 'fortran_order': False, 'shape': ({shape}), }}\n");
+        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(values);
+        bytes
+    }
+
+    #[test]
+    fn voice_zip_imports_lite_and_reference_without_replacing_the_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fixture(dir);
+        let manifest = std::fs::read(dir.join("voices/voices.json")).unwrap();
+        let embedding = voice_array("<f4", "192,", &0.25f32.to_le_bytes().repeat(192));
+        let codes = voice_array("<i4", "2, 10", &13i32.to_le_bytes().repeat(20));
+        let lite = voice_archive(&[("轻声.npy", &embedding)]);
+        let pair = voice_archive(&[
+            ("音色/旁白.codes.npy", &codes),
+            ("音色/旁白.embedding.npy", &embedding),
+            ("音色/试听.wav", b"ignored"),
+        ]);
+        assert_eq!(voice_zip::install(dir, &lite[..]).unwrap(), "轻声");
+        assert_eq!(voice_zip::install(dir, &pair[..]).unwrap(), "旁白");
+        assert!(voice_zip::install(dir, &lite[..]).is_err());
+        assert_eq!(voices(dir), ["meilin", "旁白", "轻声"]);
+        let packs = voice_zip::read_packs(dir).unwrap();
+        assert!(matches!(packs["轻声"], voice_zip::Prompt::Embedding(_)));
+        assert!(matches!(&packs["旁白"], voice_zip::Prompt::Reference(rows) if rows == &vec![[13; 10]; 2]));
+        assert_eq!(std::fs::read(dir.join("voices/voices.json")).unwrap(), manifest);
+        assert!(installed(dir));
+    }
+
+    #[test]
+    fn voice_zip_rejects_bad_or_ambiguous_inputs_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fixture(dir);
+        let emb = voice_array("<f4", "192,", &0.5f32.to_le_bytes().repeat(192));
+        let invalid = voice_array("<i4", "1, 10", &4096i32.to_le_bytes().repeat(10));
+        for bytes in [
+            voice_archive(&[("bad.npy", b"\x93NUMPY\x02\x00\xff\xff")]),
+            voice_archive(&[("a.npy", &emb), ("b.npy", &emb)]),
+            voice_archive(&[("meilin.npy", &emb)]),
+            voice_archive(&[("audio.wav", b"raw")]),
+            voice_archive(&[("bad.codes.npy", &invalid)]),
+            voice_archive(&[("../outside.npy", &emb)]),
+            voice_archive(&[("bad.npy", &vec![0; 1024 * 1024 + 1])]),
+        ] {
+            assert!(voice_zip::install(dir, &bytes[..]).is_err());
+        }
+        assert!(!dir.join(voice_zip::PACKS).exists());
+        assert_eq!(voices(dir), ["meilin"]);
     }
 
     #[test]

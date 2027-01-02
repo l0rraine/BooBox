@@ -3,6 +3,7 @@ import { SegmentedControl, Switch } from "@/components/ui/controls";
 import { StepControl } from "@/components/SpeechControls";
 import { ZONOS_PARAMS_DEFAULT, type ZonosParams } from "@/lib/types";
 import {
+  activeZonosStyle, zonosStylePatch, ZONOS_STYLES,
   usableZonosControls,
   ZONOS_CONTROLS_META,
   type ZonosControlMeta,
@@ -74,20 +75,6 @@ function ConditionRow({ label, unit, value, min, max, step, onChange }: {
   );
 }
 
-const PRESETS: { label: string; hint: string; patch: Partial<ZonosParams> }[] = [
-  { label: "平稳", hint: "更稳、更少起伏，适合长时间听。", patch: { temperature: 0.6, topP: 0.6, topK: 60, minP: 0, repetitionPenalty: 2.4 } },
-  { label: "自然", hint: "官方默认参数（temperature 0.75 / top-p 0.69 / top-k 80）。", patch: { temperature: 0.75, topP: 0.69, topK: 80, minP: 0, repetitionPenalty: 2.4 } },
-  { label: "生动", hint: "加强语气变化，适合人物对白。", patch: { temperature: 0.9, topP: 0.8, topK: 100, minP: 0.02, repetitionPenalty: 2.2 } },
-  { label: "深情", hint: "更明显的情绪和停顿，适合戏剧化场景。", patch: { temperature: 0.85, topP: 0.72, topK: 80, minP: 0.05, repetitionPenalty: 2.0 } },
-];
-
-function presetActive(p: ZonosParams, patch: Partial<ZonosParams>): boolean {
-  return Math.abs(p.temperature - (patch.temperature ?? 0)) < 0.0001
-    && Math.abs(p.topP - (patch.topP ?? 0)) < 0.0001
-    && p.topK === patch.topK && Math.abs(p.minP - (patch.minP ?? 0)) < 0.0001
-    && Math.abs(p.repetitionPenalty - (patch.repetitionPenalty ?? 0)) < 0.0001;
-}
-
 function controlDisplay(value: number): string {
   const rounded = Math.round(value * 100) / 100;
   return rounded > 0 ? `+${rounded}` : String(rounded);
@@ -115,7 +102,7 @@ export function ZonosStyle({ params, save }: {
     else next[id] = Math.round(value * 100) / 100;
     save({ controlValues: next });
   };
-  const activePreset = PRESETS.find(x => presetActive(p, x.patch));
+  const activePreset = activeZonosStyle(p);
   // 精简模型只有参考码（精确克隆），仅展示该模式下可用的表达 / 情绪控制项。
   const controls = usableZonosControls();
   const controlGroups = ZONOS_CONTROLS_META.groups.map(g => ({
@@ -130,19 +117,20 @@ export function ZonosStyle({ params, save }: {
       <div className="min-w-0 space-y-2">
         <p className={sectionTitle}>朗读风格</p>
         <div className="grid grid-cols-4 gap-1.5">
-          {PRESETS.map(s => (
+          {ZONOS_STYLES.map(s => (
             <button
               key={s.label}
               type="button"
               aria-pressed={activePreset === s}
-              onClick={() => save(s.patch)}
+              onClick={() => save(zonosStylePatch(s))}
               className="min-w-0 rounded-xl border border-[var(--ux-line)] px-1 py-2.5 text-sm font-medium aria-pressed:border-[var(--ux-accent)] aria-pressed:bg-[var(--ux-accent-soft)] aria-pressed:text-[var(--ux-accent)]"
             >
               {s.label}
             </button>
           ))}
         </div>
-        <p className={hintClass}>{activePreset?.hint ?? "已自定义采样参数。点上方风格可重新套用官方或预设组合。"}</p>
+        <p className={hintClass}>四种风格共用每秒 13 字节的语速条件。所有音色自动平衡音量。</p>
+        <p className={hintClass}>{activePreset?.hint ?? "已自定义声音。点选风格会重新设置采样、语速条件和情绪。"}</p>
       </div>
 
       {/* 高级参数 */}
@@ -154,15 +142,15 @@ export function ZonosStyle({ params, save }: {
             <StepControl label="温度" value={p.temperature} min={0} max={2} step={0.05}
               display={p.temperature.toFixed(2)} onChange={temperature => save({ temperature })}
               hint="调低更平稳，调高更有表现力；官方 0.75。" />
-            <StepControl label="Top-K" value={p.topK} min={1} max={200} step={1}
+            <StepControl label="候选数量" value={p.topK} min={1} max={200} step={1}
               display={String(p.topK)} onChange={topK => save({ topK })}
-              hint="每帧只从概率最高的 K 个候选里采样；官方 80。" />
-            <StepControl label="Top-P" value={p.topP} min={0.1} max={1} step={0.01}
+              hint="每帧只从概率最高的若干个候选里采样；官方默认 80。" />
+            <StepControl label="累计概率阈值" value={p.topP} min={0.1} max={1} step={0.01}
               display={p.topP.toFixed(2)} onChange={topP => save({ topP })}
-              hint="累计概率阈值；官方 0.69。" />
-            <StepControl label="Min-P" value={p.minP} min={0} max={0.5} step={0.01}
+              hint="只保留累计概率达到该比例的候选；官方默认 0.69。" />
+            <StepControl label="最低概率比例" value={p.minP} min={0} max={0.5} step={0.01}
               display={p.minP.toFixed(2)} onChange={minP => save({ minP })}
-              hint="过滤掉低于最大概率该比例的候选；官方 0。" />
+              hint="过滤掉概率低于最高项该比例的候选；官方默认 0（关闭）。" />
             <StepControl label="重复惩罚" value={p.repetitionPenalty} min={0.5} max={4} step={0.05}
               display={p.repetitionPenalty.toFixed(2)} onChange={repetitionPenalty => save({ repetitionPenalty })}
               hint="同一个码本反复出现时提高惩罚；官方 2.4。" />
@@ -210,9 +198,9 @@ export function ZonosStyle({ params, save }: {
               </select>
               <span className={`block ${hintClass}`}>一两个词的短句会自动垫停顿与填充句，读到填充句前截断，避免短句吞字或拖长。</span>
             </label>
-            <ToggleRow label="LACI 对齐保护" checked={p.laci}
+            <ToggleRow label="对齐保护（防跳读）" checked={p.laci}
               onChange={laci => save({ laci })}
-              hint="用对齐头约束解码，减少跳字、复读和截断；已内置 43 个语种对齐头。" />
+              hint="用内置的 43 个语种对齐头约束解码，减少跳字、复读和截断。" />
             <ToggleRow label="解码参考上下文" checked={p.decodeContext}
               onChange={decodeContext => save({ decodeContext })}
               hint="先解码参考音色末尾若干帧再开始生成，改善首帧衔接。" />
@@ -226,16 +214,20 @@ export function ZonosStyle({ params, save }: {
 
           <section className="space-y-4 border-t border-[var(--ux-line)] pt-4">
             <p className="text-xs font-semibold text-[var(--ux-ink-2)]">引导与声学条件</p>
-            <StepControl label="音色引导 CFG" value={p.speakerCfgScale} min={0} max={4} step={0.05}
-              display={p.speakerCfgScale.toFixed(2)} onChange={speakerCfgScale => save({ speakerCfgScale })}
-              hint="无参考 + 1×（有参考 − 无参考）；1 = 关闭。与 LACI 同开时必须为 1。" />
-            <ConditionRow label="响度 loudness" unit="LUFS" value={p.conditionValues.loudness}
+            {p.laci ? (
+              <p className="text-xs text-[var(--ux-ink-2)]">对齐保护开启时，音色引导强度固定为 1。关闭对齐保护后可调整。</p>
+            ) : (
+              <StepControl label="音色引导强度" value={p.speakerCfgScale} min={0} max={4} step={0.05}
+                display={p.speakerCfgScale.toFixed(2)} onChange={speakerCfgScale => save({ speakerCfgScale })}
+                hint="按「无参考 + 1×（有参考 − 无参考）」加强音色还原；1 = 关闭。" />
+            )}
+            <ConditionRow label="响度" unit="LUFS" value={p.conditionValues.loudness}
               min={-35} max={-10} step={0.5}
               onChange={v => setCondition("loudness", v)} />
-            <ConditionRow label="高频上限 fmax" unit="Hz" value={p.conditionValues.fmax}
+            <ConditionRow label="高频上限" unit="Hz" value={p.conditionValues.fmax}
               min={4000} max={24000} step={500}
               onChange={v => setCondition("fmax", v)} />
-            <ConditionRow label="语速 speaking_rate" unit="bytes/s" value={p.conditionValues.speakingRate}
+            <ConditionRow label="语速条件" unit="字节/秒" value={p.conditionValues.speakingRate}
               min={4} max={30} step={0.5}
               onChange={v => setCondition("speakingRate", v)} />
             <p className={hintClass}>三个声学条件都按官方分桶边缘量化；不指定时按未知桶处理。日常调语速用上面的「语速」倍率即可。</p>
@@ -245,7 +237,7 @@ export function ZonosStyle({ params, save }: {
             <p className="text-xs font-semibold text-[var(--ux-ink-2)]">输出与流式</p>
             <div className="min-w-0 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-medium">输出余量 headroom</span>
+                <span className="text-sm font-medium">输出余量</span>
                 <label className="flex items-center gap-1.5 text-xs text-[var(--ux-ink-2)]">
                   自动
                   <Switch aria-label="输出余量自动" checked={p.headroomDb === null}
@@ -255,7 +247,7 @@ export function ZonosStyle({ params, save }: {
               {p.headroomDb === null ? (
                 <p className={hintClass}>使用解码器默认值（3 dB），输出会经过 −1 dBFS 软限幅。</p>
               ) : (
-                <StepControl label="headroom_db" value={p.headroomDb} min={0} max={12} step={0.5}
+                <StepControl label="输出余量数值" value={p.headroomDb} min={0} max={12} step={0.5}
                   display={`${p.headroomDb.toFixed(1)} dB`}
                   onChange={headroomDb => save({ headroomDb })}
                   hint="0 – 12 dB，点 − / + 调整。" />
@@ -267,7 +259,7 @@ export function ZonosStyle({ params, save }: {
               hint="0 = 关闭；句尾余弦淡出，避免截断爆音。" />
             <ToggleRow label="流式解码" checked={p.stream}
               onChange={stream => save({ stream })}
-              hint="开启后按前缀流式解码；关闭时整段解码（默认，结果最稳）。" />
+              hint="前缀模式下，起播时收到首批音频即可播放。关闭时整段解码（默认）。" />
             {p.stream && (
               <>
                 <div className="min-w-0 space-y-1.5">
@@ -300,33 +292,17 @@ export function ZonosStyle({ params, save }: {
                 </div>
               </>
             )}
-            <StepControl label="控制保持量 steer_hold" value={p.steerHold} min={0} max={1} step={0.05}
-              display={p.steerHold.toFixed(2)}
-              onChange={steerHold => save({ steerHold })}
-              hint="1 = 全程恒定。小于 1 需要带释放曲线的 steer.gguf；当前控制包未带释放曲线，小于 1 会被引擎拒绝。" />
-            {p.steerHold < 1 && (
-              <>
-                <StepControl label="满剂量秒数 steer_onset_seconds" value={p.steerOnsetSeconds ?? 0} min={0} max={30} step={0.5}
-                  display={`${(p.steerOnsetSeconds ?? 0).toFixed(1)} 秒`}
-                  onChange={v => save({ steerOnsetSeconds: v })}
-                  hint="0 – 30 秒，点 − / + 调整。" />
-                <StepControl label="衰减秒数 steer_ramp_seconds" value={p.steerRampSeconds ?? 0} min={0} max={30} step={0.5}
-                  display={`${(p.steerRampSeconds ?? 0).toFixed(1)} 秒`}
-                  onChange={v => save({ steerRampSeconds: v })}
-                  hint="0 – 30 秒，点 − / + 调整。" />
-              </>
-            )}
           </section>
 
           <section className="space-y-3 border-t border-[var(--ux-line)] pt-4">
             <p className="text-xs font-semibold text-[var(--ux-ink-2)]">存储</p>
             <ToggleRow label="缓存模型分片到浏览器" checked={p.cache}
               onChange={cache => save({ cache })}
-              hint="开启后首次加载会把约 0.9GB 模型分片另存到 Cache Storage，之后启动更快；关闭时每次启动直接从本机回环读，省下这 0.9GB。更改在重启应用后生效。" />
+              hint="开启后首次加载会把约 0.9GB 模型分片另存到浏览器缓存，之后启动更快；关闭时每次启动直接从本机回环读，省下这 0.9GB。更改在重启应用后生效。" />
             <button
               type="button"
               className="min-h-9 text-xs font-medium text-[var(--ux-accent)]"
-              onClick={() => save({ ...ZONOS_PARAMS_DEFAULT })}
+              onClick={() => save({ ...ZONOS_PARAMS_DEFAULT, cache: p.cache, temperature: 0.75, topP: 0.69, topK: 80, conditionValues: { ...ZONOS_PARAMS_DEFAULT.conditionValues, speakingRate: null } })}
             >
               恢复官方默认参数
             </button>
@@ -341,7 +317,7 @@ export function ZonosStyle({ params, save }: {
         </summary>
         <div className="mt-3 space-y-3">
           <p className={hintClass}>
-            来自 companions/steer.gguf 的 {controls.length} 个控制项，精简模型按参考码还原音色，仅开放表达（Delivery）与情绪（Mood）两组隐空间控制；角色、口音、质感、空间属于音色设计，精简模型未包含。
+            来自风格控制包（steer.gguf）的 {controls.length} 个控制项：精简模型按参考码还原音色，仅开放「表达」与「情绪」两组控制；角色、口音、质感、空间属于音色设计，精简模型未包含。
           </p>
           {activeControls > 0 && (
             <button
